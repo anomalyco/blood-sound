@@ -3,11 +3,11 @@
 `./scripts/sounds instruments --json` prints the current list with descriptions. If this page and the
 command disagree, trust the command.
 
-## Instruments: 122 in 11 families
+## Instruments: 123 in 11 families
 
 | Family | Count | IDs |
 | --- | ---: | --- |
-| Strings | 35 | `acoustic_guitar` `baritone_guitar` `bowed_cello` `bridge_crunch` `chamber_strings` `coil_guitar` `concert_harp` `electric_bass` `erhu` `extended_drop_guitar` `folk_harp` `fuzz_bass` `high_gain_guitar` `hollowbody_guitar` `jazz_guitar` `koto` `lead_guitar` `mandolin` `neck_humbucker` `nylon_guitar` `oud` `pedal_steel` `picked_bass` `pizzicato_strings` `psaltery` `resonator_guitar` `single_coil_clean` `single_coil_quack` `sitar` `slide_guitar` `solo_violin` `twelve_string_guitar` `ukulele` `upright_bass` `viola` |
+| Strings | 36 | `acoustic_guitar` `baritone_guitar` `bowed_cello` `bridge_crunch` `chamber_strings` `coil_guitar` `concert_harp` `dan_tranh` `electric_bass` `erhu` `extended_drop_guitar` `folk_harp` `fuzz_bass` `high_gain_guitar` `hollowbody_guitar` `jazz_guitar` `koto` `lead_guitar` `mandolin` `neck_humbucker` `nylon_guitar` `oud` `pedal_steel` `picked_bass` `pizzicato_strings` `psaltery` `resonator_guitar` `single_coil_clean` `single_coil_quack` `sitar` `slide_guitar` `solo_violin` `twelve_string_guitar` `ukulele` `upright_bass` `viola` |
 | Synths | 26 | **`Piece` (16):** `acid_mono_bass` `analog_drum_kit` `dark_brass_poly` `fm_brass_swell` `fm_glass_bell` `fm_slap_bass` `fm_tine_keys` `hollow_pwm_keys` `sync_lead` `warm_poly_pad` `wc_folded_lead` `wc_vactrol_pluck` `wide_unison_saw` `wt_evolving_pad` `wt_glass_keys` `wt_growl_bass` · **`Score` (10):** `analog_sub` `braam` `cinema_boom` `fm_pluck` `glass` `modal_glass` `modal_metal` `modal_wood` `reese` `swell` |
 | Horns | 10 | `alto_sax` `bari_sax` `brass_section` `french_horn` `muted_trumpet` `scream_sax` `tenor_sax` `trombone` `trumpet` `tuba` |
 | Mallets | 11 | `celesta` `glockenspiel` `hand_chimes` `handpan` `kalimba` `marimba` `music_box` `timpani` `tubular_bells` `vibraphone` `xylophone` |
@@ -21,12 +21,12 @@ command disagree, trust the command.
 
 Of the 26 `Synths`, 16 are playable `Piece` synths (including GM-mapped `analog_drum_kit`, notes
 36 to 51) and 10 belong to `Score` (render those 10 with `Score` methods or
-`render_instrument_notes`). All 112 non-`Score` entries work in `Piece`, `catalog_render` and
+`render_instrument_notes`). All 113 non-`Score` entries work in `Piece`, `catalog_render` and
 `catalog_params`. Two additional guitar-family engines, `single_coil_twang` and `banjo`, stay
 outside the main catalog and remain available via `guitar_family_entries()` and
 `render_guitar_family()`.
 
-`./scripts/sounds compose <id>` renders a short phrase for any of the 122 (defaulting to
+`./scripts/sounds compose <id>` renders a short phrase for any of the 123 (defaulting to
 `EngineGen.Studio`). Add `--classic` for `0.1.0` engines, `--dyn` for soft, medium and loud, or
 `--dry` to remove the room. `Chain` provides 59 rate-aware effects, and `plugins/` packages 40 DAW
 plugins (12 instruments, 28 effects; see [plugins/README.md](../../../plugins/README.md)).

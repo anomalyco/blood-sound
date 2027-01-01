@@ -16,7 +16,7 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 122 instruments, and
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 123 instruments, and
    `./scripts/sounds sfx --list --json` lists the 143 procedural SFX presets.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
@@ -49,7 +49,7 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 112 of the 122 catalog IDs, including all 16 playable poly/drum synths from
+`Piece` accepts 113 of the 123 catalog IDs, including all 16 playable poly/drum synths from
 `poly_synth_entries()` (such as `warm_poly_pad`, `fm_tine_keys` and `analog_drum_kit`). The other 10
 `Synths` entries (`analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`, `braam`, `modal_wood`,
 `modal_metal`, `modal_glass` and `swell`) are `Score` synths; `catalog_render` rejects them with an
@@ -71,7 +71,8 @@ Four lanes shape a note after it starts. Values run from 0 to 1.
 | --- | --- | --- | --- |
 | Horns and saxes | Loudness | Growl above 0.5 | Vibrato depth |
 | Bowed cello, rubbed and brushed bodies | Loudness | Hand or bow speed | Vibrato depth |
-| Plucked strings and basses (except `pedal_steel`) | Palm mute | Varies | Varies |
+| Plucked strings and basses (except `pedal_steel`, `dan_tranh`) | Palm mute | Varies | Varies |
+| `dan_tranh` | Hand damping | Speed of the left-hand shake | Depth of the shake, up to 3 semitones above the string |
 | `pedal_steel` | Optional volume-pedal swell (audible when omitted) | Varies | Varies |
 | `tonewheel_organ` | Swell pedal | Rotary speaker, slow to fast | Not used |
 | `bagpipe` | Bag squeeze around 0.5, mostly pitch | Not used | Finger vibrato depth |

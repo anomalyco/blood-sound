@@ -6,20 +6,11 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [0.2.0] - 2027-01-01
 
-<<<<<<< HEAD
-Targets Blood `0.0.29`. Expands the catalog to 91 instruments across 11 families (81 in `Piece` and
-10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
-notes.
-||||||| parent of d9cdba2 (wip: v0.2.0)
-Targets Blood `0.0.29`. Expands the catalog to 90 instruments across 11 families (80 in `Piece` and
-10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
-notes.
-=======
-Targets Blood `0.0.29`. Expands the catalog to 122 instruments across 11 families (112 playable in
-`Piece` and `catalog_render`, plus 10 `Score` synths), 59 `Chain` effects, 40 DAW plugins (12
-instruments and 28 audio effects), 10 drum kit styles (41 pieces), and 143 procedural SFX presets,
-with no sampled notes.
->>>>>>> d9cdba2 (wip: v0.2.0)
+Targets Blood `0.0.29`. Expands the catalog to 123 instruments across 11 families (113 playable in
+`Piece` and `catalog_render`, plus 10 `Score` synths), 59 `Chain` effects (plus 10 standalone
+streaming vocal and audio-repair effects), 40 DAW plugins (12 instruments and 28 audio effects),
+10 drum kit styles (41 pieces), and 143 procedural SFX presets (plus 24 standalone combat, fauna,
+and vehicle presets), with no sampled notes.
 
 ### Added
 
@@ -60,7 +51,7 @@ with no sampled notes.
   blends, 9 cabinet IRs total), strings, horns, woodwinds, plucks, drums, percussion, and mallets.
   `catalog_render`, `lab compose`, `band`, and `bloodfall` now default to `EngineGen.Studio`, with
   `--classic` / `--engine classic` preserved for `0.1.0` A/B comparison. `jazz_grand`,
-  `close_grand`, `bagpipe`, and default `music_box` stay pinned to their dedicated engines.
+  `close_grand`, `erhu`, `bagpipe`, `handpan`, `dan_tranh`, and default `music_box` stay pinned to their dedicated engines.
 - **Physically modeled voice synthesis and choirs (#6, #70):** glottal source, 44-section vocal
   tract, cascade-formant singers and choirs, phoneme talker (`lab speak` / `./scripts/sounds speak`),
   and 10 `Voices` catalog instruments (`choir_soprano`, `choir_alto`, `choir_tenor`, `choir_bass`,
@@ -78,77 +69,6 @@ with no sampled notes.
   and `metal_demo` example scores.
 - **Close-miked grand piano (#7, thanks `@santissimoo`):** `close_grand` (`CloseGrand`), a
   seven-foot grand fitted from CC0 1.0 VCSL recordings (34 of 42 keys, parametric modal tables
-<<<<<<< HEAD
-  only). Playable in `Piece` and `catalog_render` (not yet in the `live/` C ABI engine).
-- **Erhu:** `erhu`, the Chinese two-string fiddle from D4 up, fitted from CC0 1.0 sfzinstruments
-  erhu recordings (20 of 25 keys, parametric tables only). Slurs slide, the vibrato opens after the
-  onset, and each new bow stroke scratches (`exc.tongue_hard` sets how much).
-- **Bagpipe:** `bagpipe` (`Bagpipe`), a bagpipe in G with a chanter and two drones on one bag. The
-  sound never stops while the bag is full, velocity does nothing, and grace notes separate repeated
-  notes. Fitted from the CC0 FreePats bagpipe recordings.
-- **Handpan:** `handpan`, a steel handpan in D minor fitted from CC0 1.0 FreePats recordings (A3 to D5,
-  parametric partial tables only). The other tone fields ring along at their own pitch whichever key
-  is struck, `Pressure` lays the hand on the field, and the keys between the fields are built from
-  their neighbors.
-- **Studio-grade pianos, keys, organs, guitars, bass, and amps (#11):** additive engines alongside
-  the existing `0.1.0` catalog defaults: `StudioFeltUpright`, `StudioModalGrand`,
-  `StudioWaveguideGrand`, `FeltGrand`, opt-in `FastJazzGrand`, `TinePiano`, `ReedPiano`,
-  `ConcertAccordion`, `StreetBarrelOrgan`, `ConcertPipeOrgan`, `ConcertHarpsichord`,
-  `DrawbarOrgan`, `RotaryCabinet`, `AcousticGuitar` (and `AcousticStudio`), `ElectricStrings`,
-  `ElectricRig`, `ElectricDrive`, `CabinetMic` (6 phase-aligned 4x12 speaker-cabinet IR blends, 9
-  cabinet IRs total), `BassBiAmp`, `ElectricBus`, `ElectricBass`, and `DoubleBass`.
-- **Studio bus FX, hybrid room, and stage capture (#5):** `biquad64`, `analog_tape`, `bus_dynamics`,
-  `console_bus`, `master_bus`, `plate_chamber`, `spring_tank`, hybrid modal/IR room engine, and
-  multi-mic stage capture presets.
-- **Procedural SFX pack, catalog, and `lab sfx` CLI (#12):** 8 rate-aware `FoleyModel` synths
-  (explosion, impact, shatter, liquid, footstep, cloth, mechanical, ambience; 84 presets),
-  `render_ambience_loop`, `schedule_footsteps`, `schedule_bounces`, `sfx_catalog()`,
-  `render_sfx_by_id()`, `./scripts/sounds sfx`, and the `sfx_pack` example.
-- **Procedural fire, weather, close-mic foley, texture synths, and voice repair (#14):** rate-aware
-  `FireFoley` (5 presets), `RainThunderFoley` (4 surfaces plus rolling thunder), close-mic keyboard,
-  tactile, and whoosh foley engines, 18 cinema/modal/friction texture synths, harmonic de-clicker,
-  adaptive spectral de-esser, and unified spoken-word voice repair chain.
-- **Flatulence and body foley synths (#15):** rate-aware `FartSynth` (12 presets, 5 coupling
-  surfaces, optional `target_hz`) and `BodyFoley` (10 presets plus `schedule_heartbeat`), with the
-  `sfx_farts` showcase example.
-- **Unified 143-preset SFX catalog:** wired `FartSynth` (12, with `FartPreset.Underwater` exposed as
-  `fart_underwater` to avoid colliding with `ExplosionPreset.Underwater`), `BodyFoley` (10),
-  `FireFoley` (5, loopable), and `RainThunderFoley` (4, loopable) into `sfx_catalog()`,
-  `render_sfx_by_id()`, and `./scripts/sounds sfx`.
-||||||| parent of d9cdba2 (wip: v0.2.0)
-  only). Playable in `Piece` and `catalog_render` (not yet in the `live/` C ABI engine).
-- **Erhu:** `erhu`, the Chinese two-string fiddle from D4 up, fitted from CC0 1.0 sfzinstruments
-  erhu recordings (20 of 25 keys, parametric tables only). Slurs slide, the vibrato opens after the
-  onset, and each new bow stroke scratches (`exc.tongue_hard` sets how much).
-- **Bagpipe:** `bagpipe` (`Bagpipe`), a bagpipe in G with a chanter and two drones on one bag. The
-  sound never stops while the bag is full, velocity does nothing, and grace notes separate repeated
-  notes. Fitted from the CC0 FreePats bagpipe recordings.
-- **Studio-grade pianos, keys, organs, guitars, bass, and amps (#11):** additive engines alongside
-  the existing `0.1.0` catalog defaults: `StudioFeltUpright`, `StudioModalGrand`,
-  `StudioWaveguideGrand`, `FeltGrand`, opt-in `FastJazzGrand`, `TinePiano`, `ReedPiano`,
-  `ConcertAccordion`, `StreetBarrelOrgan`, `ConcertPipeOrgan`, `ConcertHarpsichord`,
-  `DrawbarOrgan`, `RotaryCabinet`, `AcousticGuitar` (and `AcousticStudio`), `ElectricStrings`,
-  `ElectricRig`, `ElectricDrive`, `CabinetMic` (6 phase-aligned 4x12 speaker-cabinet IR blends, 9
-  cabinet IRs total), `BassBiAmp`, `ElectricBus`, `ElectricBass`, and `DoubleBass`.
-- **Studio bus FX, hybrid room, and stage capture (#5):** `biquad64`, `analog_tape`, `bus_dynamics`,
-  `console_bus`, `master_bus`, `plate_chamber`, `spring_tank`, hybrid modal/IR room engine, and
-  multi-mic stage capture presets.
-- **Procedural SFX pack, catalog, and `lab sfx` CLI (#12):** 8 rate-aware `FoleyModel` synths
-  (explosion, impact, shatter, liquid, footstep, cloth, mechanical, ambience; 84 presets),
-  `render_ambience_loop`, `schedule_footsteps`, `schedule_bounces`, `sfx_catalog()`,
-  `render_sfx_by_id()`, `./scripts/sounds sfx`, and the `sfx_pack` example.
-- **Procedural fire, weather, close-mic foley, texture synths, and voice repair (#14):** rate-aware
-  `FireFoley` (5 presets), `RainThunderFoley` (4 surfaces plus rolling thunder), close-mic keyboard,
-  tactile, and whoosh foley engines, 18 cinema/modal/friction texture synths, harmonic de-clicker,
-  adaptive spectral de-esser, and unified spoken-word voice repair chain.
-- **Flatulence and body foley synths (#15):** rate-aware `FartSynth` (12 presets, 5 coupling
-  surfaces, optional `target_hz`) and `BodyFoley` (10 presets plus `schedule_heartbeat`), with the
-  `sfx_farts` showcase example.
-- **Unified 143-preset SFX catalog:** wired `FartSynth` (12, with `FartPreset.Underwater` exposed as
-  `fart_underwater` to avoid colliding with `ExplosionPreset.Underwater`), `BodyFoley` (10),
-  `FireFoley` (5, loopable), and `RainThunderFoley` (4, loopable) into `sfx_catalog()`,
-  `render_sfx_by_id()`, and `./scripts/sounds sfx`.
-=======
   only). Playable in `Piece`, `catalog_render`, and the `Blood Piano` DAW plugin (not yet in the
   `live/` C ABI engine).
 - **Erhu (#59, thanks `@santissimoo`):** `erhu`, a two-string fiddle from D4 up, fitted from CC0 1.0
@@ -161,6 +81,11 @@ with no sampled notes.
   from CC0 1.0 FreePats recordings (parametric `StruckTable` data only). Sympathetic tone fields
   keep their own pitch under any struck key and follow `tuning_cents`, `Pressure` damps the field,
   and bare-hand stroke variation (`StruckSpec.hand_db`) shapes soft-to-hard hits.
+- **Dan tranh (#78, thanks `@santissimoo`):** `dan_tranh`, a 16-string Vietnamese zither on movable
+  bridges fitted from CC0 1.0 VCSL recordings (13 of 16 strings, parametric `StruckTable` data only).
+  Bends and the `Place` and `Speed` lanes drive an upward-only left-hand press and shake behind the
+  bridge (`StruckSpec.press_cents`), and `hit_lab struck` adds `--glide` and `--along` for sharp
+  pluck-onset tracking and sympathetic ring-along modes.
 - **Procedural SFX pack, foley realism, and 143-preset catalog (#12, #14, #15, #28, #55, #64, #73, #85, #88):**
   12 rate-aware procedural engines (explosion, impact, shatter, liquid, footstep, cloth,
   mechanical, ambience, `FartSynth`, `BodyFoley`, `FireFoley`, `RainThunderFoley`) plus `TactileSynth`
@@ -170,8 +95,7 @@ with no sampled notes.
   and `sfx_pack` / `sfx_farts` examples. Calibrated explosions, impacts, shatters, mechanical SFX,
   liquids, footsteps, cloth, ambience, flatulence/body foley, underwater bubbles, fire, and thunder
   against CC0 1.0 acoustic references (zero raw PCM retained), and added standalone procedural
-  combat, fauna, and vehicle SFX engines (`combat.blood`, `fauna.blood`, `vehicle.blood`).
->>>>>>> d9cdba2 (wip: v0.2.0)
+  combat, fauna, and vehicle SFX engines (`combat.blood`, `fauna.blood`, `vehicle.blood`, 24 presets).
 - **Solo-piano repertoire (#4):** seven original solo-piano pieces under `sounds.stage` (*Latent*,
   *Tented Arch*, *Whorl*, *Undertone*, *Second Touch*, *Afterimage*, *Cold Ivory*) with hand,
   finger, and pedal cue JSON export, plus `piano_prints` and `piano_prints_v2`.

@@ -20,17 +20,17 @@ result and draw it as a PNG without playing it.
 
 ## What's inside
 
-- **Instruments.** 122 catalog entries in 11 families (7 pianos, 35 strings, 26 synths with 16
+- **Instruments.** 123 catalog entries in 11 families (7 pianos, 36 strings, 26 synths with 16
   playable in `Piece` and 10 `Score` synths, 10 horns, 10 voices, 11 mallets, 9 woodwinds, 6 keys
   and organs, and 8 hybrids, plates and found objects), defaulting to promoted studio engines
   (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 2 standalone guitar-family engines
   (`single_coil_twang`, `banjo`) via `guitar_family_entries()`, and 41 drum pieces in 10 styles.
 - **Foley and SFX.** 143 named presets in `sfx_catalog` (explosions, impacts, shatter, liquids,
   footsteps, cloth, mechanical, ambience, farts, body foley, fire, weather, tactile UI and
-  whooshes), plus `MechKeyboard` (10 switch presets) and close-mic foley engines.
+  whooshes), plus `MechKeyboard` (10 switch presets), close-mic foley engines, and 24 standalone combat, fauna and vehicle presets.
 - **Rooms and FX.** 59 rate-aware `Chain` effects (EQ, dynamic EQ, linear-phase EQ, dynamics,
   multiband, saturation, modulation, delays, reverbs, IR reverb, pitch/formant/subharmonic,
-  pedalboard, tube amps, studio bus FX, preamps and tape), plus `Room3d` and hybrid room capture
+  pedalboard, tube amps, studio bus FX, preamps and tape) and 10 standalone streaming vocal and audio-repair effects, plus `Room3d` and hybrid room capture
   with 3D early reflections, a 32-line reverb, 4 measured room IRs and 9 short speaker-cabinet IRs.
 - **DAW plugins.** 40 plugins (12 instruments and 28 audio effects) built from one zero-allocation
   pure-Blood static library as CLAP, VST3, AUv2 (macOS arm64) and LV2 (Linux).
@@ -64,7 +64,7 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 122 instruments and 10 kits
+./scripts/sounds instruments                                     # 123 instruments and 10 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
 ./scripts/sounds drums --list                                    # 41 pieces, 10 styles
 ./scripts/sounds sfx --list                                      # 143 procedural SFX presets
