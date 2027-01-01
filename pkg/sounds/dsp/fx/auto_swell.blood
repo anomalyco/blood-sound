@@ -1,0 +1,358 @@
+/// Real-time zero-allocation envelope-triggered attack-softener and bowed
+/// volume-pedal effect (`AutoSwell`, `AutoSwellSpec`, `SwellCurve`). Suppresses
+/// sharp note-onset transients cleanly, swells smoothly into sustain using a
+/// selectable taper, retriggers click-free on new note attacks via a fast/slow
+/// transient ratio detector and 2.5 ms micro-duck, and adds optional subtle
+/// `bloom` harmonic warmth (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const ASW_IDLE: u8 = 0u8
+priv const ASW_DUCK: u8 = 1u8
+priv const ASW_SWELL: u8 = 2u8
+priv const ASW_HOLD: u8 = 3u8
+priv const ASW_RELEASE: u8 = 4u8
+
+/// Attack-swell taper for [[AutoSwell]].
+@derive(Copy, Eq, Show)
+pub enum SwellCurve {
+    /// Straight linear gain ramp.
+    Linear
+    /// Cubic S-curve (`smoothstep`) swell.
+    Smooth
+    /// Exponential-style cubic volume-pedal taper for bowed attacks.
+    Exp
+}
+
+/// Configuration for [[AutoSwell]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct AutoSwellSpec {
+    /// Note-onset trigger threshold in dBFS (`-60..=-6`).
+    pub sensitivity_db: f32 = -36.0
+    /// Swell rise time in ms (`10..=2000`).
+    pub attack_ms: f32 = 220.0
+    /// Fade-out release time after signal drops below threshold in ms (`10..=1500`).
+    pub release_ms: f32 = 120.0
+    /// Hold time before release begins in ms (`0..=500`).
+    pub hold_ms: f32 = 40.0
+    /// Fast-over-slow rise in dB required to retrigger a fresh swell (`2..=24`).
+    pub retrigger_db: f32 = 8.0
+    /// Subtle harmonic warmth that opens with the swell (`0..=1`).
+    pub bloom: f32 = 0.15
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Swell ramp taper (`Linear`, `Smooth`, or `Exp`).
+    pub curve: SwellCurve = .Exp
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Classic bowed-guitar automatic volume-swell preset.
+pub fn AutoSwellSpec.bowed_guitar() -> AutoSwellSpec {
+    AutoSwellSpec {
+        sensitivity_db: -38.0, attack_ms: 260.0, release_ms: 140.0,
+        hold_ms: 45.0, retrigger_db: 7.5, bloom: 0.22, curve: .Exp,
+    }
+}
+
+/// Long, dreamy ambient pad-swell preset.
+pub fn AutoSwellSpec.slow_pad() -> AutoSwellSpec {
+    AutoSwellSpec {
+        sensitivity_db: -42.0, attack_ms: 750.0, release_ms: 380.0,
+        hold_ms: 90.0, retrigger_db: 10.0, bloom: 0.30, curve: .Smooth,
+    }
+}
+
+/// Expressive, quicker string-like attack softener for single-note leads.
+pub fn AutoSwellSpec.violin_attack() -> AutoSwellSpec {
+    AutoSwellSpec {
+        sensitivity_db: -34.0, attack_ms: 130.0, release_ms: 90.0,
+        hold_ms: 25.0, retrigger_db: 6.0, bloom: 0.18, curve: .Exp,
+    }
+}
+
+/// Subtle transient softener keeping rhythmic feel intact.
+pub fn AutoSwellSpec.gentle_soften() -> AutoSwellSpec {
+    AutoSwellSpec {
+        sensitivity_db: -32.0, attack_ms: 55.0, release_ms: 80.0,
+        hold_ms: 30.0, retrigger_db: 9.0, bloom: 0.08, mix: 0.75, curve: .Linear,
+    }
+}
+
+/// Zero-latency envelope-triggered attack-softener (`Module` + `Effect`).
+pub struct AutoSwell {
+    priv spec: AutoSwellSpec
+    priv rate: SampleRate
+    priv fast_env: f64
+    priv slow_env: f64
+    priv fast_att: f64
+    priv fast_rel: f64
+    priv slow_att: f64
+    priv slow_rel: f64
+    priv thresh: f64
+    priv thresh_off: f64
+    priv retrig_lin: f64
+    priv att_step: f64
+    priv rel_step: f64
+    priv duck_step: f64
+    priv hold_frames: u64
+    priv hold_cnt: u64
+    priv cool_frames: u64
+    priv cool_cnt: u64
+    priv prog: f64
+    priv duck_g: f64
+    priv gain_cur: f64
+    priv gain_sm_a: f64
+    priv bloom: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_sm_a: f32
+    priv state: u8
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn asw_eval_curve(p: f64, curve: SwellCurve) -> f64 {
+    let x = clamp_f64(p, 0.0, 1.0)
+    match curve {
+        .Linear => x,
+        .Smooth => x * x * (3.0 - 2.0 * x),
+        .Exp => x * x * x,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn asw_recalc(mut e: AutoSwell) {
+    let sr = e.rate.hz()
+    let sens_db = peq_san_f32(e.spec.sensitivity_db, -36.0, -60.0, -6.0)
+    let att_ms = peq_san_f32(e.spec.attack_ms, 220.0, 10.0, 2000.0).to_f64()
+    let rel_ms = peq_san_f32(e.spec.release_ms, 120.0, 10.0, 1500.0).to_f64()
+    let hold_ms = peq_san_f32(e.spec.hold_ms, 40.0, 0.0, 500.0)
+    let ret_db = peq_san_f32(e.spec.retrigger_db, 8.0, 2.0, 24.0)
+
+    e.thresh = db_to_lin(sens_db).to_f64()
+    e.thresh_off = e.thresh * 0.55
+    e.retrig_lin = db_to_lin(ret_db).to_f64()
+    e.att_step = 1.0 / std.f64.max(1.0, att_ms * 0.001 * sr)
+    e.rel_step = 1.0 / std.f64.max(1.0, rel_ms * 0.001 * sr)
+    e.duck_step = 1.0 / std.f64.max(1.0, 0.0025 * sr)
+    e.hold_frames = e.rate.frames_ms(hold_ms)
+    e.cool_frames = std.num.max(1, e.rate.frames_ms(35.0))
+
+    e.fast_att = e.rate.smooth_alpha(0.25, 1).to_f64()
+    e.fast_rel = e.rate.smooth_alpha(12.0, 1).to_f64()
+    e.slow_att = e.rate.smooth_alpha(38.0, 1).to_f64()
+    e.slow_rel = e.rate.smooth_alpha(85.0, 1).to_f64()
+    e.gain_sm_a = e.rate.smooth_alpha(0.8, 1).to_f64()
+    e.bloom = peq_san_f32(e.spec.bloom, 0.15, 0.0, 1.0).to_f64()
+    e.mix_tgt = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+    e.mix_sm_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+/// Creates a new [[AutoSwell]]; call `prepare` before `process`.
+pub fn AutoSwell.new(spec: AutoSwellSpec) -> AutoSwell {
+    let e = AutoSwell {
+        spec,
+        rate: SampleRate.studio(),
+        fast_env: 0.0, slow_env: 0.0,
+        fast_att: 0.08, fast_rel: 0.002,
+        slow_att: 0.0005, slow_rel: 0.0002,
+        thresh: 0.0158, thresh_off: 0.0087, retrig_lin: 2.51,
+        att_step: 1.0e-4, rel_step: 2.0e-4, duck_step: 0.008,
+        hold_frames: 1920, hold_cnt: 0,
+        cool_frames: 1680, cool_cnt: 0,
+        prog: 0.0, duck_g: 0.0, gain_cur: 0.0, gain_sm_a: 0.025,
+        bloom: 0.15,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_sm_a: 0.002,
+        state: ASW_IDLE,
+    }
+    asw_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates parameters live without allocating or resetting envelope state.
+@budget(max_heap_allocs: 0)
+pub fn AutoSwell.set_spec(mut e: AutoSwell, spec: AutoSwellSpec) {
+    e.spec = spec
+    asw_recalc(mut e)
+}
+
+/// Returns the current [[AutoSwellSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn AutoSwell.spec(e: AutoSwell) -> AutoSwellSpec {
+    e.spec
+}
+
+impl Module for AutoSwell {
+    fn prepare(mut e: AutoSwell, spec: StreamSpec) {
+        e.rate = spec.rate
+        asw_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: AutoSwell, _seed: u64) {
+        e.fast_env = 0.0
+        e.slow_env = 0.0
+        e.hold_cnt = 0
+        e.cool_cnt = 0
+        e.prog = 0.0
+        e.duck_g = 0.0
+        e.gain_cur = 0.0
+        e.mix_cur = e.mix_tgt
+        e.state = ASW_IDLE
+    }
+
+    fn describe(e: AutoSwell, mut rows: Vec<ParamDesc>) {
+        let cv = match e.spec.curve { .Linear => 0.0, .Smooth => 1.0, .Exp => 2.0 }
+        rows.push(ParamDesc { key: "sensitivity_db", label: "Sensitivity", lo: -60.0, hi: -6.0, nominal: e.spec.sensitivity_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 10.0, hi: 2000.0, nominal: e.spec.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 1500.0, nominal: e.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "hold_ms", label: "Hold", lo: 0.0, hi: 500.0, nominal: e.spec.hold_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "retrigger_db", label: "Retrigger", lo: 2.0, hi: 24.0, nominal: e.spec.retrigger_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "bloom", label: "Bloom", lo: 0.0, hi: 1.0, nominal: e.spec.bloom, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "curve", label: "Curve", lo: 0.0, hi: 2.0, nominal: cv, scale: .Choice, choices: "Linear|Smooth|Exp", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: AutoSwell, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.sensitivity_db = v[0]; s.attack_ms = v[1]; s.release_ms = v[2]
+        s.hold_ms = v[3]; s.retrigger_db = v[4]; s.bloom = v[5]; s.mix = v[6]
+        let ci = clamp_f32(std.f32.floor(v[7] + 0.5), 0.0, 2.0).to_u64()
+        s.curve = if ci == 0 { .Linear } else if ci == 1 { .Smooth } else { .Exp }
+        s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for AutoSwell {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: AutoSwell, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            if e.fast_env < 1.0e-30 { e.fast_env = 0.0 }
+            if e.slow_env < 1.0e-30 { e.slow_env = 0.0 }
+            if e.gain_cur < 1.0e-30 { e.gain_cur = 0.0 }
+        }
+
+        let fa = e.fast_att; let fr = e.fast_rel
+        let sa = e.slow_att; let sr_c = e.slow_rel
+        let thr = e.thresh; let thr_off = e.thresh_off
+        let ret = e.retrig_lin
+        let ast = e.att_step; let rst = e.rel_step; let dst = e.duck_step
+        let gsa = e.gain_sm_a
+        let bloom = e.bloom
+        let curve = e.spec.curve
+        let mtgt = e.mix_tgt
+        let msa = e.mix_sm_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let pk = std.f32.max(xl.abs(), xr.abs()).to_f64()
+
+            let af = if pk > e.fast_env { fa } else { fr }
+            e.fast_env = e.fast_env + af * (pk - e.fast_env)
+            let as_c = if pk > e.slow_env { sa } else { sr_c }
+            e.slow_env = e.slow_env + as_c * (pk - e.slow_env)
+
+            if e.cool_cnt > 0 { e.cool_cnt -= 1 }
+
+            let fe = e.fast_env
+            let is_retrig = e.cool_cnt == 0 && fe >= thr && fe > e.slow_env * ret
+            let gtgt: f64 = 0.0
+
+            if e.state == ASW_IDLE {
+                if fe >= thr {
+                    e.state = ASW_SWELL
+                    e.prog = 0.0
+                    e.cool_cnt = e.cool_frames
+                    // Seed slow_env gently so the initial onset does not immediately retrigger.
+                    if e.slow_env < fe * 0.5 { e.slow_env = fe * 0.5 }
+                }
+                gtgt = 0.0
+            } else if e.state == ASW_DUCK {
+                e.duck_g = e.duck_g - dst
+                if e.duck_g <= 0.0 {
+                    e.duck_g = 0.0
+                    e.prog = 0.0
+                    e.state = ASW_SWELL
+                }
+                gtgt = e.duck_g
+            } else if is_retrig {
+                e.duck_g = e.gain_cur
+                e.state = ASW_DUCK
+                e.cool_cnt = e.cool_frames
+                if e.slow_env < fe * 0.5 { e.slow_env = fe * 0.5 }
+                gtgt = e.duck_g
+            } else if e.state == ASW_SWELL {
+                e.prog = std.f64.min(1.0, e.prog + ast)
+                if fe < thr_off {
+                    e.state = ASW_HOLD
+                    e.hold_cnt = e.hold_frames
+                }
+                gtgt = asw_eval_curve(e.prog, curve)
+            } else if e.state == ASW_HOLD {
+                if fe >= thr {
+                    e.state = ASW_SWELL
+                } else if e.hold_cnt > 0 {
+                    e.hold_cnt -= 1
+                } else {
+                    e.state = ASW_RELEASE
+                }
+                gtgt = asw_eval_curve(e.prog, curve)
+            } else {
+                // ASW_RELEASE
+                if fe >= thr {
+                    e.duck_g = e.gain_cur
+                    e.state = ASW_DUCK
+                    e.cool_cnt = e.cool_frames
+                    gtgt = e.duck_g
+                } else {
+                    e.prog = std.f64.max(0.0, e.prog - rst)
+                    if e.prog <= 0.0 { e.state = ASW_IDLE }
+                    gtgt = asw_eval_curve(e.prog, curve)
+                }
+            }
+
+            e.gain_cur = e.gain_cur + gsa * (gtgt - e.gain_cur)
+            e.mix_cur = e.mix_cur + msa * (mtgt - e.mix_cur)
+
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let g = e.gain_cur
+                let yl = xl.to_f64() * g
+                let yr = xr.to_f64() * g
+                if bloom > 1.0e-5 && g > 1.0e-4 {
+                    let drv = 1.0 + 1.6 * bloom * g
+                    let idrv = 1.0 / drv
+                    yl = arr_tanh_fast(yl * drv) * idrv
+                    yr = arr_tanh_fast(yr * drv) * idrv
+                }
+                let wl = yl.to_f32()
+                let wr = yr.to_f32()
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: AutoSwell) -> u32 { 0u32 }
+    fn tail_s(_e: AutoSwell) -> f32 { 0.0 }
+}

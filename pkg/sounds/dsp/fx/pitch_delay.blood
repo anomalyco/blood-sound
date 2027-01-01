@@ -1,0 +1,326 @@
+/// Real-time zero-allocation stereo dual-head pitch-shifting feedback delay
+/// (`PitchDelay`, `PitchDelaySpec`). Independent L/R pitch shifts (`-24..=+24`
+/// semitones) and delay times (`20..=2000` ms), dual overlapping Hann-windowed
+/// Hermite-interpolated grain heads, `ping_pong` cross-feedback, HP/LP loop
+/// filtering, DC blocking, and soft-limited `tanh` feedback so ascending and
+/// descending harmonic cascades stay strictly bounded even at `feedback = 0.95`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const PDL_MAX_DELAY_S: f64 = 2.05
+priv const PDL_MAX_GRAIN_S: f64 = 0.14
+
+/// Configuration for [[PitchDelay]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PitchDelaySpec {
+    /// Left-channel pitch shift per repeat in semitones (`-24..=24`).
+    pub shift_l_st: f32 = 12.0
+    /// Right-channel pitch shift per repeat in semitones (`-24..=24`).
+    pub shift_r_st: f32 = 7.0
+    /// Left-channel delay time in ms (`20..=2000`).
+    pub time_l_ms: f32 = 280.0
+    /// Right-channel delay time in ms (`20..=2000`).
+    pub time_r_ms: f32 = 420.0
+    /// Feedback amount in `0..=0.95` (soft-limited for unconditional stability).
+    pub feedback: f32 = 0.55
+    /// Cross-feedback blend in `0..=1` (`0` stereo, `1` full ping-pong).
+    pub ping_pong: f32 = 0.50
+    /// Feedback-loop highpass cutoff in Hz (`20..=2000`).
+    pub hp_hz: f32 = 140.0
+    /// Feedback-loop lowpass cutoff in Hz (`400..=20000`).
+    pub lp_hz: f32 = 9500.0
+    /// Pitch-shifter grain window length in ms (`15..=120`).
+    pub grain_ms: f32 = 48.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 0.40
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Ascending stereo octave cascade preset for shimmering trails.
+pub fn PitchDelaySpec.ascending_octave() -> PitchDelaySpec {
+    PitchDelaySpec {
+        shift_l_st: 12.0, shift_r_st: 12.0, time_l_ms: 260.0, time_r_ms: 390.0,
+        feedback: 0.62, ping_pong: 0.65, hp_hz: 180.0, lp_hz: 10500.0, grain_ms: 46.0, mix: 0.42,
+    }
+}
+
+/// Interleaving fifth-and-octave harmonic cascade preset.
+pub fn PitchDelaySpec.fifth_cascade() -> PitchDelaySpec {
+    PitchDelaySpec {
+        shift_l_st: 7.0, shift_r_st: 12.0, time_l_ms: 300.0, time_r_ms: 450.0,
+        feedback: 0.58, ping_pong: 0.80, hp_hz: 150.0, lp_hz: 9000.0, grain_ms: 52.0, mix: 0.40,
+    }
+}
+
+/// Dark descending sub-octave echo preset.
+pub fn PitchDelaySpec.sub_descent() -> PitchDelaySpec {
+    PitchDelaySpec {
+        shift_l_st: -12.0, shift_r_st: -5.0, time_l_ms: 320.0, time_r_ms: 480.0,
+        feedback: 0.52, ping_pong: 0.40, hp_hz: 60.0, lp_hz: 5200.0, grain_ms: 64.0, mix: 0.38,
+    }
+}
+
+/// Wide micro-detuned stereo echo preset with lush drifting repeats.
+pub fn PitchDelaySpec.shimmer_detune() -> PitchDelaySpec {
+    PitchDelaySpec {
+        shift_l_st: -0.14, shift_r_st: 0.14, time_l_ms: 240.0, time_r_ms: 360.0,
+        feedback: 0.60, ping_pong: 0.50, hp_hz: 120.0, lp_hz: 8500.0, grain_ms: 44.0, mix: 0.36,
+    }
+}
+
+/// Zero-latency stereo dual-head pitch-shifting feedback delay (`Module` + `Effect`).
+pub struct PitchDelay {
+    priv spec: PitchDelaySpec
+    priv rate: SampleRate
+    priv del_l: RateDelay
+    priv del_r: RateDelay
+    priv gr_l: RateDelay
+    priv gr_r: RateDelay
+    priv hp_l: RateBiquad
+    priv hp_r: RateBiquad
+    priv lp_l: RateBiquad
+    priv lp_r: RateBiquad
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv time_l_tgt: f64
+    priv time_r_tgt: f64
+    priv time_l_cur: f64
+    priv time_r_cur: f64
+    priv grain_s: f64
+    priv ph_l: f64
+    priv ph_r: f64
+    priv inc_l: f64
+    priv inc_r: f64
+    priv fb: f32
+    priv pp: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv time_sm_a: f64
+    priv mix_sm_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pdl_shift_read(d: RateDelay, grain: f64, ph: f64, max_d: f64) -> f32 {
+    let p0 = ph - std.f64.floor(ph)
+    let p1 = if p0 < 0.5 { p0 + 0.5 } else { p0 - 0.5 }
+    let w0 = (0.5 + 0.5 * arr_sin01(p0 - 0.25)).to_f32()
+    let w1 = 1.0 - w0
+    let d0 = clamp_f64(2.0 + p0 * grain, 2.0, max_d).to_f32()
+    let d1 = clamp_f64(2.0 + p1 * grain, 2.0, max_d).to_f32()
+    d.read_hermite(d0) * w0 + d.read_hermite(d1) * w1
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pdl_soft_limit(x: f32) -> f32 {
+    // Unity small-signal slope, strictly bounded to (-2.0, 2.0).
+    (2.0 * arr_tanh_fast(0.5 * x.to_f64())).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pdl_recalc(mut e: PitchDelay) {
+    let sr = e.rate.hz()
+    let nyq = (0.45 * sr).to_f32()
+    let sl = peq_san_f32(e.spec.shift_l_st, 12.0, -24.0, 24.0).to_f64()
+    let sr_st = peq_san_f32(e.spec.shift_r_st, 7.0, -24.0, 24.0).to_f64()
+    let tl = peq_san_f32(e.spec.time_l_ms, 280.0, 20.0, 2000.0).to_f64()
+    let tr = peq_san_f32(e.spec.time_r_ms, 420.0, 20.0, 2000.0).to_f64()
+    let gm = peq_san_f32(e.spec.grain_ms, 48.0, 15.0, 120.0).to_f64()
+    let hp = peq_san_f32(e.spec.hp_hz, 140.0, 20.0, std.f32.max(20.0, std.f32.min(2000.0, nyq * 0.8)))
+    let lp = peq_san_f32(e.spec.lp_hz, 9500.0, 400.0, std.f32.max(400.0, std.f32.min(20000.0, nyq)))
+
+    e.fb = peq_san_f32(e.spec.feedback, 0.55, 0.0, 0.95)
+    e.pp = peq_san_f32(e.spec.ping_pong, 0.50, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(e.spec.mix, 0.40, 0.0, 1.0)
+
+    e.time_l_tgt = clamp_f64(tl * 0.001 * sr, 4.0, 2.0 * sr)
+    e.time_r_tgt = clamp_f64(tr * 0.001 * sr, 4.0, 2.0 * sr)
+    let grain = clamp_f64(gm * 0.001 * sr, 64.0, 0.125 * sr)
+    e.grain_s = grain
+    e.inc_l = (1.0 - std.f64.exp2(sl / 12.0)) / grain
+    e.inc_r = (1.0 - std.f64.exp2(sr_st / 12.0)) / grain
+
+    let hpc = RateBiquad.highpass(e.rate, hp, 0.70710678)
+    let lpc = RateBiquad.lowpass(e.rate, lp, 0.70710678)
+    e.hp_l.set_coeffs(hpc); e.hp_r.set_coeffs(hpc)
+    e.lp_l.set_coeffs(lpc); e.lp_r.set_coeffs(lpc)
+    e.dc_l.prepare(e.rate, 15.0)
+    e.dc_r.prepare(e.rate, 15.0)
+    e.time_sm_a = e.rate.smooth_alpha(30.0, 1).to_f64()
+    e.mix_sm_a = e.rate.smooth_alpha(12.0, 1)
+}
+
+/// Creates a new [[PitchDelay]]; call `prepare` before `process`.
+pub fn PitchDelay.new(spec: PitchDelaySpec) -> PitchDelay {
+    let id = RateBiquad.identity()
+    let e = PitchDelay {
+        spec,
+        rate: SampleRate.studio(),
+        del_l: RateDelay.new(),
+        del_r: RateDelay.new(),
+        gr_l: RateDelay.new(),
+        gr_r: RateDelay.new(),
+        hp_l: id, hp_r: id, lp_l: id, lp_r: id,
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        time_l_tgt: 13440.0, time_r_tgt: 20160.0,
+        time_l_cur: 13440.0, time_r_cur: 20160.0,
+        grain_s: 2304.0,
+        ph_l: 0.0, ph_r: 0.25,
+        inc_l: 0.0, inc_r: 0.0,
+        fb: 0.55, pp: 0.50,
+        mix_tgt: 0.40, mix_cur: 0.40,
+        time_sm_a: 0.001, mix_sm_a: 0.002,
+        ready: false,
+    }
+    pdl_recalc(mut e)
+    e.time_l_cur = e.time_l_tgt
+    e.time_r_cur = e.time_r_tgt
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates parameters live without allocating or clearing delay buffers.
+@budget(max_heap_allocs: 0)
+pub fn PitchDelay.set_spec(mut e: PitchDelay, spec: PitchDelaySpec) {
+    e.spec = spec
+    pdl_recalc(mut e)
+}
+
+/// Returns the current [[PitchDelaySpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn PitchDelay.spec(e: PitchDelay) -> PitchDelaySpec {
+    e.spec
+}
+
+impl Module for PitchDelay {
+    fn prepare(mut e: PitchDelay, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.del_l.prepare(spec.rate, PDL_MAX_DELAY_S)
+        e.del_r.prepare(spec.rate, PDL_MAX_DELAY_S)
+        e.gr_l.prepare(spec.rate, PDL_MAX_GRAIN_S)
+        e.gr_r.prepare(spec.rate, PDL_MAX_GRAIN_S)
+        e.ready = true
+        pdl_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: PitchDelay, _seed: u64) {
+        e.del_l.reset(); e.del_r.reset()
+        e.gr_l.reset(); e.gr_r.reset()
+        e.hp_l.reset(); e.hp_r.reset()
+        e.lp_l.reset(); e.lp_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.time_l_cur = e.time_l_tgt
+        e.time_r_cur = e.time_r_tgt
+        e.ph_l = 0.0
+        e.ph_r = 0.25
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: PitchDelay, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "shift_l_st", label: "Shift L", lo: -24.0, hi: 24.0, nominal: e.spec.shift_l_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "shift_r_st", label: "Shift R", lo: -24.0, hi: 24.0, nominal: e.spec.shift_r_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "time_l_ms", label: "Time L", lo: 20.0, hi: 2000.0, nominal: e.spec.time_l_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "time_r_ms", label: "Time R", lo: 20.0, hi: 2000.0, nominal: e.spec.time_r_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: 0.0, hi: 0.95, nominal: e.spec.feedback, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "ping_pong", label: "Ping-Pong", lo: 0.0, hi: 1.0, nominal: e.spec.ping_pong, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "hp_hz", label: "Highpass", lo: 20.0, hi: 2000.0, nominal: e.spec.hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lp_hz", label: "Lowpass", lo: 400.0, hi: 20000.0, nominal: e.spec.lp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "grain_ms", label: "Grain", lo: 15.0, hi: 120.0, nominal: e.spec.grain_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: PitchDelay, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.shift_l_st = v[0]; s.shift_r_st = v[1]
+        s.time_l_ms = v[2]; s.time_r_ms = v[3]
+        s.feedback = v[4]; s.ping_pong = v[5]
+        s.hp_hz = v[6]; s.lp_hz = v[7]; s.grain_ms = v[8]
+        s.mix = v[9]; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for PitchDelay {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: PitchDelay, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_l.flush(); e.hp_r.flush()
+            e.lp_l.flush(); e.lp_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+        }
+
+        let max_g = if e.gr_l.cap() > 8 { (e.gr_l.cap() - 4).to_f64() } else { 4.0 }
+        let grain = std.f64.min(e.grain_s, max_g - 3.0)
+        let fb = e.fb
+        let pp = e.pp
+        let ipp = 1.0 - pp
+        let ta = e.time_sm_a
+        let ma = e.mix_sm_a
+        let tlt = e.time_l_tgt
+        let trt = e.time_r_tgt
+        let mtgt = e.mix_tgt
+        let il = e.inc_l
+        let ir = e.inc_r
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            e.time_l_cur = e.time_l_cur + ta * (tlt - e.time_l_cur)
+            e.time_r_cur = e.time_r_cur + ta * (trt - e.time_r_cur)
+
+            let rl = e.del_l.read_hermite(e.time_l_cur.to_f32())
+            let rr = e.del_r.read_hermite(e.time_r_cur.to_f32())
+            e.gr_l.write(rl)
+            e.gr_r.write(rr)
+
+            let sl = pdl_shift_read(e.gr_l, grain, e.ph_l, max_g)
+            let sr_v = pdl_shift_read(e.gr_r, grain, e.ph_r, max_g)
+            let npl = e.ph_l + il
+            let npr = e.ph_r + ir
+            e.ph_l = npl - std.f64.floor(npl)
+            e.ph_r = npr - std.f64.floor(npr)
+
+            let wl = e.dc_l.step(e.lp_l.step(e.hp_l.step(sl)))
+            let wr = e.dc_r.step(e.lp_r.step(e.hp_r.step(sr_v)))
+
+            let fbl = pdl_soft_limit((ipp * wl + pp * wr) * fb)
+            let fbr = pdl_soft_limit((ipp * wr + pp * wl) * fb)
+            e.del_l.write(denorm_guard(pdl_soft_limit(xl + fbl)))
+            e.del_r.write(denorm_guard(pdl_soft_limit(xr + fbr)))
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+
+    fn latency(_e: PitchDelay) -> u32 { 0u32 }
+    fn tail_s(e: PitchDelay) -> f32 {
+        let tm = std.f32.max(
+            peq_san_f32(e.spec.time_l_ms, 280.0, 20.0, 2000.0),
+            peq_san_f32(e.spec.time_r_ms, 420.0, 20.0, 2000.0),
+        ) * 0.001
+        let fb = peq_san_f32(e.spec.feedback, 0.55, 0.0, 0.95)
+        if fb < 0.01 { tm + 0.1 } else { std.f32.min(12.0, tm * (1.0 + 3.0 / (1.0 - fb))) }
+    }
+}

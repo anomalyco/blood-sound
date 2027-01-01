@@ -1,0 +1,330 @@
+/// Real-time zero-allocation dense harmonic-comb buzz suppressor (`LiveDeBuzz`,
+/// `LiveDeBuzzSpec`) for dimmer, fluorescent, ground-loop, monitor, and electrical
+/// buzz. Distinct from `LiveDeHum` (50/60 Hz, 8 harmonics): supports a tunable
+/// `40..=400` Hz fundamental, up to 32 sharp double-precision `RateBiquad64`
+/// harmonic notches, odd/even balance, optional subtle fundamental tracking,
+/// `delta` monitoring, and `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RBZ_MAX_HARM: u64 = 32
+priv const RBZ_PROBE_EPS: f64 = 0.004
+priv const RBZ_PROBE_Q: f32 = 40.0
+
+/// Configuration for [[LiveDeBuzz]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeBuzzSpec {
+    /// Fundamental buzz frequency in Hz (`40..=400`).
+    pub base_hz: f32 = 60.0
+    /// Fundamental notch sharpness Q (`6..=80`); upper harmonics scale to stay narrow.
+    pub q: f32 = 24.0
+    /// Notch attenuation depth in dB (`0..=48`).
+    pub reduction_db: f32 = 24.0
+    /// Odd/even harmonic balance (`-1` odd only, `0` equal, `+1` even only).
+    pub odd_even: f32 = 0.0
+    /// Optional subtle fundamental tracking range in percent (`0..=3`, `0` locks to `base_hz`).
+    pub track_range_pct: f32 = 0.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Number of harmonic multiples to notch (`1..=32`).
+    pub harmonics: u8 = 24u8
+    /// When true, outputs only the removed buzz residual (scaled by `mix`).
+    pub delta: bool = false
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// 60 Hz lighting-dimmer buzz preset (28 harmonics, slight odd-harmonic emphasis).
+pub fn LiveDeBuzzSpec.dimmer_60() -> LiveDeBuzzSpec {
+    LiveDeBuzzSpec {
+        base_hz: 60.0, q: 26.0, reduction_db: 28.0, odd_even: -0.35, harmonics: 28u8,
+    }
+}
+
+/// 50 Hz fluorescent ballast buzz preset (28 harmonics, sharp Q).
+pub fn LiveDeBuzzSpec.fluorescent_50() -> LiveDeBuzzSpec {
+    LiveDeBuzzSpec {
+        base_hz: 50.0, q: 28.0, reduction_db: 26.0, odd_even: 0.0, harmonics: 28u8,
+    }
+}
+
+/// 120 Hz rectified ground-loop buzz preset (24 harmonics, subtle tracking).
+pub fn LiveDeBuzzSpec.ground_loop_120() -> LiveDeBuzzSpec {
+    LiveDeBuzzSpec {
+        base_hz: 120.0, q: 24.0, reduction_db: 30.0, odd_even: 0.0,
+        track_range_pct: 1.0, harmonics: 24u8,
+    }
+}
+
+/// Higher-frequency 240 Hz display/inverter electrical buzz preset.
+pub fn LiveDeBuzzSpec.monitor_buzz() -> LiveDeBuzzSpec {
+    LiveDeBuzzSpec {
+        base_hz: 240.0, q: 30.0, reduction_db: 24.0, odd_even: 0.0,
+        track_range_pct: 1.5, harmonics: 20u8,
+    }
+}
+
+/// Zero-latency dense harmonic-comb buzz suppressor (`Module` + `Effect`).
+pub struct LiveDeBuzz {
+    priv spec: LiveDeBuzzSpec
+    priv rate: SampleRate
+    priv notch_l: [RateBiquad64; 32]
+    priv notch_r: [RateBiquad64; 32]
+    priv active: [bool; 32]
+    priv probe_lo: RateBiquad64
+    priv probe_hi: RateBiquad64
+    priv env_lo: f64
+    priv env_hi: f64
+    priv env_a: f64
+    priv base_hz: f64
+    priv f_cur: f64
+    priv f_applied: f64
+    priv track_frac: f64
+    priv q0: f64
+    priv red_db: f64
+    priv odd_w: f64
+    priv even_w: f64
+    priv n_harm: u64
+    priv mix: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbz_cut64(rate: SampleRate, hz: f64, q: f64, cut_db: f64) -> RateBiquad64 {
+    let sr = rate.hz()
+    let fc = clamp_f64(hz, 1.0, 0.47 * sr)
+    let qv = clamp_f64(q, 1.0, 240.0)
+    let (sn, cs) = std.f64.sin_cos(std.f64.TAU * fc / sr)
+    let alpha = sn / (2.0 * qv)
+    let neg2c = -2.0 * cs
+    if cut_db >= 47.5 {
+        return arr_rbj64_norm(1.0, neg2c, 1.0, 1.0 + alpha, neg2c, 1.0 - alpha)
+    }
+    // Constant-bandwidth notch-form cut: keeps the -3 dB skirt width fixed at fc / q
+    // independent of depth (unlike standard RBJ peaking, which widens by 1/A), and
+    // converges smoothly to the exact RBJ notch as cut_db grows.
+    let g = std.f64.pow(10.0, -clamp_f64(cut_db, 0.0, 48.0) / 20.0)
+    arr_rbj64_norm(1.0 + alpha * g, neg2c, 1.0 - alpha * g, 1.0 + alpha, neg2c, 1.0 - alpha)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbz_update_bank(mut e: LiveDeBuzz, f0: f64) {
+    let nyq = e.rate.hz() * 0.46
+    let bw_hz = std.f64.max(0.5, f0 / e.q0)
+    for k in 0..RBZ_MAX_HARM {
+        let mult = k + 1
+        let is_odd = (mult & 1) == 1
+        let w = if is_odd { e.odd_w } else { e.even_w }
+        let cut = e.red_db * w
+        let fk = f0 * mult.to_f64()
+        if k < e.n_harm && cut >= 0.05 && fk < nyq {
+            // Keep harmonic notches tight in Hz with mild widening on very high multiples.
+            let bw_k = bw_hz * (1.0 + 0.06 * k.to_f64())
+            let qk = clamp_f64(fk / bw_k, 6.0, 220.0)
+            let c = rbz_cut64(e.rate, fk, qk, cut)
+            e.notch_l[k].set_coeffs(c)
+            e.notch_r[k].set_coeffs(c)
+            e.active[k] = true
+        } else {
+            e.active[k] = false
+        }
+    }
+    if e.track_frac > 0.0 {
+        let flo = (f0 * (1.0 - RBZ_PROBE_EPS)).to_f32()
+        let fhi = (f0 * (1.0 + RBZ_PROBE_EPS)).to_f32()
+        e.probe_lo.set_coeffs(RateBiquad64.bandpass(e.rate, flo, RBZ_PROBE_Q))
+        e.probe_hi.set_coeffs(RateBiquad64.bandpass(e.rate, fhi, RBZ_PROBE_Q))
+    }
+    e.f_applied = f0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbz_recalc(mut e: LiveDeBuzz) {
+    let base = peq_san_f32(e.spec.base_hz, 60.0, 40.0, 400.0).to_f64()
+    e.q0 = peq_san_f32(e.spec.q, 24.0, 6.0, 80.0).to_f64()
+    e.red_db = peq_san_f32(e.spec.reduction_db, 24.0, 0.0, 48.0).to_f64()
+    let oe = peq_san_f32(e.spec.odd_even, 0.0, -1.0, 1.0).to_f64()
+    e.odd_w = if oe <= 0.0 { 1.0 } else { 1.0 - oe }
+    e.even_w = if oe >= 0.0 { 1.0 } else { 1.0 + oe }
+    e.track_frac = peq_san_f32(e.spec.track_range_pct, 0.0, 0.0, 3.0).to_f64() * 0.01
+    let hr = e.spec.harmonics.to_u64()
+    e.n_harm = if hr < 1 { 1 } else if hr > RBZ_MAX_HARM { RBZ_MAX_HARM } else { hr }
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+    e.env_a = e.rate.smooth_alpha(60.0, 1).to_f64()
+
+    if (base - e.base_hz).abs() > 1.0e-4 || e.track_frac <= 0.0 {
+        e.f_cur = base
+    } else {
+        let lo_f = base * (1.0 - e.track_frac)
+        let hi_f = base * (1.0 + e.track_frac)
+        e.f_cur = clamp_f64(e.f_cur, lo_f, hi_f)
+    }
+    e.base_hz = base
+    rbz_update_bank(mut e, e.f_cur)
+}
+
+/// Creates a new [[LiveDeBuzz]]; call `prepare` before `process`.
+pub fn LiveDeBuzz.new(spec: LiveDeBuzzSpec) -> LiveDeBuzz {
+    let id = RateBiquad64.identity()
+    let e = LiveDeBuzz {
+        spec,
+        rate: SampleRate.studio(),
+        notch_l: [id; 32],
+        notch_r: [id; 32],
+        active: [false; 32],
+        probe_lo: id,
+        probe_hi: id,
+        env_lo: 0.0,
+        env_hi: 0.0,
+        env_a: 0.0004,
+        base_hz: 60.0,
+        f_cur: 60.0,
+        f_applied: 60.0,
+        track_frac: 0.0,
+        q0: 24.0,
+        red_db: 24.0,
+        odd_w: 1.0,
+        even_w: 1.0,
+        n_harm: 24,
+        mix: 1.0,
+    }
+    rbz_recalc(mut e)
+    e
+}
+
+/// Updates de-buzz parameters live without reallocating or clearing notch state.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeBuzz.set_spec(mut e: LiveDeBuzz, spec: LiveDeBuzzSpec) {
+    e.spec = spec
+    rbz_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeBuzzSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeBuzz.spec(e: LiveDeBuzz) -> LiveDeBuzzSpec {
+    e.spec
+}
+
+impl Module for LiveDeBuzz {
+    fn prepare(mut e: LiveDeBuzz, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.f_cur = peq_san_f32(e.spec.base_hz, 60.0, 40.0, 400.0).to_f64()
+        rbz_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeBuzz, _seed: u64) {
+        for k in 0..RBZ_MAX_HARM {
+            e.notch_l[k].reset()
+            e.notch_r[k].reset()
+        }
+        e.probe_lo.reset()
+        e.probe_hi.reset()
+        e.env_lo = 0.0
+        e.env_hi = 0.0
+        e.f_cur = e.base_hz
+        rbz_update_bank(mut e, e.base_hz)
+    }
+
+    fn describe(e: LiveDeBuzz, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "base_hz", label: "Base Freq", lo: 40.0, hi: 400.0, nominal: e.spec.base_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "q", label: "Sharpness Q", lo: 6.0, hi: 80.0, nominal: e.spec.q, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "reduction_db", label: "Reduction", lo: 0.0, hi: 48.0, nominal: e.spec.reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "odd_even", label: "Odd/Even", lo: -1.0, hi: 1.0, nominal: e.spec.odd_even, role: .Mix })
+        rows.push(ParamDesc { key: "track_range_pct", label: "Track Range", lo: 0.0, hi: 3.0, nominal: e.spec.track_range_pct, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "harmonics", label: "Harmonics", lo: 1.0, hi: 32.0, nominal: e.spec.harmonics.to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeBuzz, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.base_hz = v[0]; s.q = v[1]; s.reduction_db = v[2]
+        s.odd_even = v[3]; s.track_range_pct = v[4]; s.mix = v[5]
+        s.harmonics = clamp_f32(std.f32.floor(v[6] + 0.5), 1.0, 32.0).to_u64().to_u8()
+        s.delta = v[7] >= 0.5; s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeBuzz {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeBuzz, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        let tracking = e.track_frac > 0.0
+        let nh = e.n_harm
+        if lo == 0 {
+            for k in 0..nh {
+                if e.active[k] {
+                    e.notch_l[k].flush()
+                    e.notch_r[k].flush()
+                }
+            }
+            if tracking {
+                e.probe_lo.flush()
+                e.probe_hi.flush()
+                if e.env_lo < 1.0e-30 { e.env_lo = 0.0 }
+                if e.env_hi < 1.0e-30 { e.env_hi = 0.0 }
+                let tot = e.env_lo + e.env_hi
+                if tot > 1.0e-4 {
+                    let err = (e.env_hi - e.env_lo) / tot
+                    let step = e.base_hz * 0.00018 * err
+                    let lo_f = e.base_hz * (1.0 - e.track_frac)
+                    let hi_f = e.base_hz * (1.0 + e.track_frac)
+                    e.f_cur = clamp_f64(e.f_cur + step, lo_f, hi_f)
+                    if (e.f_cur - e.f_applied).abs() > e.f_applied * 0.00025 {
+                        rbz_update_bank(mut e, e.f_cur)
+                    }
+                }
+            }
+        }
+
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        let delta = e.spec.delta
+        let ea = e.env_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let yl = xl.to_f64()
+            let yr = xr.to_f64()
+            if tracking {
+                let mono = 0.5 * (yl + yr)
+                let pl = e.probe_lo.step_f64(mono).abs()
+                let ph = e.probe_hi.step_f64(mono).abs()
+                e.env_lo = e.env_lo + ea * (pl - e.env_lo)
+                e.env_hi = e.env_hi + ea * (ph - e.env_hi)
+            }
+            for k in 0..nh {
+                if e.active[k] {
+                    yl = e.notch_l[k].step_f64(yl)
+                    yr = e.notch_r[k].step_f64(yr)
+                }
+            }
+            if pass {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let wl = yl.to_f32()
+                let wr = yr.to_f32()
+                if delta {
+                    io.l[i] = arr_flush_out((xl - wl) * mix)
+                    io.r[i] = arr_flush_out((xr - wr) * mix)
+                } else if mix >= 1.0 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    io.l[i] = arr_flush_out(xl * dry_g + wl * mix)
+                    io.r[i] = arr_flush_out(xr * dry_g + wr * mix)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: LiveDeBuzz) -> u32 { 0u32 }
+    fn tail_s(_e: LiveDeBuzz) -> f32 { 0.20 }
+}

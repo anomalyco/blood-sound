@@ -1,0 +1,351 @@
+/// Real-time zero-allocation mastering word-length reduction and psychoacoustic
+/// noise-shaping dither (`MasterDither`, `MasterDitherSpec`, `DitherBits`,
+/// `DitherMode`). Supports 16-, 20-, and 24-bit quantization in `f64` with
+/// `FlatTpdf`, `HighPassTpdf`, and a rate-aware 5th-order strictly minimum-phase
+/// FIR error-feedback `NoiseShaped` filter (all 5 zeros strictly inside the unit
+/// circle in the ear-sensitive `1..5` kHz band; pure FIR NTF, unconditionally
+/// stable, with bounded error clamping against overload windup), deterministic
+/// PRNG seeding, `auto_blank` exact-zero silence gating, and optional 10 Hz DC
+/// blocking (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const MDT_DC_HZ: f32 = 10.0
+priv const MDT_BLANK_MS: f32 = 20.0
+priv const MDT_ERR_CLAMP: f64 = 4.0
+priv const MDT_INV_2_53: f64 = 1.0 / 9007199254740992.0
+
+/// Target quantized word length for [[MasterDither]].
+@derive(Copy, Eq, Show)
+pub enum DitherBits {
+    /// 16-bit PCM (`1 LSB = 2^-15`).
+    Bits16
+    /// 20-bit PCM (`1 LSB = 2^-19`).
+    Bits20
+    /// 24-bit PCM (`1 LSB = 2^-23`).
+    Bits24
+}
+
+/// Dither and noise-shaping algorithm for [[MasterDither]].
+@derive(Copy, Eq, Show)
+pub enum DitherMode {
+    /// Flat 2-LSB peak-to-peak triangular PDF dither (zero noise modulation).
+    FlatTpdf
+    /// First-order differenced high-pass TPDF dither (`+6 dB/oct`).
+    HighPassTpdf
+    /// TPDF dither with 5th-order ear-curve FIR error-feedback noise shaping.
+    NoiseShaped
+}
+
+/// Configuration for [[MasterDither]] (16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct MasterDitherSpec {
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Deterministic PRNG seed (combined with `StreamSpec.seed` on `reset`).
+    pub seed: u32 = 0x4D44_5401u32
+    /// Target word length (`Bits16`, `Bits20`, or `Bits24`).
+    pub bits: DitherBits = .Bits16
+    /// Dither / noise-shaping mode.
+    pub mode: DitherMode = .NoiseShaped
+    /// When true, outputs exact `0.0` after ~20 ms of sustained digital silence.
+    pub auto_blank: bool = true
+    /// Enables an optional 10 Hz first-order DC blocker prior to quantization.
+    pub dc_block: bool = false
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// 16-bit mastering delivery preset with 5th-order psychoacoustic noise shaping.
+pub fn MasterDitherSpec.cd_16_shaped() -> MasterDitherSpec {
+    MasterDitherSpec { bits: .Bits16, mode: .NoiseShaped, auto_blank: true }
+}
+
+/// 16-bit flat TPDF preset for material that will undergo further processing.
+pub fn MasterDitherSpec.cd_16_flat() -> MasterDitherSpec {
+    MasterDitherSpec { bits: .Bits16, mode: .FlatTpdf, auto_blank: true }
+}
+
+/// 20-bit high-pass TPDF broadcast/intermediate delivery preset.
+pub fn MasterDitherSpec.broadcast_20() -> MasterDitherSpec {
+    MasterDitherSpec { bits: .Bits20, mode: .HighPassTpdf, auto_blank: true }
+}
+
+/// 24-bit archival mastering preset with flat TPDF and auto-blanking.
+pub fn MasterDitherSpec.archive_24() -> MasterDitherSpec {
+    MasterDitherSpec { bits: .Bits24, mode: .FlatTpdf, auto_blank: true }
+}
+
+/// Zero-latency mastering word-length reducer and noise shaper (`Module` + `Effect`).
+pub struct MasterDither {
+    priv spec: MasterDitherSpec
+    priv rate: SampleRate
+    priv b: [f64; 5]
+    priv err_l: [f64; 5]
+    priv err_r: [f64; 5]
+    priv prev_u_l: f64
+    priv prev_u_r: f64
+    priv rng_l: u64
+    priv rng_r: u64
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv q_scale: f64
+    priv inv_scale: f64
+    priv blank_frames: u64
+    priv silent_cnt: u64
+    priv mix: f32
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mdt_rand01(mut st: u64) -> f64 {
+    st = st + 0x9E37_79B9_7F4A_7C15u64
+    let z = st
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() * MDT_INV_2_53
+}
+
+/// Builds the 5th-order strictly minimum-phase FIR error-feedback coefficients
+/// `b[0..5]` such that `NTF(z) = 1 - sum_{k=1}^5 b[k-1] z^-k` has one real zero
+/// at `r0` and two conjugate zero pairs at `(r1, f1)` and `(r2, f2)` inside `|z| < 1`.
+@budget(max_heap_allocs: 0)
+priv fn mdt_design_ntf(rate: SampleRate) -> [f64; 5] {
+    let sr = rate.hz()
+    let hi_rate = sr >= 72000.0
+    let r0 = if hi_rate { 0.35 } else { 0.25 }
+    let r1 = 0.72
+    let r2 = if hi_rate { 0.76 } else { 0.78 }
+    let f1 = clamp_f64(if hi_rate { 2500.0 } else { 2100.0 }, 100.0, 0.32 * sr)
+    let f2 = clamp_f64(if hi_rate { 5500.0 } else { 3900.0 }, 200.0, 0.38 * sr)
+
+    let c1 = -2.0 * r1 * std.f64.cos(std.f64.TAU * f1 / sr)
+    let d1 = r1 * r1
+    let c2 = -2.0 * r2 * std.f64.cos(std.f64.TAU * f2 / sr)
+    let d2 = r2 * r2
+
+    let q1 = c1 + c2
+    let q2 = d1 + c1 * c2 + d2
+    let q3 = c1 * d2 + d1 * c2
+    let q4 = d1 * d2
+
+    let n1 = q1 - r0
+    let n2 = q2 - r0 * q1
+    let n3 = q3 - r0 * q2
+    let n4 = q4 - r0 * q3
+    let n5 = -r0 * q4
+    [-n1, -n2, -n3, -n4, -n5]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mdt_quant_ch(
+    x: f64,
+    mode: DitherMode,
+    scale: f64,
+    inv_scale: f64,
+    b: [f64; 5],
+    mut err: [f64; 5],
+    mut prev_u: f64,
+    mut rng: u64,
+) -> f32 {
+    let xs = x * scale
+    let d = match mode {
+        .FlatTpdf => mdt_rand01(mut rng) - mdt_rand01(mut rng),
+        .HighPassTpdf => {
+            let u = mdt_rand01(mut rng)
+            let diff = u - prev_u
+            prev_u = u
+            diff
+        },
+        .NoiseShaped => mdt_rand01(mut rng) - mdt_rand01(mut rng),
+    }
+    let fb = if mode == .NoiseShaped {
+        b[0] * err[0] + b[1] * err[1] + b[2] * err[2] + b[3] * err[3] + b[4] * err[4]
+    } else {
+        0.0
+    }
+    let u = xs - fb
+    let q = clamp_f64(std.f64.floor(u + d + 0.5), -scale, scale - 1.0)
+    if mode == .NoiseShaped {
+        let e = clamp_f64(q - u, -MDT_ERR_CLAMP, MDT_ERR_CLAMP)
+        err[4] = err[3]
+        err[3] = err[2]
+        err[2] = err[1]
+        err[1] = err[0]
+        err[0] = e
+    }
+    (q * inv_scale).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mdt_recalc(mut e: MasterDither) {
+    let sc = match e.spec.bits {
+        .Bits16 => 32768.0,
+        .Bits20 => 524288.0,
+        .Bits24 => 8388608.0,
+    }
+    e.q_scale = sc
+    e.inv_scale = 1.0 / sc
+    e.b = mdt_design_ntf(e.rate)
+    e.dc_l.prepare(e.rate, MDT_DC_HZ)
+    e.dc_r.prepare(e.rate, MDT_DC_HZ)
+    e.blank_frames = std.num.max(1, e.rate.frames_ms(MDT_BLANK_MS))
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+}
+
+/// Creates a new [[MasterDither]]; call `prepare` before `process`.
+pub fn MasterDither.new(spec: MasterDitherSpec) -> MasterDither {
+    let e = MasterDither {
+        spec,
+        rate: SampleRate.studio(),
+        b: [0.0; 5],
+        err_l: [0.0; 5],
+        err_r: [0.0; 5],
+        prev_u_l: 0.5,
+        prev_u_r: 0.5,
+        rng_l: 1u64,
+        rng_r: 2u64,
+        dc_l: RateDc.new(),
+        dc_r: RateDc.new(),
+        q_scale: 32768.0,
+        inv_scale: 1.0 / 32768.0,
+        blank_frames: 960,
+        silent_cnt: 0,
+        mix: 1.0,
+    }
+    mdt_recalc(mut e)
+    e
+}
+
+/// Updates dither parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn MasterDither.set_spec(mut e: MasterDither, spec: MasterDitherSpec) {
+    let bits_changed = e.spec.bits != spec.bits || e.spec.mode != spec.mode
+    e.spec = spec
+    mdt_recalc(mut e)
+    if bits_changed {
+        e.err_l = [0.0; 5]
+        e.err_r = [0.0; 5]
+    }
+}
+
+/// Returns the current [[MasterDitherSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MasterDither.spec(e: MasterDither) -> MasterDitherSpec {
+    e.spec
+}
+
+impl Module for MasterDither {
+    fn prepare(mut e: MasterDither, spec: StreamSpec) {
+        e.rate = spec.rate
+        mdt_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: MasterDither, seed: u64) {
+        e.err_l = [0.0; 5]
+        e.err_r = [0.0; 5]
+        e.prev_u_l = 0.5
+        e.prev_u_r = 0.5
+        e.dc_l.reset()
+        e.dc_r.reset()
+        e.silent_cnt = 0
+        let base = seed ^ (e.spec.seed.to_u64() * 0x9E37_79B1u64)
+        e.rng_l = base ^ 0x243F_6A88_85A3_08D3u64
+        e.rng_r = base ^ 0x1319_8A2E_0370_7344u64
+    }
+
+    fn describe(e: MasterDither, mut rows: Vec<ParamDesc>) {
+        let bv = match e.spec.bits { .Bits16 => 0.0, .Bits20 => 1.0, .Bits24 => 2.0 }
+        let mv = match e.spec.mode { .FlatTpdf => 0.0, .HighPassTpdf => 1.0, .NoiseShaped => 2.0 }
+        rows.push(ParamDesc { key: "bits", label: "Word Length", lo: 0.0, hi: 2.0, nominal: bv, scale: .Choice, choices: "16-bit|20-bit|24-bit", role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 2.0, nominal: mv, scale: .Choice, choices: "Flat TPDF|High-Pass TPDF|Noise Shaped", role: .Mix })
+        rows.push(ParamDesc { key: "auto_blank", label: "Auto Blank", lo: 0.0, hi: 1.0, nominal: if e.spec.auto_blank { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "dc_block", label: "DC Block", lo: 0.0, hi: 1.0, nominal: if e.spec.dc_block { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: MasterDither, v: [f32]) {
+        if v.len() < 6 { return }
+        let s = e.spec
+        let bi = clamp_f32(std.f32.floor(v[0] + 0.5), 0.0, 2.0).to_u64()
+        s.bits = if bi == 1 { .Bits20 } else if bi == 2 { .Bits24 } else { .Bits16 }
+        let mi = clamp_f32(std.f32.floor(v[1] + 0.5), 0.0, 2.0).to_u64()
+        s.mode = if mi == 0 { .FlatTpdf } else if mi == 1 { .HighPassTpdf } else { .NoiseShaped }
+        s.auto_blank = v[2] >= 0.5
+        s.dc_block = v[3] >= 0.5
+        s.mix = v[4]
+        s.bypass = v[5] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MasterDither {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MasterDither, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            e.dc_l.flush()
+            e.dc_r.flush()
+        }
+
+        let mode = e.spec.mode
+        let use_dc = e.spec.dc_block
+        let auto_blank = e.spec.auto_blank
+        let bf = e.blank_frames
+        let sc = e.q_scale
+        let isc = e.inv_scale
+        let b = e.b
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let sl = if use_dc { e.dc_l.step(xl) } else { xl }
+            let sr_v = if use_dc { e.dc_r.step(xr) } else { xr }
+
+            let is_zero = if use_dc {
+                xl == 0.0 && xr == 0.0 && sl.abs() < 1.0e-10 && sr_v.abs() < 1.0e-10
+            } else {
+                xl == 0.0 && xr == 0.0
+            }
+            if is_zero {
+                if e.silent_cnt < bf { e.silent_cnt += 1 }
+            } else {
+                e.silent_cnt = 0
+            }
+
+            let wl: f32 = 0.0
+            let wr: f32 = 0.0
+            if auto_blank && e.silent_cnt >= bf {
+                e.err_l = [0.0; 5]
+                e.err_r = [0.0; 5]
+            } else {
+                wl = mdt_quant_ch(sl.to_f64(), mode, sc, isc, b, mut e.err_l, mut e.prev_u_l, mut e.rng_l)
+                wr = mdt_quant_ch(sr_v.to_f64(), mode, sc, isc, b, mut e.err_r, mut e.prev_u_r, mut e.rng_r)
+            }
+
+            if pass {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else if mix >= 1.0 {
+                io.l[i] = wl
+                io.r[i] = wr
+            } else {
+                io.l[i] = arr_flush_out(xl * dry_g + wl * mix)
+                io.r[i] = arr_flush_out(xr * dry_g + wr * mix)
+            }
+        }
+    }
+
+    fn latency(_e: MasterDither) -> u32 { 0u32 }
+    fn tail_s(_e: MasterDither) -> f32 { 0.0 }
+}
