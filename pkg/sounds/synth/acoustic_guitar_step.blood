@@ -1,0 +1,347 @@
+/// Per-string modal stepping and chunked register-resident block kernels for [[AcousticGuitar]].
+/// Keeps exact `q = 0..groups` IEEE-754 summation order and sub-block bit-identity.
+namespace sounds
+
+priv struct AraRunConfig {
+    rate: SampleRate
+    spec: AcousticSpec
+    floor_g: f32
+    lo: u64
+    hi: u64
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn ara_post_sample(
+    mut v: AraCourse, mid: simd<f32, 4>, side: simd<f32, 4>,
+    rate: SampleRate, spec: AcousticSpec, floor_g: f32,
+) {
+    let (noise, width, onset) = ara_contact_step(mut v.pulse, rate, v.age)
+    let age_s = v.age.to_f32() * rate.dt_f32()
+    // Keep each string's initial contact/attack noise intact; after 40 ms share
+    // one microphone pair's diffuse tail floor across simultaneously held strings.
+    let tail_u = clamp_f32((age_s - 0.30) * 2.0, 0.0, 1.0)
+    let pm_n = if v.pressure > 0.01 {
+        let past = clamp_f32((age_s - 0.010) * 65.0, 0.0, 1.0)
+        1.0 - 0.72 * v.pressure * v.pressure * past
+    } else { 1.0 }
+    let ng = v.damp * pm_n * (1.0 + (floor_g - 1.0) * tail_u)
+    let raw_mid = std.simd.f32x4.reduce_add(mid) * onset
+    let buzz = if v.open { 0.0 } else {
+        ara_fret_buzz(raw_mid, mut v.buzz_dc, age_s, v.velocity, spec.nylon, spec.noise, v.pulse.alpha)
+    }
+    let sample = raw_mid + buzz + noise * ng
+    let d = (std.simd.f32x4.reduce_add(side) * onset + width * ng) * spec.width
+    v.previous += v.pulse.alpha * (sample - v.previous)
+    let m = sample + (sample - v.previous) * (v.tilt + v.vib_tilt + v.brush - 0.42 * v.pressure)
+    if v.pressure > 0.01 {
+        let (pm_m, pm_d) = ara_palm_filter(mut v, rate, m, d, age_s)
+        m = pm_m; d = pm_d
+    }
+    let f0 = 1.0 - age_s * 560.0
+    let fade = if f0 > 0.0 { f0 } else { 0.0 }
+    v.last_l = v.gain * (m + d) + v.old_l * fade * fade
+    v.last_r = v.gain * (m - d) + v.old_r * fade * fade
+    if v.leg.remain != 0 { ara_carry_step(mut v) }
+    if !v.held { v.damp = if v.damp < 1.0e-18 { 0.0 } else { v.damp * v.damp_loss } }
+    v.gain *= v.loss
+    v.age += 1
+    if v.gain < 1.0e-7 && v.leg.remain == 0 && fade == 0.0 { v.live = false; v.last_l = 0.0; v.last_r = 0.0 }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ara_step(
+    mut v: AraCourse, r: AraRegion, r2: AraRegion, rl: AraRegion, rl3: AraRegion,
+    frames: [u64], cfg: AraRunConfig,
+) {
+    let rate = cfg.rate; let spec = cfg.spec
+    if v.age == v.next { ara_segment(mut v, r, r2, rl, rl3, rate, frames) }
+    if (v.age & 31) == 0 {
+        let retune = false
+        if v.bend != v.target { v.bend += clamp_f32(v.target - v.bend, -v.step, v.step); retune = true }
+        if v.slur != v.slur_target { v.slur += clamp_f32(v.slur_target - v.slur, -v.slur_step, v.slur_step); retune = true }
+        let (vb, vt) = ara_vibrato_eval(v, rate, spec.nylon, r.string.to_u64())
+        if vb != v.vib { v.vib = vb; retune = true }
+        v.vib_tilt = vt
+        if retune { ara_rotate(mut v, rate) }
+        if v.gain_target >= 0.0 {
+            v.gain += 0.18 * (v.gain_target - v.gain)
+            if (v.gain_target - v.gain).abs() < 1.0e-4 { v.gain = v.gain_target; v.gain_target = -1.0 }
+        }
+        v.tilt += 0.2 * (v.bright - v.tilt)
+        if v.brush > 1.0e-5 { v.brush *= fast_exp(-32.0 * rate.dt_f32() * 28.0) } else { v.brush = 0.0 }
+        if v.held && v.pressure < 0.01 && v.loss < 1.0 && v.age > rate.frames_ms(320.0) {
+            v.loss += 0.05 * (1.0 - v.loss)
+        }
+    }
+    let mid = std.simd.f32x4.splat(0.0)
+    let side = mid
+    let adv = v.index < ARA_KNOTS || v.age < v.next && v.next != std.u64.MAX
+    let adv_amp = adv || v.nyq_fade > 0
+    let ng = if v.groups > 48 { 48 } else { v.groups }
+    let n_pair = if ng < 6 { ng } else { 6 }
+    let held = v.held
+    let damp_v = std.simd.f32x4.splat(v.damp)
+    let damp0_v = damp_v + v.warm * std.simd.f32x4.splat(1.0 - v.damp)
+    let c0u = std.simd.f32x4.splat((1.0 - 0.32 * v.slow * v.slow) + v.fast)
+    let w = std.simd.f32x4.splat(v.slow)
+    for q in 0..n_pair {
+        let re = v.modes[q].re
+        let im = v.modes[q].im
+        let cr = v.modes[q].cr; let ci = v.modes[q].ci
+        v.modes[q].re = re * cr - im * ci
+        v.modes[q].im = im * cr + re * ci
+        let a = v.pairs[q].re; let b = v.pairs[q].im
+        let pcr = v.pairs[q].cr; let pci = v.pairs[q].ci
+        v.pairs[q].re = a * pcr - b * pci
+        v.pairs[q].im = b * pcr + a * pci
+        let pr = re * c0u + a * w
+        let pi = im * c0u + b * w
+        let a0 = v.modes[q].amp
+        let amp = if held { a0 } else if q == 0 { a0 * damp0_v } else { a0 * damp_v }
+        let x = pr * amp
+        mid += x
+        side += x * v.modes[q].sr - pi * amp * v.modes[q].si
+        if adv_amp {
+            v.modes[q].amp = a0 * v.modes[q].mul + v.modes[q].delta
+            if adv { v.modes[q].sr += v.modes[q].dr; v.modes[q].si += v.modes[q].di }
+        }
+    }
+    for q in n_pair..ng {
+        let re = v.modes[q].re
+        let im = v.modes[q].im
+        let cr = v.modes[q].cr; let ci = v.modes[q].ci
+        v.modes[q].re = re * cr - im * ci
+        v.modes[q].im = im * cr + re * ci
+        let a0 = v.modes[q].amp
+        let amp = if held { a0 } else { a0 * damp_v }
+        let x = re * amp
+        mid += x
+        side += x * v.modes[q].sr - im * amp * v.modes[q].si
+        if adv_amp {
+            v.modes[q].amp = a0 * v.modes[q].mul + v.modes[q].delta
+            if adv { v.modes[q].sr += v.modes[q].dr; v.modes[q].si += v.modes[q].di }
+        }
+    }
+    if v.nyq_fade > 0 {
+        v.nyq_fade -= 1
+        if v.nyq_fade == 0 { ara_snap_nyquist(mut v, rate) }
+    }
+    if v.fast > 1.0e-18 { v.fast *= v.fast_loss } else { v.fast = 0.0 }
+    v.slow *= v.slow_loss
+    ara_post_sample(mut v, mid, side, rate, spec, cfg.floor_g)
+}
+
+/// Advances all `v.groups` modal quads across `m` (`1..=32`) steady-state samples
+/// (no segment knot, no 32-sample control tick, `nyq_fade == 0`), keeping each
+/// quad's oscillator and envelope state in registers with exact `q = 0..groups` order.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ara_modes_block(
+    mut v: AraCourse, m_in: u64, adv: bool,
+    mut mid_buf: [simd<f32, 4>; 32], mut side_buf: [simd<f32, 4>; 32],
+) {
+    let m = if m_in > 32 { 32 } else { m_in }
+    if m == 0 { return }
+    let zero = std.simd.f32x4.splat(0.0)
+    for t in 0..m { mid_buf[t] = zero; side_buf[t] = zero }
+    let ng = if v.groups > 48 { 48 } else { v.groups }
+    let n_pair = if ng < 6 { ng } else { 6 }
+    let c0u_b: [f32; 32] = [0.0; 32]
+    let w_b: [f32; 32] = [0.0; 32]
+    let f = v.fast; let fl = v.fast_loss
+    let sl = v.slow; let sll = v.slow_loss
+    for t in 0..m {
+        c0u_b[t] = (1.0 - 0.32 * sl * sl) + f
+        w_b[t] = sl
+        f = if f > 1.0e-18 { f * fl } else { 0.0 }
+        sl *= sll
+    }
+    v.fast = f; v.slow = sl
+
+    let held = v.held
+    let d_b: [f32; 32] = [1.0; 32]
+    if !held {
+        let dp = v.damp; let dl = v.damp_loss
+        for t in 0..m {
+            d_b[t] = dp
+            dp = if dp < 1.0e-18 { 0.0 } else { dp * dl }
+        }
+    }
+    let warm = v.warm
+    for q in 0..n_pair {
+        let re = v.modes[q].re; let im = v.modes[q].im
+        let cr = v.modes[q].cr; let ci = v.modes[q].ci
+        let amp = v.modes[q].amp; let mul = v.modes[q].mul; let delta = v.modes[q].delta
+        let sr = v.modes[q].sr; let si = v.modes[q].si
+        let dr = v.modes[q].dr; let di = v.modes[q].di
+        let pre = v.pairs[q].re; let pim = v.pairs[q].im
+        let pcr = v.pairs[q].cr; let pci = v.pairs[q].ci
+        for t in 0..m {
+            let c0u = std.simd.f32x4.splat(c0u_b[t])
+            let w = std.simd.f32x4.splat(w_b[t])
+            let pr = re * c0u + pre * w
+            let pi = im * c0u + pim * w
+            let nr = re * cr - im * ci
+            let ni = im * cr + re * ci
+            re = nr; im = ni
+            let npr = pre * pcr - pim * pci
+            let npi = pim * pcr + pre * pci
+            pre = npr; pim = npi
+            let da = if held {
+                amp
+            } else if q == 0 {
+                let dv = std.simd.f32x4.splat(d_b[t])
+                amp * (dv + warm * std.simd.f32x4.splat(1.0 - d_b[t]))
+            } else {
+                amp * std.simd.f32x4.splat(d_b[t])
+            }
+            let x = pr * da
+            mid_buf[t] = mid_buf[t] + x
+            side_buf[t] = side_buf[t] + (x * sr - pi * da * si)
+            if adv {
+                amp = amp * mul + delta
+                sr = sr + dr; si = si + di
+            }
+        }
+        v.modes[q].re = re; v.modes[q].im = im
+        v.pairs[q].re = pre; v.pairs[q].im = pim
+        if adv { v.modes[q].amp = amp; v.modes[q].sr = sr; v.modes[q].si = si }
+    }
+    if held && adv {
+        for q in n_pair..ng {
+            let re = v.modes[q].re; let im = v.modes[q].im
+            let cr = v.modes[q].cr; let ci = v.modes[q].ci
+            let amp = v.modes[q].amp; let mul = v.modes[q].mul; let delta = v.modes[q].delta
+            let sr = v.modes[q].sr; let si = v.modes[q].si
+            let dr = v.modes[q].dr; let di = v.modes[q].di
+            for t in 0..m {
+                let x = re * amp
+                mid_buf[t] = mid_buf[t] + x
+                side_buf[t] = side_buf[t] + (x * sr - im * amp * si)
+                let nr = re * cr - im * ci
+                let ni = im * cr + re * ci
+                re = nr; im = ni
+                amp = amp * mul + delta
+                sr = sr + dr; si = si + di
+            }
+            v.modes[q].re = re; v.modes[q].im = im
+            v.modes[q].amp = amp; v.modes[q].sr = sr; v.modes[q].si = si
+        }
+    } else if held {
+        for q in n_pair..ng {
+            let re = v.modes[q].re; let im = v.modes[q].im
+            let cr = v.modes[q].cr; let ci = v.modes[q].ci
+            let amp = v.modes[q].amp
+            let sr = v.modes[q].sr; let si = v.modes[q].si
+            for t in 0..m {
+                let x = re * amp
+                mid_buf[t] = mid_buf[t] + x
+                side_buf[t] = side_buf[t] + (x * sr - im * amp * si)
+                let nr = re * cr - im * ci
+                let ni = im * cr + re * ci
+                re = nr; im = ni
+            }
+            v.modes[q].re = re; v.modes[q].im = im
+        }
+    } else {
+        for q in n_pair..ng {
+            let re = v.modes[q].re; let im = v.modes[q].im
+            let cr = v.modes[q].cr; let ci = v.modes[q].ci
+            let amp = v.modes[q].amp; let mul = v.modes[q].mul; let delta = v.modes[q].delta
+            let sr = v.modes[q].sr; let si = v.modes[q].si
+            let dr = v.modes[q].dr; let di = v.modes[q].di
+            for t in 0..m {
+                let da = amp * std.simd.f32x4.splat(d_b[t])
+                let x = re * da
+                mid_buf[t] = mid_buf[t] + x
+                side_buf[t] = side_buf[t] + (x * sr - im * da * si)
+                let nr = re * cr - im * ci
+                let ni = im * cr + re * ci
+                re = nr; im = ni
+                if adv {
+                    amp = amp * mul + delta
+                    sr = sr + dr; si = si + di
+                }
+            }
+            v.modes[q].re = re; v.modes[q].im = im
+            if adv { v.modes[q].amp = amp; v.modes[q].sr = sr; v.modes[q].si = si }
+        }
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ara_run_strings(
+    mut strings: [AraCourse], regions: [AraRegion], frames: [u64],
+    plate: AraPlate, cfg: AraRunConfig,
+    mut impact: [[f32; 7]; 64], mut out: StereoBlock,
+) {
+    if strings.len() < 6 { return }
+    let hi = if cfg.hi > QUANTUM { QUANTUM } else { cfg.hi }
+    let zero = std.simd.f32x4.splat(0.0)
+    let mid_buf: [simd<f32, 4>; 32] = [zero; 32]
+    let side_buf: [simd<f32, 4>; 32] = [zero; 32]
+    let spec = cfg.spec; let rate = cfg.rate; let floor_g = cfg.floor_g
+    let strike = plate.strike
+    for s in 0..6 {
+        if !strings[s].live { continue }
+        let k = strings[s].bank
+        let k2 = strings[s].bank2
+        let kl = strings[s].bank_l2
+        let kl3 = strings[s].bank_l3
+        let i = cfg.lo
+        while i < hi && strings[s].live {
+            let age = strings[s].age
+            // 0.85^32 * 1e-4 = 5.5e-7 > 1e-7, guaranteeing `live` stays true across the chunk.
+            if age == strings[s].next || (age & 31) == 0 || age == strike
+                || strings[s].nyq_fade > 0 || strings[s].gain < 1.0e-4 || strings[s].loss < 0.85 {
+                if age == strike {
+                    let vel = strings[s].velocity
+                    let soft = match strings[s].pick.contact {
+                        .Flesh => 1.45
+                        .Nail => 1.32
+                        .Flatpick => 1.0
+                    }
+                    let base = if spec.nylon { 0.105 - 0.028 * vel } else { 0.195 - 0.068 * vel }
+                    let rest_p: f32 = if strings[s].pick.rest { 1.32 } else { 1.0 }
+                    let cp = ara_classical_plate_scale(strings[s].note.key, vel, strings[s].pick.contact, AraStrokeKind { rest: strings[s].pick.rest, nylon: spec.nylon })
+                    let hp_s: f32 = if strings[s].pick.harmonic >= 2u8 { 0.22 } else { 1.0 }
+                    let drive = strings[s].gain * base * soft * rest_p * cp * hp_s * (1.0 + 0.35 * strings[s].pressure)
+                    let hz = midi_to_hz(strings[s].note.key.to_f32() + spec.tuning_cents * 0.01)
+                    // Deposit at the exact contact frame, including sub-blocks.
+                    ara_hit(plate, mut impact[i], drive * strings[s].pulse.direction, hz)
+                }
+                ara_step(mut strings[s], regions[k], regions[k2], regions[kl], regions[kl3], frames, cfg)
+                out.l[i] += strings[s].last_l
+                out.r[i] += strings[s].last_r
+                i += 1
+            } else {
+                let m = hi - i
+                let to_ctl = 32 - (age & 31)
+                if to_ctl < m { m = to_ctl }
+                let nxt = strings[s].next
+                if nxt > age && nxt - age < m { m = nxt - age }
+                if strike > age && strike - age < m { m = strike - age }
+                let adv = strings[s].index < ARA_KNOTS || (age < nxt && nxt != std.u64.MAX)
+                ara_modes_block(mut strings[s], m, adv, mut mid_buf, mut side_buf)
+                for t in 0..m {
+                    ara_post_sample(mut strings[s], mid_buf[t], side_buf[t], rate, spec, floor_g)
+                    out.l[i + t] += strings[s].last_l
+                    out.r[i + t] += strings[s].last_r
+                }
+                i += m
+            }
+        }
+    }
+}
+
+// Unity for ordinary strokes. Leave headroom on dense re-attacks.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn ara_ceiling(x: f32) -> f32 {
+    if x.abs() <= 0.61 { return x }
+    let y = 0.61 + 0.25 * tanh7(4.0 * (x.abs() - 0.61))
+    if x < 0.0 { -y } else { y }
+}
