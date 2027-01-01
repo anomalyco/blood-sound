@@ -1,0 +1,645 @@
+/// Offline General MIDI (SMF Type 0 and Type 1) renderer over `blood-sound`'s catalog instruments,
+/// built-in `Score` synths, and procedural drum kits (`namespace sounds`, `caps: []`).
+/// Reuses [[decode_midi]], [[MidiFile.tempo_map]], and [[Timeline]] from `core/`.
+namespace sounds
+
+priv const SMF_DRUM_CH: u8 = 9u8
+priv const SMF_BEND_RANGE_ST: f32 = 2.0
+priv const SMF_RAMP_S: f64 = 0.005
+
+/// Explicit 0-based MIDI channel (`0..=15`) to catalog instrument ID override.
+@derive(std.Json, Eq, Show)
+pub struct MidiChannelMap {
+    pub channel: u8
+    pub instrument: str
+}
+
+/// Offline rendering options for [[render_midi_bytes]] and [[render_midi_file]].
+@derive(std.Json, Eq, Show)
+pub struct MidiRenderSpec {
+    pub sample_rate: u32 = 48000u32
+    /// Overrides the GM program instrument for all melodic channels (0-based `ch != 9`).
+    pub instrument_override: Option<str> = .None
+    /// Per-channel instrument overrides (takes precedence over `instrument_override` and GM programs;
+    /// mapping channel `9` routes it as a melodic instrument instead of GM drums).
+    pub channel_map: Vec<MidiChannelMap> = []
+    /// [[DrumKitStyle]] name used for GM percussion channel 10 (0-based `ch == 9`).
+    pub drum_kit: str = "studio_tight"
+    pub tail_s: f64 = 2.0
+    pub max_dur_s: f64 = 600.0
+    pub normalize: bool = true
+    pub target_lufs: f64 = -16.0
+    pub ceiling_dbtp: f64 = -1.0
+    pub want_stems: bool = false
+    pub fps: f64 = 60.0
+    pub seed: u32 = 20261226u32
+}
+
+/// Output of [[render_midi_bytes]] and [[render_midi_file]].
+pub struct MidiRender {
+    pub mix: AudioBuffer
+    pub stems: Vec<CueStem>
+    pub sync: SyncReport
+}
+
+@derive(Copy)
+priv struct SmfEvRef {
+    tick: u64
+    rank: u8
+    seq: u64
+    track: u64
+    idx: u64
+}
+
+@derive(Copy)
+priv struct SmfAutoPt {
+    frame: u64
+    val: f32
+}
+
+@derive(Copy)
+priv struct SmfOpenNote {
+    active: bool
+    seg_idx: u64
+    at_s: f64
+    vel: f32
+}
+
+priv struct SmfInstSeg {
+    id: str
+    is_score: bool
+    pmode: PressureMode
+    tl: Timeline
+    notes: Vec<SynthNote>
+    swell: Vec<(f64, f64, f32)>
+    note_count: u64
+}
+
+@inline
+priv fn smf_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@inline
+priv fn smf_ev_cmp(a: SmfEvRef, b: SmfEvRef) -> Ordering {
+    if a.tick != b.tick { return smf_cmp_u64(a.tick, b.tick) }
+    if a.rank != b.rank { return smf_cmp_u64(a.rank.to_u64(), b.rank.to_u64()) }
+    smf_cmp_u64(a.seq, b.seq)
+}
+
+@inline
+priv fn smf_ev_ch_rank(kind: MidiEventKind) -> Option<(u8, u8)> {
+    match kind {
+        .NoteOff { ch, .. } => .Some((ch & 0x0Fu8, 1u8))
+        .NoteOn { ch, vel, .. } => .Some((ch & 0x0Fu8, if vel == 0u8 { 1u8 } else { 4u8 }))
+        .ProgramChange { ch, .. } => .Some((ch & 0x0Fu8, 2u8))
+        .ControlChange { ch, cc, .. } => {
+            if cc == 120u8 || cc == 123u8 { .Some((ch & 0x0Fu8, 0u8)) }
+            else { .Some((ch & 0x0Fu8, 3u8)) }
+        }
+        .PolyPressure { ch, .. } => .Some((ch & 0x0Fu8, 5u8))
+        .ChannelPressure { ch, .. } => .Some((ch & 0x0Fu8, 5u8))
+        .PitchBend { ch, .. } => .Some((ch & 0x0Fu8, 5u8))
+        _ => .None
+    }
+}
+
+@inline
+priv fn smf_cc7_gain(val: u8) -> f32 {
+    let u = (val & 0x7Fu8).to_f32() / 127.0
+    u * u
+}
+
+@inline
+priv fn smf_cc10_pan(val: u8) -> f32 {
+    let v = (val & 0x7Fu8).to_i32()
+    if v == 64i32 { 0.0 }
+    else if v < 64i32 { clamp_f32((v - 64i32).to_f32() / 64.0, -1.0, 0.0) }
+    else { clamp_f32((v - 64i32).to_f32() / 63.0, 0.0, 1.0) }
+}
+
+@inline
+priv fn smf_bend_st(value: i16) -> f32 {
+    let norm = if value >= 0i16 {
+        clamp_f32(value.to_f32() / 8191.0, 0.0, 1.0)
+    } else {
+        clamp_f32(value.to_f32() / 8192.0, -1.0, 0.0)
+    }
+    norm * SMF_BEND_RANGE_ST
+}
+
+priv fn smf_ch_tag(ch: u8) -> str {
+    if ch < 10u8 { "ch0${ch}" } else { "ch${ch}" }
+}
+
+priv fn smf_lookup_map(maps: [MidiChannelMap], ch: u8) -> Option<str> {
+    for i in 0..maps.len() {
+        if maps[i].channel == ch {
+            return .Some(maps[i].instrument.clone())
+        }
+    }
+    .None
+}
+
+priv fn smf_intern_seg(mut segs: Vec<SmfInstSeg>, id: str) -> u64 {
+    for i in 0..segs.len() {
+        if segs.view_of()[i].id == id { return i }
+    }
+    let idx = segs.len()
+    let is_score = cue_is_score_synth(id)
+    let pmode = if is_score { PressureMode.None } else { catalog_pressure_mode(id) }
+    segs.push(SmfInstSeg {
+        id: id.clone(),
+        is_score,
+        pmode,
+        tl: Timeline.new(),
+        notes: [],
+        swell: [],
+        note_count: 0,
+    })
+    idx
+}
+
+/// Applies smoothed CC7 volume, optional CC11 expression gain, and CC10 equal-power pan in place.
+@budget(max_heap_allocs: 0)
+priv fn smf_apply_mix_auto(
+    mut buf: AudioBuffer,
+    vol_pts: [SmfAutoPt],
+    expr_pts: [SmfAutoPt],
+    pan_pts: [SmfAutoPt],
+    use_expr_gain: bool,
+    rate: SampleRate,
+) {
+    let n = buf.frames()
+    if n == 0 { return }
+    let ramp_f = std.num.max(1, rate.frames(SMF_RAMP_S))
+    let inv_ramp = 1.0 / ramp_f.to_f32()
+    let vi: u64 = 0
+    let ei: u64 = 0
+    let pi: u64 = 0
+    let tgt_v = smf_cc7_gain(100u8)
+    let tgt_e: f32 = 1.0
+    let tgt_p: f32 = 0.0
+    while vi < vol_pts.len() && vol_pts[vi].frame == 0 { tgt_v = vol_pts[vi].val; vi += 1 }
+    while ei < expr_pts.len() && expr_pts[ei].frame == 0 { tgt_e = expr_pts[ei].val; ei += 1 }
+    while pi < pan_pts.len() && pan_pts[pi].frame == 0 { tgt_p = pan_pts[pi].val; pi += 1 }
+    let cur_v = tgt_v
+    let cur_e = if use_expr_gain { tgt_e } else { 1.0 }
+    let cur_p = tgt_p
+    let step_v: f32 = 0.0
+    let step_e: f32 = 0.0
+    let step_p: f32 = 0.0
+    let rem_v: u64 = 0
+    let rem_e: u64 = 0
+    let rem_p: u64 = 0
+    for f in 0..n {
+        if vi < vol_pts.len() && vol_pts[vi].frame <= f {
+            while vi < vol_pts.len() && vol_pts[vi].frame <= f { tgt_v = vol_pts[vi].val; vi += 1 }
+            step_v = (tgt_v - cur_v) * inv_ramp
+            rem_v = ramp_f
+        }
+        if use_expr_gain && ei < expr_pts.len() && expr_pts[ei].frame <= f {
+            while ei < expr_pts.len() && expr_pts[ei].frame <= f { tgt_e = expr_pts[ei].val; ei += 1 }
+            step_e = (tgt_e - cur_e) * inv_ramp
+            rem_e = ramp_f
+        }
+        if pi < pan_pts.len() && pan_pts[pi].frame <= f {
+            while pi < pan_pts.len() && pan_pts[pi].frame <= f { tgt_p = pan_pts[pi].val; pi += 1 }
+            step_p = (tgt_p - cur_p) * inv_ramp
+            rem_p = ramp_f
+        }
+        if rem_v > 0 { rem_v -= 1; cur_v = if rem_v == 0 { tgt_v } else { cur_v + step_v } }
+        if rem_e > 0 { rem_e -= 1; cur_e = if rem_e == 0 { tgt_e } else { cur_e + step_e } }
+        if rem_p > 0 { rem_p -= 1; cur_p = if rem_p == 0 { tgt_p } else { cur_p + step_p } }
+        let (pl, pr) = equal_power_pan(cur_p)
+        let g = cur_v * cur_e
+        let idx = f * 2
+        buf.samples[idx] = smx_finite_f32(buf.samples[idx]) * (g * pl)
+        buf.samples[idx + 1] = smx_finite_f32(buf.samples[idx + 1]) * (g * pr)
+    }
+}
+
+priv fn smf_close_key(
+    mut segs: Vec<SmfInstSeg>,
+    mut open: Vec<SmfOpenNote>,
+    key: u8,
+    rel_vel: f32,
+    t_s: f64,
+) {
+    let k = (key & 0x7Fu8).to_u64()
+    let st = open[k]
+    if !st.active { return }
+    open[k] = SmfOpenNote { active: false, seg_idx: 0, at_s: 0.0, vel: 0.0 }
+    let off_s = if t_s > st.at_s + 0.001 { t_s } else { st.at_s + 0.001 }
+    let si = st.seg_idx
+    if segs[si].is_score {
+        segs[si].notes.push(SynthNote { at_s: st.at_s, dur_s: off_s - st.at_s, midi: key.to_f32(), vel: st.vel })
+    } else {
+        let nr = NoteRef { key: key & 0x7Fu8, channel: 0u8 }
+        segs[si].tl.push_at(off_s, .NoteOff { note: nr, vel: Norm.of(rel_vel) })
+    }
+}
+
+priv fn smf_render_drums(
+    file: MidiFile,
+    refs: [SmfEvRef],
+    tm: TempoMap,
+    tpq: f64,
+    style: DrumKitStyle,
+    rate: SampleRate,
+    total_frames: u64,
+    max_s: f64,
+    seed: u64,
+) -> (AudioBuffer, u64, f64, f64) {
+    let hits: Vec<DrumHit> = []
+    let vol_pts: Vec<SmfAutoPt> = []
+    let pan_pts: Vec<SmfAutoPt> = []
+    let cc4: Option<u8> = .None
+    let first_s: f64 = 0.0
+    let last_s: f64 = 0.0
+    let seen = false
+    for i in 0..refs.len() {
+        let r = refs[i]
+        let t_s = tm.beat_to_seconds(r.tick.to_f64() / tpq)
+        if t_s >= max_s { break }
+        match file.tracks[r.track].events[r.idx].kind {
+            .ControlChange { cc, val, .. } => {
+                if cc == 4u8 { cc4 = .Some(val) }
+                else if cc == 7u8 { vol_pts.push(SmfAutoPt { frame: rate.frames(t_s), val: smf_cc7_gain(val) }) }
+                else if cc == 10u8 { pan_pts.push(SmfAutoPt { frame: rate.frames(t_s), val: smf_cc10_pan(val) }) }
+            }
+            .NoteOn { key, vel, .. } => {
+                if vel > 0u8 {
+                    if gm_note_to_drum_piece(key, cc4) is .Some(piece) {
+                        let v = clamp_f32(vel.to_f32() / 127.0, 0.02, 1.0)
+                        hits.push(DrumHit { at_s: t_s, piece, vel: v })
+                        if !seen { first_s = t_s; seen = true }
+                        if t_s + 0.5 > last_s { last_s = t_s + 0.5 }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let count = hits.len()
+    if count == 0 || total_frames == 0 {
+        return (AudioBuffer.silent(rate.hz_u32(), total_frames), 0, 0.0, 0.0)
+    }
+    let dur_s = total_frames.to_f64() / rate.hz()
+    let raw = render_drum_kit(hits.view_of(), dur_s, rate, DrumKitSpec { style, seed })
+    let buf = smx_fit_frames(move raw, rate, total_frames)
+    smf_apply_mix_auto(mut buf, vol_pts.view_of(), [], pan_pts.view_of(), false, rate)
+    (buf, count, first_s, std.num.min(last_s, dur_s))
+}
+
+priv fn smf_render_melodic(
+    file: MidiFile,
+    refs: [SmfEvRef],
+    tm: TempoMap,
+    tpq: f64,
+    mapped_inst: Option<str>,
+    override_inst: Option<str>,
+    rate: SampleRate,
+    total_frames: u64,
+    music_end_s: f64,
+    bpm: f32,
+    seed: u64,
+) -> (AudioBuffer, str, u8, u64, f64, f64) fails { SoundError } {
+    let segs: Vec<SmfInstSeg> = []
+    let open: Vec<SmfOpenNote> = Vec.filled(128, SmfOpenNote { active: false, seg_idx: 0, at_s: 0.0, vel: 0.0 })
+    let vol_pts: Vec<SmfAutoPt> = []
+    let expr_pts: Vec<SmfAutoPt> = []
+    let pan_pts: Vec<SmfAutoPt> = []
+    let cur_prog: u8 = 0u8
+    let first_prog: u8 = 0u8
+    let cur_expr: f32 = -1.0
+    let cur_place: f32 = -1.0
+    let cur_bright: f32 = -1.0
+    let cur_sustain: f32 = 0.0
+    let cur_bend: f32 = 0.0
+    let note_count: u64 = 0
+    let first_s: f64 = 0.0
+    let last_s: f64 = 0.0
+    let dur_s = total_frames.to_f64() / rate.hz()
+
+    for i in 0..refs.len() {
+        let r = refs[i]
+        let t_s = tm.beat_to_seconds(r.tick.to_f64() / tpq)
+        if t_s > music_end_s { break }
+        match file.tracks[r.track].events[r.idx].kind {
+            .ProgramChange { program, .. } => {
+                cur_prog = program & 0x7Fu8
+                if note_count == 0 { first_prog = cur_prog }
+            }
+            .ControlChange { cc, val, .. } => {
+                let u = clamp_f32((val & 0x7Fu8).to_f32() / 127.0, 0.0, 1.0)
+                if cc == 7u8 {
+                    vol_pts.push(SmfAutoPt { frame: rate.frames(t_s), val: smf_cc7_gain(val) })
+                } else if cc == 10u8 {
+                    pan_pts.push(SmfAutoPt { frame: rate.frames(t_s), val: smf_cc10_pan(val) })
+                } else if cc == 11u8 || cc == 2u8 {
+                    cur_expr = u
+                    if cc == 11u8 { expr_pts.push(SmfAutoPt { frame: rate.frames(t_s), val: u }) }
+                    for si in 0..segs.len() {
+                        if !segs[si].is_score && !(segs[si].pmode is .None) {
+                            segs[si].tl.touch_all(.Pressure, t_s, 0.010, u)
+                        }
+                    }
+                } else if cc == 1u8 {
+                    cur_place = u
+                    for si in 0..segs.len() {
+                        if !segs[si].is_score { segs[si].tl.touch_all(.Place, t_s, 0.010, u) }
+                    }
+                } else if cc == 74u8 {
+                    cur_bright = u
+                    for si in 0..segs.len() {
+                        if !segs[si].is_score { segs[si].tl.touch_all(.Bright, t_s, 0.010, u) }
+                    }
+                } else if cc == 64u8 {
+                    cur_sustain = u
+                    for si in 0..segs.len() {
+                        if !segs[si].is_score { segs[si].tl.pedal(.Sustain, t_s, u) }
+                    }
+                } else if cc == 66u8 {
+                    for si in 0..segs.len() {
+                        if !segs[si].is_score { segs[si].tl.pedal(.Sostenuto, t_s, u) }
+                    }
+                } else if cc == 67u8 {
+                    for si in 0..segs.len() {
+                        if !segs[si].is_score { segs[si].tl.pedal(.Soft, t_s, u) }
+                    }
+                } else if cc == 120u8 || cc == 123u8 {
+                    for k in 0..128 { smf_close_key(mut segs, mut open, k.to_u8(), 0.5, t_s) }
+                }
+            }
+            .ChannelPressure { val, .. } => {
+                let u = clamp_f32((val & 0x7Fu8).to_f32() / 127.0, 0.0, 1.0)
+                for si in 0..segs.len() {
+                    if !segs[si].is_score && !(segs[si].pmode is .None) {
+                        segs[si].tl.touch_all(.Pressure, t_s, 0.008, u)
+                    }
+                }
+            }
+            .PolyPressure { key, val, .. } => {
+                let k = key & 0x7Fu8
+                let st = open[k.to_u64()]
+                if st.active && !segs[st.seg_idx].is_score && !(segs[st.seg_idx].pmode is .None) {
+                    let u = clamp_f32((val & 0x7Fu8).to_f32() / 127.0, 0.0, 1.0)
+                    segs[st.seg_idx].tl.touch(k, .Pressure, t_s, 0.008, u)
+                }
+            }
+            .PitchBend { value, .. } => {
+                cur_bend = smf_bend_st(value)
+                for si in 0..segs.len() {
+                    if !segs[si].is_score { segs[si].tl.bend_all(t_s, 0.004, cur_bend) }
+                }
+            }
+            .NoteOff { key, vel, .. } => {
+                let rv = clamp_f32((vel & 0x7Fu8).to_f32() / 127.0, 0.0, 1.0)
+                smf_close_key(mut segs, mut open, key, rv, t_s)
+                if t_s > last_s { last_s = t_s }
+            }
+            .NoteOn { key, vel, .. } => {
+                let k = key & 0x7Fu8
+                if vel == 0u8 {
+                    smf_close_key(mut segs, mut open, k, 0.0, t_s)
+                    if t_s > last_s { last_s = t_s }
+                } else {
+                    if open[k.to_u64()].active {
+                        smf_close_key(mut segs, mut open, k, 0.5, t_s)
+                    }
+                    let inst = if mapped_inst is .Some(ref_id) { ref_id.clone() } else if override_inst is .Some(ov_id) { ov_id.clone() } else { gm_program_instrument(cur_prog) }
+                    let prev_len = segs.len()
+                    let si = smf_intern_seg(mut segs, inst)
+                    if si == prev_len && !segs[si].is_score {
+                        if cur_sustain > 0.0 { segs[si].tl.pedal(.Sustain, t_s, cur_sustain) }
+                        if cur_bend.abs() > 1.0e-4 { segs[si].tl.bend_all(t_s, 0.0, cur_bend) }
+                    }
+                    let v = clamp_f32((vel & 0x7Fu8).to_f32() / 127.0, 0.01, 1.0)
+                    open[k.to_u64()] = SmfOpenNote { active: true, seg_idx: si, at_s: t_s, vel: v }
+                    if !segs[si].is_score {
+                        let nr = NoteRef { key: k, channel: 0u8 }
+                        segs[si].tl.push_at(t_s, .NoteOn { note: nr, vel: Norm.of(v) })
+                        match segs[si].pmode {
+                            .None => {}
+                            .Breath => {
+                                let p = if cur_expr >= 0.0 { clamp_f32(v * cur_expr, 0.02, 1.0) } else { v }
+                                segs[si].tl.touch(k, .Pressure, t_s, 0.0, p)
+                            }
+                            .Swell => {
+                                let p = if cur_expr >= 0.0 { clamp_f32(cur_expr, 0.05, 1.0) } else { clamp_f32(0.25 + 0.70 * v, 0.05, 1.0) }
+                                segs[si].swell.push((t_s, std.num.min(dur_s, t_s + 0.25), p))
+                            }
+                        }
+                        if cur_place >= 0.0 { segs[si].tl.touch(k, .Place, t_s, 0.0, cur_place) }
+                        if cur_bright >= 0.0 { segs[si].tl.touch(k, .Bright, t_s, 0.0, cur_bright) }
+                    }
+                    segs[si].note_count += 1
+                    if note_count == 0 { first_s = t_s; first_prog = cur_prog }
+                    if t_s > last_s { last_s = t_s }
+                    note_count += 1
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for k in 0..128 {
+        if open[k].active {
+            smf_close_key(mut segs, mut open, k.to_u8(), 0.5, music_end_s)
+            if music_end_s > last_s { last_s = music_end_s }
+        }
+    }
+
+    let ch_buf = AudioBuffer.silent(rate.hz_u32(), total_frames)
+    if note_count == 0 || total_frames == 0 {
+        let fb = if mapped_inst is .Some(id) { id.clone() } else if override_inst is .Some(ov_id) { ov_id.clone() } else { gm_program_instrument(first_prog) }
+        return (ch_buf, fb, first_prog, 0, 0.0, 0.0)
+    }
+    let primary_id = segs[0].id.clone()
+    for si in 0..segs.len() {
+        if segs[si].note_count == 0 { continue }
+        let seg_seed = cue_mix_seed(seed, si + 1)
+        let sbuf = if segs[si].is_score {
+            let sspec = SynthRenderSpec { rate, bpm, seed: seg_seed }
+            let raw = render_instrument_notes(segs[si].id, segs[si].notes.view_of(), [], dur_s, sspec)?
+            smx_fit_frames(move raw, rate, total_frames)
+        } else {
+            if segs[si].pmode is .Swell && !segs[si].swell.is_empty() {
+                cue_emit_merged_swell(mut segs[si].tl, mut segs[si].swell)
+            }
+            let cspec = CatalogRenderSpec { rate, seed: seg_seed, bpm }
+            let raw = catalog_render(segs[si].id, segs[si].tl, dur_s, cspec)?
+            smx_fit_frames(move raw, rate, total_frames)
+        }
+        // Only apply CC11 as channel gain when the engine does not consume Pressure directly.
+        let use_expr = segs[si].pmode is .None
+        smf_apply_mix_auto(mut sbuf, vol_pts.view_of(), expr_pts.view_of(), pan_pts.view_of(), use_expr, rate)
+        smx_sum_into(mut ch_buf, sbuf, 1.0)
+    }
+    (ch_buf, primary_id, first_prog, note_count, first_s, std.num.min(last_s, dur_s))
+}
+
+priv fn smf_validate_spec(file: MidiFile, spec: MidiRenderSpec) -> (SampleRate, DrumKitStyle) fails { SoundError } {
+    if file.format > 1u16 {
+        fail sound_err("render_midi: unsupported SMF format ${file.format} (expected 0 or 1)")
+    }
+    if file.ppqn == 0u16 {
+        fail sound_err("render_midi: MIDI ppqn must be nonzero")
+    }
+    let rate = cue_check_rate(spec.sample_rate, "render_midi")?
+    cue_check_fps(spec.fps, "render_midi")?
+    cue_check_master(spec.target_lufs, spec.ceiling_dbtp, "render_midi")?
+    if !std.f64.is_finite(spec.tail_s) || spec.tail_s < 0.0 || spec.tail_s > CUE_MAX_TAIL_S {
+        fail sound_err("render_midi: tail_s must be finite in [0, ${CUE_MAX_TAIL_S}]")
+    }
+    if !std.f64.is_finite(spec.max_dur_s) || !(spec.max_dur_s > 0.0) || spec.max_dur_s > CUE_MAX_DUR_S {
+        fail sound_err("render_midi: max_dur_s must be finite in (0, ${CUE_MAX_DUR_S}]")
+    }
+    let kit_name = if spec.drum_kit.is_empty() { "studio_tight" } else { spec.drum_kit.clone() }
+    let style = drum_kit_style(kit_name) catch {
+        SoundError { detail } => fail sound_err("render_midi: ${detail}")
+    }
+    if spec.instrument_override is .Some(id) {
+        if !is_known_instrument(id) {
+            fail sound_err("render_midi: unknown instrument override '${id}'")
+        }
+    }
+    for i in 0..spec.channel_map.len() {
+        let m = spec.channel_map.view_of()[i]
+        if m.channel >= 16u8 {
+            fail sound_err("render_midi: channel_map channel ${m.channel} out of range 0..=15")
+        }
+        if !is_known_instrument(m.instrument) {
+            fail sound_err("render_midi: unknown instrument '${m.instrument}' for channel ${m.channel}")
+        }
+    }
+    (rate, style)
+}
+
+/// Decodes raw Standard MIDI File bytes (Type 0 or Type 1) and renders them offline via [[render_midi_file]].
+pub fn render_midi_bytes(bytes: [u8], spec: MidiRenderSpec) -> MidiRender fails { SoundError } {
+    let file = decode_midi(bytes)?
+    render_midi_file(file, spec)?
+}
+
+/// Renders a parsed [[MidiFile]] (Type 0 or Type 1) offline into a stereo mix, optional per-channel
+/// pre-master stems, and a [[SyncReport]] containing the variable-tempo beat map and channel summary.
+///
+/// Maps CC7 to volume, CC10 to equal-power pan, CC11/CC2 and aftertouch to `TouchAxis.Pressure` on
+/// breath/bowed/swell engines (and CC11 to smoothed expression gain on plucked/struck engines so
+/// palm mute is never accidentally engaged), CC1 to `TouchAxis.Place`, CC74 to `TouchAxis.Bright`,
+/// CC64/66/67 to pedals, and pitch bend to `+-2` semitones.
+pub fn render_midi_file(file: MidiFile, spec: MidiRenderSpec) -> MidiRender fails { SoundError } {
+    let (rate, drum_style) = smf_validate_spec(file, spec)?
+    let sr = rate.hz_u32()
+    let tm = file.tempo_map()
+    let tpq = file.ppqn.to_f64()
+
+    let ch_refs: Vec<Vec<SmfEvRef>> = []
+    let ch_has_note: Vec<bool> = Vec.filled(16, false)
+    for _c in 0..16 { ch_refs.push([]) }
+    let markers: Vec<SyncMarker> = []
+    let seq: u64 = 0
+    let max_note_tick: u64 = 0
+    let any_note = false
+
+    for ti in 0..file.tracks.len() {
+        let evs = file.tracks[ti].events.view_of()
+        for ei in 0..evs.len() {
+            let ev = evs[ei]
+            if ev.kind is .Marker(txt) {
+                let t = tm.beat_to_seconds(ev.tick.to_f64() / tpq)
+                if std.f64.is_finite(t) && t <= spec.max_dur_s {
+                    let fr = t * spec.fps
+                    markers.push(SyncMarker {
+                        name: txt.clone(),
+                        time_s: t,
+                        sample: rate.frames(t),
+                        frame: fr,
+                        frame_round: cue_round_u64(fr),
+                    })
+                }
+                continue
+            }
+            let .Some((ch, rank)) = smf_ev_ch_rank(ev.kind) else { continue }
+            match ev.kind {
+                .NoteOn { vel, .. } => {
+                    if vel > 0u8 { ch_has_note[ch.to_u64()] = true; any_note = true }
+                    if ev.tick > max_note_tick { max_note_tick = ev.tick }
+                }
+                .NoteOff { .. } => {
+                    if ev.tick > max_note_tick { max_note_tick = ev.tick }
+                }
+                _ => {}
+            }
+            ch_refs[ch.to_u64()].push(SmfEvRef { tick: ev.tick, rank, seq, track: ti, idx: ei })
+            seq += 1
+        }
+    }
+
+    let raw_end_s = if any_note { tm.beat_to_seconds(max_note_tick.to_f64() / tpq) } else { 0.0 }
+    let music_end_s = std.num.min(if std.f64.is_finite(raw_end_s) { raw_end_s } else { spec.max_dur_s }, spec.max_dur_s)
+    let total_dur_s = if any_note { std.num.min(music_end_s + spec.tail_s, spec.max_dur_s) } else { 0.0 }
+    let total_frames = rate.frames(total_dur_s)
+    if total_frames > CUE_MAX_FRAMES {
+        fail sound_err("render_midi: total frame count ${total_frames} exceeds limit ${CUE_MAX_FRAMES}")
+    }
+
+    let pre_mix = AudioBuffer.silent(sr, total_frames)
+    let stems: Vec<CueStem> = []
+    let channels: Vec<SyncChannel> = []
+    let events: Vec<SyncEvent> = []
+    let bpm0 = clamp_f64(tm.bpm_at_beat(0.0), CUE_MIN_BPM, CUE_MAX_BPM).to_f32()
+    let base_seed = spec.seed.to_u64()
+
+    for ci in 0..16 {
+        if !ch_has_note[ci] { continue }
+        let ch = ci.to_u8()
+        ch_refs[ci].sort_by(smf_ev_cmp)
+        let mapped = smf_lookup_map(spec.channel_map.view_of(), ch)
+        let is_drums = ch == SMF_DRUM_CH && mapped is .None
+        let ch_seed = cue_mix_seed(base_seed, ci + 17)
+        if is_drums {
+            let (buf, cnt, first_s, last_s) = smf_render_drums(
+                file, ch_refs[ci].view_of(), tm, tpq, drum_style, rate, total_frames, music_end_s + 1.0e-6, ch_seed,
+            )
+            if cnt == 0 { continue }
+            let pk_db = cue_safe_db(lin_to_db(smx_peak_lin(buf).to_f64()))
+            let bus = "${smf_ch_tag(ch)}_drums"
+            let inst_name = drum_style.name()
+            smx_sum_into(mut pre_mix, buf, 1.0)
+            if spec.want_stems { stems.push(CueStem { name: bus.clone(), audio: move buf }) }
+            channels.push(SyncChannel { channel: ch, instrument: inst_name.clone(), is_drums: true, note_count: cnt, program: 0u8, bus: bus.clone(), peak_dbfs: pk_db })
+            events.push(SyncEvent { sample: rate.frames(first_s), time_s: first_s, frame: first_s * spec.fps, end_s: last_s, bus, kind: "midi_drums", id: inst_name, peak_dbfs: pk_db })
+        } else {
+            let (buf, inst_id, prog, cnt, first_s, last_s) = smf_render_melodic(
+                file, ch_refs[ci].view_of(), tm, tpq, mapped, spec.instrument_override, rate, total_frames, music_end_s, bpm0, ch_seed,
+            )?
+            if cnt == 0 { continue }
+            let pk_db = cue_safe_db(lin_to_db(smx_peak_lin(buf).to_f64()))
+            let bus = "${smf_ch_tag(ch)}_${inst_id}"
+            smx_sum_into(mut pre_mix, buf, 1.0)
+            if spec.want_stems { stems.push(CueStem { name: bus.clone(), audio: move buf }) }
+            channels.push(SyncChannel { channel: ch, instrument: inst_id.clone(), is_drums: false, note_count: cnt, program: prog, bus: bus.clone(), peak_dbfs: pk_db })
+            events.push(SyncEvent { sample: rate.frames(first_s), time_s: first_s, frame: first_s * spec.fps, end_s: last_s, bus, kind: "midi_channel", id: inst_id, peak_dbfs: pk_db })
+        }
+    }
+
+    let (mix, mix_lufs, mix_peak_dbfs) = cue_master_mix(move pre_mix, spec.normalize, spec.target_lufs, spec.ceiling_dbtp)
+    let actual_dur_s = total_frames.to_f64() / rate.hz()
+    let sync = SyncReport {
+        fps: spec.fps,
+        sample_rate: sr,
+        total_frames,
+        duration_s: actual_dur_s,
+        video_frames: cue_video_frames(actual_dur_s, spec.fps),
+        beats: beat_map_from_tempo(tm, actual_dur_s, spec.fps, sr),
+        markers,
+        events,
+        channels,
+        mix_lufs,
+        mix_peak_dbfs,
+    }
+    MidiRender { mix, stems, sync }
+}
