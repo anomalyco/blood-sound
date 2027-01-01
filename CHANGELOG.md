@@ -23,6 +23,13 @@ All notable changes to `blood-sound` are documented in this file.
   the instruments built on `woodwind_profile`, which can opt in.
 - **Livelier `piccolo` held notes:** a breath vibrato whose depth wanders within a note, a fuller
   swell, and a softer release (52 to 85 ms).
+- **Concert harp rings like an open harp:** `concert_harp` adds the 64 tones that the recorded harp adds to
+  every note (its free strings and string ends, `plk_harp_halo.blood`, parameters only) in place of 32 invented
+  C major strings, keeps the end of each pluck's noise, lets the played pitch pulse at a speed of its own per
+  string, and varies strength, tone and knock from pluck to pluck as much as two recorded plucks of one string
+  differ. Up to 48 strings ring at once (before: 16), so a slow glissando keeps its low end, and a look-ahead
+  limiter holds hard chords at -2.5 dBFS. New `PluckedSpec` fields `hand`, `halo`, `pulse`, `strings` and
+  `peak_db` are off by default, and `PluckedSpec.open_harp` turns them on. All other instruments render as before.
 
 ## [0.3.0] - 2027-01-01
 
