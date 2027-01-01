@@ -65,22 +65,27 @@ priv fn cn_energy_scale(ir: [f32], len: u64, normalize: bool) -> f32 {
     if !(e > 1.0e-24) { 0.0 } else { (1.0 / std.f64.sqrt(e)).to_f32() }
 }
 
-/// Uniform partitioned overlap-save FFT engine storing only non-redundant bins `0..=B`.
+/// Uniform partitioned overlap-save FFT engine storing non-redundant bins `0..B` as packed
+/// `simd<f32, 4>` quads plus the scalar Nyquist bin `B`.
 priv struct CnPartEngine {
     block: u64
-    bins: u64
+    quads: u64
     parts: u64
     fdl_pos: u64
+    live_cnt: u64
     plan: FftPlan
-    ir_re: Vec<f32>
-    ir_im: Vec<f32>
-    fdl_re: Vec<f32>
-    fdl_im: Vec<f32>
+    ir_re: Vec<simd<f32, 4>>
+    ir_im: Vec<simd<f32, 4>>
+    fdl_re: Vec<simd<f32, 4>>
+    fdl_im: Vec<simd<f32, 4>>
+    ir_nyq_re: Vec<f32>
+    ir_nyq_im: Vec<f32>
+    fdl_nyq_re: Vec<f32>
+    fdl_nyq_im: Vec<f32>
+    fdl_live: Vec<u8>
     in_buf: Vec<f32>
     fft_re: Vec<f32>
     fft_im: Vec<f32>
-    acc_re: Vec<f32>
-    acc_im: Vec<f32>
     out_buf: Vec<f32>
     pend: Vec<f32>
     pos: u64
@@ -88,10 +93,11 @@ priv struct CnPartEngine {
 
 priv fn cn_part_empty() -> CnPartEngine {
     CnPartEngine {
-        block: 0, bins: 0, parts: 0, fdl_pos: 0,
+        block: 0, quads: 0, parts: 0, fdl_pos: 0, live_cnt: 0,
         plan: FftPlan.new(2),
         ir_re: [], ir_im: [], fdl_re: [], fdl_im: [],
-        in_buf: [], fft_re: [], fft_im: [], acc_re: [], acc_im: [],
+        ir_nyq_re: [], ir_nyq_im: [], fdl_nyq_re: [], fdl_nyq_im: [], fdl_live: [],
+        in_buf: [], fft_re: [], fft_im: [],
         out_buf: [], pend: [], pos: 0,
     }
 }
@@ -103,44 +109,51 @@ priv fn cn_part_prepare(mut e: CnPartEngine, ir: [f32], start: u64, end: u64, sc
     }
     let len = end - start
     let n = block * 2
-    let bins = block + 1
+    let quads = block >> 2
     let parts = (len + block - 1) / block
     let plan = FftPlan.new(n)
-    let ir_re: Vec<f32> = Vec.filled(parts * bins, 0.0)
-    let ir_im: Vec<f32> = Vec.filled(parts * bins, 0.0)
+    let z4 = std.simd.f32x4.splat(0.0)
+    let ir_re: Vec<simd<f32, 4>> = Vec.filled(parts * quads, z4)
+    let ir_im: Vec<simd<f32, 4>> = Vec.filled(parts * quads, z4)
+    let ir_nyq_re: Vec<f32> = Vec.filled(parts, 0.0)
+    let ir_nyq_im: Vec<f32> = Vec.filled(parts, 0.0)
     let tr: Vec<f32> = Vec.filled(n, 0.0)
     let ti: Vec<f32> = Vec.filled(n, 0.0)
     for p in 0..parts {
         let off = p * block
-        for i in 0..n {
-            tr[i] = 0.0
-            ti[i] = 0.0
-        }
+        for i in 0..n { tr[i] = 0.0; ti[i] = 0.0 }
         let take = if off + block <= len { block } else { len - off }
-        for i in 0..take {
-            tr[i] = cn_clean(ir[start + off + i]) * scale
-        }
+        for i in 0..take { tr[i] = cn_clean(ir[start + off + i]) * scale }
         plan.exec(mut tr, mut ti)
-        let dst = p * bins
-        for k in 0..bins {
-            ir_re[dst + k] = tr[k]
-            ir_im[dst + k] = ti[k]
+        let dst = p * quads
+        let trv = tr.view_of()
+        let tiv = ti.view_of()
+        for q in 0..quads {
+            let k = q << 2
+            ir_re[dst + q] = std.simd.f32x4.load_slice(trv, k)
+            ir_im[dst + q] = std.simd.f32x4.load_slice(tiv, k)
         }
+        ir_nyq_re[p] = tr[block]
+        ir_nyq_im[p] = ti[block]
     }
     e.block = block
-    e.bins = bins
+    e.quads = quads
     e.parts = parts
     e.fdl_pos = 0
+    e.live_cnt = 0
     e.plan = plan
     e.ir_re = ir_re
     e.ir_im = ir_im
-    e.fdl_re = Vec.filled(parts * bins, 0.0)
-    e.fdl_im = Vec.filled(parts * bins, 0.0)
+    e.fdl_re = Vec.filled(parts * quads, z4)
+    e.fdl_im = Vec.filled(parts * quads, z4)
+    e.ir_nyq_re = ir_nyq_re
+    e.ir_nyq_im = ir_nyq_im
+    e.fdl_nyq_re = Vec.filled(parts, 0.0)
+    e.fdl_nyq_im = Vec.filled(parts, 0.0)
+    e.fdl_live = Vec.filled(parts, 0u8)
     e.in_buf = Vec.filled(n, 0.0)
     e.fft_re = Vec.filled(n, 0.0)
     e.fft_im = Vec.filled(n, 0.0)
-    e.acc_re = Vec.filled(bins, 0.0)
-    e.acc_im = Vec.filled(bins, 0.0)
     e.out_buf = Vec.filled(block, 0.0)
     e.pend = Vec.filled(block, 0.0)
     e.pos = 0
@@ -148,17 +161,68 @@ priv fn cn_part_prepare(mut e: CnPartEngine, ir: [f32], start: u64, end: u64, sc
 
 @budget(max_heap_allocs: 0)
 priv fn cn_part_reset(mut e: CnPartEngine) {
-    for x in mut e.fdl_re { x = 0.0 }
-    for x in mut e.fdl_im { x = 0.0 }
+    let z4 = std.simd.f32x4.splat(0.0)
+    for x in mut e.fdl_re { x = z4 }
+    for x in mut e.fdl_im { x = z4 }
+    for x in mut e.fdl_nyq_re { x = 0.0 }
+    for x in mut e.fdl_nyq_im { x = 0.0 }
+    for x in mut e.fdl_live { x = 0u8 }
     for x in mut e.in_buf { x = 0.0 }
     for x in mut e.fft_re { x = 0.0 }
     for x in mut e.fft_im { x = 0.0 }
-    for x in mut e.acc_re { x = 0.0 }
-    for x in mut e.acc_im { x = 0.0 }
     for x in mut e.out_buf { x = 0.0 }
     for x in mut e.pend { x = 0.0 }
     e.fdl_pos = 0
+    e.live_cnt = 0
     e.pos = 0
+}
+
+/// Register-accumulated 4-quad-tiled complex MAC over `0..quads` (exact `p = 0..parts` order).
+/// Explicit mul+add, not std.simd.f32x4.fma: wasm32 simd128 has no fused multiply-add, so
+/// fma is scalarized into one software fmaf call per lane. Same in Convolver.step.
+@budget(max_heap_allocs: 0)
+priv fn cn_part_mac(
+    fr: [simd<f32, 4>], fi: [simd<f32, 4>],
+    hr: [simd<f32, 4>], hi: [simd<f32, 4>],
+    lv: [u8], parts: u64, quads: u64, slot0: u64,
+    mut out_re: Vec<f32>, mut out_im: Vec<f32>,
+) {
+    let z4 = std.simd.f32x4.splat(0.0)
+    let q: u64 = 0
+    while q + 4 <= quads {
+        let ar0 = z4; let ai0 = z4
+        let ar1 = z4; let ai1 = z4
+        let ar2 = z4; let ai2 = z4
+        let ar3 = z4; let ai3 = z4
+        for p in 0..parts {
+            let slot = if slot0 >= p { slot0 - p } else { slot0 + parts - p }
+            if lv[slot] == 0u8 { continue }
+            let fo = slot * quads + q
+            let ho = p * quads + q
+            let xr0 = fr[fo]; let xi0 = fi[fo]; let hr0 = hr[ho]; let hi0 = hi[ho]
+            ar0 = xr0 * hr0 + (ar0 - xi0 * hi0); ai0 = xr0 * hi0 + (xi0 * hr0 + ai0)
+            let xr1 = fr[fo + 1]; let xi1 = fi[fo + 1]; let hr1 = hr[ho + 1]; let hi1 = hi[ho + 1]
+            ar1 = xr1 * hr1 + (ar1 - xi1 * hi1); ai1 = xr1 * hi1 + (xi1 * hr1 + ai1)
+            let xr2 = fr[fo + 2]; let xi2 = fi[fo + 2]; let hr2 = hr[ho + 2]; let hi2 = hi[ho + 2]
+            ar2 = xr2 * hr2 + (ar2 - xi2 * hi2); ai2 = xr2 * hi2 + (xi2 * hr2 + ai2)
+            let xr3 = fr[fo + 3]; let xi3 = fi[fo + 3]; let hr3 = hr[ho + 3]; let hi3 = hi[ho + 3]
+            ar3 = xr3 * hr3 + (ar3 - xi3 * hi3); ai3 = xr3 * hi3 + (xi3 * hr3 + ai3)
+        }
+        let k = q << 2
+        let r0 = std.simd.f32x4.to_array(ar0); let i0 = std.simd.f32x4.to_array(ai0)
+        let r1 = std.simd.f32x4.to_array(ar1); let i1 = std.simd.f32x4.to_array(ai1)
+        let r2 = std.simd.f32x4.to_array(ar2); let i2 = std.simd.f32x4.to_array(ai2)
+        let r3 = std.simd.f32x4.to_array(ar3); let i3 = std.simd.f32x4.to_array(ai3)
+        out_re[k] = r0[0]; out_re[k + 1] = r0[1]; out_re[k + 2] = r0[2]; out_re[k + 3] = r0[3]
+        out_im[k] = i0[0]; out_im[k + 1] = i0[1]; out_im[k + 2] = i0[2]; out_im[k + 3] = i0[3]
+        out_re[k + 4] = r1[0]; out_re[k + 5] = r1[1]; out_re[k + 6] = r1[2]; out_re[k + 7] = r1[3]
+        out_im[k + 4] = i1[0]; out_im[k + 5] = i1[1]; out_im[k + 6] = i1[2]; out_im[k + 7] = i1[3]
+        out_re[k + 8] = r2[0]; out_re[k + 9] = r2[1]; out_re[k + 10] = r2[2]; out_re[k + 11] = r2[3]
+        out_im[k + 8] = i2[0]; out_im[k + 9] = i2[1]; out_im[k + 10] = i2[2]; out_im[k + 11] = i2[3]
+        out_re[k + 12] = r3[0]; out_re[k + 13] = r3[1]; out_re[k + 14] = r3[2]; out_re[k + 15] = r3[3]
+        out_im[k + 12] = i3[0]; out_im[k + 13] = i3[1]; out_im[k + 14] = i3[2]; out_im[k + 15] = i3[3]
+        q += 4
+    }
 }
 
 /// Runs one overlap-save FFT block using `e.pend[0..B]` and stores the next `B` outputs in `e.out_buf`.
@@ -166,12 +230,15 @@ priv fn cn_part_reset(mut e: CnPartEngine) {
 priv fn cn_part_fire(mut e: CnPartEngine) {
     let b = e.block
     let n = b * 2
-    let bins = e.bins
+    let quads = e.quads
     let parts = e.parts
+    let slot0 = e.fdl_pos
     // Overlap-save: previous B samples in [0..B], new B samples in [B..2B].
+    let any_in = false
     for i in 0..b {
         let prev = e.in_buf[b + i]
         let cur = e.pend[i]
+        if prev != 0.0 || cur != 0.0 { any_in = true }
         e.in_buf[i] = prev
         e.in_buf[b + i] = cur
         e.fft_re[i] = prev
@@ -179,58 +246,51 @@ priv fn cn_part_fire(mut e: CnPartEngine) {
         e.fft_im[i] = 0.0
         e.fft_im[b + i] = 0.0
     }
-    e.plan.exec(mut e.fft_re, mut e.fft_im)
-
-    let slot0 = e.fdl_pos
-    let dst0 = slot0 * bins
-    for k in 0..bins {
-        e.fdl_re[dst0 + k] = e.fft_re[k]
-        e.fdl_im[dst0 + k] = e.fft_im[k]
-        e.acc_re[k] = 0.0
-        e.acc_im[k] = 0.0
-    }
-
-    // SIMD 4-wide complex multiply-accumulate over bins [0..B), plus scalar Nyquist bin B.
-    let quads = b >> 2
-    for p in 0..parts {
-        let slot = if slot0 >= p { slot0 - p } else { slot0 + parts - p }
-        let fo = slot * bins
-        let ho = p * bins
+    let was_live = e.fdl_live[slot0] != 0u8
+    if any_in {
+        e.plan.exec(mut e.fft_re, mut e.fft_im)
+        let dst0 = slot0 * quads
+        let rv = e.fft_re.view_of()
+        let iv = e.fft_im.view_of()
         for q in 0..quads {
             let k = q << 2
-            let xr = std.simd.f32x4.from_array([e.fdl_re[fo + k], e.fdl_re[fo + k + 1], e.fdl_re[fo + k + 2], e.fdl_re[fo + k + 3]])
-            let xi = std.simd.f32x4.from_array([e.fdl_im[fo + k], e.fdl_im[fo + k + 1], e.fdl_im[fo + k + 2], e.fdl_im[fo + k + 3]])
-            let hr = std.simd.f32x4.from_array([e.ir_re[ho + k], e.ir_re[ho + k + 1], e.ir_re[ho + k + 2], e.ir_re[ho + k + 3]])
-            let hi = std.simd.f32x4.from_array([e.ir_im[ho + k], e.ir_im[ho + k + 1], e.ir_im[ho + k + 2], e.ir_im[ho + k + 3]])
-            let ar = std.simd.f32x4.from_array([e.acc_re[k], e.acc_re[k + 1], e.acc_re[k + 2], e.acc_re[k + 3]])
-            let ai = std.simd.f32x4.from_array([e.acc_im[k], e.acc_im[k + 1], e.acc_im[k + 2], e.acc_im[k + 3]])
-            let nr = std.simd.f32x4.fma(xr, hr, ar - xi * hi)
-            let ni = std.simd.f32x4.fma(xr, hi, std.simd.f32x4.fma(xi, hr, ai))
-            let ra = std.simd.f32x4.to_array(nr)
-            let ia = std.simd.f32x4.to_array(ni)
-            e.acc_re[k] = ra[0]; e.acc_re[k + 1] = ra[1]; e.acc_re[k + 2] = ra[2]; e.acc_re[k + 3] = ra[3]
-            e.acc_im[k] = ia[0]; e.acc_im[k + 1] = ia[1]; e.acc_im[k + 2] = ia[2]; e.acc_im[k + 3] = ia[3]
+            e.fdl_re[dst0 + q] = std.simd.f32x4.load_slice(rv, k)
+            e.fdl_im[dst0 + q] = std.simd.f32x4.load_slice(iv, k)
         }
-        let xr_b = e.fdl_re[fo + b]
-        let xi_b = e.fdl_im[fo + b]
-        let hr_b = e.ir_re[ho + b]
-        let hi_b = e.ir_im[ho + b]
-        e.acc_re[b] += xr_b * hr_b - xi_b * hi_b
-        e.acc_im[b] += xr_b * hi_b + xi_b * hr_b
+        e.fdl_nyq_re[slot0] = e.fft_re[b]
+        e.fdl_nyq_im[slot0] = e.fft_im[b]
+        if !was_live { e.fdl_live[slot0] = 1u8; e.live_cnt += 1 }
+    } else if was_live {
+        e.fdl_live[slot0] = 0u8
+        e.live_cnt -= 1
+    }
+
+    if e.live_cnt == 0 {
+        for i in 0..b { e.out_buf[i] = 0.0 }
+        e.fdl_pos = if slot0 + 1 >= parts { 0 } else { slot0 + 1 }
+        return
+    }
+
+    cn_part_mac(
+        e.fdl_re.view_of(), e.fdl_im.view_of(),
+        e.ir_re.view_of(), e.ir_im.view_of(),
+        e.fdl_live.view_of(), parts, quads, slot0,
+        mut e.fft_re, mut e.fft_im,
+    )
+    let nyq_r: f32 = 0.0
+    for p in 0..parts {
+        let slot = if slot0 >= p { slot0 - p } else { slot0 + parts - p }
+        if e.fdl_live[slot] == 0u8 { continue }
+        nyq_r += e.fdl_nyq_re[slot] * e.ir_nyq_re[p] - e.fdl_nyq_im[slot] * e.ir_nyq_im[p]
     }
 
     // Reconstruct Hermitian-symmetric full spectrum for real inverse FFT.
-    e.fft_re[0] = e.acc_re[0]
     e.fft_im[0] = 0.0
-    e.fft_re[b] = e.acc_re[b]
+    e.fft_re[b] = nyq_r
     e.fft_im[b] = 0.0
     for k in 1..b {
-        let ar = e.acc_re[k]
-        let ai = e.acc_im[k]
-        e.fft_re[k] = ar
-        e.fft_im[k] = ai
-        e.fft_re[n - k] = ar
-        e.fft_im[n - k] = -ai
+        e.fft_re[n - k] = e.fft_re[k]
+        e.fft_im[n - k] = -e.fft_im[k]
     }
     e.plan.exec_inv(mut e.fft_re, mut e.fft_im)
     for i in 0..b {
@@ -358,18 +418,18 @@ pub fn Convolver.step(mut c: Convolver, x_in: f32) -> f32 {
     if c.ir_len == 0 { return 0.0 }
     let x = cn_clean(x_in)
     // Decrement write cursor so hist[p + k] == x[n - k] for k in 0..64.
-    let p = if c.h_pos == 0 { CN_HEAD_MAX - 1 } else { c.h_pos - 1 }
+    let p = (if c.h_pos == 0 { CN_HEAD_MAX - 1 } else { c.h_pos - 1 }) & 63
     c.h_pos = p
     c.hist[p] = x
     c.hist[p + CN_HEAD_MAX] = x
 
     let acc = std.simd.f32x4.splat(0.0)
-    let hq = c.head_quads
+    let hq = if c.head_quads > 16 { 16 } else { c.head_quads }
     for q in 0..hq {
         let k = q << 2
         let hv = std.simd.f32x4.from_array([c.head_ir[k], c.head_ir[k + 1], c.head_ir[k + 2], c.head_ir[k + 3]])
         let xv = std.simd.f32x4.from_array([c.hist[p + k], c.hist[p + k + 1], c.hist[p + k + 2], c.hist[p + k + 3]])
-        acc = std.simd.f32x4.fma(hv, xv, acc)
+        acc = hv * xv + acc
     }
     let y0 = std.simd.f32x4.reduce_add(acc)
     let y1 = cn_part_step(mut c.mid, x)

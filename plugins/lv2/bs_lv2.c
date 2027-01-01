@@ -31,9 +31,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#  include <dlfcn.h>
+#endif
 
 #define BS_LV2_URI_PREFIX "https://anoma.ly/plugins/blood-sound/"
 #define BS_CLAP_ID_PREFIX "ly.anoma.blood-sound."
+#define BS_FEAT_HAS_LATENCY 1048576u
 #define BS_LV2_MAX_PLUGINS 64
 #define BS_LV2_MAX_PARAMS 48
 #define BS_LV2_MAX_EVENTS 512
@@ -96,13 +100,6 @@ static inline bool lv2_ensure_thread(void) {
         return true;
     }
     return false;
-}
-
-static bool lv2_slug_has_latency(const char *slug) {
-    return strcmp(slug, "linear-eq") == 0 ||
-           strcmp(slug, "mb-sat") == 0 ||
-           strcmp(slug, "clipper") == 0 ||
-           strcmp(slug, "color") == 0;
 }
 
 static inline bool lv2_ranges_overlap(const float *a, const float *b, uint32_t n) {
@@ -338,6 +335,16 @@ static const void *lv2_extension_data(const char *uri) {
 
 static void lv2_init_once(void) {
     if (g_lv2_ready) return;
+#if defined(__APPLE__)
+    /* Keep this image mapped if host worker threads outlive dlclose():
+     * Blood 0.0.29's bs_plug_rt_thread_enter() registers a pthread_key destructor. */
+    {
+        Dl_info info;
+        if (dladdr((const void *)&lv2_init_once, &info) != 0 && info.dli_fname) {
+            (void)dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+        }
+    }
+#endif
     if (!lv2_ensure_thread()) return;
     uint32_t n = bs_plugin_count();
     if (n > BS_LV2_MAX_PLUGINS) n = BS_LV2_MAX_PLUGINS;
@@ -359,7 +366,7 @@ static void lv2_init_once(void) {
         m->index = i;
         m->kind = d[0];
         m->param_count = d[4] > BS_LV2_MAX_PARAMS ? BS_LV2_MAX_PARAMS : d[4];
-        m->has_latency = lv2_slug_has_latency(slug);
+        m->has_latency = (d[9] & BS_FEAT_HAS_LATENCY) != 0u;
         snprintf(m->uri, sizeof(m->uri), "%s%s", BS_LV2_URI_PREFIX, slug);
         for (uint32_t pi = 0; pi < m->param_count; ++pi) {
             uint32_t mu[2] = { 0 };

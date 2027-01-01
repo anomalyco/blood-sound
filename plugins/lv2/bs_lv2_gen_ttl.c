@@ -16,13 +16,7 @@
 
 #define BS_LV2_URI_PREFIX "https://anoma.ly/plugins/blood-sound/"
 #define BS_CLAP_ID_PREFIX "ly.anoma.blood-sound."
-
-static bool slug_has_latency(const char *slug) {
-    return strcmp(slug, "linear-eq") == 0 ||
-           strcmp(slug, "mb-sat") == 0 ||
-           strcmp(slug, "clipper") == 0 ||
-           strcmp(slug, "color") == 0;
-}
+#define BS_FEAT_HAS_LATENCY 1048576u
 
 static void write_escaped(FILE *f, const char *s) {
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
@@ -102,7 +96,7 @@ int main(int argc, char **argv) {
         }
         const char *slug = strncmp(id, BS_CLAP_ID_PREFIX, pre_len) == 0 ? (id + pre_len) : id;
         bool is_inst = d[0] == 0u;
-        bool has_lat = slug_has_latency(slug);
+        bool has_lat = (d[9] & BS_FEAT_HAS_LATENCY) != 0u;
 
         fprintf(mf, "<%s%s>\n    a lv2:Plugin ;\n    lv2:binary <%s> ;\n    rdfs:seeAlso <%s.ttl> .\n\n",
                 BS_LV2_URI_PREFIX, slug, bin_name, slug);
@@ -130,7 +124,7 @@ int main(int argc, char **argv) {
         fprintf(pf, "    rdfs:comment \""); write_escaped(pf, desc); fprintf(pf, "\" ;\n");
         fprintf(pf, "    doap:license <https://opensource.org/licenses/MIT> ;\n");
         fprintf(pf, "    doap:maintainer [ foaf:name \"Anomaly\" ; foaf:homepage <https://github.com/anomalyco/blood-sound> ] ;\n");
-        fprintf(pf, "    lv2:minorVersion 1 ;\n");
+        fprintf(pf, "    lv2:minorVersion 2 ;\n");
         fprintf(pf, "    lv2:microVersion 0 ;\n");
         fprintf(pf, "    lv2:optionalFeature lv2:hardRTCapable ;\n");
         if (is_inst) {

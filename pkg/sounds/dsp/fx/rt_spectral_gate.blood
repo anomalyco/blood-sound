@@ -1,0 +1,406 @@
+/// Real-time zero-allocation STFT per-bin spectral gate and downward expander
+/// (`LiveSpectralGate`, `LiveSpectralGateSpec`). Uses packed-stereo 75%-overlap
+/// square-root-Hann overlap-add with `FftPlan` (`N = 512` at 44.1/48 kHz, `1024`
+/// at 96 kHz, constant latency `N` frames), frequency-tilted threshold, optional
+/// across-bin smoothing, asymmetric attack/release, `invert` mode (retaining
+/// only bins below threshold), and `delta` monitoring (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RSG_OLA_SCALE: f32 = 0.5
+priv const RSG_EPS: f32 = 1.0e-18
+
+/// Configuration for [[LiveSpectralGate]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveSpectralGateSpec {
+    /// Per-bin gate threshold in dBFS at 1 kHz (`-90..=0`).
+    pub thresh_db: f32 = -36.0
+    /// Expansion ratio (`1..=20`).
+    pub ratio: f32 = 6.0
+    /// Maximum attenuation range in dB (`0..=60`).
+    pub range_db: f32 = 36.0
+    /// Gate opening (attack) time in ms (`0.5..=200`).
+    pub attack_ms: f32 = 4.0
+    /// Gate closing (release) time in ms (`5..=1000`).
+    pub release_ms: f32 = 60.0
+    /// Threshold tilt across frequency around 1 kHz in dB (`-12..=12`).
+    pub tilt_db: f32 = 0.0
+    /// Across-bin gain smoothing in `0..=1`.
+    pub freq_smooth: f32 = 0.25
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, attenuates bins above threshold and keeps only bins below it.
+    pub invert: bool = false
+    /// When true, outputs only the removed spectral residual (scaled by `mix`).
+    pub delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Surgical mic-bleed and room-floor cleanup preset.
+pub fn LiveSpectralGateSpec.bleed_clean() -> LiveSpectralGateSpec {
+    LiveSpectralGateSpec {
+        thresh_db: -38.0, ratio: 4.5, range_db: 28.0,
+        attack_ms: 3.0, release_ms: 70.0, tilt_db: 2.0, freq_smooth: 0.3,
+    }
+}
+
+/// Firm broadband spectral noise-gate preset.
+pub fn LiveSpectralGateSpec.noise_gate() -> LiveSpectralGateSpec {
+    LiveSpectralGateSpec {
+        thresh_db: -34.0, ratio: 8.0, range_db: 42.0,
+        attack_ms: 2.0, release_ms: 50.0, tilt_db: 0.0, freq_smooth: 0.2,
+    }
+}
+
+/// Creative inverted preset keeping only quiet residual partials and air.
+pub fn LiveSpectralGateSpec.ghost_invert() -> LiveSpectralGateSpec {
+    LiveSpectralGateSpec {
+        thresh_db: -28.0, ratio: 10.0, range_db: 40.0,
+        attack_ms: 6.0, release_ms: 110.0, tilt_db: -2.0, freq_smooth: 0.35, invert: true,
+    }
+}
+
+/// Subtle transparent downward spectral expander preset.
+pub fn LiveSpectralGateSpec.gentle_expand() -> LiveSpectralGateSpec {
+    LiveSpectralGateSpec {
+        thresh_db: -44.0, ratio: 2.2, range_db: 18.0,
+        attack_ms: 5.0, release_ms: 90.0, tilt_db: 1.5, freq_smooth: 0.4,
+    }
+}
+
+/// Real-time STFT per-bin spectral gate and expander (`Module` + `Effect`).
+pub struct LiveSpectralGate {
+    priv spec: LiveSpectralGateSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv thr_db: Vec<f32>
+    priv mag_raw: Vec<f32>
+    priv gain_raw: Vec<f32>
+    priv gain_tmp: Vec<f32>
+    priv gain_prev: Vec<f32>
+    priv dry: DryLine
+    priv mag_scale: f32
+    priv dc_scale: f32
+    priv slope: f32
+    priv range_db: f32
+    priv min_gain: f32
+    priv freq_w: f32
+    priv a_open: f32
+    priv a_close: f32
+    priv mix: f32
+    priv last_gr_db: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rsg_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 2048 } else if hz >= 72000u32 { 1024 } else { 512 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rsg_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsg_recalc(mut e: LiveSpectralGate) {
+    let thr = peq_san_f32(e.spec.thresh_db, -36.0, -90.0, 0.0)
+    let ratio = peq_san_f32(e.spec.ratio, 6.0, 1.0, 20.0)
+    let range = peq_san_f32(e.spec.range_db, 36.0, 0.0, 60.0)
+    let att = peq_san_f32(e.spec.attack_ms, 4.0, 0.5, 200.0)
+    let rel = peq_san_f32(e.spec.release_ms, 60.0, 5.0, 1000.0)
+    let tilt = peq_san_f32(e.spec.tilt_db, 0.0, -12.0, 12.0)
+    let fsm = peq_san_f32(e.spec.freq_smooth, 0.25, 0.0, 1.0)
+
+    e.slope = ratio - 1.0
+    e.range_db = range
+    e.min_gain = if range <= 0.0 { 1.0 } else { db_to_lin(-range) }
+    e.freq_w = 0.22 * fsm
+    let hop = if e.hop == 0 { 128 } else { e.hop }
+    e.a_open = e.rate.smooth_alpha(att, hop)
+    e.a_close = e.rate.smooth_alpha(rel, hop)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+
+    let bins = e.thr_db.len()
+    if bins > 0 && e.n > 0 {
+        let bin_hz = e.rate.hz_f32() / e.n.to_f32()
+        for k in 0..bins {
+            let f = std.f32.max(k.to_f32() * bin_hz, 50.0)
+            let oct = clamp_f32(std.f32.log2(f * 0.001) * 0.25, -1.0, 1.0)
+            e.thr_db[k] = thr + 0.5 * tilt * oct
+        }
+    }
+}
+
+/// Creates a new [[LiveSpectralGate]] instance; call `prepare` before processing.
+pub fn LiveSpectralGate.new(spec: LiveSpectralGateSpec) -> LiveSpectralGate {
+    let rate = SampleRate.studio()
+    let n = rsg_fft_len(rate)
+    let e = LiveSpectralGate {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        thr_db: [], mag_raw: [], gain_raw: [], gain_tmp: [], gain_prev: [],
+        dry: DryLine.new(),
+        mag_scale: 1.0, dc_scale: 0.5,
+        slope: 5.0, range_db: 36.0, min_gain: 0.016, freq_w: 0.055,
+        a_open: 0.5, a_close: 0.05, mix: 1.0, last_gr_db: 0.0, ready: false,
+    }
+    rsg_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveSpectralGate.set_spec(mut e: LiveSpectralGate, spec: LiveSpectralGateSpec) {
+    e.spec = spec
+    rsg_recalc(mut e)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rsg_process_frame(mut e: LiveSpectralGate) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let bins = e.bins
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    // Unpack stereo bin magnitudes from packed complex spectrum Z = L + i*R.
+    let dcs = e.dc_scale
+    let ms = e.mag_scale
+    let r0 = e.re[0]; let i0 = e.im[0]
+    e.mag_raw[0] = std.f32.sqrt(0.5 * (r0 * r0 + i0 * i0) + RSG_EPS) * dcs
+    let rh = e.re[half]; let ih = e.im[half]
+    e.mag_raw[half] = std.f32.sqrt(0.5 * (rh * rh + ih * ih) + RSG_EPS) * dcs
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm)
+        let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk)
+        let xri = 0.5 * (rm - rk)
+        let p = 0.5 * (xlr * xlr + xli * xli + xrr * xrr + xri * xri)
+        e.mag_raw[k] = std.f32.sqrt(p + RSG_EPS) * ms
+    }
+
+    let slope = e.slope
+    let range = e.range_db
+    let min_g = e.min_gain
+    let inv = e.spec.invert
+    for k in 0..bins {
+        let lvl = lin_to_db(e.mag_raw[k].to_f64())
+        let diff = if inv { lvl - e.thr_db[k] } else { e.thr_db[k] - lvl }
+        if diff <= 0.0 || slope <= 0.0 || range <= 0.0 {
+            e.gain_raw[k] = 1.0
+        } else {
+            let gr = std.f32.min(range, diff * slope)
+            e.gain_raw[k] = clamp_f32(db_to_lin(-gr), min_g, 1.0)
+        }
+    }
+
+    let fw = e.freq_w
+    if fw > 0.0005 && bins >= 3 {
+        let c = 1.0 - 2.0 * fw
+        let last = bins - 1
+        e.gain_tmp[0] = e.gain_raw[0]
+        e.gain_tmp[last] = e.gain_raw[last]
+        for k in 1..last {
+            e.gain_tmp[k] = fw * (e.gain_raw[k - 1] + e.gain_raw[k + 1]) + c * e.gain_raw[k]
+        }
+        for k in 0..bins { e.gain_raw[k] = e.gain_tmp[k] }
+    }
+
+    let ao = e.a_open
+    let ac = e.a_close
+    let w_sum: f64 = 0.0
+    let wg_sum: f64 = 0.0
+    for k in 0..bins {
+        let tgt = e.gain_raw[k]
+        let prev = e.gain_prev[k]
+        let g = if tgt > prev { prev + ao * (tgt - prev) } else { prev + ac * (tgt - prev) }
+        let gc = clamp_f32(g, min_g, 1.0)
+        e.gain_prev[k] = gc
+        let pw = (e.mag_raw[k] * e.mag_raw[k]).to_f64()
+        w_sum += pw
+        wg_sum += pw * gc.to_f64()
+    }
+    if w_sum > 1.0e-12 {
+        let avg_g = clamp_f64(wg_sum / w_sum, 1.0e-4, 1.0)
+        e.last_gr_db = if avg_g < 0.999 { -lin_to_db(avg_g) } else { 0.0 }
+    } else {
+        e.last_gr_db = 0.0
+    }
+
+    // Real even-symmetric gain multiplies packed Z = L + i*R directly.
+    let g0 = e.gain_prev[0]
+    e.re[0] *= g0; e.im[0] *= g0
+    let gh = e.gain_prev[half]
+    e.re[half] *= gh; e.im[half] *= gh
+    for k in 1..half {
+        let gk = e.gain_prev[k]
+        let mk = n - k
+        e.re[k] *= gk; e.im[k] *= gk
+        e.re[mk] *= gk; e.im[mk] *= gk
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * RSG_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+impl Module for LiveSpectralGate {
+    fn prepare(mut e: LiveSpectralGate, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = rsg_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n
+        e.mask = n - 1
+        e.hop = n >> 2
+        e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        let wsum: f64 = 0.0
+        for k in 0..n { wsum += e.win[k].to_f64() }
+        let safe_sum = if wsum > 1.0 { wsum } else { 1.0 }
+        e.dc_scale = (1.0 / safe_sum).to_f32()
+        e.mag_scale = (2.0 / safe_sum).to_f32()
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.thr_db = Vec.filled(bins, -36.0)
+        e.mag_raw = Vec.filled(bins, 0.0)
+        e.gain_raw = Vec.filled(bins, 1.0)
+        e.gain_tmp = Vec.filled(bins, 1.0)
+        e.gain_prev = Vec.filled(bins, 1.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        rsg_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveSpectralGate, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.last_gr_db = 0.0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.mag_raw { v = 0.0 }
+        for v in mut e.gain_raw { v = 1.0 }
+        for v in mut e.gain_tmp { v = 1.0 }
+        for v in mut e.gain_prev { v = 1.0 }
+        e.dry.reset()
+    }
+
+    fn describe(e: LiveSpectralGate, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "thresh_db", label: "Threshold", lo: -90.0, hi: 0.0, nominal: e.spec.thresh_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, nominal: e.spec.ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "range_db", label: "Range", lo: 0.0, hi: 60.0, nominal: e.spec.range_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.5, hi: 200.0, nominal: e.spec.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 5.0, hi: 1000.0, nominal: e.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -12.0, hi: 12.0, nominal: e.spec.tilt_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "freq_smooth", label: "Freq Smooth", lo: 0.0, hi: 1.0, nominal: e.spec.freq_smooth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "invert", label: "Invert", lo: 0.0, hi: 1.0, nominal: if e.spec.invert { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveSpectralGate, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.thresh_db = v[0]; s.ratio = v[1]; s.range_db = v[2]
+        s.attack_ms = v[3]; s.release_ms = v[4]; s.tilt_db = v[5]
+        s.freq_smooth = v[6]; s.mix = v[7]
+        s.invert = v[8] >= 0.5; s.delta = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveSpectralGate {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveSpectralGate, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        let delta = e.spec.delta
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = xl
+            e.in_r[p] = xr
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                rsg_process_frame(mut e)
+            }
+            if pass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                if e.last_gr_db > 0.0 {
+                    m.record(i, e.last_gr_db * mix)
+                }
+                if delta {
+                    io.l[i] = rsg_flush((dl - wl) * mix)
+                    io.r[i] = rsg_flush((dr - wr) * mix)
+                } else if mix >= 1.0 {
+                    io.l[i] = rsg_flush(wl)
+                    io.r[i] = rsg_flush(wr)
+                } else {
+                    io.l[i] = rsg_flush(dl * dry_g + wl * mix)
+                    io.r[i] = rsg_flush(dr * dry_g + wr * mix)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveSpectralGate) -> u32 { e.n.to_u32() }
+    fn tail_s(e: LiveSpectralGate) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}

@@ -1,0 +1,291 @@
+/// Real-time zero-allocation mains hum and adaptive wind-rumble remover (`LiveDeHum`,
+/// `LiveDeHumSpec`). Uses up to 8 double-precision `RateBiquad64` harmonic notches,
+/// an optional 12 Hz DC blocker, and a dynamic sub-rumble highpass (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RDH_MAX_HARM: u64 = 8
+priv const RDH_DC_HZ: f32 = 12.0
+priv const RDH_WIND_MIN_HZ: f32 = 20.0
+priv const RDH_BW_Q: f32 = 0.70710678
+
+/// Configuration for [[LiveDeHum]] (20 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeHumSpec {
+    /// Fundamental mains frequency in Hz (`40..=80`).
+    pub base_hz: f32 = 60.0
+    /// Fundamental notch Q (`8..=60`); upper harmonics scale gently by `sqrt(k)`.
+    pub q: f32 = 16.0
+    /// Maximum adaptive wind-rumble highpass cutoff in Hz (`20..=200`).
+    pub wind_hz: f32 = 85.0
+    /// Adaptive wind-rumble suppression depth in `0..=1` (`0` disables the wind HPF).
+    pub wind_amount: f32 = 0.0
+    /// Number of harmonic multiples `1..=harmonics` to evaluate (`1..=8`).
+    pub harmonics: u8 = 4u8
+    /// When true, skips even harmonic multiples (`2, 4, 6, 8`).
+    pub odd_only: bool = false
+    /// Enables the 12 Hz first-order DC blocker.
+    pub dc_block: bool = true
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// 50 Hz mains hum preset (4 harmonics, Q 16, DC block on).
+pub fn LiveDeHumSpec.hz50() -> LiveDeHumSpec {
+    LiveDeHumSpec { base_hz: 50.0, q: 16.0, harmonics: 4u8, dc_block: true }
+}
+
+/// 60 Hz mains hum preset (4 harmonics, Q 16, DC block on).
+pub fn LiveDeHumSpec.hz60() -> LiveDeHumSpec {
+    LiveDeHumSpec { base_hz: 60.0, q: 16.0, harmonics: 4u8, dc_block: true }
+}
+
+/// Outdoor vocal preset combining 60 Hz hum notches with adaptive wind-rumble control.
+pub fn LiveDeHumSpec.vocal_outdoor() -> LiveDeHumSpec {
+    LiveDeHumSpec { base_hz: 60.0, q: 18.0, wind_hz: 120.0, wind_amount: 0.75, harmonics: 6u8, dc_block: true }
+}
+
+/// Zero-latency mains hum and adaptive wind-rumble remover (`Module` + `Effect`).
+pub struct LiveDeHum {
+    priv spec: LiveDeHumSpec
+    priv rate: SampleRate
+    priv notch_l: [RateBiquad64; 8]
+    priv notch_r: [RateBiquad64; 8]
+    priv active: [bool; 8]
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv wind_hp_l: RateBiquad64
+    priv wind_hp_r: RateBiquad64
+    priv det_l: RateSvf
+    priv det_r: RateSvf
+    priv sub_env: f32
+    priv side_env: f32
+    priv mid_env: f32
+    priv env_a: f32
+    priv wind_fc_cur: f32
+    priv wind_fc_max: f32
+    priv wind_amt: f32
+    priv wind_sm_a: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdh_san_in(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdh_notch64(rate: SampleRate, hz: f32, q: f32) -> RateBiquad64 {
+    let (_, cs, alpha) = arr_rbj64_trig(rate, hz, q)
+    let neg2c = -2.0 * cs
+    arr_rbj64_norm(1.0, neg2c, 1.0, 1.0 + alpha, neg2c, 1.0 - alpha)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdh_recalc(mut e: LiveDeHum) {
+    let base = peq_san_f32(e.spec.base_hz, 60.0, 40.0, 80.0)
+    let q0 = peq_san_f32(e.spec.q, 16.0, 8.0, 60.0)
+    let h_raw = e.spec.harmonics.to_u64()
+    let nh = if h_raw < 1 { 1 } else if h_raw > RDH_MAX_HARM { RDH_MAX_HARM } else { h_raw }
+    let nyq = (e.rate.hz() * 0.45).to_f32()
+    for k in 0..RDH_MAX_HARM {
+        let mult = k + 1
+        let skip_even = e.spec.odd_only && (mult % 2 == 0)
+        let fk = base * mult.to_f32()
+        if k < nh && !skip_even && fk < nyq {
+            let qk = clamp_f32(q0 * std.f64.sqrt(mult.to_f64()).to_f32(), 8.0, 90.0)
+            let c = rdh_notch64(e.rate, fk, qk)
+            e.notch_l[k].set_coeffs(c)
+            e.notch_r[k].set_coeffs(c)
+            e.active[k] = true
+        } else {
+            e.active[k] = false
+        }
+    }
+    e.dc_l.prepare(e.rate, RDH_DC_HZ)
+    e.dc_r.prepare(e.rate, RDH_DC_HZ)
+    let w_hi = std.f32.min(200.0, nyq)
+    let w_fc = peq_san_f32(e.spec.wind_hz, 85.0, RDH_WIND_MIN_HZ, std.f32.max(RDH_WIND_MIN_HZ, w_hi))
+    e.wind_fc_max = w_fc
+    e.wind_amt = peq_san_f32(e.spec.wind_amount, 0.0, 0.0, 1.0)
+    e.det_l.set(e.rate, w_fc, RDH_BW_Q)
+    e.det_r.set(e.rate, w_fc, RDH_BW_Q)
+    e.env_a = e.rate.smooth_alpha(20.0, 1)
+    e.wind_sm_a = e.rate.smooth_alpha(30.0, QUANTUM)
+    let cur = clamp_f32(e.wind_fc_cur, RDH_WIND_MIN_HZ, w_fc)
+    e.wind_fc_cur = cur
+    let hp = RateBiquad64.highpass(e.rate, cur, RDH_BW_Q)
+    e.wind_hp_l.set_coeffs(hp)
+    e.wind_hp_r.set_coeffs(hp)
+}
+
+/// Creates a [[LiveDeHum]] from `spec` (call `prepare` before `process`).
+pub fn LiveDeHum.new(spec: LiveDeHumSpec) -> LiveDeHum {
+    let id = RateBiquad64.identity()
+    let e = LiveDeHum {
+        spec,
+        rate: SampleRate.studio(),
+        notch_l: [id; 8],
+        notch_r: [id; 8],
+        active: [false; 8],
+        dc_l: RateDc.new(),
+        dc_r: RateDc.new(),
+        wind_hp_l: id,
+        wind_hp_r: id,
+        det_l: RateSvf.new(),
+        det_r: RateSvf.new(),
+        sub_env: 0.0,
+        side_env: 0.0,
+        mid_env: 0.0,
+        env_a: 0.001,
+        wind_fc_cur: RDH_WIND_MIN_HZ,
+        wind_fc_max: 85.0,
+        wind_amt: 0.0,
+        wind_sm_a: 0.05,
+    }
+    rdh_recalc(mut e)
+    e
+}
+
+/// Updates de-hum parameters live without reallocating or resetting notch state.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeHum.set_spec(mut e: LiveDeHum, spec: LiveDeHumSpec) {
+    e.spec = spec
+    rdh_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeHumSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeHum.spec(e: LiveDeHum) -> LiveDeHumSpec {
+    e.spec
+}
+
+impl Module for LiveDeHum {
+    fn prepare(mut e: LiveDeHum, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.wind_fc_cur = RDH_WIND_MIN_HZ
+        rdh_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeHum, _seed: u64) {
+        for k in 0..RDH_MAX_HARM {
+            e.notch_l[k].reset()
+            e.notch_r[k].reset()
+        }
+        e.dc_l.reset()
+        e.dc_r.reset()
+        e.wind_hp_l.reset()
+        e.wind_hp_r.reset()
+        e.det_l.reset()
+        e.det_r.reset()
+        e.sub_env = 0.0
+        e.side_env = 0.0
+        e.mid_env = 0.0
+        e.wind_fc_cur = RDH_WIND_MIN_HZ
+        let hp = RateBiquad64.highpass(e.rate, RDH_WIND_MIN_HZ, RDH_BW_Q)
+        e.wind_hp_l.set_coeffs(hp)
+        e.wind_hp_r.set_coeffs(hp)
+    }
+
+    fn describe(e: LiveDeHum, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "base_hz", label: "Base Freq", lo: 40.0, hi: 80.0, nominal: e.spec.base_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "harmonics", label: "Harmonics", lo: 1.0, hi: 8.0, nominal: e.spec.harmonics.to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "q", label: "Notch Q", lo: 8.0, hi: 60.0, nominal: e.spec.q, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "odd_only", label: "Odd Only", lo: 0.0, hi: 1.0, nominal: if e.spec.odd_only { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "dc_block", label: "DC Block", lo: 0.0, hi: 1.0, nominal: if e.spec.dc_block { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "wind_hz", label: "Wind Freq", lo: 20.0, hi: 200.0, nominal: e.spec.wind_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "wind_amount", label: "Wind Amount", lo: 0.0, hi: 1.0, nominal: e.spec.wind_amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeHum, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = e.spec
+        s.base_hz = v[0]
+        s.harmonics = clamp_f32(std.f32.floor(v[1] + 0.5), 1.0, 8.0).to_u64().to_u8()
+        s.q = v[2]
+        s.odd_only = v[3] >= 0.5
+        s.dc_block = v[4] >= 0.5
+        s.wind_hz = v[5]
+        s.wind_amount = v[6]
+        s.bypass = v[7] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeHum {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeHum, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        let use_wind = e.wind_amt > 0.0
+        if lo == 0 {
+            for k in 0..RDH_MAX_HARM {
+                if e.active[k] {
+                    e.notch_l[k].flush()
+                    e.notch_r[k].flush()
+                }
+            }
+            e.dc_l.flush()
+            e.dc_r.flush()
+            if use_wind {
+                e.wind_hp_l.flush()
+                e.wind_hp_r.flush()
+                e.det_l.flush()
+                e.det_r.flush()
+                e.sub_env = denorm_guard(e.sub_env)
+                e.side_env = denorm_guard(e.side_env)
+                e.mid_env = denorm_guard(e.mid_env)
+                let ratio = (e.sub_env + 0.75 * e.side_env) / (e.mid_env + 1.0e-3)
+                let surge = clamp_f32((ratio - 0.45) * 0.8, 0.0, 1.0)
+                let target = RDH_WIND_MIN_HZ + (e.wind_fc_max - RDH_WIND_MIN_HZ) * (e.wind_amt * surge)
+                let next_fc = e.wind_fc_cur + e.wind_sm_a * (target - e.wind_fc_cur)
+                if (next_fc - e.wind_fc_cur).abs() > 0.05 {
+                    e.wind_fc_cur = next_fc
+                    let hp = RateBiquad64.highpass(e.rate, next_fc, RDH_BW_Q)
+                    e.wind_hp_l.set_coeffs(hp)
+                    e.wind_hp_r.set_coeffs(hp)
+                }
+            }
+        }
+        let use_dc = e.spec.dc_block
+        let bypass = e.spec.bypass
+        let ea = e.env_a
+        for i in lo..hi {
+            let xl = rdh_san_in(io.l[i])
+            let xr = rdh_san_in(io.r[i])
+            let yl = if use_dc { e.dc_l.step(xl).to_f64() } else { xl.to_f64() }
+            let yr = if use_dc { e.dc_r.step(xr).to_f64() } else { xr.to_f64() }
+            for k in 0..RDH_MAX_HARM {
+                if e.active[k] {
+                    yl = e.notch_l[k].step_f64(yl)
+                    yr = e.notch_r[k].step_f64(yr)
+                }
+            }
+            if use_wind {
+                let (lp_l, _, hp_l) = e.det_l.step(yl.to_f32())
+                let (lp_r, _, hp_r) = e.det_r.step(yr.to_f32())
+                let sub = 0.5 * (lp_l.abs() + lp_r.abs())
+                let side = 0.5 * (lp_l - lp_r).abs()
+                let mid = 0.5 * (hp_l.abs() + hp_r.abs())
+                e.sub_env = e.sub_env + ea * (sub - e.sub_env)
+                e.side_env = e.side_env + ea * (side - e.side_env)
+                e.mid_env = e.mid_env + ea * (mid - e.mid_env)
+                yl = e.wind_hp_l.step_f64(yl)
+                yr = e.wind_hp_r.step_f64(yr)
+            }
+            if bypass {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                io.l[i] = arr_flush_out(yl.to_f32())
+                io.r[i] = arr_flush_out(yr.to_f32())
+            }
+        }
+    }
+
+    fn latency(_e: LiveDeHum) -> u32 { 0u32 }
+    fn tail_s(_e: LiveDeHum) -> f32 { 0.15 }
+}

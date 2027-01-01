@@ -1,0 +1,305 @@
+/// Real-time zero-allocation dynamic resonance and harshness suppressor (`LiveDeHarsh`,
+/// `LiveDeHarshSpec`). Uses 16 log-spaced overlapping `RateSvf` bands: a mono feedforward
+/// detector compares each band's envelope against its local spectral neighborhood, and a
+/// cascaded minimum-phase dynamic-cut bank attenuates only prominent spikes with zero latency
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RDS_BANDS: u64 = 16
+priv const RDS_MAX_CUT_DB: f32 = 18.0
+
+/// Configuration for [[LiveDeHarsh]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeHarshSpec {
+    /// Overall suppression depth in `0..=1` (up to 18 dB per band at `1.0`).
+    pub depth: f32 = 0.6
+    /// Band sharpness / Q control in `0..=1` (`Q` from `2.0` to `8.0`).
+    pub sharpness: f32 = 0.5
+    /// Prominence selectivity in `0..=1` (higher ignores broader bumps).
+    pub selectivity: f32 = 0.5
+    /// Lower edge of the active band range in Hz (`200..=8000`).
+    pub lo_hz: f32 = 1000.0
+    /// Upper edge of the active band range in Hz (`1000..=20000`).
+    pub hi_hz: f32 = 12000.0
+    /// Dynamic-cut attack time in ms (`0.2..=50`).
+    pub attack_ms: f32 = 3.0
+    /// Dynamic-cut release time in ms (`5..=400`).
+    pub release_ms: f32 = 45.0
+    /// Dry/wet blend in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the removed resonant energy (scaled by `mix`).
+    pub delta: bool = false
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Balanced vocal harshness and presence-resonance preset.
+pub fn LiveDeHarshSpec.vocal() -> LiveDeHarshSpec {
+    LiveDeHarshSpec {
+        depth: 0.65, sharpness: 0.55, selectivity: 0.45,
+        lo_hz: 1000.0, hi_hz: 12000.0, attack_ms: 3.0, release_ms: 45.0, mix: 1.0,
+    }
+}
+
+/// Gentle broadband smoothing preset for mild upper-mid bite.
+pub fn LiveDeHarshSpec.gentle() -> LiveDeHarshSpec {
+    LiveDeHarshSpec {
+        depth: 0.35, sharpness: 0.35, selectivity: 0.6,
+        lo_hz: 1500.0, hi_hz: 10000.0, attack_ms: 6.0, release_ms: 70.0, mix: 1.0,
+    }
+}
+
+/// Surgical high-depth preset for sharp ringing resonances.
+pub fn LiveDeHarshSpec.hard() -> LiveDeHarshSpec {
+    LiveDeHarshSpec {
+        depth: 0.95, sharpness: 0.8, selectivity: 0.3,
+        lo_hz: 800.0, hi_hz: 14000.0, attack_ms: 1.5, release_ms: 35.0, mix: 1.0,
+    }
+}
+
+/// Zero-latency 16-band dynamic resonance and harshness suppressor (`Module` + `Effect`).
+pub struct LiveDeHarsh {
+    priv spec: LiveDeHarshSpec
+    priv rate: SampleRate
+    priv det: [RateSvf; 16]
+    priv flt_l: [RateSvf; 16]
+    priv flt_r: [RateSvf; 16]
+    priv env: [f32; 16]
+    priv cut_cur: [f32; 16]
+    priv cut_tgt: [f32; 16]
+    priv inv_q_det: f32
+    priv inv_q_cut: f32
+    priv max_cut: f32
+    priv thr_ratio: f32
+    priv a_env: f32
+    priv a_att: f32
+    priv a_rel: f32
+    priv mix: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rds_recalc(mut e: LiveDeHarsh) {
+    let nyq = (e.rate.hz() * 0.44).to_f32()
+    let hi_cap = std.f32.max(400.0, std.f32.min(20000.0, nyq))
+    let lo_raw = peq_san_f32(e.spec.lo_hz, 1000.0, 200.0, std.f32.min(8000.0, hi_cap * 0.5))
+    let hi_raw = peq_san_f32(e.spec.hi_hz, 12000.0, lo_raw * 1.25, hi_cap)
+    let sharp = peq_san_f32(e.spec.sharpness, 0.5, 0.0, 1.0)
+    // Slightly narrower detector Q reduces skirt bleed into neighbor baselines, while
+    // a smoother cut Q bridges between-band resonances without dead spots.
+    let q_det = 3.0 + sharp * 5.0
+    let q_cut = 1.8 + sharp * 3.2
+    e.inv_q_det = 1.0 / q_det
+    e.inv_q_cut = 1.0 / q_cut
+    let lo_d = lo_raw.to_f64()
+    let ratio = hi_raw.to_f64() / lo_d
+    let denom = (RDS_BANDS - 1).to_f64()
+    for b in 0..RDS_BANDS {
+        let frac = b.to_f64() / denom
+        let fc = (lo_d * std.f64.pow(ratio, frac)).to_f32()
+        e.det[b].set(e.rate, fc, q_det)
+        e.flt_l[b].set(e.rate, fc, q_cut)
+        e.flt_r[b].set(e.rate, fc, q_cut)
+    }
+    let depth = peq_san_f32(e.spec.depth, 0.6, 0.0, 1.0)
+    e.max_cut = if depth <= 0.0 { 0.0 } else { 1.0 - db_to_lin(-RDS_MAX_CUT_DB * depth) }
+    let sel = peq_san_f32(e.spec.selectivity, 0.5, 0.0, 1.0)
+    e.thr_ratio = 1.10 + sel * 1.10
+    let att_ms = peq_san_f32(e.spec.attack_ms, 3.0, 0.2, 50.0)
+    let rel_ms = peq_san_f32(e.spec.release_ms, 45.0, 5.0, 400.0)
+    e.a_env = e.rate.smooth_alpha(6.0, 1)
+    e.a_att = e.rate.smooth_alpha(att_ms, 1)
+    e.a_rel = e.rate.smooth_alpha(rel_ms, 1)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rds_update_targets(mut e: LiveDeHarsh) {
+    let max_c = e.max_cut
+    let thr = e.thr_ratio
+    for b in 0..RDS_BANDS {
+        e.det[b].flush()
+        e.flt_l[b].flush()
+        e.flt_r[b].flush()
+        e.env[b] = denorm_guard(e.env[b])
+        e.cut_cur[b] = denorm_guard(e.cut_cur[b])
+    }
+    if max_c <= 0.0 {
+        for b in 0..RDS_BANDS { e.cut_tgt[b] = 0.0 }
+        return
+    }
+    // Compare each band against the median of its surrounding neighborhood (2..=6 bands
+    // away) so a sharp resonance's filter skirt cannot inflate its own baseline.
+    let buf: [f32; 12] = [0.0; 12]
+    for b in 0..RDS_BANDS {
+        let cnt: u64 = 0
+        let bi = b.to_i64()
+        for j in 0..RDS_BANDS {
+            let d = (j.to_i64() - bi).abs()
+            if d < 2 || d > 6 { continue }
+            let v = e.env[j]
+            let k = cnt
+            while k > 0 && buf[k - 1] > v {
+                buf[k] = buf[k - 1]
+                k -= 1
+            }
+            buf[k] = v
+            cnt += 1
+        }
+        let nbr = if cnt > 0 { buf[cnt / 2] } else { e.env[b] }
+        let ref_lvl = thr * nbr + 1.0e-5
+        let eb = e.env[b]
+        if eb > ref_lvl {
+            let want_g = ref_lvl / eb
+            e.cut_tgt[b] = clamp_f32(1.0 - want_g, 0.0, max_c)
+        } else {
+            e.cut_tgt[b] = 0.0
+        }
+    }
+}
+
+/// Creates a [[LiveDeHarsh]] from `spec` (call `prepare` before `process`).
+pub fn LiveDeHarsh.new(spec: LiveDeHarshSpec) -> LiveDeHarsh {
+    let s = RateSvf.new()
+    let e = LiveDeHarsh {
+        spec,
+        rate: SampleRate.studio(),
+        det: [s; 16],
+        flt_l: [s; 16],
+        flt_r: [s; 16],
+        env: [0.0; 16],
+        cut_cur: [0.0; 16],
+        cut_tgt: [0.0; 16],
+        inv_q_det: 0.2,
+        inv_q_cut: 0.3,
+        max_cut: 0.7,
+        thr_ratio: 1.8,
+        a_env: 0.003,
+        a_att: 0.007,
+        a_rel: 0.0005,
+        mix: 1.0,
+    }
+    rds_recalc(mut e)
+    e
+}
+
+/// Updates de-harsh parameters live without reallocating or resetting filter state.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeHarsh.set_spec(mut e: LiveDeHarsh, spec: LiveDeHarshSpec) {
+    e.spec = spec
+    rds_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeHarshSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeHarsh.spec(e: LiveDeHarsh) -> LiveDeHarshSpec {
+    e.spec
+}
+
+impl Module for LiveDeHarsh {
+    fn prepare(mut e: LiveDeHarsh, spec: StreamSpec) {
+        e.rate = spec.rate
+        rds_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeHarsh, _seed: u64) {
+        for b in 0..RDS_BANDS {
+            e.det[b].reset()
+            e.flt_l[b].reset()
+            e.flt_r[b].reset()
+            e.env[b] = 0.0
+            e.cut_cur[b] = 0.0
+            e.cut_tgt[b] = 0.0
+        }
+    }
+
+    fn describe(e: LiveDeHarsh, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "depth", label: "Depth", lo: 0.0, hi: 1.0, nominal: e.spec.depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sharpness", label: "Sharpness", lo: 0.0, hi: 1.0, nominal: e.spec.sharpness, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "selectivity", label: "Selectivity", lo: 0.0, hi: 1.0, nominal: e.spec.selectivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "lo_hz", label: "Low Freq", lo: 200.0, hi: 8000.0, nominal: e.spec.lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "hi_hz", label: "High Freq", lo: 1000.0, hi: 20000.0, nominal: e.spec.hi_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.2, hi: 50.0, nominal: e.spec.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 5.0, hi: 400.0, nominal: e.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeHarsh, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.depth = v[0]; s.sharpness = v[1]; s.selectivity = v[2]
+        s.lo_hz = v[3]; s.hi_hz = v[4]; s.attack_ms = v[5]
+        s.release_ms = v[6]; s.mix = v[7]
+        s.delta = v[8] >= 0.5; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeHarsh {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeHarsh, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            rds_update_targets(mut e)
+        }
+        let inv_qd = e.inv_q_det
+        let inv_qc = e.inv_q_cut
+        let ae = e.a_env
+        let aa = e.a_att
+        let ar = e.a_rel
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        let delta = e.spec.delta
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let mono = 0.5 * (xl + xr)
+            let yl = xl
+            let yr = xr
+            let peak_c: f32 = 0.0
+            for b in 0..RDS_BANDS {
+                let dm = (e.det[b].step_bp(mono) * inv_qd).abs()
+                e.env[b] = e.env[b] + ae * (dm - e.env[b])
+                let tgt = e.cut_tgt[b]
+                let cur = e.cut_cur[b]
+                let ac = if tgt > cur { aa } else { ar }
+                let c = cur + ac * (tgt - cur)
+                e.cut_cur[b] = c
+                let bl = e.flt_l[b].step_bp(yl) * inv_qc
+                let br = e.flt_r[b].step_bp(yr) * inv_qc
+                if c > 1.0e-5 {
+                    yl = yl - c * bl
+                    yr = yr - c * br
+                    if c > peak_c { peak_c = c }
+                }
+            }
+            if pass {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                if peak_c > 0.002 {
+                    m.record(i, -lin_to_db((1.0 - peak_c).to_f64()))
+                }
+                if delta {
+                    io.l[i] = arr_flush_out((xl - yl) * mix)
+                    io.r[i] = arr_flush_out((xr - yr) * mix)
+                } else if mix >= 1.0 {
+                    io.l[i] = arr_flush_out(yl)
+                    io.r[i] = arr_flush_out(yr)
+                } else {
+                    io.l[i] = arr_flush_out(xl * dry_g + yl * mix)
+                    io.r[i] = arr_flush_out(xr * dry_g + yr * mix)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: LiveDeHarsh) -> u32 { 0u32 }
+    fn tail_s(_e: LiveDeHarsh) -> f32 { 0.02 }
+}

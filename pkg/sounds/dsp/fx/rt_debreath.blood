@@ -1,0 +1,293 @@
+/// Real-time zero-allocation vocal breath detector and attenuator (`LiveDeBreath`,
+/// `LiveDeBreathSpec`) with constant ~8 ms sample-rate-scaled lookahead. Separates
+/// unvoiced breathy inhales (moderate level below `max_level_db`, strong 1-5 kHz
+/// aspiration energy, matching zero-crossing rate, low sub-500 Hz voicing ratio, and
+/// not ultra-high-only 6-12 kHz sibilance) and smoothly attenuates them
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RDB_LOOKAHEAD_MS: f32 = 8.0
+priv const RDB_BW_Q: f32 = 0.70710678
+priv const RDB_INV_DB_PER_OCT: f32 = 0.16609640
+priv const RDB_EPS: f32 = 1.0e-18
+
+/// Configuration for [[LiveDeBreath]] (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeBreathSpec {
+    /// Detection sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.6
+    /// Maximum breath attenuation in dB (`0..=30`).
+    pub reduction_db: f32 = 16.0
+    /// Upper RMS ceiling in dBFS above which audio is treated as speech (`-40..=-6`).
+    pub max_level_db: f32 = -14.0
+    /// Attenuation attack time in ms (`1..=50`).
+    pub attack_ms: f32 = 6.0
+    /// Attenuation release time in ms (`10..=300`).
+    pub release_ms: f32 = 60.0
+    /// When true, outputs only the removed breath residual.
+    pub delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Natural singing-vocal preset leaving soft audible breath contour.
+pub fn LiveDeBreathSpec.vocal() -> LiveDeBreathSpec {
+    LiveDeBreathSpec { sensitivity: 0.55, reduction_db: 12.0, max_level_db: -16.0, attack_ms: 8.0, release_ms: 70.0 }
+}
+
+/// Gentle breath-taming preset.
+pub fn LiveDeBreathSpec.subtle() -> LiveDeBreathSpec {
+    LiveDeBreathSpec { sensitivity: 0.45, reduction_db: 8.0, max_level_db: -18.0, attack_ms: 10.0, release_ms: 80.0 }
+}
+
+/// Stronger spoken-word and narration preset.
+pub fn LiveDeBreathSpec.podcast() -> LiveDeBreathSpec {
+    LiveDeBreathSpec { sensitivity: 0.72, reduction_db: 22.0, max_level_db: -12.0, attack_ms: 5.0, release_ms: 55.0 }
+}
+
+/// Real-time vocal breath detector and attenuator (`Module` + `Effect`).
+pub struct LiveDeBreath {
+    priv spec: LiveDeBreathSpec
+    priv rate: SampleRate
+    priv lat: u32
+    priv dry: DryLine
+    priv lo_lp: RateBiquad
+    priv mid_hp: RateBiquad
+    priv mid_lp: RateBiquad
+    priv hi_hp: RateBiquad
+    priv hi_lp: RateBiquad
+    priv zc_hp: RatePole
+    priv e_tot: f32
+    priv e_lo: f32
+    priv e_mid: f32
+    priv e_hi: f32
+    priv zc_hz: f32
+    priv prev_pos: bool
+    priv gr_db: f32
+    priv a_env_att: f32
+    priv a_env_rel: f32
+    priv a_zc: f32
+    priv a_att: f32
+    priv a_rel: f32
+    priv floor_pow: f32
+    priv ceil_lo_pow: f32
+    priv ceil_hi_pow: f32
+    priv mid_lo: f32
+    priv mid_hi: f32
+    priv vox_lo: f32
+    priv vox_hi: f32
+    priv sib_lo: f32
+    priv sib_hi: f32
+    priv red_db: f32
+    priv half_sr: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdb_ramp(x: f32, lo: f32, hi: f32) -> f32 {
+    if hi <= lo { return if x >= hi { 1.0 } else { 0.0 } }
+    clamp_f32((x - lo) / (hi - lo), 0.0, 1.0)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdb_env_step(cur: f32, x: f32, a_att: f32, a_rel: f32) -> f32 {
+    if x > cur { cur + a_att * (x - cur) } else { cur + a_rel * (x - cur) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdb_recalc(mut e: LiveDeBreath) {
+    let sens = peq_san_f32(e.spec.sensitivity, 0.6, 0.0, 1.0)
+    e.red_db = peq_san_f32(e.spec.reduction_db, 16.0, 0.0, 30.0)
+    let max_db = peq_san_f32(e.spec.max_level_db, -14.0, -40.0, -6.0)
+    let att_ms = peq_san_f32(e.spec.attack_ms, 6.0, 1.0, 50.0)
+    let rel_ms = peq_san_f32(e.spec.release_ms, 60.0, 10.0, 300.0)
+
+    e.a_env_att = e.rate.smooth_alpha(5.0, 1)
+    e.a_env_rel = e.rate.smooth_alpha(16.0, 1)
+    e.a_zc = e.rate.smooth_alpha(10.0, 1)
+    e.a_att = e.rate.smooth_alpha(att_ms, 1)
+    e.a_rel = e.rate.smooth_alpha(rel_ms, 1)
+
+    let fl = db_to_lin(-64.0 - 8.0 * sens)
+    let cl = db_to_lin(max_db)
+    let ch = db_to_lin(max_db + 6.0)
+    e.floor_pow = fl * fl
+    e.ceil_lo_pow = cl * cl
+    e.ceil_hi_pow = ch * ch
+
+    e.mid_lo = 0.42 - 0.18 * sens
+    e.mid_hi = 0.68 - 0.18 * sens
+    e.vox_lo = 0.10 + 0.14 * sens
+    e.vox_hi = 0.28 + 0.22 * sens
+    e.sib_lo = 0.55 + 0.25 * sens
+    e.sib_hi = 1.25 + 0.35 * sens
+    e.half_sr = e.rate.hz_f32() * 0.5
+}
+
+priv fn rdb_setup_filters(mut e: LiveDeBreath) {
+    let r = e.rate
+    let nyq = r.hz_f32() * 0.46
+    e.lo_lp = RateBiquad.lowpass(r, std.f32.min(500.0, nyq), RDB_BW_Q)
+    e.mid_hp = RateBiquad.highpass(r, std.f32.min(1000.0, nyq * 0.5), RDB_BW_Q)
+    e.mid_lp = RateBiquad.lowpass(r, std.f32.min(5000.0, nyq), RDB_BW_Q)
+    e.hi_hp = RateBiquad.highpass(r, std.f32.min(6200.0, nyq * 0.85), RDB_BW_Q)
+    e.hi_lp = RateBiquad.lowpass(r, std.f32.min(14000.0, nyq), RDB_BW_Q)
+    e.zc_hp.set_lp(r, 120.0)
+}
+
+/// Creates a new [[LiveDeBreath]] instance; call `prepare` before processing.
+pub fn LiveDeBreath.new(spec: LiveDeBreathSpec) -> LiveDeBreath {
+    let rate = SampleRate.studio()
+    let lat = rate.frames_ms(RDB_LOOKAHEAD_MS).to_u32()
+    let id = RateBiquad.identity()
+    let e = LiveDeBreath {
+        spec, rate, lat, dry: DryLine.new(),
+        lo_lp: id, mid_hp: id, mid_lp: id, hi_hp: id, hi_lp: id,
+        zc_hp: RatePole.new(),
+        e_tot: 0.0, e_lo: 0.0, e_mid: 0.0, e_hi: 0.0, zc_hz: 0.0,
+        prev_pos: false, gr_db: 0.0,
+        a_env_att: 0.01, a_env_rel: 0.002, a_zc: 0.002, a_att: 0.005, a_rel: 0.0005,
+        floor_pow: 1.0e-7, ceil_lo_pow: 0.04, ceil_hi_pow: 0.16,
+        mid_lo: 0.3, mid_hi: 0.55, vox_lo: 0.18, vox_hi: 0.4,
+        sib_lo: 0.7, sib_hi: 1.4, red_db: 16.0, half_sr: 24000.0,
+    }
+    rdb_setup_filters(mut e)
+    rdb_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeBreath.set_spec(mut e: LiveDeBreath, spec: LiveDeBreathSpec) {
+    e.spec = spec
+    rdb_recalc(mut e)
+}
+
+impl Module for LiveDeBreath {
+    fn prepare(mut e: LiveDeBreath, spec: StreamSpec) {
+        e.rate = spec.rate
+        let lf = spec.rate.frames_ms(RDB_LOOKAHEAD_MS)
+        e.lat = if lf < 1 { 1u32 } else { lf.to_u32() }
+        e.dry.prepare(e.lat)
+        rdb_setup_filters(mut e)
+        rdb_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeBreath, _seed: u64) {
+        e.dry.reset()
+        e.lo_lp.reset()
+        e.mid_hp.reset()
+        e.mid_lp.reset()
+        e.hi_hp.reset()
+        e.hi_lp.reset()
+        e.zc_hp.reset()
+        e.e_tot = 0.0
+        e.e_lo = 0.0
+        e.e_mid = 0.0
+        e.e_hi = 0.0
+        e.zc_hz = 0.0
+        e.prev_pos = false
+        e.gr_db = 0.0
+    }
+
+    fn describe(e: LiveDeBreath, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: e.spec.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "reduction_db", label: "Reduction", lo: 0.0, hi: 30.0, nominal: e.spec.reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "max_level_db", label: "Max Level", lo: -40.0, hi: -6.0, nominal: e.spec.max_level_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 1.0, hi: 50.0, nominal: e.spec.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 300.0, nominal: e.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeBreath, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = e.spec
+        s.sensitivity = v[0]; s.reduction_db = v[1]; s.max_level_db = v[2]
+        s.attack_ms = v[3]; s.release_ms = v[4]
+        s.delta = v[5] >= 0.5; s.bypass = v[6] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeBreath {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeBreath, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            e.lo_lp.flush(); e.mid_hp.flush(); e.mid_lp.flush()
+            e.hi_hp.flush(); e.hi_lp.flush(); e.zc_hp.flush()
+            e.e_tot = denorm_guard(e.e_tot)
+            e.e_lo = denorm_guard(e.e_lo)
+            e.e_mid = denorm_guard(e.e_mid)
+            e.e_hi = denorm_guard(e.e_hi)
+            e.zc_hz = denorm_guard(e.zc_hz)
+            e.gr_db = denorm_guard(e.gr_db)
+        }
+        let bypass = e.spec.bypass
+        let delta = e.spec.delta
+        let aea = e.a_env_att
+        let aer = e.a_env_rel
+        let azc = e.a_zc
+        let hsr = e.half_sr
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+
+            let xm = 0.5 * (xl + xr)
+            let sl = e.lo_lp.step(xm)
+            let sm = e.mid_lp.step(e.mid_hp.step(xm))
+            let sh = e.hi_lp.step(e.hi_hp.step(xm))
+            e.e_tot = rdb_env_step(e.e_tot, xm * xm, aea, aer)
+            e.e_lo = rdb_env_step(e.e_lo, sl * sl, aea, aer)
+            e.e_mid = rdb_env_step(e.e_mid, sm * sm, aea, aer)
+            e.e_hi = rdb_env_step(e.e_hi, sh * sh, aea, aer)
+
+            let xz = e.zc_hp.step_hp(xm)
+            let is_pos = xz >= 0.0
+            let zc_inst = if is_pos != e.prev_pos && xz.abs() > 1.0e-5 { hsr } else { 0.0 }
+            e.prev_pos = is_pos
+            e.zc_hz = e.zc_hz + azc * (zc_inst - e.zc_hz)
+
+            let g_floor = rdb_ramp(e.e_tot, e.floor_pow, e.floor_pow * 4.0)
+            let g_ceil = 1.0 - rdb_ramp(e.e_tot, e.ceil_lo_pow, e.ceil_hi_pow)
+            let mid_frac = e.e_mid / (e.e_tot + RDB_EPS)
+            let g_mid = rdb_ramp(mid_frac, e.mid_lo, e.mid_hi)
+            let vox_ratio = e.e_lo / (e.e_mid + RDB_EPS)
+            let g_unvox = 1.0 - rdb_ramp(vox_ratio, e.vox_lo, e.vox_hi)
+            let sib_ratio = e.e_hi / (e.e_mid + RDB_EPS)
+            let g_nosib = 1.0 - rdb_ramp(sib_ratio, e.sib_lo, e.sib_hi)
+            let g_zc = rdb_ramp(e.zc_hz, 700.0, 1250.0) * (1.0 - rdb_ramp(e.zc_hz, 5000.0, 6400.0))
+
+            let score = g_floor * g_ceil * g_mid * g_unvox * g_nosib * g_zc
+            let tgt_gr = e.red_db * score
+            let ag = if tgt_gr > e.gr_db { e.a_att } else { e.a_rel }
+            e.gr_db = e.gr_db + ag * (tgt_gr - e.gr_db)
+
+            if bypass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let gr = e.gr_db
+                let gain = if gr <= 1.0e-5 { 1.0 } else { fast_exp2(-gr * RDB_INV_DB_PER_OCT) }
+                if gr > 0.01 { m.record(i, gr) }
+                if delta {
+                    let dg = 1.0 - gain
+                    io.l[i] = denorm_guard(dl * dg)
+                    io.r[i] = denorm_guard(dr * dg)
+                } else {
+                    io.l[i] = denorm_guard(dl * gain)
+                    io.r[i] = denorm_guard(dr * gain)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveDeBreath) -> u32 { e.lat }
+    fn tail_s(e: LiveDeBreath) -> f32 { (e.lat.to_f64() / e.rate.hz()).to_f32() }
+}

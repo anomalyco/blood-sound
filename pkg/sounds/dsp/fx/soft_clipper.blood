@@ -1,0 +1,281 @@
+/// 4x linear-phase FIR oversampled stereo clipper (`SoftClipper`, `Module` + `Effect`,
+/// exact 19-sample latency) with exact `f64` 1st-order ADAA and a smooth post-decimation
+/// ceiling guard. Reuses the shared `SclOs4` oversampler from `gate_transient.blood`.
+namespace sounds
+
+priv const SCL_ASYM_BIAS: f64 = 0.22
+priv const SCL_ADAA_EPS: f64 = 1.0e-4
+priv const SCL_CEIL_HOLD_MS: f32 = 4.0
+priv const SCL_CEIL_REL_S: f64 = 0.030
+
+/// Clipping transfer curve for [[SoftClipper]].
+@derive(Copy, Eq, Show)
+pub enum ClipShape {
+    Hard
+    Soft
+    Cubic
+    Tanh
+    Asymmetric
+}
+
+/// Configuration for [[SoftClipper]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct SoftClipperSpec {
+    pub shape: ClipShape = .Soft
+    /// Input drive in dB (`-12..+36`).
+    pub drive_db: f32 = 0.0
+    /// Clipping ceiling in dBFS (`-36..0`).
+    pub ceiling_db: f32 = 0.0
+    /// Soft-knee amount for `.Soft` (`0` = hard, `1` = wide smooth knee).
+    pub knee: f32 = 0.5
+    /// Latency-compensated wet/dry mix (`0..1`).
+    pub mix: f32 = 1.0
+    /// Post-clip output trim in dB (`-24..+12`).
+    pub output_db: f32 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn scl_curve(x: f64, shape: ClipShape, knee: f64, asym_by: f64) -> f64 {
+    match shape {
+        .Hard => clamp_f64(x, -1.0, 1.0)
+        .Soft => {
+            let k = clamp_f64(knee, 0.0, 1.0)
+            let thr = 1.0 - 0.75 * k
+            let ax = x.abs()
+            if ax <= thr { return x }
+            let span = 1.0 - thr
+            let y = if span <= 1.0e-6 { 1.0 } else { thr + span * arr_tanh_fast((ax - thr) / span) }
+            if x < 0.0 { -y } else { y }
+        }
+        .Cubic => {
+            if x >= 1.5 { 1.0 }
+            else if x <= -1.5 { -1.0 }
+            else { x - (4.0 / 27.0) * x * x * x }
+        }
+        .Tanh => arr_tanh_fast(x)
+        .Asymmetric => {
+            let y = (arr_tanh_fast(x + SCL_ASYM_BIAS) - asym_by) / (1.0 + asym_by)
+            clamp_f64(y, -1.0, 1.0)
+        }
+    }
+}
+
+/// Exact `C^1` first antiderivative of [[scl_curve]] in `f64` for 1st-order ADAA.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn scl_antideriv(x: f64, shape: ClipShape, knee: f64, asym_by: f64) -> f64 {
+    match shape {
+        .Hard => {
+            let ax = x.abs()
+            if ax <= 1.0 { 0.5 * x * x } else { ax - 0.5 }
+        }
+        .Soft => {
+            let k = clamp_f64(knee, 0.0, 1.0)
+            let thr = 1.0 - 0.75 * k
+            let ax = x.abs()
+            if ax <= thr { return 0.5 * x * x }
+            let d = ax - thr
+            let span = 1.0 - thr
+            if span <= 1.0e-6 {
+                0.5 * thr * thr + d
+            } else {
+                0.5 * thr * thr + thr * d + span * span * arr_ln_cosh(d / span)
+            }
+        }
+        .Cubic => {
+            let ax = x.abs()
+            if ax < 1.5 {
+                let x2 = x * x
+                x2 * (0.5 - (1.0 / 27.0) * x2)
+            } else {
+                ax - 0.5625
+            }
+        }
+        .Tanh => arr_ln_cosh(x)
+        .Asymmetric => {
+            // For `asym_by = tanh(0.22) > 0`, `(tanh(x + b) - asym_by) / (1 + asym_by)` stays strictly in `(-1, 1)`.
+            (arr_ln_cosh(x + SCL_ASYM_BIAS) - asym_by * x) / (1.0 + asym_by)
+        }
+    }
+}
+
+/// 1st-order ADAA step in `f64` with midpoint fallback when `|x - x1| <= 1e-4`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn scl_adaa(x: f64, shape: ClipShape, knee: f64, asym_by: f64, mut x1: f64, mut f1: f64) -> f64 {
+    let fx = scl_antideriv(x, shape, knee, asym_by)
+    let dx = x - x1
+    let y = if dx.abs() > SCL_ADAA_EPS {
+        (fx - f1) / dx
+    } else {
+        scl_curve(0.5 * (x + x1), shape, knee, asym_by)
+    }
+    x1 = x
+    f1 = fx
+    y
+}
+
+/// 4x linear-phase FIR oversampled stereo clipper (`Module` + `Effect`, 19-sample latency).
+pub struct SoftClipper {
+    priv spec: SoftClipperSpec
+    priv os_l: SclOs4
+    priv os_r: SclOs4
+    priv dry: DryLine
+    priv drive: f64
+    priv ceil: f64
+    priv inv_ceil: f64
+    priv knee: f64
+    priv mix: f64
+    priv out_gain: f64
+    priv asym_by: f64
+    priv ad_x1_l: f64
+    priv ad_f1_l: f64
+    priv ad_x1_r: f64
+    priv ad_f1_r: f64
+    priv ceil_env: f64
+    priv ceil_hold: u64
+    priv ceil_hold_samp: u64
+    priv ceil_rel_a: f64
+}
+
+priv fn scl_recalc(mut c: SoftClipper) {
+    c.drive = db_to_lin(peq_san_f32(c.spec.drive_db, 0.0, -12.0, 36.0)).to_f64()
+    let cl = std.f64.max(1.0e-4, db_to_lin(peq_san_f32(c.spec.ceiling_db, 0.0, -36.0, 0.0)).to_f64())
+    c.ceil = cl
+    c.inv_ceil = 1.0 / cl
+    c.knee = peq_san_f32(c.spec.knee, 0.5, 0.0, 1.0).to_f64()
+    c.mix = peq_san_f32(c.spec.mix, 1.0, 0.0, 1.0).to_f64()
+    c.out_gain = db_to_lin(peq_san_f32(c.spec.output_db, 0.0, -24.0, 12.0)).to_f64()
+    c.ad_f1_l = scl_antideriv(c.ad_x1_l, c.spec.shape, c.knee, c.asym_by)
+    c.ad_f1_r = scl_antideriv(c.ad_x1_r, c.spec.shape, c.knee, c.asym_by)
+}
+
+/// Creates a [[SoftClipper]] from `spec` (call `prepare` before `process`).
+pub fn SoftClipper.new(spec: SoftClipperSpec) -> SoftClipper {
+    let rate = SampleRate.studio()
+    let c = SoftClipper {
+        spec, os_l: scl_os4_new(), os_r: scl_os4_new(), dry: DryLine.new(),
+        drive: 1.0, ceil: 1.0, inv_ceil: 1.0, knee: 0.5, mix: 1.0, out_gain: 1.0,
+        asym_by: arr_tanh_fast(SCL_ASYM_BIAS),
+        ad_x1_l: 0.0, ad_f1_l: 0.0, ad_x1_r: 0.0, ad_f1_r: 0.0,
+        ceil_env: 1.0, ceil_hold: 0,
+        ceil_hold_samp: std.num.max(1u64, rate.frames_ms(SCL_CEIL_HOLD_MS)),
+        ceil_rel_a: std.f64.exp(-1.0 / (SCL_CEIL_REL_S * rate.hz())),
+    }
+    scl_recalc(mut c)
+    c
+}
+
+/// Updates live clipper parameters without reallocating.
+pub fn SoftClipper.set_spec(mut c: SoftClipper, spec: SoftClipperSpec) {
+    c.spec = spec
+    scl_recalc(mut c)
+}
+
+impl Module for SoftClipper {
+    fn prepare(mut c: SoftClipper, spec: StreamSpec) {
+        c.dry.prepare(SCL_OS4_LATENCY)
+        c.ceil_hold_samp = std.num.max(1u64, spec.rate.frames_ms(SCL_CEIL_HOLD_MS))
+        c.ceil_rel_a = std.f64.exp(-1.0 / (SCL_CEIL_REL_S * spec.rate.hz()))
+        scl_recalc(mut c)
+        c.reset(spec.seed)
+    }
+
+    fn reset(mut c: SoftClipper, _seed: u64) {
+        scl_os4_reset(mut c.os_l)
+        scl_os4_reset(mut c.os_r)
+        c.dry.reset()
+        let f0 = scl_antideriv(0.0, c.spec.shape, c.knee, c.asym_by)
+        c.ad_x1_l = 0.0; c.ad_f1_l = f0
+        c.ad_x1_r = 0.0; c.ad_f1_r = f0
+        c.ceil_env = 1.0
+        c.ceil_hold = 0
+    }
+
+    fn describe(c: SoftClipper, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "drive_db", label: "Drive", lo: -12.0, hi: 36.0, nominal: c.spec.drive_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ceiling_db", label: "Ceiling", lo: -36.0, hi: 0.0, nominal: c.spec.ceiling_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "knee", label: "Knee", lo: 0.0, hi: 1.0, nominal: c.spec.knee, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: c.spec.mix, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -24.0, hi: 12.0, nominal: c.spec.output_db, scale: .Db, unit: .Db, role: .Mix })
+    }
+
+    fn configure(mut c: SoftClipper, v: [f32]) {
+        if v.len() < 5 { return }
+        let s = c.spec
+        s.drive_db = v[0]; s.ceiling_db = v[1]; s.knee = v[2]; s.mix = v[3]; s.output_db = v[4]
+        c.set_spec(s)
+    }
+}
+
+impl Effect for SoftClipper {
+    @budget(max_heap_allocs: 0)
+    fn process(mut c: SoftClipper, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        let shape = c.spec.shape
+        let drv = c.drive
+        let cl = c.ceil
+        let icl = c.inv_ceil
+        let kn = c.knee
+        let aby = c.asym_by
+        let mx = c.mix
+        let dry_w = 1.0 - mx
+        let og = c.out_gain
+        let x1l = c.ad_x1_l; let f1l = c.ad_f1_l
+        let x1r = c.ad_x1_r; let f1r = c.ad_f1_r
+        let env = c.ceil_env
+        let hold = c.ceil_hold
+        let hold_samp = c.ceil_hold_samp
+        let rel_a = c.ceil_rel_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = c.dry.step(xl, xr)
+            let ul = scl_os4_up(mut c.os_l, xl.to_f64() * drv * icl)
+            let ur = scl_os4_up(mut c.os_r, xr.to_f64() * drv * icl)
+            let l0 = scl_adaa(ul[0], shape, kn, aby, mut x1l, mut f1l)
+            let l1 = scl_adaa(ul[1], shape, kn, aby, mut x1l, mut f1l)
+            let l2 = scl_adaa(ul[2], shape, kn, aby, mut x1l, mut f1l)
+            let l3 = scl_adaa(ul[3], shape, kn, aby, mut x1l, mut f1l)
+            let r0 = scl_adaa(ur[0], shape, kn, aby, mut x1r, mut f1r)
+            let r1 = scl_adaa(ur[1], shape, kn, aby, mut x1r, mut f1r)
+            let r2 = scl_adaa(ur[2], shape, kn, aby, mut x1r, mut f1r)
+            let r3 = scl_adaa(ur[3], shape, kn, aby, mut x1r, mut f1r)
+            // Smooth ceiling guard catches post-decimation FIR Gibbs overshoot without
+            // re-introducing 1x hard-clip aliasing; inactive whenever output stays <= ceiling_db.
+            let wl = scl_os4_dn(mut c.os_l, [l0, l1, l2, l3]) * cl
+            let wr = scl_os4_dn(mut c.os_r, [r0, r1, r2, r3]) * cl
+            let ov = std.f64.max(wl.abs(), wr.abs()) * icl
+            if ov > env {
+                env = ov
+                hold = hold_samp
+            } else if hold > 0 {
+                hold -= 1
+            } else if env > 1.0 {
+                let next = 1.0 + (env - 1.0) * rel_a
+                env = if next <= 1.0 + 1.0e-12 { 1.0 } else { next }
+            }
+            if env > 1.0 {
+                let g = 1.0 / env
+                wl = clamp_f64(wl * g, -cl, cl)
+                wr = clamp_f64(wr * g, -cl, cl)
+            }
+            let in_pk = std.f64.max(dl.abs().to_f64(), dr.abs().to_f64()) * drv
+            let out_pk = std.f64.max(wl.abs(), wr.abs())
+            let gr = if in_pk > out_pk && out_pk > 1.0e-6 { lin_to_db(in_pk / out_pk) } else { 0.0 }
+            m.record(i, gr)
+            io.l[i] = arr_flush_out(((dry_w * dl.to_f64() + mx * wl) * og).to_f32())
+            io.r[i] = arr_flush_out(((dry_w * dr.to_f64() + mx * wr) * og).to_f32())
+        }
+        c.ad_x1_l = x1l; c.ad_f1_l = f1l
+        c.ad_x1_r = x1r; c.ad_f1_r = f1r
+        c.ceil_env = env
+        c.ceil_hold = hold
+    }
+
+    fn latency(_c: SoftClipper) -> u32 { SCL_OS4_LATENCY }
+    fn tail_s(_c: SoftClipper) -> f32 { 0.001 }
+}

@@ -1,0 +1,634 @@
+/// Shared zero-allocation, rate-aware Klatt/Fant cascade-parallel formant vocal-tract bank
+/// (`VfmTract`) for [[Choir]] and [[speak_phonemes]] / [[sing_text]].
+///
+/// Uses Cytomic TPT `RateSvf.step_lp` 2-pole resonators (exact unity DC gain, peak `Q = F / BW`,
+/// unconditionally stable under rapid formant modulation, and precision-safe at 44.1/48/96 kHz),
+/// three VTL-scaled higher-pole-correction resonators (F6..F8) plus a gentle Fant (1959) high-shelf
+/// tilt, a nasal pole + notch anti-resonator pair, a piriform-sinus notch (~4.4 kHz), and a subtle
+/// parallel upper-air formant (5.2..7.2 kHz) for realistic voiced/breathy sheen above the dip.
+namespace sounds
+
+priv const VFM_MIN_HZ: f32 = 120.0
+priv const VFM_MIN_BW: f32 = 34.0
+
+/// Per-quantum control frame for [[VfmTract]] (60 bytes, `Copy`).
+@derive(Copy)
+priv struct VfmFrame {
+    hz: [f32; 5] = [500.0, 1500.0, 2500.0, 3500.0, 4500.0]
+    bw: [f32; 5] = [60.0, 85.0, 115.0, 150.0, 200.0]
+    /// Vocal-tract-length frequency multiplier (`1.0 / tract_scale`).
+    fmul: f32 = 1.0
+    /// Nasal coupling amount (`0.0` oral .. `1.0` full nasal murmur).
+    nasal: f32 = 0.0
+    /// Nasal anti-formant (zero) frequency in Hz (before `fmul`, e.g. 850 /m/, 1500 /n/, 2600 /ng/).
+    fnz_hz: f32 = 950.0
+    /// Fant higher-pole-correction shelf boost in linear extra gain above ~2.2 kHz (`0.0..6.0`).
+    hpc_boost: f32 = 2.2
+    /// Parallel upper-formant sheen gain (`5.2..7.2 kHz`, `0.0..0.35`).
+    air_gain: f32 = 0.04
+}
+
+/// Rate-aware 8-pole cascade + nasal pole/zero + piriform notch + upper-air formant bank.
+priv struct VfmTract {
+    fm: [RateSvf; 5] = [RateSvf.new(); 5]
+    hp: [RateSvf; 3] = [RateSvf.new(); 3]
+    nas_p: RateSvf = RateSvf.new()
+    nas_z: RateSvf = RateSvf.new()
+    piri: RateSvf = RateSvf.new()
+    tilt: RateSvf = RateSvf.new()
+    air1: RateSvf = RateSvf.new()
+    air2: RateSvf = RateSvf.new()
+    nas_amt: f32 = 0.0
+    nas_z_k: f32 = 0.4
+    piri_k: f32 = 0.3125
+    piri_depth: f32 = 0.42
+    hpc_a: f32 = 3.2
+    hpc_m1: f32 = 2.88
+    air_g: f32 = 0.04
+    last_fmul: f32 = -1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_new() -> VfmTract {
+    VfmTract {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_prepare(mut t: VfmTract, rate: SampleRate, fmul: f32) {
+    let sr = rate.hz_f32()
+    let cap = std.num.min(16000.0, 0.44 * sr)
+    let sc = clamp_f32(fmul, 0.58, 1.75)
+    t.hp[0].set(rate, clamp_f32(5100.0 * sc, 2400.0, cap), 6.0)
+    t.hp[1].set(rate, clamp_f32(6200.0 * sc, 3000.0, cap), 5.5)
+    t.hp[2].set(rate, clamp_f32(7400.0 * sc, 3600.0, cap), 5.0)
+    t.piri.set(rate, clamp_f32(4350.0 * sc, 2200.0, cap), 3.2)
+    t.piri_k = 1.0 / 3.2
+    t.tilt.set(rate, clamp_f32(2250.0 * (0.65 + 0.35 * sc), 900.0, cap), 0.62)
+    t.air1.set(rate, clamp_f32(4900.0 * sc, 2600.0, cap), 1.65)
+    t.air2.set(rate, clamp_f32(7600.0 * sc, 3400.0, cap), 1.45)
+    t.nas_p.set(rate, clamp_f32(255.0 * sc, 150.0, 460.0), 3.2)
+    t.nas_z.set(rate, clamp_f32(950.0 * sc, 350.0, cap), 2.5)
+    t.nas_z_k = 1.0 / 2.5
+    t.last_fmul = sc
+    vfm_reset(mut t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_reset(mut t: VfmTract) {
+    for k in 0..5 { t.fm[k].reset() }
+    for k in 0..3 { t.hp[k].reset() }
+    t.nas_p.reset()
+    t.nas_z.reset()
+    t.piri.reset()
+    t.tilt.reset()
+    t.air1.reset()
+    t.air2.reset()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_flush(mut t: VfmTract) {
+    for k in 0..5 { t.fm[k].flush() }
+    for k in 0..3 { t.hp[k].flush() }
+    t.nas_p.flush()
+    t.nas_z.flush()
+    t.piri.flush()
+    t.tilt.flush()
+    t.air1.flush()
+    t.air2.flush()
+}
+
+/// Updates F1..F5, nasal pole/zero, and (when `fmul` changes) the higher-pole correction bank.
+@budget(max_heap_allocs: 0)
+priv fn vfm_set(mut t: VfmTract, rate: SampleRate, fr: VfmFrame) {
+    let sr = rate.hz_f32()
+    let cap = std.num.min(16000.0, 0.44 * sr)
+    let sc = clamp_f32(fr.fmul, 0.58, 1.75)
+    for k in 0..5 {
+        let f = clamp_f32(fr.hz[k], VFM_MIN_HZ, cap)
+        let bw = std.num.max(VFM_MIN_BW, fr.bw[k])
+        let q = clamp_f32(f / bw, 1.2, 32.0)
+        t.fm[k].set(rate, f, q)
+    }
+    if (sc - t.last_fmul).abs() > 0.008 {
+        t.hp[0].set(rate, clamp_f32(5100.0 * sc, 2400.0, cap), 6.0)
+        t.hp[1].set(rate, clamp_f32(6200.0 * sc, 3000.0, cap), 5.5)
+        t.hp[2].set(rate, clamp_f32(7400.0 * sc, 3600.0, cap), 5.0)
+        t.piri.set(rate, clamp_f32(4350.0 * sc, 2200.0, cap), 3.2)
+        t.tilt.set(rate, clamp_f32(2250.0 * (0.65 + 0.35 * sc), 900.0, cap), 0.62)
+        t.air1.set(rate, clamp_f32(5450.0 * sc, 2800.0, cap), 4.2)
+        t.air2.set(rate, clamp_f32(6950.0 * sc, 3400.0, cap), 3.6)
+        t.nas_p.set(rate, clamp_f32(255.0 * sc, 150.0, 460.0), 3.2)
+        t.last_fmul = sc
+    }
+    t.nas_amt = clamp_f32(fr.nasal, 0.0, 1.0)
+    if t.nas_amt > 0.005 {
+        let fz = clamp_f32(fr.fnz_hz * sc, 320.0, cap)
+        let qz: f32 = 2.4
+        t.nas_z.set(rate, fz, qz)
+        t.nas_z_k = 1.0 / qz
+    }
+    let ha = 1.0 + clamp_f32(fr.hpc_boost, 0.0, 10.0)
+    t.hpc_a = ha
+    t.hpc_m1 = (1.0 / 0.62) * std.f32.sqrt(ha)
+    t.air_g = clamp_f32(fr.air_gain, 0.0, 2.0)
+}
+
+/// Steps the cascade-parallel formant tract by one sample.
+/// `exc` is the glottal flow derivative `u'(t)` plus formant-shaped aspiration noise.
+/// `air_exc` is an optional extra high-frequency breath/harmonic excitation (usually `exc`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vfm_step(mut t: VfmTract, exc: f32, air_exc: f32) -> f32 {
+    // Cascade F1..F5 (exact all-pole vocal-tract transfer with automatic singer's-formant clustering).
+    let y = t.fm[0].step_lp(exc)
+    y = t.fm[1].step_lp(y)
+    y = t.fm[2].step_lp(y)
+    y = t.fm[3].step_lp(y)
+    y = t.fm[4].step_lp(y)
+    // Higher-pole correction (F6..F8) + smooth Fant (1959) high-shelf lift for k >= 9.
+    y = t.hp[0].step_lp(y)
+    y = t.hp[1].step_lp(y)
+    y = t.hp[2].step_lp(y)
+    let (y_lp, y_bp, y_hp) = t.tilt.step(y)
+    y = y_lp + t.hpc_m1 * y_bp + t.hpc_a * y_hp
+    // Piriform-sinus anti-resonance (~4.35 kHz * fmul) adds unmistakable human vocal cavity notch.
+    let p_bp = t.piri.step_bp(y)
+    y = y - t.piri_depth * t.piri_k * p_bp
+    // Optional nasal pole/zero coupling: attenuates oral output, carves FNZ, adds 255 Hz murmur.
+    let na = t.nas_amt
+    if na > 0.005 {
+        let z_bp = t.nas_z.step_bp(y)
+        let oral = (y - 0.90 * na * t.nas_z_k * z_bp) * (1.0 - 0.62 * na)
+        let murm = t.nas_p.step_lp(exc) * (0.95 * na)
+        y = oral + murm
+    }
+    // Subtle parallel upper-air resonances (5.45 / 6.95 kHz) above the piriform dip.
+    if t.air_g > 1.0e-4 {
+        let a1 = t.air1.step_bp(air_exc) * (1.0 / 1.65)
+        let a2 = t.air2.step_bp(air_exc) * (1.0 / 1.45)
+        y = y + (a1 - 0.48 * a2) * t.air_g * (1.0 - 0.72 * na)
+    }
+    y
+}
+
+/// Computes a Tuvan khoomei/sygyt overtone target frequency with gentle harmonic-locking
+/// across harmonics 6..13 so sweeping `Place` sings distinct, resonant overtone pitches.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vfm_throat_overtone_hz(f0: f32, h_pos: f32, hi_cap: f32) -> f32 {
+    let raw_h = 8.0 + 8.0 * clamp_f32(h_pos, 0.0, 1.0)
+    let near_h = std.f32.floor(raw_h + 0.5)
+    let harm = raw_h + 0.92 * (near_h - raw_h)
+    clamp_f32(f0 * harm, 1250.0, std.num.min(2750.0, hi_cap))
+}
+
+/// Gritty ventricular (false-fold) subharmonic pulse at `f0 / 2` for kargyraa throat singing.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vfm_false_fold(half_phase: f32, sub_amt: f32) -> f32 {
+    let s1 = fast_sin01(half_phase)
+    let s2 = fast_sin01(wrap01(half_phase * 2.0 + 0.12))
+    let s3 = fast_sin01(wrap01(half_phase * 3.0 + 0.27))
+    tanh7(1.45 * s1 + 1.05 * s2 + 0.38 * s3) * (0.14 * sub_amt)
+}
+/// Place-specific parallel fricative and plosive-burst noise branch (Klatt 1980/1990).
+/// Keeps unvoiced obstruents crisp and completely free of broadband glottal-static bleed.
+priv struct VfmNoise {
+    f1: RateSvf = RateSvf.new()
+    f2: RateSvf = RateSvf.new()
+    fhp: RateSvf = RateSvf.new()
+    b1: RateSvf = RateSvf.new()
+    b2: RateSvf = RateSvf.new()
+    f1_q: f32 = 1.8
+    f2_q: f32 = 1.6
+    f2_w: f32 = 0.65
+    use_hp: f32 = 0.0
+    b1_q: f32 = 1.2
+    b2_q: f32 = 1.4
+    b_env: f32 = 0.0
+    b_dec: f32 = 0.995
+    b_pop: f32 = 0.0
+    last_kind: u8 = 255u8
+    rng: u64 = 0x51B1_1A47u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_prepare(mut n: VfmNoise, rate: SampleRate, seed: u64) {
+    n.rng = if seed == 0 { 0x9E37_79B9u64 } else { seed ^ 0x51B1_1A47u64 }
+    let cap = std.num.min(16000.0, 0.43 * rate.hz_f32())
+    n.f1.set(rate, std.num.min(6000.0, cap), 1.8)
+    n.f2.set(rate, std.num.min(8200.0, cap), 1.6)
+    n.fhp.set(rate, std.num.min(4200.0, cap), 0.72)
+    n.b1.set(rate, std.num.min(3400.0, cap), 1.2)
+    n.b2.set(rate, std.num.min(5200.0, cap), 1.4)
+    n.f1.reset(); n.f2.reset(); n.fhp.reset(); n.b1.reset(); n.b2.reset()
+    n.b_env = 0.0; n.b_pop = 0.0; n.last_kind = 255u8
+}
+
+/// Configures fricative spectrum: `1`=/s,z/, `2`=/sh,zh,ch,jh/, `3`=/f,v/, `4`=/th,dh/.
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_set_fric(mut n: VfmNoise, rate: SampleRate, kind: u8, f_sc: f32) {
+    if kind == 0u8 || kind == n.last_kind { return }
+    n.last_kind = kind
+    let cap = std.num.min(15500.0, 0.43 * rate.hz_f32())
+    let sc = clamp_f32(0.62 + 0.38 * f_sc, 0.76, 1.28)
+    match kind {
+        1u8 => {
+            // Alveolar sibilant /s, z/: crisp, focused 5.5-9.0 kHz energy with steep low cut.
+            n.f1_q = 2.4; n.f2_q = 1.9; n.f2_w = 0.78; n.use_hp = 1.0
+            n.f1.set(rate, clamp_f32(6100.0 * sc, 2800.0, cap), n.f1_q)
+            n.f2.set(rate, clamp_f32(8300.0 * sc, 3800.0, cap), n.f2_q)
+            n.fhp.set(rate, clamp_f32(4300.0 * sc, 2200.0, cap), 0.75)
+        }
+        2u8 => {
+            // Postalveolar /sh, zh, ch, jh/: warm, rich 2.5-4.8 kHz sibilant.
+            n.f1_q = 2.2; n.f2_q = 1.9; n.f2_w = 0.68; n.use_hp = 1.0
+            n.f1.set(rate, clamp_f32(2850.0 * sc, 1500.0, cap), n.f1_q)
+            n.f2.set(rate, clamp_f32(4350.0 * sc, 2200.0, cap), n.f2_q)
+            n.fhp.set(rate, clamp_f32(1850.0 * sc, 1000.0, cap), 0.72)
+        }
+        3u8 => {
+            // Labiodental /f, v/: soft, broad, diffuse 2.2-8.5 kHz noise.
+            n.f1_q = 0.65; n.f2_q = 0.85; n.f2_w = 0.85; n.use_hp = 0.65
+            n.f1.set(rate, clamp_f32(3100.0 * sc, 1400.0, cap), n.f1_q)
+            n.f2.set(rate, clamp_f32(7200.0 * sc, 3000.0, cap), n.f2_q)
+            n.fhp.set(rate, clamp_f32(1600.0 * sc, 800.0, cap), 0.70)
+        }
+        _ => {
+            // Dental /th, dh/: very soft, flat, diffuse 1.8-6.5 kHz noise (distinct from crisp /s, z/).
+            n.f1_q = 0.50; n.f2_q = 0.60; n.f2_w = 0.55; n.use_hp = 0.45
+            n.f1.set(rate, clamp_f32(2600.0 * sc, 1200.0, cap), n.f1_q)
+            n.f2.set(rate, clamp_f32(5800.0 * sc, 2400.0, cap), n.f2_q)
+            n.fhp.set(rate, clamp_f32(1400.0 * sc, 700.0, cap), 0.68)
+        }
+    }
+}
+
+/// Triggers a place-specific plosive release burst: `1`=labial /p,b/, `2`=alveolar /t,d/,
+/// `3`=velar /k,g/ (coarticulated with `next_f2`), `4`=postalveolar /ch,jh/.
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_burst(mut n: VfmNoise, rate: SampleRate, place: u8, amp: f32, next_f2: f32, f_sc: f32) {
+    let cap = std.num.min(15000.0, 0.43 * rate.hz_f32())
+    let sc = clamp_f32(0.60 + 0.40 * f_sc, 0.74, 1.32)
+    let tau_s: f64 = match place {
+        1u8 => {
+            // Labial /p, b/: brief, diffuse low-frequency pop (600-1400 Hz).
+            n.b1_q = 0.85; n.b2_q = 0.95
+            n.b1.set(rate, clamp_f32(680.0 * sc, 320.0, cap), n.b1_q)
+            n.b2.set(rate, clamp_f32(1450.0 * sc, 600.0, cap), n.b2_q)
+            0.016
+        }
+        2u8 => {
+            // Alveolar /t, d/: crisp, bright 3.6-6.2 kHz snap.
+            n.b1_q = 1.45; n.b2_q = 1.55
+            n.b1.set(rate, clamp_f32(3850.0 * sc, 1800.0, cap), n.b1_q)
+            n.b2.set(rate, clamp_f32(6100.0 * sc, 2600.0, cap), n.b2_q)
+            0.022
+        }
+        3u8 => {
+            // Velar /k, g/: compact mid-band burst tracking the following vowel/glide F2 (distinct from /t/).
+            let vk = clamp_f32(if next_f2 > 1650.0 { 2250.0 } else if next_f2 < 1050.0 { 1380.0 } else { 1680.0 }, 1100.0, 2600.0)
+            n.b1_q = 3.6; n.b2_q = 3.2
+            n.b1.set(rate, clamp_f32(vk * sc, 650.0, cap), n.b1_q)
+            n.b2.set(rate, clamp_f32((vk * 1.18) * sc, 850.0, cap), n.b2_q)
+            0.032
+        }
+        _ => {
+            n.b1_q = 1.8; n.b2_q = 1.7
+            n.b1.set(rate, clamp_f32(3100.0 * sc, 1500.0, cap), n.b1_q)
+            n.b2.set(rate, clamp_f32(4700.0 * sc, 2200.0, cap), n.b2_q)
+            0.024
+        }
+    }
+    n.b_env = clamp_f32(amp, 0.0, 1.4)
+    n.b_dec = rate.radius(tau_s)
+    n.b_pop = if place == 1u8 { 0.35 * n.b_env } else { 0.18 * n.b_env }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_step(mut n: VfmNoise, fric_lvl: f32) -> f32 {
+    let out: f32 = 0.0
+    if fric_lvl > 1.0e-4 {
+        let wn = rng_bipolar(mut n.rng)
+        let src = if n.use_hp > 0.01 {
+            let hp = n.fhp.step_hp(wn)
+            wn * (1.0 - n.use_hp) + hp * n.use_hp
+        } else {
+            wn
+        }
+        let s1 = n.f1.step_bp(src) / n.f1_q
+        let s2 = n.f2.step_bp(src) / n.f2_q
+        out += (s1 + n.f2_w * s2) * fric_lvl
+    }
+    if n.b_env > 1.0e-4 {
+        let wn = rng_bipolar(mut n.rng) + n.b_pop
+        n.b_pop *= 0.65
+        let y1 = n.b1.step_bp(wn) / n.b1_q
+        let y2 = n.b2.step_bp(wn) / n.b2_q
+        out += (y1 + 0.62 * y2) * n.b_env
+        n.b_env *= n.b_dec
+    } else {
+        n.b_env = 0.0
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_flush(mut n: VfmNoise) {
+    n.f1.flush(); n.f2.flush(); n.fhp.flush(); n.b1.flush(); n.b2.flush()
+}
+/// Applies a very subtle, strictly dual-mono studio vocal-booth reflection + gentle leveling
+/// to offline [[speak_phonemes]] output (preserves `L == R` and adds no audible echo).
+priv fn vfm_apply_booth(mut samples: Vec<f32>, total_frames: u64, rate: SampleRate, seed: u64, mix: f32) {
+    if mix <= 1.0e-4 || total_frames == 0 { return }
+    let rs = ChainSpec.new()
+    rs.then(.Room(RoomSpec { t60_s: 0.28, predelay_ms: 5.0, damp: 0.62, size: 0.45, width: 0.0, hp_hz: 160.0 }))
+    let room = Chain.from_spec(rs)
+    room.prepare(StreamSpec { rate, seed: seed ^ 0xB007_0001u64 })
+    let quiet = StereoBlock {}
+    let pos: u64 = 0
+    while pos < total_frames {
+        let n = std.num.min(QUANTUM, total_frames - pos)
+        let blk = StereoBlock {}
+        for k in 0..n {
+            let s = samples[(pos + k) * 2]
+            blk.l[k] = s; blk.r[k] = s
+        }
+        room.process(ProcessContext { frame: pos, lo: 0, hi: n, bpm: 120.0 }, quiet, mut blk)
+        for k in 0..n {
+            let wet = 0.5 * (blk.l[k] + blk.r[k])
+            let y = samples[(pos + k) * 2] + mix * wet
+            samples[(pos + k) * 2] = y
+            samples[(pos + k) * 2 + 1] = y
+        }
+        pos += n
+    }
+}
+
+/// Runs one Cytomic TPT SVF lowpass stage across 4 singers in parallel over `buf[0..n]`.
+/// Uses explicit `*` and `+` (no FMA) in the exact `RateSvf.step` order for 0-ULP parity.
+@inline
+priv fn vfm_lp_block4(
+    mut s0: RateSvf, mut s1: RateSvf, mut s2: RateSvf, mut s3: RateSvf,
+    mut buf: [simd<f32, 4>; 64], n: u64,
+) {
+    let a1 = std.simd.f32x4.from_array([s0.a1, s1.a1, s2.a1, s3.a1])
+    let a2 = std.simd.f32x4.from_array([s0.a2, s1.a2, s2.a2, s3.a2])
+    let a3 = std.simd.f32x4.from_array([s0.a3, s1.a3, s2.a3, s3.a3])
+    let ic1 = std.simd.f32x4.from_array([s0.ic1eq, s1.ic1eq, s2.ic1eq, s3.ic1eq])
+    let ic2 = std.simd.f32x4.from_array([s0.ic2eq, s1.ic2eq, s2.ic2eq, s3.ic2eq])
+    let two = std.simd.f32x4.splat(2.0)
+    for i in 0..n {
+        let v3 = buf[i] - ic2
+        let v1 = a1 * ic1 + a2 * v3
+        let v2 = ic2 + a2 * ic1 + a3 * v3
+        ic1 = two * v1 - ic1
+        ic2 = two * v2 - ic2
+        buf[i] = v2
+    }
+    let o1 = std.simd.f32x4.to_array(ic1)
+    let o2 = std.simd.f32x4.to_array(ic2)
+    s0.ic1eq = o1[0]; s1.ic1eq = o1[1]; s2.ic1eq = o1[2]; s3.ic1eq = o1[3]
+    s0.ic2eq = o2[0]; s1.ic2eq = o2[1]; s2.ic2eq = o2[2]; s3.ic2eq = o2[3]
+}
+
+/// Steps 4 independent [[VfmTract]] instances in parallel over `0..n` (`n <= 64`) in `simd<f32, 4>`.
+/// Matches scalar `vfm_step` operation-for-operation, including per-lane nasal and air guards.
+@budget(max_heap_allocs: 0)
+priv fn vfm_step_block4(
+    mut singers: Vec<ChrSinger>, q_idx: [u64; 4],
+    exc: [simd<f32, 4>; 64], air: [simd<f32, 4>; 64],
+    mut out: [simd<f32, 4>; 64], n: u64,
+) {
+    let i0 = q_idx[0]; let i1 = q_idx[1]; let i2 = q_idx[2]; let i3 = q_idx[3]
+    for i in 0..n { out[i] = exc[i] }
+    for k in 0..5 {
+        let f0 = singers[i0].tract.fm[k]; let f1 = singers[i1].tract.fm[k]
+        let f2 = singers[i2].tract.fm[k]; let f3 = singers[i3].tract.fm[k]
+        vfm_lp_block4(mut f0, mut f1, mut f2, mut f3, mut out, n)
+        singers[i0].tract.fm[k] = f0; singers[i1].tract.fm[k] = f1
+        singers[i2].tract.fm[k] = f2; singers[i3].tract.fm[k] = f3
+    }
+    for k in 0..3 {
+        let h0 = singers[i0].tract.hp[k]; let h1 = singers[i1].tract.hp[k]
+        let h2 = singers[i2].tract.hp[k]; let h3 = singers[i3].tract.hp[k]
+        vfm_lp_block4(mut h0, mut h1, mut h2, mut h3, mut out, n)
+        singers[i0].tract.hp[k] = h0; singers[i1].tract.hp[k] = h1
+        singers[i2].tract.hp[k] = h2; singers[i3].tract.hp[k] = h3
+    }
+    let two = std.simd.f32x4.splat(2.0)
+    // Fant high-shelf tilt + piriform-sinus notch fused in one pass.
+    {
+        let ta1 = std.simd.f32x4.from_array([singers[i0].tract.tilt.a1, singers[i1].tract.tilt.a1, singers[i2].tract.tilt.a1, singers[i3].tract.tilt.a1])
+        let ta2 = std.simd.f32x4.from_array([singers[i0].tract.tilt.a2, singers[i1].tract.tilt.a2, singers[i2].tract.tilt.a2, singers[i3].tract.tilt.a2])
+        let ta3 = std.simd.f32x4.from_array([singers[i0].tract.tilt.a3, singers[i1].tract.tilt.a3, singers[i2].tract.tilt.a3, singers[i3].tract.tilt.a3])
+        let tk = std.simd.f32x4.from_array([singers[i0].tract.tilt.k, singers[i1].tract.tilt.k, singers[i2].tract.tilt.k, singers[i3].tract.tilt.k])
+        let ti1 = std.simd.f32x4.from_array([singers[i0].tract.tilt.ic1eq, singers[i1].tract.tilt.ic1eq, singers[i2].tract.tilt.ic1eq, singers[i3].tract.tilt.ic1eq])
+        let ti2 = std.simd.f32x4.from_array([singers[i0].tract.tilt.ic2eq, singers[i1].tract.tilt.ic2eq, singers[i2].tract.tilt.ic2eq, singers[i3].tract.tilt.ic2eq])
+        let hm1 = std.simd.f32x4.from_array([singers[i0].tract.hpc_m1, singers[i1].tract.hpc_m1, singers[i2].tract.hpc_m1, singers[i3].tract.hpc_m1])
+        let ha = std.simd.f32x4.from_array([singers[i0].tract.hpc_a, singers[i1].tract.hpc_a, singers[i2].tract.hpc_a, singers[i3].tract.hpc_a])
+        let pa1 = std.simd.f32x4.from_array([singers[i0].tract.piri.a1, singers[i1].tract.piri.a1, singers[i2].tract.piri.a1, singers[i3].tract.piri.a1])
+        let pa2 = std.simd.f32x4.from_array([singers[i0].tract.piri.a2, singers[i1].tract.piri.a2, singers[i2].tract.piri.a2, singers[i3].tract.piri.a2])
+        let pa3 = std.simd.f32x4.from_array([singers[i0].tract.piri.a3, singers[i1].tract.piri.a3, singers[i2].tract.piri.a3, singers[i3].tract.piri.a3])
+        let pi1 = std.simd.f32x4.from_array([singers[i0].tract.piri.ic1eq, singers[i1].tract.piri.ic1eq, singers[i2].tract.piri.ic1eq, singers[i3].tract.piri.ic1eq])
+        let pi2 = std.simd.f32x4.from_array([singers[i0].tract.piri.ic2eq, singers[i1].tract.piri.ic2eq, singers[i2].tract.piri.ic2eq, singers[i3].tract.piri.ic2eq])
+        let pdk = std.simd.f32x4.from_array([
+            singers[i0].tract.piri_depth * singers[i0].tract.piri_k, singers[i1].tract.piri_depth * singers[i1].tract.piri_k,
+            singers[i2].tract.piri_depth * singers[i2].tract.piri_k, singers[i3].tract.piri_depth * singers[i3].tract.piri_k,
+        ])
+        for i in 0..n {
+            let x = out[i]
+            let tv3 = x - ti2
+            let tv1 = ta1 * ti1 + ta2 * tv3
+            let tv2 = ti2 + ta2 * ti1 + ta3 * tv3
+            ti1 = two * tv1 - ti1; ti2 = two * tv2 - ti2
+            let thp = x - tk * tv1 - tv2
+            let y = tv2 + hm1 * tv1 + ha * thp
+            let pv3 = y - pi2
+            let pv1 = pa1 * pi1 + pa2 * pv3
+            let pv2 = pi2 + pa2 * pi1 + pa3 * pv3
+            pi1 = two * pv1 - pi1; pi2 = two * pv2 - pi2
+            out[i] = y - pdk * pv1
+        }
+        let to1 = std.simd.f32x4.to_array(ti1); let to2 = std.simd.f32x4.to_array(ti2)
+        singers[i0].tract.tilt.ic1eq = to1[0]; singers[i1].tract.tilt.ic1eq = to1[1]; singers[i2].tract.tilt.ic1eq = to1[2]; singers[i3].tract.tilt.ic1eq = to1[3]
+        singers[i0].tract.tilt.ic2eq = to2[0]; singers[i1].tract.tilt.ic2eq = to2[1]; singers[i2].tract.tilt.ic2eq = to2[2]; singers[i3].tract.tilt.ic2eq = to2[3]
+        let po1 = std.simd.f32x4.to_array(pi1); let po2 = std.simd.f32x4.to_array(pi2)
+        singers[i0].tract.piri.ic1eq = po1[0]; singers[i1].tract.piri.ic1eq = po1[1]; singers[i2].tract.piri.ic1eq = po1[2]; singers[i3].tract.piri.ic1eq = po1[3]
+        singers[i0].tract.piri.ic2eq = po2[0]; singers[i1].tract.piri.ic2eq = po2[1]; singers[i2].tract.piri.ic2eq = po2[2]; singers[i3].tract.piri.ic2eq = po2[3]
+    }
+    // Optional nasal pole/zero coupling (per-lane gated).
+    let na = std.simd.f32x4.from_array([singers[i0].tract.nas_amt, singers[i1].tract.nas_amt, singers[i2].tract.nas_amt, singers[i3].tract.nas_amt])
+    if singers[i0].tract.nas_amt > 0.005 || singers[i1].tract.nas_amt > 0.005 || singers[i2].tract.nas_amt > 0.005 || singers[i3].tract.nas_amt > 0.005 {
+        let nm = na > std.simd.f32x4.splat(0.005)
+        let za1 = std.simd.f32x4.from_array([singers[i0].tract.nas_z.a1, singers[i1].tract.nas_z.a1, singers[i2].tract.nas_z.a1, singers[i3].tract.nas_z.a1])
+        let za2 = std.simd.f32x4.from_array([singers[i0].tract.nas_z.a2, singers[i1].tract.nas_z.a2, singers[i2].tract.nas_z.a2, singers[i3].tract.nas_z.a2])
+        let za3 = std.simd.f32x4.from_array([singers[i0].tract.nas_z.a3, singers[i1].tract.nas_z.a3, singers[i2].tract.nas_z.a3, singers[i3].tract.nas_z.a3])
+        let zi1 = std.simd.f32x4.from_array([singers[i0].tract.nas_z.ic1eq, singers[i1].tract.nas_z.ic1eq, singers[i2].tract.nas_z.ic1eq, singers[i3].tract.nas_z.ic1eq])
+        let zi2 = std.simd.f32x4.from_array([singers[i0].tract.nas_z.ic2eq, singers[i1].tract.nas_z.ic2eq, singers[i2].tract.nas_z.ic2eq, singers[i3].tract.nas_z.ic2eq])
+        let ma1 = std.simd.f32x4.from_array([singers[i0].tract.nas_p.a1, singers[i1].tract.nas_p.a1, singers[i2].tract.nas_p.a1, singers[i3].tract.nas_p.a1])
+        let ma2 = std.simd.f32x4.from_array([singers[i0].tract.nas_p.a2, singers[i1].tract.nas_p.a2, singers[i2].tract.nas_p.a2, singers[i3].tract.nas_p.a2])
+        let ma3 = std.simd.f32x4.from_array([singers[i0].tract.nas_p.a3, singers[i1].tract.nas_p.a3, singers[i2].tract.nas_p.a3, singers[i3].tract.nas_p.a3])
+        let mi1 = std.simd.f32x4.from_array([singers[i0].tract.nas_p.ic1eq, singers[i1].tract.nas_p.ic1eq, singers[i2].tract.nas_p.ic1eq, singers[i3].tract.nas_p.ic1eq])
+        let mi2 = std.simd.f32x4.from_array([singers[i0].tract.nas_p.ic2eq, singers[i1].tract.nas_p.ic2eq, singers[i2].tract.nas_p.ic2eq, singers[i3].tract.nas_p.ic2eq])
+        let nzk = std.simd.f32x4.from_array([singers[i0].tract.nas_z_k, singers[i1].tract.nas_z_k, singers[i2].tract.nas_z_k, singers[i3].tract.nas_z_k])
+        let zc = std.simd.f32x4.splat(0.90) * na * nzk
+        let oc = std.simd.f32x4.splat(1.0) - std.simd.f32x4.splat(0.62) * na
+        let mc = std.simd.f32x4.splat(0.95) * na
+        for i in 0..n {
+            let y = out[i]
+            let zv3 = y - zi2
+            let zv1 = za1 * zi1 + za2 * zv3
+            let zv2 = zi2 + za2 * zi1 + za3 * zv3
+            zi1 = two * zv1 - zi1; zi2 = two * zv2 - zi2
+            let mv3 = exc[i] - mi2
+            let mv1 = ma1 * mi1 + ma2 * mv3
+            let mv2 = mi2 + ma2 * mi1 + ma3 * mv3
+            mi1 = two * mv1 - mi1; mi2 = two * mv2 - mi2
+            let yn = (y - zc * zv1) * oc + mv2 * mc
+            out[i] = std.simd.f32x4.select(nm, yn, y)
+        }
+        let zo1 = std.simd.f32x4.to_array(zi1); let zo2 = std.simd.f32x4.to_array(zi2)
+        let mo1 = std.simd.f32x4.to_array(mi1); let mo2 = std.simd.f32x4.to_array(mi2)
+        if singers[i0].tract.nas_amt > 0.005 { singers[i0].tract.nas_z.ic1eq = zo1[0]; singers[i0].tract.nas_z.ic2eq = zo2[0]; singers[i0].tract.nas_p.ic1eq = mo1[0]; singers[i0].tract.nas_p.ic2eq = mo2[0] }
+        if singers[i1].tract.nas_amt > 0.005 { singers[i1].tract.nas_z.ic1eq = zo1[1]; singers[i1].tract.nas_z.ic2eq = zo2[1]; singers[i1].tract.nas_p.ic1eq = mo1[1]; singers[i1].tract.nas_p.ic2eq = mo2[1] }
+        if singers[i2].tract.nas_amt > 0.005 { singers[i2].tract.nas_z.ic1eq = zo1[2]; singers[i2].tract.nas_z.ic2eq = zo2[2]; singers[i2].tract.nas_p.ic1eq = mo1[2]; singers[i2].tract.nas_p.ic2eq = mo2[2] }
+        if singers[i3].tract.nas_amt > 0.005 { singers[i3].tract.nas_z.ic1eq = zo1[3]; singers[i3].tract.nas_z.ic2eq = zo2[3]; singers[i3].tract.nas_p.ic1eq = mo1[3]; singers[i3].tract.nas_p.ic2eq = mo2[3] }
+    }
+    // Parallel upper-air resonances (per-lane gated).
+    if singers[i0].tract.air_g > 1.0e-4 || singers[i1].tract.air_g > 1.0e-4 || singers[i2].tract.air_g > 1.0e-4 || singers[i3].tract.air_g > 1.0e-4 {
+        let ag = std.simd.f32x4.from_array([singers[i0].tract.air_g, singers[i1].tract.air_g, singers[i2].tract.air_g, singers[i3].tract.air_g])
+        let am = ag > std.simd.f32x4.splat(1.0e-4)
+        let q1 = std.simd.f32x4.splat(1.0 / 1.65)
+        let q2 = std.simd.f32x4.splat(1.0 / 1.45)
+        let k2 = std.simd.f32x4.splat(0.48)
+        let ns = std.simd.f32x4.splat(1.0) - std.simd.f32x4.splat(0.72) * na
+        let u1 = std.simd.f32x4.from_array([singers[i0].tract.air1.a1, singers[i1].tract.air1.a1, singers[i2].tract.air1.a1, singers[i3].tract.air1.a1])
+        let u2 = std.simd.f32x4.from_array([singers[i0].tract.air1.a2, singers[i1].tract.air1.a2, singers[i2].tract.air1.a2, singers[i3].tract.air1.a2])
+        let u3 = std.simd.f32x4.from_array([singers[i0].tract.air1.a3, singers[i1].tract.air1.a3, singers[i2].tract.air1.a3, singers[i3].tract.air1.a3])
+        let ui1 = std.simd.f32x4.from_array([singers[i0].tract.air1.ic1eq, singers[i1].tract.air1.ic1eq, singers[i2].tract.air1.ic1eq, singers[i3].tract.air1.ic1eq])
+        let ui2 = std.simd.f32x4.from_array([singers[i0].tract.air1.ic2eq, singers[i1].tract.air1.ic2eq, singers[i2].tract.air1.ic2eq, singers[i3].tract.air1.ic2eq])
+        let w1 = std.simd.f32x4.from_array([singers[i0].tract.air2.a1, singers[i1].tract.air2.a1, singers[i2].tract.air2.a1, singers[i3].tract.air2.a1])
+        let w2 = std.simd.f32x4.from_array([singers[i0].tract.air2.a2, singers[i1].tract.air2.a2, singers[i2].tract.air2.a2, singers[i3].tract.air2.a2])
+        let w3 = std.simd.f32x4.from_array([singers[i0].tract.air2.a3, singers[i1].tract.air2.a3, singers[i2].tract.air2.a3, singers[i3].tract.air2.a3])
+        let wi1 = std.simd.f32x4.from_array([singers[i0].tract.air2.ic1eq, singers[i1].tract.air2.ic1eq, singers[i2].tract.air2.ic1eq, singers[i3].tract.air2.ic1eq])
+        let wi2 = std.simd.f32x4.from_array([singers[i0].tract.air2.ic2eq, singers[i1].tract.air2.ic2eq, singers[i2].tract.air2.ic2eq, singers[i3].tract.air2.ic2eq])
+        for i in 0..n {
+            let ax = air[i]
+            let uv3 = ax - ui2
+            let uv1 = u1 * ui1 + u2 * uv3
+            let uv2 = ui2 + u2 * ui1 + u3 * uv3
+            ui1 = two * uv1 - ui1; ui2 = two * uv2 - ui2
+            let wv3 = ax - wi2
+            let wv1 = w1 * wi1 + w2 * wv3
+            let wv2 = wi2 + w2 * wi1 + w3 * wv3
+            wi1 = two * wv1 - wi1; wi2 = two * wv2 - wi2
+            let y = out[i]
+            let ya = y + (uv1 * q1 - k2 * (wv1 * q2)) * ag * ns
+            out[i] = std.simd.f32x4.select(am, ya, y)
+        }
+        let uo1 = std.simd.f32x4.to_array(ui1); let uo2 = std.simd.f32x4.to_array(ui2)
+        let wo1 = std.simd.f32x4.to_array(wi1); let wo2 = std.simd.f32x4.to_array(wi2)
+        if singers[i0].tract.air_g > 1.0e-4 { singers[i0].tract.air1.ic1eq = uo1[0]; singers[i0].tract.air1.ic2eq = uo2[0]; singers[i0].tract.air2.ic1eq = wo1[0]; singers[i0].tract.air2.ic2eq = wo2[0] }
+        if singers[i1].tract.air_g > 1.0e-4 { singers[i1].tract.air1.ic1eq = uo1[1]; singers[i1].tract.air1.ic2eq = uo2[1]; singers[i1].tract.air2.ic1eq = wo1[1]; singers[i1].tract.air2.ic2eq = wo2[1] }
+        if singers[i2].tract.air_g > 1.0e-4 { singers[i2].tract.air1.ic1eq = uo1[2]; singers[i2].tract.air1.ic2eq = uo2[2]; singers[i2].tract.air2.ic1eq = wo1[2]; singers[i2].tract.air2.ic2eq = wo2[2] }
+        if singers[i3].tract.air_g > 1.0e-4 { singers[i3].tract.air1.ic1eq = uo1[3]; singers[i3].tract.air1.ic2eq = uo2[3]; singers[i3].tract.air2.ic1eq = wo1[3]; singers[i3].tract.air2.ic2eq = wo2[3] }
+    }
+}
+
+/// Scalar block-wise fallback for one [[ChrSinger]] (stagger onset, tail decay, throat singer, or
+/// `< 4` remainder). Matches [[vgl_choir_quad]] operation-for-operation for sub-block bit-identity.
+@budget(max_heap_allocs: 0)
+priv fn vfm_choir_one(
+    mut sg: ChrSinger, vi: u64, gate_u: u8, cfg: VglChoirConfig,
+    sl: VglChoirSlice, n: u64, mut vl_all: [f32; 512], mut vr_all: [f32; 512],
+) -> u8 {
+    let vo = vi * 64
+    let gate = gate_u != 0u8
+    let is_whisp = cfg.is_whisp != 0u8
+    let is_throat = cfg.is_throat != 0u8
+    let has_chest = cfg.has_chest != 0u8
+    let seat = sg.seat
+    let d_inc1 = seat.drift_hz * cfg.inv_sr
+    let d_inc2 = seat.drift_hz * 0.37 * cfg.inv_sr
+    let det_c = seat.detune_c * cfg.det_mul
+    let br_base = clamp_f32(cfg.breath_spec + seat.breath_off, 0.0, 1.0) * 0.28
+    let ja: f32 = if is_throat { 0.0046 } else { 0.0038 }
+    let sa: f32 = if is_throat { 0.042 } else { 0.036 }
+    let cg_odd = 1.0 - 0.32 * cfg.sub_amt
+    let live_last: u8 = 0u8
+    for i in 0..n {
+        live_last = 0u8
+        if sg.delay_rem > 0 {
+            sg.delay_rem -= 1
+            if gate { live_last = 1u8 }
+            continue
+        }
+        let n_env = if gate { sg.env + cfg.atk_a * (1.0 - sg.env) } else { sg.env * cfg.rel_dec }
+        sg.env = n_env
+        let rb = sg.rel_breath * cfg.rb_dec
+        sg.rel_breath = rb
+        if n_env < 1.0e-5 && rb < 1.0e-5 && !gate { continue }
+        live_last = 1u8
+        let age = sg.age_s + cfg.inv_sr
+        sg.age_s = age
+        let wn = 0.72 * rng_bipolar(mut sg.rng) + (if is_whisp { 0.38 * sl.shared_wn[i] } else { 0.0 })
+        let exc: f32 = if is_whisp {
+            wn * 0.72
+        } else {
+            let nd1 = sg.drift_ph + d_inc1; sg.drift_ph = if nd1 >= 1.0 { nd1 - 1.0 } else { nd1 }
+            let nd2 = sg.drift_ph2 + d_inc2; sg.drift_ph2 = if nd2 >= 1.0 { nd2 - 1.0 } else { nd2 }
+            let d1 = vgl_sin01_unit(sg.drift_ph)
+            let d2 = vgl_sin01_unit(sg.drift_ph2)
+            let d3u = sg.drift_ph * 1.618 + sg.drift_ph2
+            let d3p = if d3u >= 2.0 { d3u - 2.0 } else if d3u >= 1.0 { d3u - 1.0 } else { d3u }
+            let d3 = vgl_sin01_unit(d3p)
+            let v_rate = seat.vib_hz * (1.0 + 0.075 * d2)
+            let nvp = sg.vib_ph + v_rate * cfg.inv_sr; sg.vib_ph = if nvp >= 1.0 { nvp - 1.0 } else { nvp }
+            let v_on = clamp_f32((age - seat.vib_delay_s) / 0.19, 0.0, 1.0)
+            let v_sin = vgl_sin01_unit(sg.vib_ph)
+            let vc = seat.vib_cents * sl.v_vs[vo + i] * v_on * (0.86 + 0.20 * d1) * v_sin
+            let dc = seat.drift_cents * (0.48 * d1 + 0.32 * d2 + 0.20 * d3)
+            let sc = sg.scoop_c; sg.scoop_c = sc * sg.scoop_dec
+            let cents = det_c + vc + dc + sc
+            let inst_hz = clamp_f32(sl.v_hz[vo + i] * fast_exp2(cents / 1200.0) * (1.0 + sg.jit), 18.0, cfg.max_hz)
+            let hdt = 0.5 * inst_hz * cfg.inv_sr
+            let acc: f32 = 0.0
+            for _ in 0..2 {
+                let ph = sg.phase + hdt
+                if ph >= 1.0 {
+                    sg.phase = ph - std.f32.floor(ph)
+                    sg.cycle_odd = sg.cycle_odd ^ 1u32
+                    sg.jit = 0.55 * sg.jit + ja * rng_bipolar(mut sg.rng)
+                    sg.shim = 1.0 + sa * rng_bipolar(mut sg.rng)
+                    sg.lf = vgl_setup_lf(sg.cur_tense, inst_hz, cfg.sr2)
+                } else {
+                    sg.phase = ph
+                }
+                let nhp = sg.half_phase + 0.5 * hdt
+                sg.half_phase = if nhp >= 1.0 { nhp - 1.0 } else { nhp }
+                let cg = if sg.cycle_odd == 1u32 { cg_odd } else { 1.0 }
+                acc += vgl_eval_lf(sg.lf, sg.phase) * cg
+            }
+            let am = 1.0 + 0.085 * v_on * v_sin + 0.06 * d2
+            let voiced = sg.aa_lp.step_lp(0.5 * acc) * sg.shim * am
+            let sub_s = if is_throat { vfm_false_fold(sg.half_phase, cfg.sub_amt) }
+                else if cfg.sub_amt > 0.02 { (0.12 * cfg.sub_amt) * vgl_sin01_unit(sg.half_phase) } else { 0.0 }
+            let open_m = if sg.phase < sg.lf.te { let ts = if sg.lf.te > 0.05 { sg.lf.te } else { 0.05 }; 0.40 + 0.60 * vgl_sin01_unit(0.5 * sg.phase / ts) } else { 0.10 }
+            let h_puff = if age < 0.085 { (1.0 - age / 0.085) * cfg.puff_k } else { 0.0 }
+            voiced + sub_s + wn * open_m * (br_base + h_puff)
+        }
+        let asp_s = sg.asp_lp.step_lp(wn)
+        let rel_exc = asp_s * rb * 0.55
+        let tr_in = exc * n_env + rel_exc
+        let air_in = (exc * 0.90 + asp_s * cfg.air_asp_k) * n_env + rel_exc
+        let y_fm = vfm_step(mut sg.tract, tr_in, air_in) * 0.24
+        let y_ch = if has_chest { sg.chest.step_bp(tr_in) * cfg.chest_k } else { 0.0 }
+        let y_ot = if is_throat { sg.overtone.step_bp(tr_in) * sg.overtone_g } else { 0.0 }
+        let y = sg.dc.step(y_fm + y_ch + y_ot) * sl.v_dg[vo + i] * 0.34
+        vl_all[vo + i] += y * sg.pan_l
+        vr_all[vo + i] += y * sg.pan_r
+    }
+    live_last
+}

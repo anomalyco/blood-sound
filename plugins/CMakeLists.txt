@@ -4,7 +4,7 @@ if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment target (matches Blood's macOS 15.0 floor)")
 endif()
 
-project(BloodSoundPlugins VERSION 0.1.0 LANGUAGES C CXX)
+project(BloodSoundPlugins VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -174,7 +174,7 @@ if(BS_BUILD_CLAP OR BS_BUILD_VST3 OR BS_BUILD_AUV2 OR BS_BUILD_STANDALONE)
     endif()
 
     # Omit AUV2_MANUFACTURER_CODE so clap-wrapper probes BloodSound.clap's
-    # clap.plugin-factory-info-as-auv2.draft0 factory and emits all 25 AUv2 entries.
+    # clap.plugin-factory-info-as-auv2.draft0 factory and emits all AUv2 entries.
     make_clapfirst_plugins(
         TARGET_NAME blood_sound
         IMPL_TARGET bs_clap_impl

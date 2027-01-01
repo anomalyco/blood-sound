@@ -1,0 +1,484 @@
+/// Real-time zero-allocation LPC all-pole lattice talkbox (`LiveTalkbox`,
+/// `LiveTalkboxSpec`, `LiveTalkboxCarrier`). Analyzes the modulator (`io`) in a
+/// decimated ~16 kHz vocal-tract band using Hamming-windowed autocorrelation,
+/// Gaussian lag-window bandwidth expansion, and Levinson-Durbin recursion with
+/// clamped reflection coefficients (`|k| <= 0.985`), then imprints the smoothed
+/// all-pole lattice onto an internal PolyBLEP carrier or external sidechain `key`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RTB_MAX_ORDER: u64 = 16
+priv const RTB_WIN_N: u64 = 256
+priv const RTB_WIN_MASK: u64 = 255
+priv const RTB_HOP_DEC: u64 = 32
+priv const RTB_K_MAX: f64 = 0.985
+priv const RTB_PRE_EMPH: f32 = 0.92
+priv const RTB_DE_EMPH: f32 = 0.72
+
+/// Carrier excitation source for [[LiveTalkbox]].
+/// Named `LiveTalkboxCarrier` to stay distinct from offline vocal FX enums.
+@derive(Copy, Eq, Show)
+pub enum LiveTalkboxCarrier {
+    Saw
+    Pulse
+    Chord
+    Noise
+    Sidechain
+}
+
+/// Configuration for [[LiveTalkbox]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveTalkboxSpec {
+    /// Internal carrier fundamental frequency in Hz (`30..=1000`).
+    pub carrier_hz: f32 = 110.0
+    /// Formant sharpness / inverse bandwidth expansion in `0..=1`.
+    pub resonance: f32 = 0.75
+    /// Post-filter high-frequency brightness in `0..=1`.
+    pub brightness: f32 = 0.65
+    /// Unvoiced noise/consonant blend in `0..=1`.
+    pub unvoiced_mix: f32 = 0.25
+    /// Modulator amplitude-envelope tracking depth in `0..=1`.
+    pub env_follow: f32 = 0.9
+    /// Dry/wet blend in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Carrier source selection.
+    pub carrier: LiveTalkboxCarrier = .Saw
+    /// LPC filter order (`8..=16`).
+    pub order: u8 = 14u8
+    /// When true, outputs the dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Crisp, resonant lead preset.
+pub fn LiveTalkboxSpec.funk_lead() -> LiveTalkboxSpec {
+    LiveTalkboxSpec {
+        carrier: .Saw, carrier_hz: 130.81, order: 14u8, resonance: 0.85,
+        brightness: 0.78, unvoiced_mix: 0.22, env_follow: 0.92, mix: 1.0,
+    }
+}
+
+/// Polyphonic stacked-triad talkbox preset.
+pub fn LiveTalkboxSpec.chord_pad() -> LiveTalkboxSpec {
+    LiveTalkboxSpec {
+        carrier: .Chord, carrier_hz: 110.0, order: 16u8, resonance: 0.72,
+        brightness: 0.60, unvoiced_mix: 0.18, env_follow: 0.85, mix: 1.0,
+    }
+}
+
+/// Hollow pulse-wave robotic voice preset.
+pub fn LiveTalkboxSpec.robot() -> LiveTalkboxSpec {
+    LiveTalkboxSpec {
+        carrier: .Pulse, carrier_hz: 98.0, order: 12u8, resonance: 0.90,
+        brightness: 0.70, unvoiced_mix: 0.30, env_follow: 0.95, mix: 1.0,
+    }
+}
+
+/// Real-time LPC all-pole lattice formant-imprinting talkbox (`Module` + `Effect`).
+pub struct LiveTalkbox {
+    priv spec: LiveTalkboxSpec
+    priv rate: SampleRate
+    priv dec: u64
+    priv dec_cnt: u64
+    priv fs_dec: f64
+    priv hop_cnt: u64
+    priv ring_pos: u64
+    priv ring: Vec<f32>
+    priv win: Vec<f32>
+    priv frame: Vec<f32>
+    priv lag_w: [f64; 17]
+    priv k_tgt: [f32; 16]
+    priv k_cur: [f32; 16]
+    priv lat_b: [f32; 17]
+    priv g_tgt: f32
+    priv g_cur: f32
+    priv mod_aa: RateBiquad
+    priv car_aa: RateBiquad
+    priv rec_lp: RateBiquad
+    priv tone_lp: RatePole
+    priv sib_hp: RateBiquad
+    priv dc_out: RateDc
+    priv pre_z: f32
+    priv de_z: f32
+    priv y_prev: f32
+    priv y_cur: f32
+    priv mod_env: f32
+    priv sib_env: f32
+    priv out_env: f32
+    priv ph0: f32
+    priv ph1: f32
+    priv ph2: f32
+    priv dph: f32
+    priv a_k: f32
+    priv a_env_att: f32
+    priv a_env_rel: f32
+    priv order: u64
+    priv unv_mix: f32
+    priv env_follow: f32
+    priv mix: f32
+    priv rng: u64
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rtb_poly_blep(t: f32, dt: f32) -> f32 {
+    if !(dt > 0.0) { return 0.0 }
+    if t < dt {
+        let u = t / dt
+        u + u - u * u - 1.0
+    } else if t > 1.0 - dt {
+        let u = (t - 1.0) / dt
+        u * u + u + u + 1.0
+    } else {
+        0.0
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rtb_saw(ph: f32, dt: f32) -> f32 {
+    (2.0 * ph - 1.0) - rtb_poly_blep(ph, dt)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rtb_pulse(ph: f32, dt: f32, duty: f32) -> f32 {
+    let raw = if ph < duty { 1.0 } else { -1.0 }
+    let p2 = wrap01(ph + 1.0 - duty)
+    raw + rtb_poly_blep(ph, dt) - rtb_poly_blep(p2, dt)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rtb_pick_dec(rate: SampleRate) -> u64 {
+    let d = std.f64.round(rate.hz() / 16000.0).to_u64()
+    if d < 1 { 1 } else if d > 16 { 16 } else { d }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtb_recalc(mut e: LiveTalkbox) {
+    let hz = peq_san_f32(e.spec.carrier_hz, 110.0, 30.0, 1000.0)
+    e.dph = clamp_f32(hz * e.rate.dt_f32(), 0.0001, 0.24)
+    let ord = e.spec.order.to_u64()
+    e.order = if ord < 8 { 8 } else if ord > RTB_MAX_ORDER { RTB_MAX_ORDER } else { ord }
+    let res = peq_san_f32(e.spec.resonance, 0.75, 0.0, 1.0)
+    let bright = peq_san_f32(e.spec.brightness, 0.65, 0.0, 1.0)
+    e.unv_mix = peq_san_f32(e.spec.unvoiced_mix, 0.25, 0.0, 1.0)
+    e.env_follow = peq_san_f32(e.spec.env_follow, 0.9, 0.0, 1.0)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+
+    // Gaussian autocorrelation lag window guarantees positive-definite bandwidth expansion.
+    let bw_hz = (35.0 + (1.0 - res) * 320.0).to_f64()
+    let fsd = if e.fs_dec > 1000.0 { e.fs_dec } else { 16000.0 }
+    let sigma = std.f64.TAU * bw_hz / fsd
+    e.lag_w[0] = 1.0
+    for m in 1..=RTB_MAX_ORDER {
+        let u = sigma * m.to_f64()
+        e.lag_w[m] = std.f64.exp(-0.5 * u * u)
+    }
+
+    let nyq = e.rate.hz_f32() * 0.45
+    let tone_hz = std.f32.min(1800.0 + bright * 11000.0, nyq)
+    e.tone_lp.set_lp(e.rate, tone_hz)
+    e.a_k = e.rate.smooth_alpha(3.0, e.dec)
+    e.a_env_att = e.rate.smooth_alpha(3.0, 1)
+    e.a_env_rel = e.rate.smooth_alpha(28.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtb_solve_lpc(mut e: LiveTalkbox) {
+    let base = e.ring_pos
+    for i in 0..RTB_WIN_N {
+        e.frame[i] = e.ring[(base + i) & RTB_WIN_MASK] * e.win[i]
+    }
+    let p = e.order
+    let r: [f64; 17] = [0.0; 17]
+    for m in 0..=p {
+        let acc: f64 = 0.0
+        let lim = RTB_WIN_N - m
+        for i in 0..lim {
+            acc += e.frame[i].to_f64() * e.frame[i + m].to_f64()
+        }
+        r[m] = acc * e.lag_w[m]
+    }
+    if !std.f64.is_finite(r[0]) || r[0] < 1.0e-10 {
+        for m in 0..RTB_MAX_ORDER { e.k_tgt[m] = 0.0 }
+        e.g_tgt = 0.0
+        return
+    }
+    // White-noise floor regularization prevents ill-conditioning on pure sines/impulses.
+    r[0] = r[0] * 1.001 + 1.0e-12
+
+    let a: [f64; 17] = [0.0; 17]
+    let a_new: [f64; 17] = [0.0; 17]
+    let err = r[0]
+    let stopped = false
+    for m in 1..=p {
+        if stopped || !(err > 1.0e-12 * r[0]) {
+            e.k_tgt[m - 1] = 0.0
+            stopped = true
+            continue
+        }
+        let sum = r[m]
+        for j in 1..m {
+            sum += a[j] * r[m - j]
+        }
+        let km_raw = -sum / err
+        if !std.f64.is_finite(km_raw) {
+            e.k_tgt[m - 1] = 0.0
+            stopped = true
+            continue
+        }
+        let km = clamp_f64(km_raw, -RTB_K_MAX, RTB_K_MAX)
+        a_new[m] = km
+        for j in 1..m {
+            a_new[j] = a[j] + km * a[m - j]
+        }
+        for j in 1..=m { a[j] = a_new[j] }
+        e.k_tgt[m - 1] = km.to_f32()
+        err = err * (1.0 - km * km)
+    }
+    for m in p..RTB_MAX_ORDER {
+        e.k_tgt[m] = 0.0
+    }
+    let ratio = clamp_f64(err / r[0], 0.0009, 1.0)
+    e.g_tgt = std.f64.sqrt(ratio).to_f32()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rtb_step_dec(mut e: LiveTalkbox, xm: f32, xc: f32) -> f32 {
+    let xp = clamp_f32(xm - RTB_PRE_EMPH * e.pre_z, -8.0, 8.0)
+    e.pre_z = clamp_f32(xm, -8.0, 8.0)
+    e.ring[e.ring_pos] = xp
+    e.ring_pos = (e.ring_pos + 1) & RTB_WIN_MASK
+    e.hop_cnt += 1
+    if e.hop_cnt >= RTB_HOP_DEC {
+        e.hop_cnt = 0
+        rtb_solve_lpc(mut e)
+    }
+
+    let ak = e.a_k
+    let p = e.order
+    for m in 0..p {
+        let kc = e.k_cur[m] + ak * (e.k_tgt[m] - e.k_cur[m])
+        e.k_cur[m] = clamp_f32(kc, -0.985, 0.985)
+    }
+    e.g_cur = e.g_cur + ak * (e.g_tgt - e.g_cur)
+
+    // All-pole lattice synthesis (strictly stable for all |k_m| < 1).
+    let f = clamp_f32(xc, -4.0, 4.0) * e.g_cur
+    let idx = p
+    while idx > 0 {
+        idx -= 1
+        let km = e.k_cur[idx]
+        let bm = e.lat_b[idx]
+        f = f - km * bm
+        let bn = bm + km * f
+        e.lat_b[idx + 1] = if std.f32.is_finite(bn) { clamp_f32(bn, -16.0, 16.0) } else { 0.0 }
+    }
+    if !std.f32.is_finite(f) { f = 0.0 }
+    f = clamp_f32(f, -16.0, 16.0)
+    e.lat_b[0] = f
+
+    let yd = f + RTB_DE_EMPH * e.de_z
+    e.de_z = if std.f32.is_finite(yd) { clamp_f32(yd, -16.0, 16.0) } else { 0.0 }
+    e.de_z
+}
+
+/// Creates a new [[LiveTalkbox]] instance; call `prepare` before processing.
+pub fn LiveTalkbox.new(spec: LiveTalkboxSpec) -> LiveTalkbox {
+    let rate = SampleRate.studio()
+    let dec = rtb_pick_dec(rate)
+    let id = RateBiquad.identity()
+    let e = LiveTalkbox {
+        spec, rate, dec, dec_cnt: 0, fs_dec: rate.hz() / dec.to_f64(),
+        hop_cnt: 0, ring_pos: 0,
+        ring: [], win: [], frame: [],
+        lag_w: [1.0; 17], k_tgt: [0.0; 16], k_cur: [0.0; 16], lat_b: [0.0; 17],
+        g_tgt: 0.0, g_cur: 0.0,
+        mod_aa: id, car_aa: id, rec_lp: id, tone_lp: RatePole.new(), sib_hp: id,
+        dc_out: RateDc.new(),
+        pre_z: 0.0, de_z: 0.0, y_prev: 0.0, y_cur: 0.0,
+        mod_env: 0.0, sib_env: 0.0, out_env: 0.0,
+        ph0: 0.0, ph1: 0.17, ph2: 0.43, dph: 0.0023,
+        a_k: 0.02, a_env_att: 0.01, a_env_rel: 0.001,
+        order: 14, unv_mix: 0.25, env_follow: 0.9, mix: 1.0,
+        rng: 0x51A7_B0A7u64, ready: false,
+    }
+    rtb_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveTalkbox.set_spec(mut e: LiveTalkbox, spec: LiveTalkboxSpec) {
+    e.spec = spec
+    rtb_recalc(mut e)
+}
+
+impl Module for LiveTalkbox {
+    fn prepare(mut e: LiveTalkbox, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dec = rtb_pick_dec(spec.rate)
+        e.fs_dec = spec.rate.hz() / e.dec.to_f64()
+        e.ring = Vec.filled(RTB_WIN_N, 0.0)
+        e.frame = Vec.filled(RTB_WIN_N, 0.0)
+        e.win = Vec.filled(RTB_WIN_N, 0.0)
+        let inv = std.f64.TAU / (RTB_WIN_N - 1).to_f64()
+        for i in 0..RTB_WIN_N {
+            e.win[i] = (0.54 - 0.46 * std.f64.cos(i.to_f64() * inv)).to_f32()
+        }
+        let fc_aa = std.f32.min((e.fs_dec * 0.42).to_f32(), spec.rate.hz_f32() * 0.45)
+        e.mod_aa = RateBiquad.lowpass(spec.rate, fc_aa, 0.70710678)
+        e.car_aa = RateBiquad.lowpass(spec.rate, fc_aa, 0.70710678)
+        e.rec_lp = RateBiquad.lowpass(spec.rate, fc_aa, 0.70710678)
+        let fc_sib = std.f32.min(3800.0, spec.rate.hz_f32() * 0.42)
+        e.sib_hp = RateBiquad.highpass(spec.rate, fc_sib, 0.70710678)
+        e.dc_out.prepare(spec.rate, 25.0)
+        e.ready = true
+        rtb_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveTalkbox, seed: u64) {
+        e.dec_cnt = 0
+        e.hop_cnt = 0
+        e.ring_pos = 0
+        for v in mut e.ring { v = 0.0 }
+        for v in mut e.frame { v = 0.0 }
+        e.k_tgt = [0.0; 16]
+        e.k_cur = [0.0; 16]
+        e.lat_b = [0.0; 17]
+        e.g_tgt = 0.0
+        e.g_cur = 0.0
+        e.mod_aa.reset(); e.car_aa.reset(); e.rec_lp.reset()
+        e.tone_lp.reset(); e.sib_hp.reset(); e.dc_out.reset()
+        e.pre_z = 0.0; e.de_z = 0.0; e.y_prev = 0.0; e.y_cur = 0.0
+        e.mod_env = 0.0; e.sib_env = 0.0; e.out_env = 0.0
+        e.ph0 = 0.0; e.ph1 = 0.17; e.ph2 = 0.43
+        e.rng = seed ^ 0x51A7_B0A7_3C6E_F372u64
+    }
+
+    fn describe(e: LiveTalkbox, mut rows: Vec<ParamDesc>) {
+        let cm: f32 = match e.spec.carrier { .Saw => 0.0, .Pulse => 1.0, .Chord => 2.0, .Noise => 3.0, .Sidechain => 4.0 }
+        rows.push(ParamDesc { key: "carrier", label: "Carrier", lo: 0.0, hi: 4.0, nominal: cm, scale: .Choice, choices: "Saw|Pulse|Chord|Noise|Sidechain", role: .Mix })
+        rows.push(ParamDesc { key: "carrier_hz", label: "Carrier Hz", lo: 30.0, hi: 1000.0, nominal: e.spec.carrier_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "order", label: "LPC Order", lo: 8.0, hi: 16.0, nominal: e.spec.order.to_f32(), scale: .Int, role: .Physics })
+        rows.push(ParamDesc { key: "resonance", label: "Resonance", lo: 0.0, hi: 1.0, nominal: e.spec.resonance, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "brightness", label: "Brightness", lo: 0.0, hi: 1.0, nominal: e.spec.brightness, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "unvoiced_mix", label: "Unvoiced", lo: 0.0, hi: 1.0, nominal: e.spec.unvoiced_mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "env_follow", label: "Env Follow", lo: 0.0, hi: 1.0, nominal: e.spec.env_follow, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveTalkbox, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        let ci = std.f32.round(clamp_f32(v[0], 0.0, 4.0)).to_u32()
+        s.carrier = match ci { 0u32 => .Saw, 1u32 => .Pulse, 2u32 => .Chord, 3u32 => .Noise, _ => .Sidechain }
+        s.carrier_hz = v[1]
+        s.order = std.f32.round(clamp_f32(v[2], 8.0, 16.0)).to_u8()
+        s.resonance = v[3]; s.brightness = v[4]; s.unvoiced_mix = v[5]
+        s.env_follow = v[6]; s.mix = v[7]; s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveTalkbox {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveTalkbox, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.mod_aa.flush(); e.car_aa.flush(); e.rec_lp.flush()
+            e.tone_lp.flush(); e.sib_hp.flush(); e.dc_out.flush()
+            for k in 0..=RTB_MAX_ORDER { e.lat_b[k] = denorm_guard(e.lat_b[k]) }
+            e.pre_z = denorm_guard(e.pre_z)
+            e.de_z = denorm_guard(e.de_z)
+            e.mod_env = denorm_guard(e.mod_env)
+            e.sib_env = denorm_guard(e.sib_env)
+            e.out_env = denorm_guard(e.out_env)
+        }
+        let bypass = e.spec.bypass
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let dec = e.dec
+        let inv_dec = 1.0 / dec.to_f32()
+        let dph = e.dph
+        let car_mode = e.spec.carrier
+        let aea = e.a_env_att
+        let aer = e.a_env_rel
+        let unv = e.unv_mix
+        let ef = e.env_follow
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let xm = clamp_f32(0.5 * (xl + xr), -8.0, 8.0)
+
+            let am = xm.abs()
+            e.mod_env = if am > e.mod_env { e.mod_env + aea * (am - e.mod_env) } else { e.mod_env + aer * (am - e.mod_env) }
+            let sib = e.sib_hp.step(xm)
+            let asib = sib.abs()
+            e.sib_env = if asib > e.sib_env { e.sib_env + aea * (asib - e.sib_env) } else { e.sib_env + aer * (asib - e.sib_env) }
+
+            let nz = rng_bipolar(mut e.rng)
+            let car = match car_mode {
+                .Saw => rtb_saw(e.ph0, dph) * 0.7
+                .Pulse => rtb_pulse(e.ph0, dph, 0.35) * 0.65
+                .Chord => {
+                    let s0 = rtb_saw(e.ph0, dph)
+                    let s1 = rtb_saw(e.ph1, std.f32.min(dph * 1.259921, 0.45))
+                    let s2 = rtb_saw(e.ph2, std.f32.min(dph * 1.498307, 0.45))
+                    (s0 + s1 + s2) * 0.32
+                }
+                .Noise => nz * 0.65
+                .Sidechain => {
+                    let kl = if std.f32.is_finite(key.l[i]) { key.l[i] } else { 0.0 }
+                    let kr = if std.f32.is_finite(key.r[i]) { key.r[i] } else { 0.0 }
+                    clamp_f32(0.5 * (kl + kr), -4.0, 4.0)
+                }
+            }
+            e.ph0 = wrap01(e.ph0 + dph)
+            e.ph1 = wrap01(e.ph1 + dph * 1.259921)
+            e.ph2 = wrap01(e.ph2 + dph * 1.498307)
+
+            let sib_frac = clamp_f32(e.sib_env / (e.mod_env + 1.0e-5), 0.0, 1.0)
+            let n_amt = unv * (0.15 + 0.85 * sib_frac)
+            let exc = car * (1.0 - 0.5 * n_amt) + nz * (0.55 * n_amt)
+
+            let xm_f = e.mod_aa.step(xm)
+            let xc_f = e.car_aa.step(exc)
+            if e.dec_cnt == 0 {
+                e.y_prev = e.y_cur
+                e.y_cur = rtb_step_dec(mut e, xm_f, xc_f)
+            }
+            let frac = (e.dec_cnt + 1).to_f32() * inv_dec
+            e.dec_cnt += 1
+            if e.dec_cnt >= dec { e.dec_cnt = 0 }
+
+            let y_up = e.y_prev + frac * (e.y_cur - e.y_prev)
+            let y_rec = e.rec_lp.step(y_up)
+            let ay = y_rec.abs()
+            e.out_env = if ay > e.out_env { e.out_env + aea * (ay - e.out_env) } else { e.out_env + aer * (ay - e.out_env) }
+
+            let target_env = (1.0 - ef) * 0.25 + ef * std.f32.min(e.mod_env, 1.0)
+            let norm_g = if e.out_env > 1.0e-4 { clamp_f32(target_env / e.out_env, 0.0, 4.0) } else { 0.0 }
+            let y_shaped = e.tone_lp.step_lp(y_rec * norm_g) + sib * (unv * 0.35)
+            let wet = tanh7(e.dc_out.step(y_shaped))
+
+            if bypass || mix <= 0.0 {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                io.l[i] = denorm_guard(xl * dry_g + wet * mix)
+                io.r[i] = denorm_guard(xr * dry_g + wet * mix)
+            }
+        }
+    }
+
+    fn latency(_e: LiveTalkbox) -> u32 { 0u32 }
+    fn tail_s(_e: LiveTalkbox) -> f32 { 0.05 }
+}

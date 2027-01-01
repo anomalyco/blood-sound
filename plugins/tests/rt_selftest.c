@@ -73,7 +73,7 @@ static const clap_host_t g_host = {
     "bs-rt-selftest",
     "Anomaly",
     "https://github.com/anomalyco/blood-sound",
-    "0.1.0",
+    "0.2.0",
     host_get_ext,
     host_noop,
     host_noop,
@@ -289,10 +289,12 @@ static int run_bench(const clap_plugin_factory_t *fac) {
 
         /* Trigger a 4-note chord (or 3 drum hits) for realistic instrument load. */
         if (is_inst) {
-            if (strstr(d->id, "analog-drums")) {
+            if (strstr(d->id, "drums")) {
                 ev_add_note(&evs, 0, CLAP_EVENT_NOTE_ON, 36, 0.9);
                 ev_add_note(&evs, 0, CLAP_EVENT_NOTE_ON, 38, 0.8);
                 ev_add_note(&evs, 0, CLAP_EVENT_NOTE_ON, 42, 0.7);
+            } else if (strstr(d->id, ".sfx")) {
+                ev_add_note(&evs, 0, CLAP_EVENT_NOTE_ON, 36, 0.9);
             } else {
                 ev_add_note(&evs, 0, CLAP_EVENT_NOTE_ON, 60, 0.8);
                 ev_add_note(&evs, 0, CLAP_EVENT_NOTE_ON, 64, 0.75);
@@ -430,7 +432,7 @@ static int run_cycle(const char *path, Worker workers[NUM_WORKERS], bool full, b
     for (uint32_t i = 0; i < n; ++i) {
         const clap_plugin_descriptor_t *d = fac->get_plugin_descriptor(fac, i);
         bool is_inst = has_feature(d, CLAP_PLUGIN_FEATURE_INSTRUMENT);
-        int16_t test_key = strstr(d->id, "analog-drums") ? 36 : 60;
+        int16_t test_key = (strstr(d->id, "drums") || strstr(d->id, ".sfx")) ? 36 : 60;
 
         for (int ri = 0; ri < 3; ++ri) {
             double sr = rates[ri];

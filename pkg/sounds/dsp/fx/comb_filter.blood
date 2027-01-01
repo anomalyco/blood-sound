@@ -1,0 +1,307 @@
+/// Real-time zero-allocation tuned stereo feedforward and feedback resonant
+/// comb filter (`CombFilter`, `CombFilterSpec`). Uses 4-point cubic-Hermite
+/// fractional delay (`RateDelay.read_hermite`) with one-pole damping phase-delay
+/// compensation for accurate tuning up to 4 kHz, stereo cent detune, sine LFO
+/// modulation, and a soft-saturated feedback loop (`tanh7`) with DC blocking so
+/// `feedback = +-0.98` stays unconditionally bounded (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const CBK_MIN_HZ: f32 = 10.0
+priv const CBK_MAX_DELAY_S: f64 = 0.11
+
+/// Configuration for [[CombFilter]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct CombFilterSpec {
+    /// Fundamental comb frequency in Hz (`20..=4000`).
+    pub freq_hz: f32 = 220.0
+    /// Feedback gain (`-0.98..=0.98`; positive = all harmonics, negative = odd harmonics of `f/2`).
+    pub feedback: f32 = 0.7
+    /// Feedforward gain (`-1.0..=1.0`).
+    pub feedforward: f32 = 0.0
+    /// Feedback-loop one-pole lowpass damping cutoff in Hz (`300..=18000`).
+    pub damp_hz: f32 = 8000.0
+    /// Stereo detune spread in cents (`-100..=100`; L = `-0.5x`, R = `+0.5x`).
+    pub stereo_cents: f32 = 0.0
+    /// Pitch-modulation LFO rate in Hz (`0..=12`).
+    pub lfo_hz: f32 = 0.0
+    /// Pitch-modulation LFO depth in semitones (`0..=24`).
+    pub lfo_depth_st: f32 = 0.0
+    /// Feedback-loop soft-saturation drive in `0..=1`.
+    pub drive: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs the dry signal unchanged with zero latency.
+    pub bypass: bool = false
+}
+
+/// Tuned positive-feedback metallic resonator preset.
+pub fn CombFilterSpec.metallic_pluck() -> CombFilterSpec {
+    CombFilterSpec {
+        freq_hz: 220.0, feedback: 0.88, feedforward: 0.0, damp_hz: 6500.0,
+        stereo_cents: 8.0, drive: 0.15, mix: 0.7,
+    }
+}
+
+/// Hollow negative-feedback odd-harmonic tube resonator preset.
+pub fn CombFilterSpec.hollow_odd() -> CombFilterSpec {
+    CombFilterSpec {
+        freq_hz: 220.0, feedback: -0.85, feedforward: -0.3, damp_hz: 5200.0,
+        stereo_cents: 12.0, drive: 0.2, mix: 0.75,
+    }
+}
+
+/// Slowly modulated wide stereo resonant comb preset.
+pub fn CombFilterSpec.stereo_shimmer() -> CombFilterSpec {
+    CombFilterSpec {
+        freq_hz: 440.0, feedback: 0.78, feedforward: 0.35, damp_hz: 9500.0,
+        stereo_cents: 24.0, lfo_hz: 0.35, lfo_depth_st: 2.5, mix: 0.55,
+    }
+}
+
+/// Swept feedforward/feedback notch-comb preset.
+pub fn CombFilterSpec.flange_notch() -> CombFilterSpec {
+    CombFilterSpec {
+        freq_hz: 320.0, feedback: 0.55, feedforward: -0.85, damp_hz: 11000.0,
+        stereo_cents: 18.0, lfo_hz: 0.6, lfo_depth_st: 7.0, mix: 0.65,
+    }
+}
+
+/// Tuned stereo feedforward + feedback resonant comb filter (`Module` + `Effect`).
+pub struct CombFilter {
+    priv spec: CombFilterSpec
+    priv rate: SampleRate
+    priv in_l: RateDelay
+    priv in_r: RateDelay
+    priv fb_l: RateDelay
+    priv fb_r: RateDelay
+    priv damp_l: RatePole
+    priv damp_r: RatePole
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv lfo_ph: f32
+    priv lfo_inc: f32
+    priv lfo_depth: f32
+    priv base_fl: f32
+    priv base_fr: f32
+    priv cur_fl: f32
+    priv cur_fr: f32
+    priv fb: f32
+    priv ff: f32
+    priv damp_pd: f32
+    priv sat_in: f32
+    priv sat_out: f32
+    priv mix: f32
+    priv a_sm: f32
+    priv max_hz: f32
+    priv sr_f: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cbk_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cbk_recalc(mut e: CombFilter, snap: bool) {
+    let sr = e.rate.hz_f32()
+    e.sr_f = sr
+    e.max_hz = std.f32.min(8000.0, sr * 0.35)
+    let f0 = peq_san_f32(e.spec.freq_hz, 220.0, 20.0, std.f32.min(4000.0, e.max_hz))
+    let cents = peq_san_f32(e.spec.stereo_cents, 0.0, -100.0, 100.0)
+    let det = fast_exp2((0.5 * cents) / 1200.0)
+    e.base_fl = clamp_f32(f0 / det, CBK_MIN_HZ, e.max_hz)
+    e.base_fr = clamp_f32(f0 * det, CBK_MIN_HZ, e.max_hz)
+    if snap {
+        e.cur_fl = e.base_fl
+        e.cur_fr = e.base_fr
+    }
+    e.fb = peq_san_f32(e.spec.feedback, 0.7, -0.98, 0.98)
+    e.ff = peq_san_f32(e.spec.feedforward, 0.0, -1.0, 1.0)
+    let damp = peq_san_f32(e.spec.damp_hz, 8000.0, 300.0, std.f32.min(18000.0, sr * 0.46))
+    let alpha = e.rate.alpha(damp)
+    e.damp_l.set_alpha(alpha)
+    e.damp_r.set_alpha(alpha)
+    // Low-frequency phase delay of one-pole LP `y += a*(x - y)` in samples.
+    e.damp_pd = if alpha > 0.02 { (1.0 - alpha) / alpha } else { 0.0 }
+    e.dc_l.prepare(e.rate, 5.0)
+    e.dc_r.prepare(e.rate, 5.0)
+
+    let lfo_hz = peq_san_f32(e.spec.lfo_hz, 0.0, 0.0, 12.0)
+    e.lfo_inc = lfo_hz * e.rate.dt_f32()
+    e.lfo_depth = peq_san_f32(e.spec.lfo_depth_st, 0.0, 0.0, 24.0)
+
+    let drv = peq_san_f32(e.spec.drive, 0.0, 0.0, 1.0)
+    // At drive == 0, 4 * tanh7(y * 0.25) is near-linear for normal signals and strictly bounded to +-4.
+    let k = 0.25 + 2.25 * drv
+    e.sat_in = k
+    e.sat_out = 1.0 / k
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+    e.a_sm = e.rate.smooth_alpha(4.0, 1)
+}
+
+/// Creates a new [[CombFilter]] instance; call `prepare` before processing.
+pub fn CombFilter.new(spec: CombFilterSpec) -> CombFilter {
+    let e = CombFilter {
+        spec,
+        rate: SampleRate.studio(),
+        in_l: RateDelay.new(), in_r: RateDelay.new(),
+        fb_l: RateDelay.new(), fb_r: RateDelay.new(),
+        damp_l: RatePole.new(), damp_r: RatePole.new(),
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        lfo_ph: 0.0, lfo_inc: 0.0, lfo_depth: 0.0,
+        base_fl: 220.0, base_fr: 220.0,
+        cur_fl: 220.0, cur_fr: 220.0,
+        fb: 0.7, ff: 0.0, damp_pd: 0.5,
+        sat_in: 0.25, sat_out: 4.0, mix: 1.0,
+        a_sm: 0.005, max_hz: 8000.0, sr_f: 48000.0,
+        ready: false,
+    }
+    cbk_recalc(mut e, true)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn CombFilter.set_spec(mut e: CombFilter, spec: CombFilterSpec) {
+    e.spec = spec
+    cbk_recalc(mut e, false)
+}
+
+impl Module for CombFilter {
+    fn prepare(mut e: CombFilter, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.in_l.prepare(spec.rate, CBK_MAX_DELAY_S)
+        e.in_r.prepare(spec.rate, CBK_MAX_DELAY_S)
+        e.fb_l.prepare(spec.rate, CBK_MAX_DELAY_S)
+        e.fb_r.prepare(spec.rate, CBK_MAX_DELAY_S)
+        e.ready = true
+        cbk_recalc(mut e, true)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: CombFilter, _seed: u64) {
+        e.in_l.reset(); e.in_r.reset()
+        e.fb_l.reset(); e.fb_r.reset()
+        e.damp_l.reset(); e.damp_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.lfo_ph = 0.0
+        e.cur_fl = e.base_fl
+        e.cur_fr = e.base_fr
+    }
+
+    fn describe(e: CombFilter, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "freq_hz", label: "Freq", lo: 20.0, hi: 4000.0, nominal: e.spec.freq_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: -0.98, hi: 0.98, nominal: e.spec.feedback, role: .Mix })
+        rows.push(ParamDesc { key: "feedforward", label: "Feedforward", lo: -1.0, hi: 1.0, nominal: e.spec.feedforward, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "Damp", lo: 300.0, hi: 18000.0, nominal: e.spec.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_cents", label: "Stereo", lo: -100.0, hi: 100.0, nominal: e.spec.stereo_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "lfo_hz", label: "LFO Rate", lo: 0.0, hi: 12.0, nominal: e.spec.lfo_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lfo_depth_st", label: "LFO Depth", lo: 0.0, hi: 24.0, nominal: e.spec.lfo_depth_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: e.spec.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: CombFilter, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.freq_hz = v[0]; s.feedback = v[1]; s.feedforward = v[2]
+        s.damp_hz = v[3]; s.stereo_cents = v[4]; s.lfo_hz = v[5]
+        s.lfo_depth_st = v[6]; s.drive = v[7]; s.mix = v[8]
+        s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for CombFilter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: CombFilter, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if e.spec.bypass {
+            for i in lo..hi {
+                if !std.f32.is_finite(io.l[i]) { io.l[i] = 0.0 }
+                if !std.f32.is_finite(io.r[i]) { io.r[i] = 0.0 }
+            }
+            return
+        }
+        let sr = e.sr_f
+        let max_hz = e.max_hz
+        let fb = e.fb
+        let ff = e.ff
+        let pd = e.damp_pd
+        let sin_k = e.sat_in
+        let sout_k = e.sat_out
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let a_sm = e.a_sm
+        let has_lfo = e.lfo_inc > 0.0 && e.lfo_depth > 0.0
+        let has_ff = ff != 0.0
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            e.cur_fl += a_sm * (e.base_fl - e.cur_fl)
+            e.cur_fr += a_sm * (e.base_fr - e.cur_fr)
+
+            let mod_r = if has_lfo {
+                let s = fast_sin01(e.lfo_ph)
+                e.lfo_ph = wrap01(e.lfo_ph + e.lfo_inc)
+                fast_exp2((s * e.lfo_depth) / 12.0)
+            } else {
+                1.0
+            }
+            let fl = clamp_f32(e.cur_fl * mod_r, CBK_MIN_HZ, max_hz)
+            let fr = clamp_f32(e.cur_fr * mod_r, CBK_MIN_HZ, max_hz)
+            let dl = sr / fl
+            let dr = sr / fr
+            let pd_l = std.f32.min(pd, dl * 0.45)
+            let pd_r = std.f32.min(pd, dr * 0.45)
+            // Read before write: buf[head] is sample n-1, so delay d reads at d - 1.
+            let dfb_l = std.f32.max(1.0, dl - pd_l - 1.0)
+            let dfb_r = std.f32.max(1.0, dr - pd_r - 1.0)
+
+            let xdl = if has_ff { e.in_l.read_hermite(std.f32.max(1.0, dl - 1.0)) } else { 0.0 }
+            let xdr = if has_ff { e.in_r.read_hermite(std.f32.max(1.0, dr - 1.0)) } else { 0.0 }
+            let ydl = e.dc_l.step(e.damp_l.step_lp(e.fb_l.read_hermite(dfb_l)))
+            let ydr = e.dc_r.step(e.damp_r.step_lp(e.fb_r.read_hermite(dfb_r)))
+
+            let raw_l = xl + ff * xdl + fb * ydl
+            let raw_r = xr + ff * xdr + fb * ydr
+            let wl = sout_k * tanh7(raw_l * sin_k)
+            let wr = sout_k * tanh7(raw_r * sin_k)
+
+            e.in_l.write(xl)
+            e.in_r.write(xr)
+            e.fb_l.write(cbk_flush(wl))
+            e.fb_r.write(cbk_flush(wr))
+
+            if mix <= 0.0 {
+                io.l[i] = cbk_flush(xl)
+                io.r[i] = cbk_flush(xr)
+            } else if mix >= 1.0 {
+                io.l[i] = cbk_flush(wl)
+                io.r[i] = cbk_flush(wr)
+            } else {
+                io.l[i] = cbk_flush(xl * dry_g + wl * mix)
+                io.r[i] = cbk_flush(xr * dry_g + wr * mix)
+            }
+        }
+        if hi == QUANTUM {
+            e.damp_l.flush(); e.damp_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+        }
+    }
+
+    fn latency(_e: CombFilter) -> u32 { 0u32 }
+    fn tail_s(e: CombFilter) -> f32 {
+        let afb = e.fb.abs()
+        if afb < 0.01 { return 0.02 }
+        let t = 1.0 / std.f32.max(e.base_fl, 20.0)
+        clamp_f32(-6.907755 * t / std.f32.ln(afb), 0.02, 4.0)
+    }
+}
