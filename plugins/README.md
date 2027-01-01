@@ -8,7 +8,7 @@ No third-party plugin SDK is vendored in this repository. CMake fetches permissi
 
 Supported platforms: **macOS arm64** (15.0+) and **Linux** (x86_64 and arm64). Windows x86_64 and Intel macOS are waiting on upstream Blood `--emit staticlib` support (see Notes and Limitations below).
 
-Requirements: Blood `0.0.29`, CMake `>= 3.21`, a C11/C++17 compiler (`clang` or `gcc`), and `git`.
+Requirements: Blood `0.0.30`, CMake `>= 3.21`, a C11/C++17 compiler (`clang` or `gcc`; Blood `0.0.30` requires Apple Clang 17+ on macOS arm64 and Clang 18+ on Linux arm64), and `git`.
 
 ```bash
 # Build CLAP + VST3 + AUv2 (macOS) or CLAP + VST3 + LV2 (Linux)
@@ -148,9 +148,9 @@ All effects include a `Bypass` parameter (latency-compensated on every plugin wi
     ~/Library/Audio/Plug-Ins/VST3/BloodSound.vst3 \
     ~/Library/Audio/Plug-Ins/Components/BloodSound.component
   ```
-- **Windows and Intel macOS:** Blood `0.0.29` supports `--emit staticlib` on arm64 Apple and Linux/Android ELF targets only (`x86_64-pc-windows-msvc` and `x86_64-apple-darwin` are not supported yet). CMake already carries the MSVC link/compile rules so Windows CLAP and VST3 builds can be enabled once Blood adds Windows `staticlib` output.
+- **Windows and Intel macOS:** Blood `0.0.30` supports `--emit staticlib` on arm64 Apple and Linux/Android ELF targets only (`x86_64-pc-windows-msvc` and `x86_64-apple-darwin` are not supported yet). CMake already carries the MSVC link/compile rules so Windows CLAP and VST3 builds can be enabled once Blood adds Windows `staticlib` output.
 - **No AAX (Pro Tools):** Avid's AAX SDK is proprietary and requires a signed developer agreement plus PACE/iLok signing for distribution, so AAX is not included.
-- **Thread-attach and unload behavior:** `bs_plugin_process` performs zero heap allocations once a thread has called `bs_plug_rt_thread_enter()`. The very first call on a brand-new host worker thread performs one small runtime registration allocation (4,832 bytes on Linux x86_64) and registers a `pthread_key` exit hook. Because Blood `0.0.29` does not unregister that key on library unload, the Linux bundles link with `-Wl,-z,nodelete` and macOS bundles pin themselves with `RTLD_NODELETE` so host worker threads that outlive `dlclose()` exit safely.
+- **Thread-attach and unload behavior:** `bs_plugin_process` performs zero heap allocations once a thread has called `bs_plug_rt_thread_enter()`. The very first call on a brand-new host worker thread performs one small runtime registration allocation (4,832 bytes on Linux x86_64) and registers a `pthread_key` exit hook. Because Blood `0.0.30` does not unregister that key on library unload, the Linux bundles link with `-Wl,-z,nodelete` and macOS bundles pin themselves with `RTLD_NODELETE` so host worker threads that outlive `dlclose()` exit safely.
 
 ## Licensing
 

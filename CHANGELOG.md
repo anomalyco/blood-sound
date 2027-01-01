@@ -13,6 +13,8 @@ All notable changes to `blood-sound` are documented in this file.
 
 ### Changed
 
+- **Toolchain:** bump the pinned Blood compiler from `0.0.29` to `0.0.30` (requires Apple Clang 17+
+  on macOS arm64 and Clang 18+ on Linux arm64; Clang 16+ on x86_64).
 - **Solo violin with a measured bow stroke (#22):** `solo_violin` takes over a string that still moves.
   After a slow, calm stroke the upper partials are back first and the lower ones fill up as the bow
   gathers speed. In quicker or vibrated playing everything returns together, with more grain in the hair

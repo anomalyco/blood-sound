@@ -1,7 +1,7 @@
 # Architecture
 
 `blood-sound` is a deterministic, offline-first audio synthesis, voice-processing, and scoring
-workspace written in pure Blood (`0.0.29`). All DSP, verification, server, and CLI code is Blood
+workspace written in pure Blood (`0.0.30`). All DSP, verification, server, and CLI code is Blood
 with zero `unsafe` and zero Python; `pkg/sounds*` remain 100% pure Blood with zero C FFI. The only
 non-Blood files are `studio/web/` (HTML/CSS/JS and an `AudioWorklet` recorder),
 `live/web/piano_worklet.js` (and its silent test `live/web/piano_worklet_test.mjs`), the C11 CoreAudio/CoreMIDI host and AppKit/Swift GUI in `live/macos/`
