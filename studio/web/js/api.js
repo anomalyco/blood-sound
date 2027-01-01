@@ -1,4 +1,4 @@
-import { MAX_DOCS, touchDoc, trimDocs } from "./doc_cache.js";
+import { createDocLoader } from "./doc_cache.js";
 import { IOS, NARROW, S, clamp, list, media, num, sentence, sleep, takeStamp } from "./state.js";
 import { P, clipArrived } from "./audio.js";
 import { flash, queueRender, toast } from "./views.js";
@@ -64,39 +64,18 @@ const docs = new Map();
 let docTick = 0;
 
 // Returns what is known now: undefined while loading, null when the file isn't there. Loads or refreshes on its own.
-function doc(url, stamp) {
-  if (!url) return null;
-  let e = docs.get(url);
-  if (e && e.stamp === stamp && !(e.retry && Date.now() > e.retry)) {
-    touchDoc(docs, url, e);
-    return e.value;
-  }
-  if (!e) {
-    e = { value: undefined };
-    docs.set(url, e);
-    trimDocs(docs, MAX_DOCS);
-  } else {
-    touchDoc(docs, url, e);
-  }
-  e.stamp = stamp;
-  e.retry = 0;
-  const mark = (e.mark = {});
-  limited(async () => {
+const doc = createDocLoader(docs, {
+  fetchDoc: (url) => limited(async () => {
     const res = await fetch(url);
     if (res.status === 404) return null;
     if (!res.ok) throw new ApiError(res.status);
     return res.json();
-  }).catch(() => {
-    if (e.mark === mark) e.retry = Date.now() + 8000;
-    return e.value === undefined ? null : e.value;
-  }).then((value) => {
-    if (e.mark !== mark || docs.get(url) !== e) return;
-    e.value = value;
+  }),
+  onCommit: () => {
     docTick++;
     queueRender();
-  });
-  return e.value;
-}
+  },
+});
 
 // Checked again after every change to the song. An unchanged file costs one small 304.
 const docStamp = (t) => takeStamp(t) + "|" + S.rev;
