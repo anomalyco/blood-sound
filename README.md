@@ -3,12 +3,12 @@
 
 **A code-first sound studio written in [Blood](https://github.com/anomalyco/blood).**
 
-[Quick start](#quick-start) · [Library](#use-as-a-library) · [Live piano](#live-piano-and-studio) · [Agent skill](skills/blood-sound/SKILL.md) · [Architecture](ARCHITECTURE.md)
+[Quick start](#quick-start) · [Library](#use-as-a-library) · [DAW plugins](#daw-plugins) · [Live piano](#live-piano-and-studio) · [Agent skill](skills/blood-sound/SKILL.md) · [Architecture](ARCHITECTURE.md)
 
 </div>
 
 > [!WARNING]
-> **blood-sound is early (`0.1.1`) and will change a lot, with no backward compatibility before `1.0`.**
+> **blood-sound is early (`0.2.0`) and will change a lot, with no backward compatibility before `1.0`.**
 > It targets Blood `0.0.29`.
 
 Physically modeled instruments, pianos, horns, guitars, synths, keyboard clicks, whooshes, foley,
@@ -20,17 +20,24 @@ result and draw it as a PNG without playing it.
 
 ## What's inside
 
-- **Instruments.** 91 catalog entries in 11 families (7 pianos, 20 strings, 10 horns, 10 voices,
-  9 woodwinds, 11 mallets, 6 keys and organs, 10 synths, 8 hybrids, plates and found objects), plus
-  standalone studio-grade piano, key, organ, guitar, bass and texture engines, and 41 drum pieces in
-  10 styles.
+- **Instruments.** 122 catalog entries in 11 families (7 pianos, 35 strings, 26 synths with 16
+  playable in `Piece` and 10 `Score` synths, 10 horns, 10 voices, 11 mallets, 9 woodwinds, 6 keys
+  and organs, and 8 hybrids, plates and found objects), defaulting to promoted studio engines
+  (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 2 standalone guitar-family engines
+  (`single_coil_twang`, `banjo`) via `guitar_family_entries()`, and 41 drum pieces in 10 styles.
 - **Foley and SFX.** 143 named presets in `sfx_catalog` (explosions, impacts, shatter, liquids,
   footsteps, cloth, mechanical, ambience, farts, body foley, fire, weather, tactile UI and
   whooshes), plus `MechKeyboard` (10 switch presets) and close-mic foley engines.
-- **Rooms and FX.** `Room3d` and hybrid room capture with 3D early reflections, a 32-line reverb,
-  4 measured room IRs, 9 short speaker-cabinet IRs, tube amps, studio bus FX, preamps and tape.
-- **Voice.** Physically modeled speech (`speak`) and choirs, 8 repair presets plus harmonic
-  de-click and adaptive de-ess, 10 voice effects, transcription, and prosody with word alignment.
+- **Rooms and FX.** 59 rate-aware `Chain` effects (EQ, dynamic EQ, linear-phase EQ, dynamics,
+  multiband, saturation, modulation, delays, reverbs, IR reverb, pitch/formant/subharmonic,
+  pedalboard, tube amps, studio bus FX, preamps and tape), plus `Room3d` and hybrid room capture
+  with 3D early reflections, a 32-line reverb, 4 measured room IRs and 9 short speaker-cabinet IRs.
+- **DAW plugins.** 40 plugins (12 instruments and 28 audio effects) built from one zero-allocation
+  pure-Blood static library as CLAP, VST3, AUv2 (macOS arm64) and LV2 (Linux).
+- **Voice.** Physically modeled speech (`speak`) and cascade-formant choirs, 8 repair presets
+  (`voice-clean`) plus de-clip, de-crackle, de-wind, spectral gate, resonance tamer, harmonic
+  de-click and adaptive de-ess, 10 voice effects (`voice-mod`), transcription, and prosody with
+  word alignment.
 - **Composition.** `Piece` for beat-based songs, `Score` for cues, loops and trailers, 28 finished
   `band` charts, and 7 solo-piano pieces with hand, finger and pedal cues.
 - **Checks.** Loudness, true peak, clicks, stereo, loop seams and per-check failure reasons in
@@ -57,7 +64,7 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 91 instruments and 10 kits
+./scripts/sounds instruments                                     # 122 instruments and 10 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
 ./scripts/sounds drums --list                                    # 41 pieces, 10 styles
 ./scripts/sounds sfx --list                                      # 143 procedural SFX presets
@@ -81,11 +88,11 @@ Package {
     deps: [
         Dep {
             name: "sounds"
-            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.1.1", path: "pkg/sounds" }
+            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.2.0", path: "pkg/sounds" }
         }
         Dep {
             name: "sounds.io"
-            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.1.1", path: "pkg/sounds/io" }
+            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.2.0", path: "pkg/sounds/io" }
             caps: [.Fs]
         }
     ]
@@ -124,6 +131,21 @@ Blood examples, presets and flags for `SfxTimeline` foley, the 143-preset SFX ca
 voice suite are in [foley-and-voice.md](skills/blood-sound/references/foley-and-voice.md) and
 [sfx-pack.md](skills/blood-sound/references/sfx-pack.md).
 
+## DAW plugins
+
+40 plugins (12 instruments and 28 audio effects) compile from `sounds.plugins` (`caps: []`, zero
+`unsafe`) into CLAP, VST3, AUv2 (macOS arm64, 15.0+) and LV2 (Linux x86_64 and arm64, optional
+macOS). Prebuilt release zips are attached to GitHub Releases; macOS binaries are ad-hoc signed and
+not yet Apple-notarized. Windows x86_64 and Intel macOS are waiting on upstream Blood
+`--emit staticlib` support. See [plugins/README.md](plugins/README.md) for the full plugin table,
+install paths, and DAW notes.
+
+```sh
+./scripts/sounds plugins-build            # target/plugins/dist (CLAP, VST3, AUv2/LV2)
+./scripts/sounds plugins-install --dry-run
+./scripts/sounds plugins-install          # copy into user-local DAW plugin folders
+```
+
 ## Live piano and Studio
 
 Every piano but `close_grand` shares one allocation-free C ABI engine and a freestanding `wasm32`
@@ -152,9 +174,9 @@ on the other and their types are not interchangeable.
 
 ## Verification and docs
 
-The 10-member workspace is mapped in [ARCHITECTURE.md](ARCHITECTURE.md#workspace-members). The four
-`pkg/` libraries have no `unsafe`, no C FFI and no live host `provide`: `sounds`, `sounds.verify`
-and `sounds.live` keep `caps: []`, `sounds.io` declares `caps: [.Fs]`, and `sounds.stage` declares
+The 11-member workspace is mapped in [ARCHITECTURE.md](ARCHITECTURE.md#workspace-members). The four
+`pkg/` libraries have no `unsafe`, no C FFI and no live host `provide`: `sounds`, `sounds.verify`,
+`sounds.live` and `sounds.plugins` keep `caps: []`, `sounds.io` declares `caps: [.Fs]`, and `sounds.stage` declares
 `caps: [.Fs, .Stdio, .Env, .Scheduler]`. Run `./scripts/sounds check` for the full gate, and
 `./scripts/sounds pkg-smoke` to test standalone external `.Git` consumers against `HEAD`.
 
