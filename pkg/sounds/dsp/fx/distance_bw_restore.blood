@@ -1,0 +1,634 @@
+/// Two real-time, zero-allocation spatial-depth and spectral-repair processors:
+/// [[DistancePanner]] (zero-latency physically modeled near-to-far acoustic
+/// distance processor, `0.2..=80 m`, with proximity LF, ISO-style air
+/// absorption, ITD/ILD width narrowing, early reflections, and 4-line Hadamard
+/// FDN tail) and [[BandwidthRestore]] (2x-oversampled high-frequency
+/// restoration for dull/narrowband recordings with voiced/unvoiced split,
+/// optional cutoff auto-detection, and delta audition; exact 15-sample latency).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// DistancePanner: physically modeled acoustic depth/distance (zero latency)
+// ---------------------------------------------------------------------------
+
+priv const DSPN_IN_CLAMP: f32 = 32.0
+priv const DSPN_PI: f32 = 3.14159265
+priv const DSPN_ITD_MAX_S: f64 = 0.004
+priv const DSPN_ER_MAX_S: f64 = 0.16
+priv const DSPN_FDN_MAX_S: f64 = 0.085
+priv const DSPN_ER_MS: [f32; 6] = [4.7, 9.3, 15.1, 22.7, 31.9, 43.3]
+priv const DSPN_ER_GL: [f32; 6] = [0.42, -0.24, 0.31, -0.18, 0.22, -0.14]
+priv const DSPN_ER_GR: [f32; 6] = [-0.26, 0.40, -0.19, 0.30, -0.15, 0.21]
+priv const DSPN_FDN_MS: [f32; 4] = [29.7, 37.1, 43.3, 53.9]
+
+/// Configuration for [[DistancePanner]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DistancePannerSpec {
+    /// Virtual source distance in meters (`0.2..=80`, reference `1.0 m`).
+    pub distance_m: f32 = 3.0
+    /// Horizontal pan azimuth in `-1..=1` (`-1` = left, `0` = center, `+1` = right).
+    pub azimuth: f32 = 0.0
+    /// ISO-style atmospheric HF absorption strength in `0..=1`.
+    pub air_damp: f32 = 0.7
+    /// Near-field proximity LF boost / far LF thinning in `0..=1`.
+    pub proximity: f32 = 0.5
+    /// Virtual room size in `0.1..=1.0`.
+    pub room_size: f32 = 0.5
+    /// Diffuse late-tail level in `0..=1`.
+    pub room_mix: f32 = 0.45
+    /// Early-reflection cluster level in `0..=1`.
+    pub early_level: f32 = 0.5
+    /// Loudness compensation in `0..=1` (`0` = inverse-distance drop, `1` = depth-only).
+    pub level_comp: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Intimate near-field close-mic preset (`0.35 m`).
+pub fn DistancePannerSpec.close_mic() -> DistancePannerSpec {
+    DistancePannerSpec { distance_m: 0.35, azimuth: 0.0, air_damp: 0.3, proximity: 0.8, room_size: 0.25, room_mix: 0.1, early_level: 0.18, level_comp: 0.65, mix: 1.0, }
+}
+
+/// Natural mid-stage ensemble placement preset (`5.5 m`).
+pub fn DistancePannerSpec.mid_stage() -> DistancePannerSpec {
+    DistancePannerSpec { distance_m: 5.5, azimuth: -0.25, air_damp: 0.65, proximity: 0.4, room_size: 0.55, room_mix: 0.45, early_level: 0.6, level_comp: 0.5, mix: 1.0, }
+}
+
+/// Realistic distant back-of-hall preset (`28 m`).
+pub fn DistancePannerSpec.back_of_hall() -> DistancePannerSpec {
+    DistancePannerSpec { distance_m: 28.0, azimuth: 0.2, air_damp: 0.85, proximity: 0.5, room_size: 0.88, room_mix: 0.78, early_level: 0.72, level_comp: 0.0, mix: 1.0, }
+}
+
+/// Loudness-compensated depth-only distant placement preset (`22 m`).
+pub fn DistancePannerSpec.depth_only_far() -> DistancePannerSpec {
+    DistancePannerSpec { distance_m: 22.0, azimuth: 0.0, air_damp: 0.8, proximity: 0.45, room_size: 0.75, room_mix: 0.68, early_level: 0.65, level_comp: 1.0, mix: 1.0, }
+}
+
+/// Zero-latency physically modeled acoustic distance panner (`Module` + `Effect`).
+pub struct DistancePanner {
+    priv spec: DistancePannerSpec
+    priv rate: SampleRate
+    priv prox_l: RateBiquad, priv prox_r: RateBiquad
+    priv air_hs_l: RateBiquad, priv air_hs_r: RateBiquad
+    priv air_lp_l: RateBiquad, priv air_lp_r: RateBiquad
+    priv itd_l: RateDelay, priv itd_r: RateDelay
+    priv er_buf: RateDelay
+    priv er_lp: RatePole
+    priv fdn: [RateDelay; 4]
+    priv fdn_lp: [RatePole; 4]
+    priv fdn_len: [u64; 4]
+    priv fdn_g: [f32; 4]
+    priv er_tap: [u64; 6]
+    priv itd_dl: f32
+    priv itd_dr: f32
+    priv width: f32
+    priv pan_l: f32, priv pan_r: f32
+    priv dir_g: f32
+    priv er_g: f32
+    priv rv_g: f32
+    priv t60: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dspn_recalc(mut e: DistancePanner) {
+    let s = e.spec
+    let sr = e.rate.hz_f32()
+    let max_f = std.f32.max(sr * 0.44, 1000.0)
+    let d = peq_san_f32(s.distance_m, 3.0, 0.2, 80.0)
+    let az = peq_san_f32(s.azimuth, 0.0, -1.0, 1.0)
+    let damp = peq_san_f32(s.air_damp, 0.7, 0.0, 1.0)
+    let prox = peq_san_f32(s.proximity, 0.5, 0.0, 1.0)
+    let rsz = peq_san_f32(s.room_size, 0.5, 0.1, 1.0)
+    let rmx = peq_san_f32(s.room_mix, 0.45, 0.0, 1.0)
+    let elv = peq_san_f32(s.early_level, 0.5, 0.0, 1.0)
+    let lcomp = peq_san_f32(s.level_comp, 0.0, 0.0, 1.0)
+
+    let far = clamp_f32((d - 0.5) / (d + 3.5), 0.0, 0.96)
+    let raw_dir = clamp_f32(1.0 / (0.35 + 0.65 * d), 0.015, 1.75)
+    let room_d = 0.6 + 0.4 * d
+    let er_raw = elv * (0.12 + 0.65 * far) / std.f32.sqrt(room_d)
+    let rv_raw = rmx * (0.08 + 0.85 * far) * fast_exp2(-0.35 * fast_log2(room_d))
+    let est = std.f32.sqrt(raw_dir * raw_dir + 0.35 * er_raw * er_raw + 0.45 * rv_raw * rv_raw)
+    let comp_g = 1.0 + lcomp * (clamp_f32(1.0 / std.f32.max(est, 0.02), 0.5, 16.0) - 1.0)
+    e.dir_g = raw_dir * comp_g
+    e.er_g = er_raw * comp_g
+    e.rv_g = rv_raw * comp_g
+
+    // Near-field proximity LF boost below 1.5 m; slight LF thinning far away.
+    let prox_db = if d < 1.5 {
+        let t = (1.5 - d) / 1.3
+        prox * 7.0 * t * std.f32.sqrt(t)
+    } else {
+        -prox * 1.5 * far
+    }
+    let pf = RateBiquad.low_shelf(e.rate, 160.0, 0.6, prox_db)
+    e.prox_l.set_coeffs(pf); e.prox_r.set_coeffs(pf)
+
+    // ISO-style atmospheric HF absorption (high-shelf + gentle 12 dB/oct LP).
+    let eff_d = std.f32.max(0.0, d - 0.5) * damp
+    let hs_db = clamp_f32(-0.22 * eff_d, -16.0, 0.0)
+    let hs = RateBiquad.high_shelf(e.rate, std.f32.min(4200.0, max_f * 0.7), 0.55, hs_db)
+    e.air_hs_l.set_coeffs(hs); e.air_hs_r.set_coeffs(hs)
+    let lp_hz = clamp_f32(20000.0 / (1.0 + 0.16 * eff_d), 1400.0, max_f)
+    let lp = RateBiquad.lowpass(e.rate, lp_hz, 0.62)
+    e.air_lp_l.set_coeffs(lp); e.air_lp_r.set_coeffs(lp)
+
+    // Stereo width narrowing and distance-softened ITD/ILD panning.
+    e.width = 1.0 / (1.0 + 0.22 * std.f32.max(0.0, d - 1.0))
+    let az_eff = az * (1.0 - 0.35 * far)
+    let ang = (0.5 + 0.5 * az_eff) * (DSPN_PI * 0.5)
+    e.pan_l = 1.41421356 * std.f32.cos(ang)
+    e.pan_r = 1.41421356 * std.f32.sin(ang)
+    let itd_max = std.f32.max(e.itd_l.cap().to_f32() - 3.0, 1.0)
+    let itd_s = clamp_f32(0.00065 * az_eff.abs() * sr, 0.0, itd_max - 1.0)
+    if az_eff >= 0.0 { e.itd_dl = 1.0 + itd_s; e.itd_dr = 1.0 }
+    else { e.itd_dl = 1.0; e.itd_dr = 1.0 + itd_s }
+
+    // Initial time-delay gap shrinks with distance; 6 asymmetric ER taps.
+    let itdg_ms = (26.0 * (1.0 - 0.8 * far) + 3.0) * (0.4 + 0.8 * rsz)
+    let er_cap = if e.er_buf.cap() > 4 { e.er_buf.cap() - 2 } else { 2u64 }
+    let er_scale = 0.5 + 0.8 * rsz
+    for k in 0..6 {
+        let ms = itdg_ms + DSPN_ER_MS[k] * er_scale
+        let smp = std.f32.max(ms * 0.001 * sr, 1.0).to_u64()
+        e.er_tap[k] = std.num.min(smp, er_cap)
+    }
+    e.er_lp.set_lp(e.rate, clamp_f32(6500.0 - 3200.0 * damp * far, 1800.0, max_f))
+
+    // Compact 4-line Hadamard FDN diffuse tail.
+    let t60 = 0.35 + 1.45 * rsz
+    e.t60 = t60
+    let fdn_scale = 0.45 + 0.9 * rsz
+    let damp_hz = clamp_f32(2800.0 + 5500.0 * (1.0 - 0.5 * damp), 1500.0, max_f)
+    for k in 0..4 {
+        let cap = if e.fdn[k].cap() > 4 { e.fdn[k].cap() - 2 } else { 2u64 }
+        let len_s = DSPN_FDN_MS[k] * fdn_scale * 0.001
+        let smp = std.num.min(std.f32.max(len_s * sr, 8.0).to_u64(), cap)
+        e.fdn_len[k] = smp
+        let actual_s = smp.to_f32() / std.f32.max(sr, 1000.0)
+        e.fdn_g[k] = clamp_f32(fast_exp(-6.907755 * actual_s / t60), 0.1, 0.96)
+        e.fdn_lp[k].set_lp(e.rate, damp_hz)
+    }
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[DistancePanner]]; call `prepare` before `process`.
+pub fn DistancePanner.new(spec: DistancePannerSpec) -> DistancePanner {
+    let id = RateBiquad.identity()
+    let e = DistancePanner {
+        spec, rate: SampleRate.studio(),
+        prox_l: id, prox_r: id, air_hs_l: id, air_hs_r: id, air_lp_l: id, air_lp_r: id,
+        itd_l: RateDelay.new(), itd_r: RateDelay.new(),
+        er_buf: RateDelay.new(), er_lp: RatePole.new(),
+        fdn: [RateDelay.new(), RateDelay.new(), RateDelay.new(), RateDelay.new()],
+        fdn_lp: [RatePole.new(), RatePole.new(), RatePole.new(), RatePole.new()],
+        fdn_len: [64u64; 4], fdn_g: [0.7; 4], er_tap: [32u64; 6],
+        itd_dl: 1.0, itd_dr: 1.0, width: 1.0, pan_l: 1.0, pan_r: 1.0,
+        dir_g: 1.0, er_g: 0.2, rv_g: 0.2, t60: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    dspn_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates distance-panner parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn DistancePanner.set_spec(mut e: DistancePanner, spec: DistancePannerSpec) { e.spec = spec; dspn_recalc(mut e) }
+
+/// Returns the current [[DistancePannerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn DistancePanner.spec(e: DistancePanner) -> DistancePannerSpec { e.spec }
+
+impl Module for DistancePanner {
+    fn prepare(mut e: DistancePanner, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.itd_l.prepare(spec.rate, DSPN_ITD_MAX_S); e.itd_r.prepare(spec.rate, DSPN_ITD_MAX_S)
+        e.er_buf.prepare(spec.rate, DSPN_ER_MAX_S)
+        for k in 0..4 { e.fdn[k].prepare(spec.rate, DSPN_FDN_MAX_S) }
+        e.ready = true; dspn_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: DistancePanner, _seed: u64) {
+        e.prox_l.reset(); e.prox_r.reset()
+        e.air_hs_l.reset(); e.air_hs_r.reset(); e.air_lp_l.reset(); e.air_lp_r.reset()
+        e.itd_l.reset(); e.itd_r.reset(); e.er_buf.reset(); e.er_lp.reset()
+        for k in 0..4 { e.fdn[k].reset(); e.fdn_lp[k].reset() }
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: DistancePanner, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "distance_m", label: "Distance", lo: 0.2, hi: 80.0, nominal: s.distance_m, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "azimuth", label: "Azimuth", lo: -1.0, hi: 1.0, nominal: s.azimuth, unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "air_damp", label: "Air Damp", lo: 0.0, hi: 1.0, nominal: s.air_damp, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "proximity", label: "Proximity", lo: 0.0, hi: 1.0, nominal: s.proximity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "room_size", label: "Room Size", lo: 0.1, hi: 1.0, nominal: s.room_size, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "room_mix", label: "Room Mix", lo: 0.0, hi: 1.0, nominal: s.room_mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "early_level", label: "Early Refl", lo: 0.0, hi: 1.0, nominal: s.early_level, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "level_comp", label: "Level Comp", lo: 0.0, hi: 1.0, nominal: s.level_comp, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: DistancePanner, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.distance_m = v[0]; s.azimuth = v[1]; s.air_damp = v[2]; s.proximity = v[3]
+        s.room_size = v[4]; s.room_mix = v[5]; s.early_level = v[6]; s.level_comp = v[7]
+        s.mix = v[8]; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for DistancePanner {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: DistancePanner, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.prox_l.flush(); e.prox_r.flush()
+            e.air_hs_l.flush(); e.air_hs_r.flush(); e.air_lp_l.flush(); e.air_lp_r.flush()
+            e.er_lp.flush()
+            for k in 0..4 { e.fdn_lp[k].flush() }
+        }
+        let wid = e.width; let pl = e.pan_l; let pr = e.pan_r
+        let idl = e.itd_dl; let idr = e.itd_dr
+        let dg_dir = e.dir_g; let eg = e.er_g; let rg = e.rv_g
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -DSPN_IN_CLAMP, DSPN_IN_CLAMP)
+            let ir = clamp_f32(xr, -DSPN_IN_CLAMP, DSPN_IN_CLAMP)
+            let mid = 0.5 * (il + ir); let side = 0.5 * (il - ir) * wid
+            let fl = e.air_lp_l.step(e.air_hs_l.step(e.prox_l.step(mid + side)))
+            let fr = e.air_lp_r.step(e.air_hs_r.step(e.prox_r.step(mid - side)))
+            e.itd_l.write(fl * pl); e.itd_r.write(fr * pr)
+            let dl = e.itd_l.read_lin(idl) * dg_dir
+            let dr = e.itd_r.read_lin(idr) * dg_dir
+            let send = e.er_lp.step_lp(0.5 * (fl + fr))
+            e.er_buf.write(send)
+            let erl: f32 = 0.0; let err: f32 = 0.0
+            for k in 0..6 {
+                let tv = e.er_buf.read_int(e.er_tap[k])
+                erl += tv * DSPN_ER_GL[k]; err += tv * DSPN_ER_GR[k]
+            }
+            let a = e.fdn_lp[0].step_lp(e.fdn[0].read_int(e.fdn_len[0])) * e.fdn_g[0]
+            let b = e.fdn_lp[1].step_lp(e.fdn[1].read_int(e.fdn_len[1])) * e.fdn_g[1]
+            let c = e.fdn_lp[2].step_lp(e.fdn[2].read_int(e.fdn_len[2])) * e.fdn_g[2]
+            let d = e.fdn_lp[3].step_lp(e.fdn[3].read_int(e.fdn_len[3])) * e.fdn_g[3]
+            let fin = 0.28 * (send + 0.35 * (erl + err))
+            e.fdn[0].write(0.5 * (a + b + c + d) + fin)
+            e.fdn[1].write(0.5 * (a - b + c - d) - fin)
+            e.fdn[2].write(0.5 * (a + b - c - d) + fin)
+            e.fdn[3].write(0.5 * (a - b - c + d) - fin)
+            let rvl = 0.55 * (a + c - b)
+            let rvr = 0.55 * (b + d - a)
+            let wl = dl + erl * eg + rvl * rg
+            let wr = dr + err * eg + rvr * rg
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: DistancePanner) -> u32 { 0u32 }
+    fn tail_s(e: DistancePanner) -> f32 { e.t60 + 0.1 }
+}
+
+// ---------------------------------------------------------------------------
+// BandwidthRestore: 2x-OS HF restoration with voiced/unvoiced split (15-smp)
+// ---------------------------------------------------------------------------
+
+priv const BWR_IN_CLAMP: f32 = 32.0
+priv const BWR_BW_Q: f32 = 0.70710678
+priv const BWR_BW4_Q1: f32 = 0.54119610
+priv const BWR_BW4_Q2: f32 = 1.30656296
+priv const BWR_PROBE_HZ: [f32; 4] = [2200.0, 3600.0, 5500.0, 8200.0]
+priv const BWR_AUTO_FC: [f32; 5] = [1800.0, 2800.0, 4300.0, 6600.0, 9400.0]
+
+/// Configuration for [[BandwidthRestore]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BandwidthRestoreSpec {
+    /// Existing upper-band cutoff frequency in Hz (`1500..=10000`).
+    pub cutoff_hz: f32 = 3500.0
+    /// Overall restored high-frequency amount in `0..=1.5`.
+    pub amount: f32 = 0.65
+    /// Phase-coherent odd/even harmonic weight for tonal/voiced content (`0..=1`).
+    pub harmonic: f32 = 0.7
+    /// Envelope-matched shaped HF air weight for unvoiced/fricative content (`0..=1`).
+    pub air: f32 = 0.5
+    /// Spectral tilt of the restored HF band in `-1..=1` (`-1` darker, `+1` brighter).
+    pub tilt: f32 = 0.0
+    /// Upper restoration ceiling frequency in Hz (`6000..=20000`).
+    pub ceiling_hz: f32 = 16000.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, tracks the input's upper cutoff automatically.
+    pub auto_detect: bool = false
+    /// When true, outputs only the synthesized HF delta on the wet path.
+    pub audition_delta: bool = false
+    /// When true, passes latency-aligned sanitized dry input unchanged.
+    pub bypass: bool = false
+}
+
+/// Narrowband speech/voice restoration preset (`3.4 kHz` cutoff).
+pub fn BandwidthRestoreSpec.narrowband_voice() -> BandwidthRestoreSpec {
+    BandwidthRestoreSpec { cutoff_hz: 3400.0, amount: 0.78, harmonic: 0.72, air: 0.65, tilt: -0.1, ceiling_hz: 14500.0, mix: 1.0, }
+}
+
+/// Muffled archival/tape high-frequency recovery preset (`5.2 kHz` cutoff).
+pub fn BandwidthRestoreSpec.muffled_tape() -> BandwidthRestoreSpec {
+    BandwidthRestoreSpec { cutoff_hz: 5200.0, amount: 0.62, harmonic: 0.8, air: 0.42, tilt: 0.15, ceiling_hz: 17000.0, mix: 1.0, }
+}
+
+/// Subtle top-end lift for dull full-range mixes (`7.5 kHz` cutoff).
+pub fn BandwidthRestoreSpec.dull_mix_lift() -> BandwidthRestoreSpec {
+    BandwidthRestoreSpec { cutoff_hz: 7500.0, amount: 0.45, harmonic: 0.75, air: 0.3, tilt: 0.25, ceiling_hz: 18500.0, mix: 0.85, }
+}
+
+/// Automatic cutoff-tracking restoration preset.
+pub fn BandwidthRestoreSpec.auto_rescue() -> BandwidthRestoreSpec {
+    BandwidthRestoreSpec { cutoff_hz: 4000.0, amount: 0.7, harmonic: 0.68, air: 0.58, tilt: 0.0, ceiling_hz: 16000.0, mix: 1.0, auto_detect: true, }
+}
+
+/// Real-time 2x-oversampled HF bandwidth restorer (`Module` + `Effect`,
+/// exact 15-sample latency).
+pub struct BandwidthRestore {
+    priv spec: BandwidthRestoreSpec
+    priv rate: SampleRate
+    priv dry: DryLine
+    priv up_l: MbkUp2, priv up_r: MbkUp2
+    priv dn_l: MbkDn2, priv dn_r: MbkDn2
+    priv pre_hp_l: RateBiquad, priv pre_hp_r: RateBiquad
+    priv pre_lp_l: RateBiquad, priv pre_lp_r: RateBiquad
+    priv hp1_l: RateBiquad, priv hp1_r: RateBiquad
+    priv hp2_l: RateBiquad, priv hp2_r: RateBiquad
+    priv hp3_l: RateBiquad, priv hp3_r: RateBiquad
+    priv lp_l: RateBiquad, priv lp_r: RateBiquad
+    priv tilt_l: RateBiquad, priv tilt_r: RateBiquad
+    priv ref_bp: RateBiquad
+    priv probe_bp: [RateBiquad; 4]
+    priv ref_sq: f32
+    priv probe_sq: [f32; 4]
+    priv rng_l: u64, priv rng_r: u64
+    priv eff_fc: f32
+    priv last_fc: f32
+    priv ceil_hz: f32
+    priv tilt_db: f32
+    priv amount: f32
+    priv harm_w: f32
+    priv air_w: f32
+    priv env_hi: f32
+    priv env_fast: f32
+    priv env_diff: f32
+    priv env_lo: f32
+    priv zcr: f32
+    priv prev_m: f32
+    priv fast_a: f32
+    priv hi_att: f32
+    priv hi_rel: f32
+    priv lo_a: f32
+    priv zcr_a: f32
+    priv prb_a: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bwr_harm_shape(s: f64, inv_e: f64, env: f64) -> f64 {
+    if s == 0.0 || env <= 1.0e-6 { return 0.0 }
+    let u = clamp_f64(s * inv_e, -4.0, 4.0)
+    let u2 = u * u
+    let y = 0.65 * arr_tanh_fast(2.2 * u) + 0.85 * arr_tanh_fast(2.0 * u2) + 0.55 * arr_tanh_fast(1.5 * u2 * u)
+    y * env
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bwr_set_fc(mut e: BandwidthRestore, fc_in: f32) {
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.44, 2000.0)
+    let fc = clamp_f32(fc_in, 1500.0, std.f32.min(10000.0, max_f * 0.75))
+    e.last_fc = fc
+    let php = RateBiquad.highpass(e.rate, fc * 0.38, BWR_BW_Q)
+    let plp = RateBiquad.lowpass(e.rate, fc, BWR_BW_Q)
+    e.pre_hp_l.set_coeffs(php); e.pre_hp_r.set_coeffs(php)
+    e.pre_lp_l.set_coeffs(plp); e.pre_lp_r.set_coeffs(plp)
+    // 6th-order post-HP keeps < 0.8 * cutoff_hz within 0.5 dB of dry.
+    let hfc = std.f32.min(fc * 1.18, max_f * 0.92)
+    let h1 = RateBiquad.highpass(e.rate, hfc, BWR_BW4_Q1)
+    let h2 = RateBiquad.highpass(e.rate, hfc, BWR_BW4_Q2)
+    let h3 = RateBiquad.highpass(e.rate, hfc, BWR_BW_Q)
+    e.hp1_l.set_coeffs(h1); e.hp1_r.set_coeffs(h1)
+    e.hp2_l.set_coeffs(h2); e.hp2_r.set_coeffs(h2)
+    e.hp3_l.set_coeffs(h3); e.hp3_r.set_coeffs(h3)
+    let chz = clamp_f32(e.ceil_hz, std.f32.min(hfc * 1.2, max_f), max_f)
+    let lp = RateBiquad.lowpass(e.rate, chz, BWR_BW_Q)
+    e.lp_l.set_coeffs(lp); e.lp_r.set_coeffs(lp)
+    let thz = std.f32.min(fc * 2.0, max_f * 0.85)
+    let tl = if e.tilt_db.abs() < 1.0e-3 { RateBiquad.identity() } else { RateBiquad.high_shelf(e.rate, thz, 0.55, e.tilt_db) }
+    e.tilt_l.set_coeffs(tl); e.tilt_r.set_coeffs(tl)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bwr_recalc(mut e: BandwidthRestore) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.44, 2000.0)
+    let fc = peq_san_f32(s.cutoff_hz, 3500.0, 1500.0, 10000.0)
+    e.ceil_hz = peq_san_f32(s.ceiling_hz, 16000.0, 6000.0, std.f32.min(20000.0, max_f))
+    e.tilt_db = peq_san_f32(s.tilt, 0.0, -1.0, 1.0) * 6.0
+    e.amount = peq_san_f32(s.amount, 0.65, 0.0, 1.5)
+    e.harm_w = peq_san_f32(s.harmonic, 0.7, 0.0, 1.0)
+    e.air_w = peq_san_f32(s.air, 0.5, 0.0, 1.0)
+    e.eff_fc = fc
+    bwr_set_fc(mut e, fc)
+    e.ref_bp.set_coeffs(RateBiquad.bandpass(e.rate, 1000.0, 1.2))
+    for k in 0..4 {
+        e.probe_bp[k].set_coeffs(RateBiquad.bandpass(e.rate, std.f32.min(BWR_PROBE_HZ[k], max_f * 0.9), 2.0))
+    }
+    e.fast_a = e.rate.smooth_alpha(1.2, 1)
+    e.hi_att = e.rate.smooth_alpha(3.0, 1)
+    e.hi_rel = e.rate.smooth_alpha(22.0, 1)
+    e.lo_a = e.rate.smooth_alpha(18.0, 1)
+    e.zcr_a = e.rate.smooth_alpha(8.0, 1)
+    e.prb_a = e.rate.smooth_alpha(90.0, 1)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[BandwidthRestore]]; call `prepare` before `process`.
+pub fn BandwidthRestore.new(spec: BandwidthRestoreSpec) -> BandwidthRestore {
+    let id = RateBiquad.identity()
+    let e = BandwidthRestore {
+        spec, rate: SampleRate.studio(), dry: DryLine.new(),
+        up_l: mbk_up2_new(), up_r: mbk_up2_new(), dn_l: mbk_dn2_new(), dn_r: mbk_dn2_new(),
+        pre_hp_l: id, pre_hp_r: id, pre_lp_l: id, pre_lp_r: id,
+        hp1_l: id, hp1_r: id, hp2_l: id, hp2_r: id, hp3_l: id, hp3_r: id,
+        lp_l: id, lp_r: id, tilt_l: id, tilt_r: id,
+        ref_bp: id, probe_bp: [id; 4], ref_sq: 0.0, probe_sq: [0.0; 4],
+        rng_l: 0xA076_1D64_78BD_642Fu64, rng_r: 0xE703_7ED1_A0B4_28DBu64,
+        eff_fc: 3500.0, last_fc: 3500.0, ceil_hz: 16000.0, tilt_db: 0.0,
+        amount: 0.65, harm_w: 0.7, air_w: 0.5,
+        env_hi: 0.0, env_fast: 0.0, env_diff: 0.0, env_lo: 0.0, zcr: 0.0, prev_m: 0.0,
+        fast_a: 0.015, hi_att: 0.006, hi_rel: 0.001, lo_a: 0.001, zcr_a: 0.002, prb_a: 0.0002,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    bwr_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates bandwidth-restore parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn BandwidthRestore.set_spec(mut e: BandwidthRestore, spec: BandwidthRestoreSpec) { e.spec = spec; bwr_recalc(mut e) }
+
+/// Returns the current [[BandwidthRestoreSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn BandwidthRestore.spec(e: BandwidthRestore) -> BandwidthRestoreSpec { e.spec }
+
+impl Module for BandwidthRestore {
+    fn prepare(mut e: BandwidthRestore, spec: StreamSpec) {
+        e.rate = spec.rate; e.dry.prepare(MBK_LATENCY)
+        e.ready = true; bwr_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: BandwidthRestore, seed: u64) {
+        e.dry.reset()
+        mbk_up2_reset(mut e.up_l); mbk_up2_reset(mut e.up_r)
+        mbk_dn2_reset(mut e.dn_l); mbk_dn2_reset(mut e.dn_r)
+        e.pre_hp_l.reset(); e.pre_hp_r.reset(); e.pre_lp_l.reset(); e.pre_lp_r.reset()
+        e.hp1_l.reset(); e.hp1_r.reset(); e.hp2_l.reset(); e.hp2_r.reset()
+        e.hp3_l.reset(); e.hp3_r.reset(); e.lp_l.reset(); e.lp_r.reset()
+        e.tilt_l.reset(); e.tilt_r.reset(); e.ref_bp.reset(); e.ref_sq = 0.0
+        for k in 0..4 { e.probe_bp[k].reset(); e.probe_sq[k] = 0.0 }
+        e.rng_l = (seed ^ 0xA076_1D64_78BD_642Fu64) | 1u64
+        e.rng_r = (seed ^ 0xE703_7ED1_A0B4_28DBu64) | 1u64
+        e.env_hi = 0.0; e.env_fast = 0.0; e.env_diff = 0.0; e.env_lo = 0.0
+        e.zcr = 0.0; e.prev_m = 0.0; e.mix_cur = e.mix_tgt
+        let fc = peq_san_f32(e.spec.cutoff_hz, 3500.0, 1500.0, 10000.0)
+        e.eff_fc = fc; if (e.last_fc - fc).abs() > 1.0 { bwr_set_fc(mut e, fc) }
+    }
+    fn describe(e: BandwidthRestore, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "cutoff_hz", label: "Cutoff", lo: 1500.0, hi: 10000.0, nominal: s.cutoff_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "amount", label: "Amount", lo: 0.0, hi: 1.5, nominal: s.amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "harmonic", label: "Harmonic", lo: 0.0, hi: 1.0, nominal: s.harmonic, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "air", label: "Air", lo: 0.0, hi: 1.0, nominal: s.air, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tilt", label: "Tilt", lo: -1.0, hi: 1.0, nominal: s.tilt, role: .Mix })
+        rows.push(ParamDesc { key: "ceiling_hz", label: "Ceiling", lo: 6000.0, hi: 20000.0, nominal: s.ceiling_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "auto_detect", label: "Auto Detect", lo: 0.0, hi: 1.0, nominal: if s.auto_detect { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "audition_delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.audition_delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: BandwidthRestore, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.cutoff_hz = v[0]; s.amount = v[1]; s.harmonic = v[2]; s.air = v[3]
+        s.tilt = v[4]; s.ceiling_hz = v[5]; s.mix = v[6]
+        s.auto_detect = v[7] >= 0.5; s.audition_delta = v[8] >= 0.5; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for BandwidthRestore {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: BandwidthRestore, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let auto_d = e.spec.auto_detect
+        if lo == 0 {
+            e.pre_hp_l.flush(); e.pre_hp_r.flush(); e.pre_lp_l.flush(); e.pre_lp_r.flush()
+            e.hp1_l.flush(); e.hp1_r.flush(); e.hp2_l.flush(); e.hp2_r.flush()
+            e.hp3_l.flush(); e.hp3_r.flush(); e.lp_l.flush(); e.lp_r.flush()
+            e.tilt_l.flush(); e.tilt_r.flush(); e.ref_bp.flush()
+            e.env_hi = denorm_guard(e.env_hi); e.env_fast = denorm_guard(e.env_fast)
+            e.env_diff = denorm_guard(e.env_diff); e.env_lo = denorm_guard(e.env_lo)
+            e.zcr = denorm_guard(e.zcr); e.ref_sq = denorm_guard(e.ref_sq)
+            for k in 0..4 { e.probe_bp[k].flush(); e.probe_sq[k] = denorm_guard(e.probe_sq[k]) }
+            if auto_d && e.ref_sq > 1.0e-8 {
+                let thr = e.ref_sq * 0.00063
+                let idx: u64 = 0
+                for k in 0..4 { if e.probe_sq[k] > thr { idx = k + 1 } }
+                e.eff_fc = e.eff_fc + 0.08 * (BWR_AUTO_FC[idx] - e.eff_fc)
+                if (e.eff_fc - e.last_fc).abs() > 30.0 { bwr_set_fc(mut e, e.eff_fc) }
+            }
+        }
+        let sr = e.rate.hz_f32(); let inv_fc = 1.0 / std.f32.max(e.last_fc, 1000.0)
+        let amt = e.amount; let hw = e.harm_w; let aw = e.air_w
+        let fa = e.fast_a; let ha = e.hi_att; let hr = e.hi_rel
+        let la = e.lo_a; let za = e.zcr_a; let pa = e.prb_a
+        let delta_only = e.spec.audition_delta; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let il = clamp_f32(xl, -BWR_IN_CLAMP, BWR_IN_CLAMP)
+            let ir = clamp_f32(xr, -BWR_IN_CLAMP, BWR_IN_CLAMP)
+            let mono = 0.5 * (il + ir)
+            if auto_d {
+                let rv = e.ref_bp.step(mono); e.ref_sq = e.ref_sq + pa * (rv * rv - e.ref_sq)
+                for k in 0..4 {
+                    let pv = e.probe_bp[k].step(mono)
+                    e.probe_sq[k] = e.probe_sq[k] + pa * (pv * pv - e.probe_sq[k])
+                }
+            }
+            let sl = e.pre_lp_l.step(e.pre_hp_l.step(il))
+            let sr_s = e.pre_lp_r.step(e.pre_hp_r.step(ir))
+            let sm = 0.5 * (sl + sr_s)
+            let sa = std.f32.max(sl.abs(), sr_s.abs())
+            e.env_fast = e.env_fast + fa * (sa - e.env_fast)
+            e.env_hi = e.env_hi + (if sa > e.env_hi { ha } else { hr }) * (sa - e.env_hi)
+            let df = (e.env_fast - e.env_hi).abs()
+            e.env_diff = e.env_diff + za * (df - e.env_diff)
+            let lo_a = (mono - sm).abs()
+            e.env_lo = e.env_lo + la * (lo_a - e.env_lo)
+            let zc = if (mono > 0.0 && e.prev_m <= 0.0) || (mono < 0.0 && e.prev_m >= 0.0) { 1.0 } else { 0.0 }
+            e.prev_m = mono
+            e.zcr = e.zcr + za * (zc - e.zcr)
+            let eh = e.env_hi
+            let (ul0, ul1) = mbk_up2_step(mut e.up_l, sl.to_f64())
+            let (ur0, ur1) = mbk_up2_step(mut e.up_r, sr_s.to_f64())
+            let eh64 = eh.to_f64()
+            let inv_e = if eh > 1.0e-6 { 1.0 / (eh64 + 0.03) } else { 0.0 }
+            let hl = mbk_dn2_step(mut e.dn_l, bwr_harm_shape(ul0, inv_e, eh64), bwr_harm_shape(ul1, inv_e, eh64)).to_f32()
+            let hr_s = mbk_dn2_step(mut e.dn_r, bwr_harm_shape(ur0, inv_e, eh64), bwr_harm_shape(ur1, inv_e, eh64)).to_f32()
+            let nl = adb_noise(mut e.rng_l); let nr = adb_noise(mut e.rng_r)
+            let (gl, gr) = if eh > 1.0e-6 {
+                let hi_r = eh / (eh + e.env_lo + 1.0e-6)
+                let z_n = e.zcr * sr * inv_fc
+                let flat = clamp_f32((e.env_diff / (eh + 1.0e-6) - 0.04) * 5.0, 0.0, 1.0)
+                let unv = clamp_f32((hi_r - 0.25) * 2.0, 0.0, 1.0) * clamp_f32((z_n - 0.35) * 1.4, 0.0, 1.0) * flat
+                let hg = hw * (1.0 - 0.45 * unv) * amt * 1.9
+                let ag = aw * unv * eh * amt * 1.6
+                (hl * hg + nl * ag, hr_s * hg + nr * ag)
+            } else { (0.0f32, 0.0f32) }
+            let pl = e.tilt_l.step(e.lp_l.step(e.hp3_l.step(e.hp2_l.step(e.hp1_l.step(gl)))))
+            let pr = e.tilt_r.step(e.lp_r.step(e.hp3_r.step(e.hp2_r.step(e.hp1_r.step(gr)))))
+            let wl = if delta_only { pl } else { dl + pl }
+            let wr = if delta_only { pr } else { dr + pr }
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl; io.r[i] = dr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                io.r[i] = arr_flush_out(dr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: BandwidthRestore) -> u32 { MBK_LATENCY }
+    fn tail_s(_e: BandwidthRestore) -> f32 { 0.02 }
+}

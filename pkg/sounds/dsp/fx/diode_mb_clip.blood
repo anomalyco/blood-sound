@@ -1,0 +1,625 @@
+/// Two real-time, zero-allocation dynamics and loudness processors:
+/// [[DiodeBridgeComp]] (zero-latency vintage diode-bridge bus/drum/vocal
+/// compressor with gain-reduction-coupled asymmetric warmth) and
+/// [[MultibandClipper]] (3-band phase-coherent LR4, 2x linear-phase FIR
+/// oversampled clipper, exact 15-sample latency).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// DiodeBridgeComp: colorful vintage diode-bridge compressor (zero latency)
+// ---------------------------------------------------------------------------
+
+priv const DBC_IN_CLAMP: f32 = 32.0
+priv const DBC_KNEE_DB: f32 = 6.0
+priv const DBC_DC_HZ: f32 = 12.0
+priv const DBC_BW_Q: f32 = 0.70710678
+priv const DBC_LOG2_TO_DB: f32 = 6.02059991
+priv const DBC_DB_TO_LOG2: f32 = 0.16609640
+
+/// Configuration for [[DiodeBridgeComp]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DiodeBridgeCompSpec {
+    /// Compression threshold in dBFS (`-48..=0`).
+    pub threshold_db: f32 = -18.0
+    /// Compression ratio (`1.5..=20`).
+    pub ratio: f32 = 4.0
+    /// Attack time in ms (`0.5..=30`).
+    pub attack_ms: f32 = 5.0
+    /// Release time in ms (`50..=1500`).
+    pub release_ms: f32 = 200.0
+    /// Diode-bridge and transformer harmonic warmth in `0..=1`.
+    pub drive: f32 = 0.35
+    /// Sidechain highpass cutoff in Hz (`0..=300`; `<= 10` disables).
+    pub sc_hp_hz: f32 = 80.0
+    /// Output makeup gain in dB (`-24..=24`).
+    pub makeup_db: f32 = 0.0
+    /// Stereo detector linking in `0..=1` (`0` = dual-mono, `1` = linked).
+    pub stereo_link: f32 = 1.0
+    /// Parallel dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Enables program-dependent dual-RC auto-release.
+    pub auto_release: bool = true
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Punchy, colorful drum-bus compression preset.
+pub fn DiodeBridgeCompSpec.drum_bus_punch() -> DiodeBridgeCompSpec {
+    DiodeBridgeCompSpec {
+        threshold_db: -20.0, ratio: 4.0, attack_ms: 8.0, release_ms: 140.0,
+        drive: 0.55, sc_hp_hz: 110.0, makeup_db: 4.0, stereo_link: 0.9,
+        mix: 1.0, auto_release: true,
+    }
+}
+
+/// Forward, cohesive vocal-glue preset.
+pub fn DiodeBridgeCompSpec.vocal_glue() -> DiodeBridgeCompSpec {
+    DiodeBridgeCompSpec {
+        threshold_db: -22.0, ratio: 3.0, attack_ms: 3.0, release_ms: 220.0,
+        drive: 0.4, sc_hp_hz: 120.0, makeup_db: 3.5, stereo_link: 1.0,
+        mix: 1.0, auto_release: true,
+    }
+}
+
+/// Gentle mix-bus tone and cohesion preset.
+pub fn DiodeBridgeCompSpec.mix_bus_color() -> DiodeBridgeCompSpec {
+    DiodeBridgeCompSpec {
+        threshold_db: -15.0, ratio: 2.0, attack_ms: 15.0, release_ms: 320.0,
+        drive: 0.28, sc_hp_hz: 75.0, makeup_db: 1.5, stereo_link: 1.0,
+        mix: 1.0, auto_release: true,
+    }
+}
+
+/// Heavy parallel diode-bridge smash preset.
+pub fn DiodeBridgeCompSpec.parallel_crush() -> DiodeBridgeCompSpec {
+    DiodeBridgeCompSpec {
+        threshold_db: -30.0, ratio: 12.0, attack_ms: 1.2, release_ms: 110.0,
+        drive: 0.85, sc_hp_hz: 60.0, makeup_db: 9.0, stereo_link: 0.85,
+        mix: 0.42, auto_release: false,
+    }
+}
+
+/// Zero-latency vintage diode-bridge stereo compressor (`Module` + `Effect`).
+pub struct DiodeBridgeComp {
+    priv spec: DiodeBridgeCompSpec
+    priv rate: SampleRate
+    priv hp_l: RateBiquad
+    priv hp_r: RateBiquad
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv thr_db: f32
+    priv slope: f32
+    priv makeup_g: f32
+    priv drive: f32
+    priv link: f32
+    priv rms_a: f32
+    priv att_a: f32
+    priv rel_f_a: f32
+    priv rel_s_a: f32
+    priv slow_chg_a: f32
+    priv sq_l: f32
+    priv sq_r: f32
+    priv grf_l: f32
+    priv grf_r: f32
+    priv grs_l: f32
+    priv grs_r: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv use_hp: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dbc_curve_gr(over_db: f32, slope: f32) -> f32 {
+    let hk = 0.5 * DBC_KNEE_DB
+    if over_db <= -hk { return 0.0 }
+    let eff = if over_db < hk {
+        let t = over_db + hk
+        (t * t) / (2.0 * DBC_KNEE_DB)
+    } else {
+        over_db
+    }
+    clamp_f32(eff * slope, 0.0, 48.0)
+}
+
+/// Soft-asymmetric diode-bridge + transformer saturation that deepens with GR.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dbc_bridge_sat(x: f32, drive: f32, gr_db: f32) -> f32 {
+    if x == 0.0 || drive <= 1.0e-5 { return x }
+    let gr_fac = clamp_f32(gr_db * 0.08333333, 0.0, 1.5)
+    let amt = drive * (0.25 + 0.75 * gr_fac)
+    let g = 1.0 + amt * 2.4
+    let bias = 0.22 * amt
+    let u = x * g
+    // Asymmetric diode conduction (even + odd) plus subtle transformer rounding.
+    let d = (tanh7(u + bias) - tanh7(bias)) / g
+    let xf = d + 0.14 * amt * tanh7(d * d * 2.0)
+    xf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dbc_recalc(mut e: DiodeBridgeComp) {
+    let s = e.spec
+    e.thr_db = peq_san_f32(s.threshold_db, -18.0, -48.0, 0.0)
+    let ratio = peq_san_f32(s.ratio, 4.0, 1.5, 20.0)
+    e.slope = 1.0 - 1.0 / ratio
+    let att = peq_san_f32(s.attack_ms, 5.0, 0.5, 30.0)
+    let rel = peq_san_f32(s.release_ms, 200.0, 50.0, 1500.0)
+    e.drive = peq_san_f32(s.drive, 0.35, 0.0, 1.0)
+    let hp_hz = peq_san_f32(s.sc_hp_hz, 80.0, 0.0, 300.0)
+    e.makeup_g = db_to_lin(peq_san_f32(s.makeup_db, 0.0, -24.0, 24.0))
+    e.link = peq_san_f32(s.stereo_link, 1.0, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+    e.rms_a = e.rate.smooth_alpha(2.0, 1)
+    e.att_a = e.rate.smooth_alpha(att, 1)
+    e.rel_f_a = e.rate.smooth_alpha(if s.auto_release { rel * 0.38 } else { rel }, 1)
+    e.rel_s_a = e.rate.smooth_alpha(rel * 3.0, 1)
+    e.slow_chg_a = e.rate.smooth_alpha(std.f32.max(att * 10.0, 160.0), 1)
+    e.use_hp = hp_hz > 10.0
+    if e.use_hp {
+        let hp = RateBiquad.highpass(e.rate, hp_hz, DBC_BW_Q)
+        e.hp_l.set_coeffs(hp); e.hp_r.set_coeffs(hp)
+    }
+}
+
+/// Creates a new [[DiodeBridgeComp]]; call `prepare` before `process`.
+pub fn DiodeBridgeComp.new(spec: DiodeBridgeCompSpec) -> DiodeBridgeComp {
+    let id = RateBiquad.identity()
+    let e = DiodeBridgeComp {
+        spec, rate: SampleRate.studio(),
+        hp_l: id, hp_r: id, dc_l: RateDc.new(), dc_r: RateDc.new(),
+        thr_db: -18.0, slope: 0.75, makeup_g: 1.0, drive: 0.35, link: 1.0,
+        rms_a: 0.01, att_a: 0.004, rel_f_a: 0.0002, rel_s_a: 0.00003, slow_chg_a: 0.0001,
+        sq_l: 0.0, sq_r: 0.0, grf_l: 0.0, grf_r: 0.0, grs_l: 0.0, grs_r: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, use_hp: true, ready: false,
+    }
+    dbc_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates diode-bridge compressor parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn DiodeBridgeComp.set_spec(mut e: DiodeBridgeComp, spec: DiodeBridgeCompSpec) {
+    e.spec = spec; dbc_recalc(mut e)
+}
+
+/// Returns the current [[DiodeBridgeCompSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn DiodeBridgeComp.spec(e: DiodeBridgeComp) -> DiodeBridgeCompSpec { e.spec }
+
+impl Module for DiodeBridgeComp {
+    fn prepare(mut e: DiodeBridgeComp, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dc_l.prepare(spec.rate, DBC_DC_HZ); e.dc_r.prepare(spec.rate, DBC_DC_HZ)
+        e.ready = true; dbc_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: DiodeBridgeComp, _seed: u64) {
+        e.hp_l.reset(); e.hp_r.reset(); e.dc_l.reset(); e.dc_r.reset()
+        e.sq_l = 0.0; e.sq_r = 0.0; e.grf_l = 0.0; e.grf_r = 0.0; e.grs_l = 0.0; e.grs_r = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: DiodeBridgeComp, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -48.0, hi: 0.0, nominal: s.threshold_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 1.5, hi: 20.0, nominal: s.ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.5, hi: 30.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 50.0, hi: 1500.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sc_hp_hz", label: "SC HP", lo: 0.0, hi: 300.0, nominal: s.sc_hp_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "makeup_db", label: "Makeup", lo: -24.0, hi: 24.0, nominal: s.makeup_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_link", label: "Link", lo: 0.0, hi: 1.0, nominal: s.stereo_link, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "auto_release", label: "Auto Rel", lo: 0.0, hi: 1.0, nominal: if s.auto_release { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: DiodeBridgeComp, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.threshold_db = v[0]; s.ratio = v[1]; s.attack_ms = v[2]; s.release_ms = v[3]
+        s.drive = v[4]; s.sc_hp_hz = v[5]; s.makeup_db = v[6]; s.stereo_link = v[7]
+        s.mix = v[8]; s.auto_release = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for DiodeBridgeComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: DiodeBridgeComp, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_l.flush(); e.hp_r.flush(); e.dc_l.flush(); e.dc_r.flush()
+            e.sq_l = denorm_guard(e.sq_l); e.sq_r = denorm_guard(e.sq_r)
+            e.grf_l = denorm_guard(e.grf_l); e.grf_r = denorm_guard(e.grf_r)
+            e.grs_l = denorm_guard(e.grs_l); e.grs_r = denorm_guard(e.grs_r)
+        }
+        let thr = e.thr_db; let slope = e.slope; let mk = e.makeup_g
+        let drv = e.drive; let lnk = e.link; let rms_a = e.rms_a
+        let att_a = e.att_a; let rf_a = e.rel_f_a; let rs_a = e.rel_s_a; let sc_a = e.slow_chg_a
+        let use_hp = e.use_hp; let auto_r = e.spec.auto_release; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -DBC_IN_CLAMP, DBC_IN_CLAMP)
+            let ir = clamp_f32(xr, -DBC_IN_CLAMP, DBC_IN_CLAMP)
+            let sl = if use_hp { e.hp_l.step(il) } else { il }
+            let sr = if use_hp { e.hp_r.step(ir) } else { ir }
+            let pkl = sl * sl; let pkr = sr * sr
+            e.sq_l = e.sq_l + rms_a * (pkl - e.sq_l)
+            e.sq_r = e.sq_r + rms_a * (pkr - e.sq_r)
+            // Hybrid peak/RMS detector gives classic diode-bridge grab on transients.
+            let dl = 0.65 * e.sq_l + 0.35 * pkl
+            let dr = 0.65 * e.sq_r + 0.35 * pkr
+            let dm = std.f32.max(dl, dr)
+            let pl = dl + lnk * (dm - dl)
+            let pr = dr + lnk * (dm - dr)
+            let tl = if pl > 1.0e-12 { dbc_curve_gr(0.5 * fast_log2(pl) * DBC_LOG2_TO_DB - thr, slope) } else { 0.0 }
+            let tr = if pr > 1.0e-12 { dbc_curve_gr(0.5 * fast_log2(pr) * DBC_LOG2_TO_DB - thr, slope) } else { 0.0 }
+            e.grf_l = e.grf_l + (if tl > e.grf_l { att_a } else { rf_a }) * (tl - e.grf_l)
+            e.grf_r = e.grf_r + (if tr > e.grf_r { att_a } else { rf_a }) * (tr - e.grf_r)
+            let (gl_db, gr_db) = if auto_r {
+                e.grs_l = e.grs_l + (if tl > e.grs_l { sc_a } else { rs_a }) * (tl - e.grs_l)
+                e.grs_r = e.grs_r + (if tr > e.grs_r { sc_a } else { rs_a }) * (tr - e.grs_r)
+                (std.f32.max(e.grf_l, 0.5 * e.grf_l + 0.5 * e.grs_l), std.f32.max(e.grf_r, 0.5 * e.grf_r + 0.5 * e.grs_r))
+            } else { (e.grf_l, e.grf_r) }
+            let gl = if gl_db <= 1.0e-5 { 1.0 } else { fast_exp2(-gl_db * DBC_DB_TO_LOG2) }
+            let gr = if gr_db <= 1.0e-5 { 1.0 } else { fast_exp2(-gr_db * DBC_DB_TO_LOG2) }
+            let yl = e.dc_l.step(dbc_bridge_sat(il * gl, drv, gl_db)) * mk
+            let yr = e.dc_r.step(dbc_bridge_sat(ir * gr, drv, gr_db)) * mk
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + yl * mx)
+                io.r[i] = arr_flush_out(xr * dg + yr * mx)
+                let mg = std.f32.max(gl_db, gr_db)
+                if mg > 0.01 { m.record(i, mg * mx) }
+            }
+        }
+    }
+    fn latency(_e: DiodeBridgeComp) -> u32 { 0u32 }
+    fn tail_s(_e: DiodeBridgeComp) -> f32 { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// MultibandClipper: 3-band LR4 2x-oversampled clipper (15-sample latency)
+// ---------------------------------------------------------------------------
+
+priv const MBK_LATENCY: u32 = 15u32
+priv const MBK_IN_CLAMP: f32 = 32.0
+
+/// Clipping transfer curve for [[MultibandClipper]] (named `MbClipShape` to
+/// stay distinct from [[SoftClipper]]'s `ClipShape`).
+@derive(Copy, Eq, Show)
+pub enum MbClipShape {
+    /// Smooth medium-knee soft clipping (linear below -6 dB of ceiling).
+    Soft
+    /// Transparent brickwall hard clipping at the ceiling.
+    Hard
+    /// Gentle asymmetric warm knee adding subtle even harmonics above -9 dB.
+    Warm
+    /// Tight high-knee clipping preserving transient snap.
+    Crisp
+}
+
+/// Configuration for [[MultibandClipper]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct MultibandClipperSpec {
+    /// Low/mid LR4 crossover frequency in Hz (`40..=1000`).
+    pub low_hz: f32 = 180.0
+    /// Mid/high LR4 crossover frequency in Hz (`800..=12000`).
+    pub high_hz: f32 = 3200.0
+    /// Low-band input drive in dB (`-12..=24`).
+    pub low_drive_db: f32 = 3.0
+    /// Mid-band input drive in dB (`-12..=24`).
+    pub mid_drive_db: f32 = 3.0
+    /// High-band input drive in dB (`-12..=24`).
+    pub high_drive_db: f32 = 2.0
+    /// Per-band and summed clipping ceiling in dBFS (`-24..=0`).
+    pub ceiling_db: f32 = -0.3
+    /// Post-clip output trim in dB (`-24..=12`).
+    pub output_db: f32 = 0.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Clipping curve shape.
+    pub shape: MbClipShape = .Soft
+    /// When true, passes latency-aligned sanitized dry input unchanged.
+    pub bypass: bool = false
+}
+
+/// Punchy drum-bus clipping without kick-to-cymbal intermodulation.
+pub fn MultibandClipperSpec.punchy_drums() -> MultibandClipperSpec {
+    MultibandClipperSpec {
+        low_hz: 160.0, high_hz: 3600.0, low_drive_db: 5.5, mid_drive_db: 4.5,
+        high_drive_db: 2.5, ceiling_db: -0.5, output_db: 0.0, mix: 1.0, shape: .Crisp,
+    }
+}
+
+/// Transparent, loud mastering peak-shaving preset.
+pub fn MultibandClipperSpec.loud_master() -> MultibandClipperSpec {
+    MultibandClipperSpec {
+        low_hz: 140.0, high_hz: 4000.0, low_drive_db: 2.5, mid_drive_db: 2.5,
+        high_drive_db: 2.0, ceiling_db: -0.3, output_db: 0.0, mix: 1.0, shape: .Soft,
+    }
+}
+
+/// Rounded, slightly asymmetric warm bus-clipping preset.
+pub fn MultibandClipperSpec.warm_bus() -> MultibandClipperSpec {
+    MultibandClipperSpec {
+        low_hz: 220.0, high_hz: 2800.0, low_drive_db: 6.0, mid_drive_db: 5.0,
+        high_drive_db: 3.0, ceiling_db: -1.0, output_db: 0.0, mix: 0.85, shape: .Warm,
+    }
+}
+
+/// Firm brickwall transient shaving preset.
+pub fn MultibandClipperSpec.crisp_transients() -> MultibandClipperSpec {
+    MultibandClipperSpec {
+        low_hz: 200.0, high_hz: 3500.0, low_drive_db: 4.0, mid_drive_db: 6.5,
+        high_drive_db: 5.0, ceiling_db: -0.2, output_db: 0.0, mix: 1.0, shape: .Hard,
+    }
+}
+
+/// Mono 31-tap linear-phase Kaiser halfband 2x FIR upsampler (reuses `SCL_HB1`).
+priv struct MbkUp2 {
+    u: [f64; 16]
+    p: u64
+}
+
+/// Mono 31-tap linear-phase Kaiser halfband 2x FIR downsampler (reuses `SCL_HB1`).
+/// Paired with `MbkUp2`, yields exact 15-sample integer latency.
+priv struct MbkDn2 {
+    e: [f64; 16]
+    o: [f64; 16]
+    p: u64
+}
+
+priv fn mbk_up2_new() -> MbkUp2 { MbkUp2 { u: [0.0; 16], p: 0 } }
+priv fn mbk_dn2_new() -> MbkDn2 { MbkDn2 { e: [0.0; 16], o: [0.0; 16], p: 0 } }
+
+@budget(max_heap_allocs: 0)
+priv fn mbk_up2_reset(mut s: MbkUp2) { s.u = [0.0; 16]; s.p = 0 }
+
+@budget(max_heap_allocs: 0)
+priv fn mbk_dn2_reset(mut s: MbkDn2) { s.e = [0.0; 16]; s.o = [0.0; 16]; s.p = 0 }
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mbk_up2_step(mut s: MbkUp2, x: f64) -> (f64, f64) {
+    let p = (s.p + 1) & 15
+    s.p = p
+    s.u[p] = x
+    let y0 = 2.0 * (
+        SCL_HB1[0] * (s.u[(p - 7) & 15] + s.u[(p - 8) & 15])
+        + SCL_HB1[1] * (s.u[(p - 6) & 15] + s.u[(p - 9) & 15])
+        + SCL_HB1[2] * (s.u[(p - 5) & 15] + s.u[(p - 10) & 15])
+        + SCL_HB1[3] * (s.u[(p - 4) & 15] + s.u[(p - 11) & 15])
+        + SCL_HB1[4] * (s.u[(p - 3) & 15] + s.u[(p - 12) & 15])
+        + SCL_HB1[5] * (s.u[(p - 2) & 15] + s.u[(p - 13) & 15])
+        + SCL_HB1[6] * (s.u[(p - 1) & 15] + s.u[(p - 14) & 15])
+        + SCL_HB1[7] * (s.u[p] + s.u[(p - 15) & 15])
+    )
+    (y0, s.u[(p - 7) & 15])
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mbk_dn2_step(mut s: MbkDn2, y0: f64, y1: f64) -> f64 {
+    let p = (s.p + 1) & 15
+    s.p = p
+    s.e[p] = y0
+    s.o[p] = y1
+    0.5 * s.o[(p - 8) & 15]
+        + SCL_HB1[0] * (s.e[(p - 7) & 15] + s.e[(p - 8) & 15])
+        + SCL_HB1[1] * (s.e[(p - 6) & 15] + s.e[(p - 9) & 15])
+        + SCL_HB1[2] * (s.e[(p - 5) & 15] + s.e[(p - 10) & 15])
+        + SCL_HB1[3] * (s.e[(p - 4) & 15] + s.e[(p - 11) & 15])
+        + SCL_HB1[4] * (s.e[(p - 3) & 15] + s.e[(p - 12) & 15])
+        + SCL_HB1[5] * (s.e[(p - 2) & 15] + s.e[(p - 13) & 15])
+        + SCL_HB1[6] * (s.e[(p - 1) & 15] + s.e[(p - 14) & 15])
+        + SCL_HB1[7] * (s.e[p] + s.e[(p - 15) & 15])
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbk_clip_curve(x: f64, shape: MbClipShape) -> f64 {
+    let y = match shape {
+        .Hard => x
+        .Soft => {
+            let ax = x.abs()
+            if ax <= 0.5 { x } else {
+                let v = 0.5 + 0.5 * arr_tanh_fast((ax - 0.5) * 2.0)
+                if x < 0.0 { -v } else { v }
+            }
+        }
+        .Warm => {
+            if x > 0.35 {
+                0.35 + 0.65 * arr_tanh_fast((x - 0.35) / 0.65)
+            } else if x < -0.35 {
+                -(0.35 + 0.58 * arr_tanh_fast((-x - 0.35) / 0.58))
+            } else { x }
+        }
+        .Crisp => {
+            let ax = x.abs()
+            if ax <= 0.78 { x } else {
+                let v = 0.78 + 0.22 * arr_tanh_fast((ax - 0.78) / 0.22)
+                if x < 0.0 { -v } else { v }
+            }
+        }
+    }
+    clamp_f64(y, -1.0, 1.0)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbk_shape_to_f32(sh: MbClipShape) -> f32 {
+    match sh { .Soft => 0.0, .Hard => 1.0, .Warm => 2.0, .Crisp => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbk_shape_from_f32(v: f32) -> MbClipShape {
+    if v < 0.5 { .Soft } else if v < 1.5 { .Hard } else if v < 2.5 { .Warm } else { .Crisp }
+}
+
+/// 3-band LR4 phase-coherent 2x-oversampled stereo clipper (`Module` + `Effect`,
+/// exact 15-sample latency).
+pub struct MultibandClipper {
+    priv spec: MultibandClipperSpec
+    priv rate: SampleRate
+    priv xo_l: MbsXover3
+    priv xo_r: MbsXover3
+    priv up_l: [MbkUp2; 3]
+    priv up_r: [MbkUp2; 3]
+    priv dn_l: MbkDn2
+    priv dn_r: MbkDn2
+    priv dry: DryLine
+    priv drv: [f64; 3]
+    priv ceil: f64
+    priv inv_ceil: f64
+    priv out_g: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbk_recalc(mut e: MultibandClipper) {
+    let s = e.spec
+    let max_f = (0.44 * e.rate.hz()).to_f32()
+    let f1 = peq_san_f32(s.low_hz, 180.0, 40.0, std.f32.min(1000.0, max_f * 0.45))
+    let f2 = peq_san_f32(s.high_hz, 3200.0, std.f32.max(800.0, f1 * 1.5), std.f32.min(12000.0, max_f))
+    mbs_xo3_set(mut e.xo_l, e.rate, f1, f2)
+    mbs_xo3_set(mut e.xo_r, e.rate, f1, f2)
+    e.drv[0] = db_to_lin(peq_san_f32(s.low_drive_db, 3.0, -12.0, 24.0)).to_f64()
+    e.drv[1] = db_to_lin(peq_san_f32(s.mid_drive_db, 3.0, -12.0, 24.0)).to_f64()
+    e.drv[2] = db_to_lin(peq_san_f32(s.high_drive_db, 2.0, -12.0, 24.0)).to_f64()
+    let c = db_to_lin(peq_san_f32(s.ceiling_db, -0.3, -24.0, 0.0)).to_f64()
+    e.ceil = c
+    e.inv_ceil = 1.0 / std.f64.max(c, 1.0e-6)
+    e.out_g = db_to_lin(peq_san_f32(s.output_db, 0.0, -24.0, 12.0)).to_f64()
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[MultibandClipper]]; call `prepare` before `process`.
+pub fn MultibandClipper.new(spec: MultibandClipperSpec) -> MultibandClipper {
+    let e = MultibandClipper {
+        spec, rate: SampleRate.studio(),
+        xo_l: mbs_xo3_new(), xo_r: mbs_xo3_new(),
+        up_l: [mbk_up2_new(), mbk_up2_new(), mbk_up2_new()],
+        up_r: [mbk_up2_new(), mbk_up2_new(), mbk_up2_new()],
+        dn_l: mbk_dn2_new(), dn_r: mbk_dn2_new(),
+        dry: DryLine.new(),
+        drv: [1.0; 3], ceil: 1.0, inv_ceil: 1.0, out_g: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    mbk_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates multiband clipper parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn MultibandClipper.set_spec(mut e: MultibandClipper, spec: MultibandClipperSpec) {
+    e.spec = spec; mbk_recalc(mut e)
+}
+
+/// Returns the current [[MultibandClipperSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MultibandClipper.spec(e: MultibandClipper) -> MultibandClipperSpec { e.spec }
+
+impl Module for MultibandClipper {
+    fn prepare(mut e: MultibandClipper, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dry.prepare(MBK_LATENCY)
+        e.ready = true; mbk_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: MultibandClipper, _seed: u64) {
+        mbs_xo3_reset(mut e.xo_l); mbs_xo3_reset(mut e.xo_r)
+        for b in 0..3 { mbk_up2_reset(mut e.up_l[b]); mbk_up2_reset(mut e.up_r[b]) }
+        mbk_dn2_reset(mut e.dn_l); mbk_dn2_reset(mut e.dn_r)
+        e.dry.reset(); e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: MultibandClipper, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "low_hz", label: "Low Xover", lo: 40.0, hi: 1000.0, nominal: s.low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_hz", label: "High Xover", lo: 800.0, hi: 12000.0, nominal: s.high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "low_drive_db", label: "Low Drive", lo: -12.0, hi: 24.0, nominal: s.low_drive_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mid_drive_db", label: "Mid Drive", lo: -12.0, hi: 24.0, nominal: s.mid_drive_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "high_drive_db", label: "High Drive", lo: -12.0, hi: 24.0, nominal: s.high_drive_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ceiling_db", label: "Ceiling", lo: -24.0, hi: 0.0, nominal: s.ceiling_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -24.0, hi: 12.0, nominal: s.output_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "shape", label: "Shape", lo: 0.0, hi: 3.0, nominal: mbk_shape_to_f32(s.shape), scale: .Choice, choices: "Soft|Hard|Warm|Crisp", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: MultibandClipper, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.low_hz = v[0]; s.high_hz = v[1]; s.low_drive_db = v[2]; s.mid_drive_db = v[3]
+        s.high_drive_db = v[4]; s.ceiling_db = v[5]; s.output_db = v[6]; s.mix = v[7]
+        s.shape = mbk_shape_from_f32(v[8]); s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MultibandClipper {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MultibandClipper, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 { mbs_xo3_flush(mut e.xo_l); mbs_xo3_flush(mut e.xo_r) }
+        let d0 = e.drv[0]; let d1 = e.drv[1]; let d2 = e.drv[2]
+        let ceil = e.ceil; let ic = e.inv_ceil; let og = e.out_g
+        let sh = e.spec.shape; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let il = clamp_f32(xl, -MBK_IN_CLAMP, MBK_IN_CLAMP).to_f64()
+            let ir = clamp_f32(xr, -MBK_IN_CLAMP, MBK_IN_CLAMP).to_f64()
+            let bl = mbs_xo3_step(mut e.xo_l, il)
+            let br = mbs_xo3_step(mut e.xo_r, ir)
+            let (l0a, l0b) = mbk_up2_step(mut e.up_l[0], bl[0] * d0 * ic)
+            let (l1a, l1b) = mbk_up2_step(mut e.up_l[1], bl[1] * d1 * ic)
+            let (l2a, l2b) = mbk_up2_step(mut e.up_l[2], bl[2] * d2 * ic)
+            let (r0a, r0b) = mbk_up2_step(mut e.up_r[0], br[0] * d0 * ic)
+            let (r1a, r1b) = mbk_up2_step(mut e.up_r[1], br[1] * d1 * ic)
+            let (r2a, r2b) = mbk_up2_step(mut e.up_r[2], br[2] * d2 * ic)
+            let sla = mbk_clip_curve(mbk_clip_curve(l0a, sh) + mbk_clip_curve(l1a, sh) + mbk_clip_curve(l2a, sh), sh)
+            let slb = mbk_clip_curve(mbk_clip_curve(l0b, sh) + mbk_clip_curve(l1b, sh) + mbk_clip_curve(l2b, sh), sh)
+            let sra = mbk_clip_curve(mbk_clip_curve(r0a, sh) + mbk_clip_curve(r1a, sh) + mbk_clip_curve(r2a, sh), sh)
+            let srb = mbk_clip_curve(mbk_clip_curve(r0b, sh) + mbk_clip_curve(r1b, sh) + mbk_clip_curve(r2b, sh), sh)
+            // Strict post-decimation ceiling guard catches any FIR Gibbs overshoot.
+            let wl = clamp_f64(mbk_dn2_step(mut e.dn_l, sla, slb), -1.0, 1.0) * ceil * og
+            let wr = clamp_f64(mbk_dn2_step(mut e.dn_r, sra, srb), -1.0, 1.0) * ceil * og
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl; io.r[i] = dr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(dl * dg + wl.to_f32() * mx)
+                io.r[i] = arr_flush_out(dr * dg + wr.to_f32() * mx)
+                let pre = std.f64.max((l0b + l1b + l2b).abs(), (r0b + r1b + r2b).abs())
+                if pre > 1.001 {
+                    let gr = fast_log2(pre.to_f32()) * DBC_LOG2_TO_DB
+                    if gr > 0.01 { m.record(i, gr * mx) }
+                }
+            }
+        }
+    }
+    fn latency(_e: MultibandClipper) -> u32 { MBK_LATENCY }
+    fn tail_s(_e: MultibandClipper) -> f32 { 0.01 }
+}

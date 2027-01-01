@@ -1,0 +1,580 @@
+/// Two zero-latency, zero-allocation mastering-tone and stereo-thickening
+/// processors: [[ShelfToneEq]] (smooth broad-slope dual-shelf `f64` EQ with
+/// gentle HP/LP, Stereo/Mid/Side target routing, and subtle harmonic glow) and
+/// [[StereoDetuner]] (dual-voice constant-rate Hann-crossfaded micro-detune
+/// and short-delay stereo thickener with feedback and cross-feedback).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// ShelfToneEq: broad-slope mastering dual-shelf EQ (zero latency)
+// ---------------------------------------------------------------------------
+
+priv const STE_IN_CLAMP: f32 = 32.0
+priv const STE_DC_HZ: f32 = 10.0
+
+/// Channel routing target for [[ShelfToneEq]].
+@derive(Copy, Eq, Show)
+pub enum ShelfTarget {
+    /// Applies EQ and glow identically to Left and Right.
+    Stereo
+    /// Applies EQ and glow to Mid only; Side passes untouched.
+    Mid
+    /// Applies EQ and glow to Side only; Mid passes untouched.
+    Side
+}
+
+/// Configuration for [[ShelfToneEq]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ShelfToneEqSpec {
+    /// Low-shelf corner frequency in Hz (`30..=500`).
+    pub low_hz: f32 = 120.0
+    /// Low-shelf gain in dB (`-12..=12`).
+    pub low_db: f32 = 0.0
+    /// High-shelf corner frequency in Hz (`1500..=16000`).
+    pub high_hz: f32 = 4500.0
+    /// High-shelf gain in dB (`-12..=12`).
+    pub high_db: f32 = 0.0
+    /// Gentle 12 dB/oct highpass cutoff in Hz (`10..=250`; `<= 12` disables).
+    pub hp_hz: f32 = 10.0
+    /// Gentle 12 dB/oct lowpass cutoff in Hz (`4000..=24000`; `>= 0.44*sr` disables).
+    pub lp_hz: f32 = 24000.0
+    /// Shelf slope in `0..=1` (`0` = broad gentle Q `0.38`, `1` = classic Q `0.78`).
+    pub slope: f32 = 0.35
+    /// Subtle warm harmonic glow in `0..=1` (exact linear when `0`).
+    pub glow: f32 = 0.0
+    /// Output trim in dB (`-18..=18`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Channel target (`Stereo`, `Mid`, or `Side`).
+    pub target: ShelfTarget = .Stereo
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Subtle broad-slope mastering polish preset.
+pub fn ShelfToneEqSpec.master_polish() -> ShelfToneEqSpec {
+    ShelfToneEqSpec {
+        low_hz: 95.0, low_db: 1.5, high_hz: 6200.0, high_db: 2.0,
+        hp_hz: 24.0, lp_hz: 22000.0, slope: 0.25, glow: 0.18,
+        output_db: -0.5, mix: 1.0, target: .Stereo,
+    }
+}
+
+/// Rich low-end weight and softened top preset.
+pub fn ShelfToneEqSpec.warm_foundation() -> ShelfToneEqSpec {
+    ShelfToneEqSpec {
+        low_hz: 140.0, low_db: 3.8, high_hz: 5200.0, high_db: -1.8,
+        hp_hz: 28.0, lp_hz: 18500.0, slope: 0.4, glow: 0.35,
+        output_db: -1.0, mix: 1.0, target: .Stereo,
+    }
+}
+
+/// Side-only low-end tightening and open high-shelf lift preset.
+pub fn ShelfToneEqSpec.side_air_lift() -> ShelfToneEqSpec {
+    ShelfToneEqSpec {
+        low_hz: 160.0, low_db: -3.0, high_hz: 4800.0, high_db: 3.5,
+        hp_hz: 90.0, lp_hz: 24000.0, slope: 0.3, glow: 0.12,
+        output_db: 0.0, mix: 1.0, target: .Side,
+    }
+}
+
+/// Mid-only body and presence focus preset.
+pub fn ShelfToneEqSpec.mid_focus() -> ShelfToneEqSpec {
+    ShelfToneEqSpec {
+        low_hz: 110.0, low_db: 2.2, high_hz: 3600.0, high_db: 1.8,
+        hp_hz: 32.0, lp_hz: 20000.0, slope: 0.55, glow: 0.25,
+        output_db: -0.5, mix: 1.0, target: .Mid,
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ste_target_to_f32(t: ShelfTarget) -> f32 {
+    match t { .Stereo => 0.0, .Mid => 1.0, .Side => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ste_target_from_f32(v: f32) -> ShelfTarget {
+    if v < 0.5 { .Stereo } else if v < 1.5 { .Mid } else { .Side }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ste_glow_step(x: f64, glow: f64) -> f64 {
+    if x == 0.0 || glow <= 1.0e-5 { return x }
+    let g = 1.0 + 1.15 * glow
+    let b = 0.12 * glow
+    (arr_tanh_fast(x * g + b) - arr_tanh_fast(b)) / g
+}
+
+/// Zero-latency mastering broad-slope dual-shelf EQ (`Module` + `Effect`).
+pub struct ShelfToneEq {
+    priv spec: ShelfToneEqSpec
+    priv rate: SampleRate
+    priv ls_a: RateBiquad64
+    priv ls_b: RateBiquad64
+    priv hs_a: RateBiquad64
+    priv hs_b: RateBiquad64
+    priv hp_a: RateBiquad64
+    priv hp_b: RateBiquad64
+    priv lp_a: RateBiquad64
+    priv lp_b: RateBiquad64
+    priv dc_a: RateDc
+    priv dc_b: RateDc
+    priv glow: f64
+    priv out_g: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv use_hp: bool
+    priv use_lp: bool
+    priv use_glow: bool
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ste_recalc(mut e: ShelfToneEq) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.44, 1000.0)
+    let sl = peq_san_f32(s.slope, 0.35, 0.0, 1.0)
+    let q = 0.38 + 0.40 * sl
+    let lhz = peq_san_f32(s.low_hz, 120.0, 30.0, std.f32.min(500.0, max_f * 0.4))
+    let ldb = peq_san_f32(s.low_db, 0.0, -12.0, 12.0)
+    let hhz = peq_san_f32(s.high_hz, 4500.0, 1500.0, std.f32.min(16000.0, max_f))
+    let hdb = peq_san_f32(s.high_db, 0.0, -12.0, 12.0)
+    let ls = if ldb.abs() < 1.0e-4 { RateBiquad64.identity() } else { RateBiquad64.low_shelf(e.rate, lhz, q, ldb) }
+    let hs = if hdb.abs() < 1.0e-4 { RateBiquad64.identity() } else { RateBiquad64.high_shelf(e.rate, hhz, q, hdb) }
+    e.ls_a.set_coeffs(ls); e.ls_b.set_coeffs(ls)
+    e.hs_a.set_coeffs(hs); e.hs_b.set_coeffs(hs)
+    let hp_hz = peq_san_f32(s.hp_hz, 10.0, 10.0, 250.0)
+    e.use_hp = hp_hz > 12.0
+    let cut_q = 0.58 + 0.127 * sl
+    if e.use_hp {
+        let hp = RateBiquad64.highpass(e.rate, hp_hz, cut_q)
+        e.hp_a.set_coeffs(hp); e.hp_b.set_coeffs(hp)
+    }
+    let lp_hz = peq_san_f32(s.lp_hz, 24000.0, 4000.0, 24000.0)
+    e.use_lp = lp_hz < max_f
+    if e.use_lp {
+        let lp = RateBiquad64.lowpass(e.rate, lp_hz, cut_q)
+        e.lp_a.set_coeffs(lp); e.lp_b.set_coeffs(lp)
+    }
+    let gl = peq_san_f32(s.glow, 0.0, 0.0, 1.0).to_f64()
+    e.glow = gl
+    e.use_glow = gl > 1.0e-5
+    e.out_g = db_to_lin(peq_san_f32(s.output_db, 0.0, -18.0, 18.0)).to_f64()
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[ShelfToneEq]]; call `prepare` before `process`.
+pub fn ShelfToneEq.new(spec: ShelfToneEqSpec) -> ShelfToneEq {
+    let id = RateBiquad64.identity()
+    let e = ShelfToneEq {
+        spec, rate: SampleRate.studio(),
+        ls_a: id, ls_b: id, hs_a: id, hs_b: id,
+        hp_a: id, hp_b: id, lp_a: id, lp_b: id,
+        dc_a: RateDc.new(), dc_b: RateDc.new(),
+        glow: 0.0, out_g: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004,
+        use_hp: false, use_lp: false, use_glow: false, ready: false,
+    }
+    ste_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates shelf EQ parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn ShelfToneEq.set_spec(mut e: ShelfToneEq, spec: ShelfToneEqSpec) {
+    e.spec = spec; ste_recalc(mut e)
+}
+
+/// Returns the current [[ShelfToneEqSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn ShelfToneEq.spec(e: ShelfToneEq) -> ShelfToneEqSpec { e.spec }
+
+@derive(Copy)
+priv struct SteFlags { glow: f64, use_hp: bool, use_lp: bool, use_glow: bool }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ste_run_chain(
+    mut hp: RateBiquad64, mut ls: RateBiquad64, mut hs: RateBiquad64,
+    mut lp: RateBiquad64, mut dc: RateDc, x: f64, fl: SteFlags,
+) -> f64 {
+    let y = if fl.use_hp { hp.step_f64(x) } else { x }
+    y = hs.step_f64(ls.step_f64(y))
+    if fl.use_lp { y = lp.step_f64(y) }
+    if fl.use_glow { y = dc.step(ste_glow_step(y, fl.glow).to_f32()).to_f64() }
+    y
+}
+
+impl Module for ShelfToneEq {
+    fn prepare(mut e: ShelfToneEq, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dc_a.prepare(spec.rate, STE_DC_HZ); e.dc_b.prepare(spec.rate, STE_DC_HZ)
+        e.ready = true; ste_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: ShelfToneEq, _seed: u64) {
+        e.ls_a.reset(); e.ls_b.reset(); e.hs_a.reset(); e.hs_b.reset()
+        e.hp_a.reset(); e.hp_b.reset(); e.lp_a.reset(); e.lp_b.reset()
+        e.dc_a.reset(); e.dc_b.reset(); e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: ShelfToneEq, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "low_hz", label: "Low Hz", lo: 30.0, hi: 500.0, nominal: s.low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "low_db", label: "Low Gain", lo: -12.0, hi: 12.0, nominal: s.low_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "high_hz", label: "High Hz", lo: 1500.0, hi: 16000.0, nominal: s.high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_db", label: "High Gain", lo: -12.0, hi: 12.0, nominal: s.high_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "hp_hz", label: "HP Hz", lo: 10.0, hi: 250.0, nominal: s.hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lp_hz", label: "LP Hz", lo: 4000.0, hi: 24000.0, nominal: s.lp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "slope", label: "Slope", lo: 0.0, hi: 1.0, nominal: s.slope, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "glow", label: "Glow", lo: 0.0, hi: 1.0, nominal: s.glow, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -18.0, hi: 18.0, nominal: s.output_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "target", label: "Target", lo: 0.0, hi: 2.0, nominal: ste_target_to_f32(s.target), scale: .Choice, choices: "Stereo|Mid|Side", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: ShelfToneEq, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.low_hz = v[0]; s.low_db = v[1]; s.high_hz = v[2]; s.high_db = v[3]
+        s.hp_hz = v[4]; s.lp_hz = v[5]; s.slope = v[6]; s.glow = v[7]
+        s.output_db = v[8]; s.mix = v[9]; s.target = ste_target_from_f32(v[10])
+        s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for ShelfToneEq {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: ShelfToneEq, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.ls_a.flush(); e.ls_b.flush(); e.hs_a.flush(); e.hs_b.flush()
+            e.hp_a.flush(); e.hp_b.flush(); e.lp_a.flush(); e.lp_b.flush()
+            e.dc_a.flush(); e.dc_b.flush()
+        }
+        let fl = SteFlags { glow: e.glow, use_hp: e.use_hp, use_lp: e.use_lp, use_glow: e.use_glow }; let og = e.out_g; let tgt = e.spec.target
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -STE_IN_CLAMP, STE_IN_CLAMP).to_f64()
+            let ir = clamp_f32(xr, -STE_IN_CLAMP, STE_IN_CLAMP).to_f64()
+            let (wl, wr) = match tgt {
+                .Stereo => {
+                    let ya = ste_run_chain(mut e.hp_a, mut e.ls_a, mut e.hs_a, mut e.lp_a, mut e.dc_a, il, fl)
+                    let yb = ste_run_chain(mut e.hp_b, mut e.ls_b, mut e.hs_b, mut e.lp_b, mut e.dc_b, ir, fl)
+                    (ya * og, yb * og)
+                }
+                .Mid => {
+                    let mid = 0.5 * (il + ir); let side = 0.5 * (il - ir)
+                    let ym = ste_run_chain(mut e.hp_a, mut e.ls_a, mut e.hs_a, mut e.lp_a, mut e.dc_a, mid, fl)
+                    ((ym + side) * og, (ym - side) * og)
+                }
+                .Side => {
+                    let mid = 0.5 * (il + ir); let side = 0.5 * (il - ir)
+                    let ys = ste_run_chain(mut e.hp_b, mut e.ls_b, mut e.hs_b, mut e.lp_b, mut e.dc_b, side, fl)
+                    ((mid + ys) * og, (mid - ys) * og)
+                }
+            }
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl.to_f32() * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr.to_f32() * mx)
+            }
+        }
+    }
+    fn latency(_e: ShelfToneEq) -> u32 { 0u32 }
+    fn tail_s(_e: ShelfToneEq) -> f32 { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// StereoDetuner: dual-voice micro-detune & short-delay thickener (0 latency)
+// ---------------------------------------------------------------------------
+
+priv const SDT_WIN_S: f64 = 0.048
+priv const SDT_MAX_BUF_S: f64 = 0.195
+priv const SDT_IN_CLAMP: f32 = 32.0
+priv const SDT_DC_HZ: f32 = 15.0
+priv const SDT_BW_Q: f32 = 0.70710678
+priv const SDT_RT60_LOG2: f64 = -9.965784284662087
+
+/// Configuration for [[StereoDetuner]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct StereoDetunerSpec {
+    /// Left-voice constant pitch shift in cents (`-50..=50`).
+    pub left_cents: f32 = -9.0
+    /// Right-voice constant pitch shift in cents (`-50..=50`).
+    pub right_cents: f32 = 9.0
+    /// Left-voice pre-delay in ms (`0..=120`).
+    pub left_delay_ms: f32 = 14.0
+    /// Right-voice pre-delay in ms (`0..=120`).
+    pub right_delay_ms: f32 = 22.0
+    /// Feedback gain in `0..=0.85` (soft-limited, strictly bounded).
+    pub feedback: f32 = 0.0
+    /// Cross-channel feedback blend in `0..=1`.
+    pub cross_fb: f32 = 0.0
+    /// Wet/loop highpass cutoff in Hz (`20..=1500`).
+    pub low_cut_hz: f32 = 100.0
+    /// Wet/loop lowpass cutoff in Hz (`1000..=20000`).
+    pub high_cut_hz: f32 = 12000.0
+    /// Wet stereo M/S width multiplier in `0..=1.5`.
+    pub width: f32 = 1.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 0.35
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Classic tight studio vocal-thickening preset.
+pub fn StereoDetunerSpec.vocal_thicken() -> StereoDetunerSpec {
+    StereoDetunerSpec {
+        left_cents: -8.5, right_cents: 8.5, left_delay_ms: 12.0, right_delay_ms: 21.0,
+        feedback: 0.0, cross_fb: 0.0, low_cut_hz: 140.0, high_cut_hz: 11000.0,
+        width: 1.1, mix: 0.32,
+    }
+}
+
+/// Wide, spacious electric-guitar spread preset.
+pub fn StereoDetunerSpec.wide_guitar() -> StereoDetunerSpec {
+    StereoDetunerSpec {
+        left_cents: -14.0, right_cents: 15.0, left_delay_ms: 18.0, right_delay_ms: 31.0,
+        feedback: 0.18, cross_fb: 0.35, low_cut_hz: 110.0, high_cut_hz: 9500.0,
+        width: 1.35, mix: 0.42,
+    }
+}
+
+/// Short, punchy snare and percussion widener preset.
+pub fn StereoDetunerSpec.snare_spread() -> StereoDetunerSpec {
+    StereoDetunerSpec {
+        left_cents: -11.0, right_cents: 12.0, left_delay_ms: 6.0, right_delay_ms: 11.0,
+        feedback: 0.08, cross_fb: 0.2, low_cut_hz: 180.0, high_cut_hz: 13500.0,
+        width: 1.25, mix: 0.28,
+    }
+}
+
+/// Lush detuned slapback with gentle cross-feedback preset.
+pub fn StereoDetunerSpec.lush_slap_detune() -> StereoDetunerSpec {
+    StereoDetunerSpec {
+        left_cents: -22.0, right_cents: 22.0, left_delay_ms: 68.0, right_delay_ms: 94.0,
+        feedback: 0.42, cross_fb: 0.65, low_cut_hz: 130.0, high_cut_hz: 8200.0,
+        width: 1.2, mix: 0.38,
+    }
+}
+
+/// Zero-latency dual-voice studio micro-detuner (`Module` + `Effect`).
+pub struct StereoDetuner {
+    priv spec: StereoDetunerSpec
+    priv rate: SampleRate
+    priv dl: RateDelay
+    priv dr: RateDelay
+    priv hp_l: RateBiquad
+    priv hp_r: RateBiquad
+    priv lp_l: RateBiquad
+    priv lp_r: RateBiquad
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv win: f64
+    priv max_d: f32
+    priv dph_l: f64
+    priv dph_r: f64
+    priv ph_l: f64
+    priv ph_r: f64
+    priv base_l_tgt: f64
+    priv base_r_tgt: f64
+    priv base_l_cur: f64
+    priv base_r_cur: f64
+    priv dly_a: f64
+    priv fb: f32
+    priv cfb: f32
+    priv width: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdt_read_shifted(d: RateDelay, base: f64, win: f64, ph: f64, max_d: f32) -> f32 {
+    let ph2 = if ph < 0.5 { ph + 0.5 } else { ph - 0.5 }
+    let w0 = (0.5 - 0.5 * std.f64.cos(std.f64.TAU * ph)).to_f32()
+    let w1 = 1.0 - w0
+    let d0 = clamp_f32((base + ph * win).to_f32(), 4.0, max_d)
+    let d1 = clamp_f32((base + ph2 * win).to_f32(), 4.0, max_d)
+    d.read_hermite(d0) * w0 + d.read_hermite(d1) * w1
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdt_wrap01(p: f64) -> f64 {
+    if p >= 1.0 { p - 1.0 } else if p < 0.0 { p + 1.0 } else { p }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdt_recalc(mut e: StereoDetuner) {
+    let s = e.spec
+    let sr = e.rate.hz()
+    e.win = std.f64.max(SDT_WIN_S * sr, 64.0)
+    let lc = peq_san_f32(s.left_cents, -9.0, -50.0, 50.0).to_f64()
+    let rc = peq_san_f32(s.right_cents, 9.0, -50.0, 50.0).to_f64()
+    let rl = std.f64.pow(2.0, lc / 1200.0)
+    let rr = std.f64.pow(2.0, rc / 1200.0)
+    e.dph_l = (1.0 - rl) / e.win
+    e.dph_r = (1.0 - rr) / e.win
+    let lms = peq_san_f32(s.left_delay_ms, 14.0, 0.0, 120.0).to_f64()
+    let rms = peq_san_f32(s.right_delay_ms, 22.0, 0.0, 120.0).to_f64()
+    e.base_l_tgt = 4.0 + lms * 0.001 * sr
+    e.base_r_tgt = 4.0 + rms * 0.001 * sr
+    e.dly_a = e.rate.smooth_alpha(15.0, 1).to_f64()
+    e.fb = peq_san_f32(s.feedback, 0.0, 0.0, 0.85)
+    e.cfb = peq_san_f32(s.cross_fb, 0.0, 0.0, 1.0)
+    e.width = peq_san_f32(s.width, 1.0, 0.0, 1.5)
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.44, 600.0)
+    let hp_hz = peq_san_f32(s.low_cut_hz, 100.0, 20.0, std.f32.min(1500.0, max_f * 0.4))
+    let lp_hz = peq_san_f32(s.high_cut_hz, 12000.0, std.f32.max(1000.0, hp_hz * 1.5), std.f32.min(20000.0, max_f))
+    let hp = RateBiquad.highpass(e.rate, hp_hz, SDT_BW_Q)
+    let lp = RateBiquad.lowpass(e.rate, lp_hz, SDT_BW_Q)
+    e.hp_l.set_coeffs(hp); e.hp_r.set_coeffs(hp)
+    e.lp_l.set_coeffs(lp); e.lp_r.set_coeffs(lp)
+    e.mix_tgt = peq_san_f32(s.mix, 0.35, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[StereoDetuner]]; call `prepare` before `process`.
+pub fn StereoDetuner.new(spec: StereoDetunerSpec) -> StereoDetuner {
+    let id = RateBiquad.identity()
+    let e = StereoDetuner {
+        spec, rate: SampleRate.studio(),
+        dl: RateDelay.new(), dr: RateDelay.new(),
+        hp_l: id, hp_r: id, lp_l: id, lp_r: id,
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        win: 2304.0, max_d: 8000.0,
+        dph_l: 0.0, dph_r: 0.0, ph_l: 0.0, ph_r: 0.25,
+        base_l_tgt: 676.0, base_r_tgt: 1060.0, base_l_cur: 676.0, base_r_cur: 1060.0,
+        dly_a: 0.001, fb: 0.0, cfb: 0.0, width: 1.0,
+        mix_tgt: 0.35, mix_cur: 0.35, mix_a: 0.004, ready: false,
+    }
+    sdt_recalc(mut e)
+    e.base_l_cur = e.base_l_tgt; e.base_r_cur = e.base_r_tgt; e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates stereo detuner parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn StereoDetuner.set_spec(mut e: StereoDetuner, spec: StereoDetunerSpec) {
+    e.spec = spec; sdt_recalc(mut e)
+}
+
+/// Returns the current [[StereoDetunerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn StereoDetuner.spec(e: StereoDetuner) -> StereoDetunerSpec { e.spec }
+
+impl Module for StereoDetuner {
+    fn prepare(mut e: StereoDetuner, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dl.prepare(spec.rate, SDT_MAX_BUF_S); e.dr.prepare(spec.rate, SDT_MAX_BUF_S)
+        e.max_d = std.f32.max((e.dl.cap().to_f32()) - 6.0, 8.0)
+        e.dc_l.prepare(spec.rate, SDT_DC_HZ); e.dc_r.prepare(spec.rate, SDT_DC_HZ)
+        e.ready = true; sdt_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: StereoDetuner, _seed: u64) {
+        e.dl.reset(); e.dr.reset()
+        e.hp_l.reset(); e.hp_r.reset(); e.lp_l.reset(); e.lp_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.ph_l = 0.0; e.ph_r = 0.25
+        e.base_l_cur = e.base_l_tgt; e.base_r_cur = e.base_r_tgt
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: StereoDetuner, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "left_cents", label: "Left Detune", lo: -50.0, hi: 50.0, nominal: s.left_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "right_cents", label: "Right Detune", lo: -50.0, hi: 50.0, nominal: s.right_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "left_delay_ms", label: "Left Delay", lo: 0.0, hi: 120.0, nominal: s.left_delay_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "right_delay_ms", label: "Right Delay", lo: 0.0, hi: 120.0, nominal: s.right_delay_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: 0.0, hi: 0.85, nominal: s.feedback, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "cross_fb", label: "Cross FB", lo: 0.0, hi: 1.0, nominal: s.cross_fb, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "low_cut_hz", label: "Low Cut", lo: 20.0, hi: 1500.0, nominal: s.low_cut_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_cut_hz", label: "High Cut", lo: 1000.0, hi: 20000.0, nominal: s.high_cut_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 1.5, nominal: s.width, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: StereoDetuner, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.left_cents = v[0]; s.right_cents = v[1]; s.left_delay_ms = v[2]; s.right_delay_ms = v[3]
+        s.feedback = v[4]; s.cross_fb = v[5]; s.low_cut_hz = v[6]; s.high_cut_hz = v[7]
+        s.width = v[8]; s.mix = v[9]; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for StereoDetuner {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: StereoDetuner, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_l.flush(); e.hp_r.flush(); e.lp_l.flush(); e.lp_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+        }
+        let win = e.win; let max_d = e.max_d
+        let dpl = e.dph_l; let dpr = e.dph_r
+        let blt = e.base_l_tgt; let brt = e.base_r_tgt; let da = e.dly_a
+        let fb = e.fb; let cfb = e.cfb; let sfb = 1.0 - cfb; let wid = e.width
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -SDT_IN_CLAMP, SDT_IN_CLAMP)
+            let ir = clamp_f32(xr, -SDT_IN_CLAMP, SDT_IN_CLAMP)
+            e.base_l_cur = e.base_l_cur + da * (blt - e.base_l_cur)
+            e.base_r_cur = e.base_r_cur + da * (brt - e.base_r_cur)
+            let rl = sdt_read_shifted(e.dl, e.base_l_cur, win, e.ph_l, max_d)
+            let rr = sdt_read_shifted(e.dr, e.base_r_cur, win, e.ph_r, max_d)
+            e.ph_l = sdt_wrap01(e.ph_l + dpl)
+            e.ph_r = sdt_wrap01(e.ph_r + dpr)
+            let fl = e.dc_l.step(e.lp_l.step(e.hp_l.step(rl)))
+            let fr = e.dc_r.step(e.lp_r.step(e.hp_r.step(rr)))
+            let (fbl, fbr) = if fb > 1.0e-5 {
+                let ul = (fl * sfb + fr * cfb) * fb
+                let ur = (fr * sfb + fl * cfb) * fb
+                (1.5 * tanh7(ul * 0.6666667), 1.5 * tanh7(ur * 0.6666667))
+            } else { (0.0f32, 0.0f32) }
+            e.dl.write(il + fbl)
+            e.dr.write(ir + fbr)
+            let mid = 0.5 * (fl + fr)
+            let side = 0.5 * (fl - fr) * wid
+            let wl = mid + side; let wr = mid - side
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: StereoDetuner) -> u32 { 0u32 }
+    fn tail_s(e: StereoDetuner) -> f32 {
+        let dt = (std.f32.max(e.spec.left_delay_ms, e.spec.right_delay_ms) * 0.001 + 0.05).to_f64()
+        let fb = clamp_f32(e.fb, 0.0, 0.85).to_f64()
+        if fb < 0.01 { return dt.to_f32() }
+        let reps = SDT_RT60_LOG2 / std.f64.log2(fb)
+        clamp_f32((dt * (1.0 + reps)).to_f32(), 0.05, 8.0)
+    }
+}

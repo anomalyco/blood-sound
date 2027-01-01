@@ -1,0 +1,543 @@
+/// Two zero-latency, zero-allocation resonant filter and sculpting processors:
+/// [[AnalogLadder]] (stereo ZDF 4-pole/2-pole nonlinear saturating resonant
+/// ladder filter with envelope follower and LFO, named `AnalogLadder` to stay
+/// distinct from the mono 48 kHz `LadderFilter` helper in `dsp/filters.blood`)
+/// and [[FixedFilterBank]] (10-band resonant fixed-filter bank with odd/even
+/// tilt, frequency shift, contour morph, and alternating stereo spread).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// AnalogLadder: ZDF 4-pole/2-pole nonlinear resonant filter (zero latency)
+// ---------------------------------------------------------------------------
+
+priv const LDF_IN_CLAMP: f32 = 32.0
+priv const LDF_TAU: f32 = 6.28318531
+priv const LDF_PI: f32 = 3.14159265
+
+/// Pole-mixing response mode for [[AnalogLadder]].
+@derive(Copy, Eq, Show)
+pub enum LadderMode {
+    /// Classic 24 dB/oct 4-pole lowpass.
+    Lp24
+    /// Smoother 12 dB/oct 2-pole lowpass.
+    Lp12
+    /// 12 dB/oct resonant bandpass.
+    Bp12
+    /// Steep 24 dB/oct 4-pole highpass.
+    Hp24
+    /// Resonant 2-pole notch centered at `cutoff_hz`.
+    Notch
+}
+
+/// Configuration for [[AnalogLadder]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct AnalogLadderSpec {
+    /// Base cutoff frequency in Hz (`20..=18000`).
+    pub cutoff_hz: f32 = 1200.0
+    /// Feedback resonance in `0..=1.05` (bounded warm self-oscillation above `1.0`).
+    pub resonance: f32 = 0.45
+    /// Input saturation drive in `0..=1`.
+    pub drive: f32 = 0.25
+    /// Bipolar envelope-follower cutoff modulation in `-1..=1` (up to +/-3.5 oct).
+    pub env_amt: f32 = 0.0
+    /// Envelope-follower release time in ms (`2..=500`).
+    pub env_ms: f32 = 60.0
+    /// Sine LFO rate in Hz (`0.05..=20`).
+    pub lfo_rate_hz: f32 = 0.8
+    /// Sine LFO cutoff modulation depth in `0..=1` (up to +/-2.5 oct).
+    pub lfo_depth: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Filter pole-mixing mode.
+    pub mode: LadderMode = .Lp24
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Warm, gently driven 24 dB/oct bass lowpass sweep preset.
+pub fn AnalogLadderSpec.warm_bass_sweep() -> AnalogLadderSpec {
+    AnalogLadderSpec {
+        cutoff_hz: 380.0, resonance: 0.55, drive: 0.45, env_amt: 0.45,
+        env_ms: 85.0, lfo_rate_hz: 0.35, lfo_depth: 0.12, mix: 1.0, mode: .Lp24,
+    }
+}
+
+/// High-resonance, squelchy driven envelope-swept preset.
+pub fn AnalogLadderSpec.acid_resonant() -> AnalogLadderSpec {
+    AnalogLadderSpec {
+        cutoff_hz: 520.0, resonance: 0.92, drive: 0.72, env_amt: 0.68,
+        env_ms: 55.0, lfo_rate_hz: 1.5, lfo_depth: 0.0, mix: 1.0, mode: .Lp24,
+    }
+}
+
+/// Expressive envelope-following 12 dB/oct bandpass preset.
+pub fn AnalogLadderSpec.funk_env_bp() -> AnalogLadderSpec {
+    AnalogLadderSpec {
+        cutoff_hz: 460.0, resonance: 0.65, drive: 0.35, env_amt: 0.75,
+        env_ms: 45.0, lfo_rate_hz: 0.6, lfo_depth: 0.08, mix: 0.9, mode: .Bp12,
+    }
+}
+
+/// Slow, swirling resonant notch drift preset.
+pub fn AnalogLadderSpec.airy_notch_drift() -> AnalogLadderSpec {
+    AnalogLadderSpec {
+        cutoff_hz: 1400.0, resonance: 0.5, drive: 0.15, env_amt: -0.2,
+        env_ms: 140.0, lfo_rate_hz: 0.42, lfo_depth: 0.45, mix: 0.85, mode: .Notch,
+    }
+}
+
+@derive(Copy)
+priv struct LdfChan {
+    s0: f32
+    s1: f32
+    s2: f32
+    s3: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ldf_mode_to_f32(m: LadderMode) -> f32 {
+    match m { .Lp24 => 0.0, .Lp12 => 1.0, .Bp12 => 2.0, .Hp24 => 3.0, .Notch => 4.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ldf_mode_from_f32(v: f32) -> LadderMode {
+    if v < 0.5 { .Lp24 }
+    else if v < 1.5 { .Lp12 }
+    else if v < 2.5 { .Bp12 }
+    else if v < 3.5 { .Hp24 }
+    else { .Notch }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ldf_step_chan(mut c: LdfChan, x: f32, bg: f32, inv1g: f32, k: f32, drv_g: f32, drv_inv: f32, mode: LadderMode) -> f32 {
+    let g2 = bg * bg
+    let g3 = g2 * bg
+    let g4 = g2 * g2
+    let s_sum = (g3 * c.s0 + g2 * c.s1 + bg * c.s2 + c.s3) * inv1g
+    let xin = if x == 0.0 { 0.0 } else { tanh7(x * drv_g) * drv_inv }
+    // Subtle passband bass compensation on lowpass modes.
+    let comp = match mode { .Lp24 => 1.0 + 0.16 * k, .Lp12 => 1.0 + 0.10 * k, _ => 1.0 }
+    let s_fb = if s_sum == 0.0 { 0.0 } else { tanh7(s_sum) }
+    let raw_u = (xin * comp - k * s_fb) / (1.0 + k * g4)
+    let u = if raw_u == 0.0 { 0.0 } else { tanh7(raw_u) }
+    let v0 = (u - c.s0) * bg; let y1 = v0 + c.s0; c.s0 = y1 + v0
+    let v1 = (y1 - c.s1) * bg; let y2 = v1 + c.s1; c.s1 = y2 + v1
+    let v2 = (y2 - c.s2) * bg; let y3 = v2 + c.s2; c.s2 = y3 + v2
+    let v3 = (y3 - c.s3) * bg; let y4 = v3 + c.s3; c.s3 = y4 + v3
+    let out = match mode {
+        .Lp24 => y4
+        .Lp12 => y2
+        .Bp12 => 2.0 * (y1 - y2)
+        .Hp24 => u - 4.0 * y1 + 6.0 * y2 - 4.0 * y3 + y4
+        .Notch => u - 2.0 * y1 + 2.0 * y2
+    }
+    let ao = out.abs(); if ao <= 1.2 { out } else { let v = 1.2 + 1.2 * tanh7((ao - 1.2) * 0.8333333); if out < 0.0 { -v } else { v } }
+}
+
+/// Zero-latency stereo ZDF nonlinear saturating ladder filter (`Module` + `Effect`).
+pub struct AnalogLadder {
+    priv spec: AnalogLadderSpec
+    priv rate: SampleRate
+    priv cl: LdfChan
+    priv cr: LdfChan
+    priv base_fc: f32
+    priv max_fc: f32
+    priv inv_sr: f32
+    priv base_bg: f32
+    priv base_inv1g: f32
+    priv res_k: f32
+    priv drv_g: f32
+    priv drv_inv: f32
+    priv env_amt: f32
+    priv env_att: f32
+    priv env_rel: f32
+    priv env: f32
+    priv lfo_inc: f32
+    priv lfo_depth: f32
+    priv lfo_ph: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv modulated: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ldf_coeffs(fc: f32, inv_sr: f32) -> (f32, f32) {
+    let g = std.f32.tan(LDF_PI * fc * inv_sr)
+    let inv1g = 1.0 / (1.0 + g)
+    (g * inv1g, inv1g)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ldf_recalc(mut e: AnalogLadder) {
+    let s = e.spec
+    let sr = e.rate.hz_f32()
+    e.inv_sr = 1.0 / std.f32.max(sr, 1000.0)
+    e.max_fc = std.f32.min(18000.0, sr * 0.44)
+    e.base_fc = peq_san_f32(s.cutoff_hz, 1200.0, 20.0, e.max_fc)
+    let (bg, inv1g) = ldf_coeffs(e.base_fc, e.inv_sr)
+    e.base_bg = bg; e.base_inv1g = inv1g
+    let res = peq_san_f32(s.resonance, 0.45, 0.0, 1.05)
+    e.res_k = 4.0 * res
+    let drv = peq_san_f32(s.drive, 0.25, 0.0, 1.0)
+    e.drv_g = 1.0 + 3.5 * drv
+    e.drv_inv = 1.0 / (1.0 + 0.85 * drv)
+    e.env_amt = peq_san_f32(s.env_amt, 0.0, -1.0, 1.0)
+    let ems = peq_san_f32(s.env_ms, 60.0, 2.0, 500.0)
+    e.env_att = e.rate.smooth_alpha(std.f32.min(ems * 0.25, 10.0), 1)
+    e.env_rel = e.rate.smooth_alpha(ems, 1)
+    let lr = peq_san_f32(s.lfo_rate_hz, 0.8, 0.05, 20.0)
+    e.lfo_inc = lr * e.inv_sr
+    e.lfo_depth = peq_san_f32(s.lfo_depth, 0.0, 0.0, 1.0)
+    e.modulated = e.env_amt.abs() > 1.0e-5 || e.lfo_depth > 1.0e-5
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[AnalogLadder]]; call `prepare` before `process`.
+pub fn AnalogLadder.new(spec: AnalogLadderSpec) -> AnalogLadder {
+    let z = LdfChan { s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 }
+    let e = AnalogLadder {
+        spec, rate: SampleRate.studio(), cl: z, cr: z,
+        base_fc: 1200.0, max_fc: 18000.0, inv_sr: 1.0 / 48000.0,
+        base_bg: 0.07, base_inv1g: 0.93, res_k: 1.8, drv_g: 1.875, drv_inv: 0.82,
+        env_amt: 0.0, env_att: 0.002, env_rel: 0.0003, env: 0.0,
+        lfo_inc: 0.000016, lfo_depth: 0.0, lfo_ph: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, modulated: false, ready: false,
+    }
+    ldf_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates ladder filter parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn AnalogLadder.set_spec(mut e: AnalogLadder, spec: AnalogLadderSpec) {
+    e.spec = spec; ldf_recalc(mut e)
+}
+
+/// Returns the current [[AnalogLadderSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn AnalogLadder.spec(e: AnalogLadder) -> AnalogLadderSpec { e.spec }
+
+impl Module for AnalogLadder {
+    fn prepare(mut e: AnalogLadder, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; ldf_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: AnalogLadder, _seed: u64) {
+        let z = LdfChan { s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 }
+        e.cl = z; e.cr = z; e.env = 0.0; e.lfo_ph = 0.0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: AnalogLadder, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "cutoff_hz", label: "Cutoff", lo: 20.0, hi: 18000.0, nominal: s.cutoff_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "resonance", label: "Resonance", lo: 0.0, hi: 1.05, nominal: s.resonance, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "env_amt", label: "Env Amt", lo: -1.0, hi: 1.0, nominal: s.env_amt, role: .Mix })
+        rows.push(ParamDesc { key: "env_ms", label: "Env Time", lo: 2.0, hi: 500.0, nominal: s.env_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "lfo_rate_hz", label: "LFO Rate", lo: 0.05, hi: 20.0, nominal: s.lfo_rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lfo_depth", label: "LFO Depth", lo: 0.0, hi: 1.0, nominal: s.lfo_depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 4.0, nominal: ldf_mode_to_f32(s.mode), scale: .Choice, choices: "Lp24|Lp12|Bp12|Hp24|Notch", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: AnalogLadder, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.cutoff_hz = v[0]; s.resonance = v[1]; s.drive = v[2]; s.env_amt = v[3]
+        s.env_ms = v[4]; s.lfo_rate_hz = v[5]; s.lfo_depth = v[6]; s.mix = v[7]
+        s.mode = ldf_mode_from_f32(v[8]); s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for AnalogLadder {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: AnalogLadder, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.cl.s0 = denorm_guard(e.cl.s0); e.cl.s1 = denorm_guard(e.cl.s1)
+            e.cl.s2 = denorm_guard(e.cl.s2); e.cl.s3 = denorm_guard(e.cl.s3)
+            e.cr.s0 = denorm_guard(e.cr.s0); e.cr.s1 = denorm_guard(e.cr.s1)
+            e.cr.s2 = denorm_guard(e.cr.s2); e.cr.s3 = denorm_guard(e.cr.s3)
+            e.env = denorm_guard(e.env)
+        }
+        let k = e.res_k; let dg_in = e.drv_g; let di = e.drv_inv
+        let mode = e.spec.mode; let bypass = e.spec.bypass; let mod_on = e.modulated
+        let bfc = e.base_fc; let mfc = e.max_fc; let isr = e.inv_sr
+        let ea = e.env_amt; let eatt = e.env_att; let erel = e.env_rel
+        let linc = e.lfo_inc; let ldep = e.lfo_depth
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -LDF_IN_CLAMP, LDF_IN_CLAMP)
+            let ir = clamp_f32(xr, -LDF_IN_CLAMP, LDF_IN_CLAMP)
+            let (bg, inv1g) = if mod_on {
+                let pk = std.f32.max(il.abs(), ir.abs())
+                e.env = e.env + (if pk > e.env { eatt } else { erel }) * (pk - e.env)
+                let lfo = std.f32.sin(e.lfo_ph * LDF_TAU)
+                let np = e.lfo_ph + linc
+                e.lfo_ph = if np >= 1.0 { np - 1.0 } else { np }
+                let oct = ea * 3.5 * clamp_f32(e.env * 2.0, 0.0, 1.5) + ldep * 2.5 * lfo
+                let fc = clamp_f32(bfc * fast_exp2(oct), 20.0, mfc)
+                ldf_coeffs(fc, isr)
+            } else {
+                (e.base_bg, e.base_inv1g)
+            }
+            let wl = ldf_step_chan(mut e.cl, il, bg, inv1g, k, dg_in, di, mode)
+            let wr = ldf_step_chan(mut e.cr, ir, bg, inv1g, k, dg_in, di, mode)
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: AnalogLadder) -> u32 { 0u32 }
+    fn tail_s(e: AnalogLadder) -> f32 { if e.res_k > 3.6 { 1.5 } else { 0.15 } }
+}
+
+// ---------------------------------------------------------------------------
+// FixedFilterBank: 10-band resonant fixed-filter bank (zero latency)
+// ---------------------------------------------------------------------------
+
+priv const FFB_BANDS: u64 = 10
+priv const FFB_IN_CLAMP: f32 = 32.0
+priv const FFB_HZ: [f32; 10] = [
+    125.0, 200.0, 315.0, 500.0, 800.0, 1250.0, 2000.0, 3150.0, 5000.0, 8000.0,
+]
+priv const FFB_VOWEL: [f32; 10] = [
+    0.45, 0.70, 0.95, 1.35, 1.25, 0.55, 0.40, 1.20, 0.75, 0.30,
+]
+priv const FFB_COMB: [f32; 10] = [
+    1.25, 0.25, 1.15, 0.30, 1.30, 0.20, 1.25, 0.25, 1.05, 0.35,
+]
+
+/// Configuration for [[FixedFilterBank]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct FixedFilterBankSpec {
+    /// Low-band group gain in dB (`-24..=12`, bands 1..3).
+    pub low_db: f32 = 0.0
+    /// Mid-band group gain in dB (`-24..=12`, bands 4..7).
+    pub mid_db: f32 = 0.0
+    /// High-band group gain in dB (`-24..=12`, bands 8..10).
+    pub high_db: f32 = 0.0
+    /// Odd/even band tilt in `-1..=1` (`-1` = odd 1/3/5/7/9, `+1` = even 2/4/6/8/10).
+    pub odd_even: f32 = 0.0
+    /// Bandpass resonance in `0..=1` (Q `1.8..=14.0`).
+    pub resonance: f32 = 0.5
+    /// Global center-frequency shift in semitones (`-12..=12`).
+    pub shift_st: f32 = 0.0
+    /// Input saturation drive in `0..=1`.
+    pub drive: f32 = 0.15
+    /// Contour morph in `0..=1` (`0` = flat, `0.5` = vowel-like, `1` = comb).
+    pub morph: f32 = 0.0
+    /// Alternating L/R band panning spread in `0..=1`.
+    pub spread: f32 = 0.4
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Resonant woody acoustic-body sculpting preset.
+pub fn FixedFilterBankSpec.woody_body() -> FixedFilterBankSpec {
+    FixedFilterBankSpec {
+        low_db: 3.5, mid_db: 2.0, high_db: -4.0, odd_even: -0.35,
+        resonance: 0.62, shift_st: -2.0, drive: 0.25, morph: 0.42, spread: 0.35, mix: 0.75,
+    }
+}
+
+/// Expressive vocal-formant contour preset.
+pub fn FixedFilterBankSpec.vocal_formant() -> FixedFilterBankSpec {
+    FixedFilterBankSpec {
+        low_db: -3.0, mid_db: 4.5, high_db: 1.0, odd_even: 0.15,
+        resonance: 0.72, shift_st: 1.5, drive: 0.3, morph: 0.5, spread: 0.5, mix: 0.85,
+    }
+}
+
+/// Deep alternating hollow-comb resonance preset.
+pub fn FixedFilterBankSpec.hollow_comb() -> FixedFilterBankSpec {
+    FixedFilterBankSpec {
+        low_db: 1.0, mid_db: 1.0, high_db: -1.5, odd_even: -0.85,
+        resonance: 0.82, shift_st: 0.0, drive: 0.4, morph: 0.9, spread: 0.7, mix: 0.9,
+    }
+}
+
+/// Wide stereo-split synth-sculpting preset.
+pub fn FixedFilterBankSpec.wide_synth_sculpt() -> FixedFilterBankSpec {
+    FixedFilterBankSpec {
+        low_db: 2.0, mid_db: -1.0, high_db: 3.5, odd_even: 0.3,
+        resonance: 0.55, shift_st: 4.0, drive: 0.2, morph: 0.25, spread: 0.95, mix: 0.8,
+    }
+}
+
+/// Zero-latency 10-band resonant stereo fixed-filter bank (`Module` + `Effect`).
+pub struct FixedFilterBank {
+    priv spec: FixedFilterBankSpec
+    priv rate: SampleRate
+    priv bp_l: [RateBiquad; 10]
+    priv bp_r: [RateBiquad; 10]
+    priv gl: [f32; 10]
+    priv gr: [f32; 10]
+    priv drv_g: f32
+    priv drv_inv: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ffb_recalc(mut e: FixedFilterBank) {
+    let s = e.spec
+    let lo_g = db_to_lin(peq_san_f32(s.low_db, 0.0, -24.0, 12.0))
+    let md_g = db_to_lin(peq_san_f32(s.mid_db, 0.0, -24.0, 12.0))
+    let hi_g = db_to_lin(peq_san_f32(s.high_db, 0.0, -24.0, 12.0))
+    let oe = peq_san_f32(s.odd_even, 0.0, -1.0, 1.0)
+    let res = peq_san_f32(s.resonance, 0.5, 0.0, 1.0)
+    let q = 1.8 + res * res * 12.2
+    let shift = peq_san_f32(s.shift_st, 0.0, -12.0, 12.0)
+    let mul = fast_exp2(shift * 0.083333336)
+    let drv = peq_san_f32(s.drive, 0.15, 0.0, 1.0)
+    e.drv_g = 1.0 + 3.0 * drv
+    e.drv_inv = 1.0 / (1.0 + 1.1 * drv)
+    let morph = peq_san_f32(s.morph, 0.0, 0.0, 1.0)
+    let spread = peq_san_f32(s.spread, 0.4, 0.0, 1.0)
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.44, 400.0)
+    let norm = 0.62
+    for b in 0..FFB_BANDS {
+        let hz = clamp_f32(FFB_HZ[b] * mul, 40.0, max_f)
+        let c = RateBiquad.bandpass(e.rate, hz, q)
+        e.bp_l[b].set_coeffs(c); e.bp_r[b].set_coeffs(c)
+        let grp = if b < 3 { lo_g } else if b < 7 { md_g } else { hi_g }
+        let is_odd = (b & 1) == 0
+        let oe_g = if is_odd {
+            1.0 - std.f32.max(0.0, oe) * 0.92
+        } else {
+            1.0 - std.f32.max(0.0, -oe) * 0.92
+        }
+        let ct = if morph <= 0.5 {
+            let t = morph * 2.0
+            1.0 + t * (FFB_VOWEL[b] - 1.0)
+        } else {
+            let t = (morph - 0.5) * 2.0
+            FFB_VOWEL[b] + t * (FFB_COMB[b] - FFB_VOWEL[b])
+        }
+        let pan = (if is_odd { -1.0 } else { 1.0 }) * spread * 0.85
+        let ang = (0.5 + 0.5 * pan) * (LDF_PI * 0.5)
+        let pl = 1.41421356 * std.f32.cos(ang)
+        let pr = 1.41421356 * std.f32.sin(ang)
+        let base = grp * oe_g * ct * norm
+        e.gl[b] = base * pl
+        e.gr[b] = base * pr
+    }
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[FixedFilterBank]]; call `prepare` before `process`.
+pub fn FixedFilterBank.new(spec: FixedFilterBankSpec) -> FixedFilterBank {
+    let id = RateBiquad.identity()
+    let e = FixedFilterBank {
+        spec, rate: SampleRate.studio(),
+        bp_l: [id; 10], bp_r: [id; 10],
+        gl: [0.5; 10], gr: [0.5; 10],
+        drv_g: 1.45, drv_inv: 0.86,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    ffb_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates fixed-filter-bank parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn FixedFilterBank.set_spec(mut e: FixedFilterBank, spec: FixedFilterBankSpec) {
+    e.spec = spec; ffb_recalc(mut e)
+}
+
+/// Returns the current [[FixedFilterBankSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn FixedFilterBank.spec(e: FixedFilterBank) -> FixedFilterBankSpec { e.spec }
+
+impl Module for FixedFilterBank {
+    fn prepare(mut e: FixedFilterBank, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; ffb_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: FixedFilterBank, _seed: u64) {
+        for b in 0..FFB_BANDS { e.bp_l[b].reset(); e.bp_r[b].reset() }
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: FixedFilterBank, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "low_db", label: "Low", lo: -24.0, hi: 12.0, nominal: s.low_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mid_db", label: "Mid", lo: -24.0, hi: 12.0, nominal: s.mid_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "high_db", label: "High", lo: -24.0, hi: 12.0, nominal: s.high_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "odd_even", label: "Odd/Even", lo: -1.0, hi: 1.0, nominal: s.odd_even, role: .Mix })
+        rows.push(ParamDesc { key: "resonance", label: "Resonance", lo: 0.0, hi: 1.0, nominal: s.resonance, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "shift_st", label: "Shift", lo: -12.0, hi: 12.0, nominal: s.shift_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "morph", label: "Morph", lo: 0.0, hi: 1.0, nominal: s.morph, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "spread", label: "Spread", lo: 0.0, hi: 1.0, nominal: s.spread, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: FixedFilterBank, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.low_db = v[0]; s.mid_db = v[1]; s.high_db = v[2]; s.odd_even = v[3]
+        s.resonance = v[4]; s.shift_st = v[5]; s.drive = v[6]; s.morph = v[7]
+        s.spread = v[8]; s.mix = v[9]; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for FixedFilterBank {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: FixedFilterBank, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            for b in 0..FFB_BANDS { e.bp_l[b].flush(); e.bp_r[b].flush() }
+        }
+        let dg_in = e.drv_g; let di = e.drv_inv
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        let use_drv = dg_in > 1.0001
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let cl = clamp_f32(xl, -FFB_IN_CLAMP, FFB_IN_CLAMP)
+            let cr = clamp_f32(xr, -FFB_IN_CLAMP, FFB_IN_CLAMP)
+            let il = if use_drv && cl != 0.0 { tanh7(cl * dg_in) * di } else { cl }
+            let ir = if use_drv && cr != 0.0 { tanh7(cr * dg_in) * di } else { cr }
+            let sl: f32 = 0.0
+            let sr: f32 = 0.0
+            for b in 0..FFB_BANDS {
+                sl += e.bp_l[b].step(il) * e.gl[b]
+                sr += e.bp_r[b].step(ir) * e.gr[b]
+            }
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + sl * mx)
+                io.r[i] = arr_flush_out(xr * dg + sr * mx)
+            }
+        }
+    }
+    fn latency(_e: FixedFilterBank) -> u32 { 0u32 }
+    fn tail_s(_e: FixedFilterBank) -> f32 { 0.12 }
+}
