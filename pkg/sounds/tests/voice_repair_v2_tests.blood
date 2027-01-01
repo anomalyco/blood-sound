@@ -1,0 +1,534 @@
+/// Tests for latency-compensated offline voice-repair wrappers
+/// (`voice_mouth_declick`, `voice_mouth_declick_delta`, `voice_derustle`, `voice_debuzz`,
+/// `voice_dewhine`, `voice_spectral_deess`, `voice_azimuth_align`), `voice_diagnose`,
+/// tail-safe trailing-`/s/` de-essing, and the 3 new `CleanPreset`s.
+/// (`namespace sounds`, `priv` prefix `vr2t_` / `VR2T_`).
+namespace sounds
+
+priv fn vr2t_rate(hz: u32) -> SampleRate {
+    SampleRate.from_hz(hz) catch { RateError { .. } => SampleRate.studio() }
+}
+
+priv fn vr2t_assert_finite(x: [f32]) {
+    for i in 0..x.len() { assert std.f32.is_finite(x[i]) }
+}
+
+priv fn vr2t_rms(x: [f32], lo: u64, hi: u64) -> f64 {
+    let a = std.num.min(lo, x.len())
+    let b = std.num.min(hi, x.len())
+    if b <= a { return 0.0 }
+    let s: f64 = 0.0
+    for i in a..b { let v = x[i].to_f64(); s += v * v }
+    std.f64.sqrt(s / (b - a).to_f64())
+}
+
+priv fn vr2t_rms_db(x: [f32], lo: u64, hi: u64) -> f64 {
+    let r = vr2t_rms(x, lo, hi)
+    if r <= 1.0e-12 { -120.0 } else { 20.0 * std.f64.log10(r) }
+}
+
+priv fn vr2t_tone_db(x: [f32], lo: u64, hi: u64, hz: f64, sr: f64) -> f64 {
+    let n = hi - lo
+    if n < 8 { return -120.0 }
+    let re: f64 = 0.0; let im: f64 = 0.0; let ws: f64 = 0.0
+    let w = std.f64.TAU * hz / sr
+    for k in 0..n {
+        let win = 0.5 * (1.0 - std.f64.cos(std.f64.TAU * k.to_f64() / n.to_f64()))
+        let v = x[lo + k].to_f64() * win
+        let ph = w * k.to_f64()
+        re += v * std.f64.cos(ph); im -= v * std.f64.sin(ph); ws += win
+    }
+    let amp = 2.0 * std.f64.sqrt(re * re + im * im) / std.f64.max(ws, 1.0e-9)
+    if amp <= 1.0e-12 { -120.0 } else { 20.0 * std.f64.log10(amp) }
+}
+
+priv fn vr2t_corr(a: [f32], b: [f32], lo: u64, hi: u64) -> f64 {
+    let saa: f64 = 0.0; let sbb: f64 = 0.0; let sab: f64 = 0.0
+    for i in lo..hi {
+        let va = a[i].to_f64(); let vb = b[i].to_f64()
+        saa += va * va; sbb += vb * vb; sab += va * vb
+    }
+    let d = std.f64.sqrt(saa * sbb)
+    if d <= 1.0e-12 { 0.0 } else { sab / d }
+}
+
+/// Returns integer lag `d` in `[-max_lag, +max_lag]` maximizing `sum x[i] * y[i + d]`.
+priv fn vr2t_best_lag(x: [f32], y: [f32], lo: u64, hi: u64, max_lag: i64) -> i64 {
+    let best_d: i64 = 0; let best_c: f64 = -1.0e30
+    let d = -max_lag
+    while d <= max_lag {
+        let acc: f64 = 0.0
+        for i in lo..hi {
+            let j = (i.to_i64() + d).to_u64()
+            acc += x[i].to_f64() * y[j].to_f64()
+        }
+        if acc > best_c { best_c = acc; best_d = d }
+        d += 1
+    }
+    best_d
+}
+
+priv fn vr2t_has_flag(flags: [str], want: str) -> bool {
+    for i in 0..flags.len() { if flags[i] == want { return true } }
+    false
+}
+
+/// Clean synthetic voiced vowel (`f0 = 145 Hz`, formants ~580/1160 Hz) with optional pauses.
+priv fn vr2t_clean_vowel(sr: SampleRate, dur_s: f64, with_pauses: bool) -> Vec<f32> {
+    let n = sr.frames(dur_s); let fs = sr.hz()
+    let x: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() / fs
+        let env = if with_pauses {
+            if t < 0.22 || (t > 0.62 && t < 0.85) || t > dur_s - 0.18 { 0.0 }
+            else if t < 0.25 { (t - 0.22) / 0.03 }
+            else if t > 0.59 && t <= 0.62 { (0.62 - t) / 0.03 }
+            else if t >= 0.85 && t < 0.88 { (t - 0.85) / 0.03 }
+            else if t > dur_s - 0.21 { (dur_s - 0.18 - t) / 0.03 }
+            else { 1.0 }
+        } else { 1.0 }
+        let v = 0.14 * std.f64.sin(std.f64.TAU * 145.0 * t)
+            + 0.10 * std.f64.sin(std.f64.TAU * 290.0 * t)
+            + 0.08 * std.f64.sin(std.f64.TAU * 580.0 * t)
+            + 0.05 * std.f64.sin(std.f64.TAU * 1160.0 * t)
+        x[i] = (env * v).to_f32()
+    }
+    x
+}
+
+test "voice_repair_v2: exact length, zero-shift alignment, and NaN/Inf safety at 44.1/48/96 kHz" {
+    let rates: [u32; 3] = [44100u32, 48000u32, 96000u32]
+    for ri in 0..3 {
+        let sr = vr2t_rate(rates[ri]); let fs = sr.hz()
+        // Non-multiple of QUANTUM (64) to exercise final-block padding and exact tail slicing.
+        let n = sr.frames(0.18) + 37
+        let x: Vec<f32> = Vec.filled(n, 0.0)
+        let lo = sr.frames(0.05); let hi = sr.frames(0.13)
+        for i in lo..hi {
+            let u = (i - lo).to_f64() / (hi - lo).to_f64()
+            let w = 0.5 * (1.0 - std.f64.cos(std.f64.TAU * u))
+            let t = i.to_f64() / fs
+            // Clean 330 Hz + 510 Hz burst (clear of 60 Hz buzz harmonics, below 1.5 kHz declick/deess).
+            x[i] = (0.22 * w * (std.f64.sin(std.f64.TAU * 330.0 * t)
+                + 0.6 * std.f64.sin(std.f64.TAU * 510.0 * t))).to_f32()
+        }
+
+        let y_md = voice_mouth_declick(x.view_of(), sr, RtMouthDeclickSpec.natural_speech())
+        let (y_mdc, y_mdd) = voice_mouth_declick_delta(x.view_of(), sr, RtMouthDeclickSpec.natural_speech())
+        let y_dr = voice_derustle(x.view_of(), sr, LiveDeRustleSpec.lav_gentle())
+        let y_db = voice_debuzz(x.view_of(), sr, LiveDeBuzzSpec.dimmer_60())
+        let y_dw = voice_dewhine(x.view_of(), sr, RtFeedbackSuppressorSpec.coil_whine_cut())
+        let y_ds = voice_spectral_deess(x.view_of(), sr, LiveSpectralDeEssSpec.natural_vocal())
+        let y_az = voice_azimuth_align(buf_from_mono(rates[ri], x.view_of()), RtAzimuthSpec.manual_trim())
+        let y_az_l = channel_from_buf(y_az, 0)
+
+        assert y_md.len() == n && y_mdc.len() == n && y_mdd.len() == n
+        assert y_dr.len() == n && y_db.len() == n && y_dw.len() == n
+        assert y_ds.len() == n && y_az.frames() == n
+        vr2t_assert_finite(y_md.view_of()); vr2t_assert_finite(y_dr.view_of())
+        vr2t_assert_finite(y_db.view_of()); vr2t_assert_finite(y_dw.view_of())
+        vr2t_assert_finite(y_ds.view_of()); vr2t_assert_finite(y_az_l.view_of())
+
+        // Zero-sample alignment on STFT, zero-latency, and centered-lookahead wrappers.
+        let ml: i64 = 48
+        assert vr2t_best_lag(x.view_of(), y_dr.view_of(), lo, hi, ml) == 0
+        // 28 cascaded IIR notches are zero-latency (impulse onset at sample 200 below), <= 2 samples phase shift.
+        assert vr2t_best_lag(x.view_of(), y_db.view_of(), lo, hi, ml).abs() <= 2
+        assert vr2t_best_lag(x.view_of(), y_dw.view_of(), lo, hi, ml) == 0
+        assert vr2t_best_lag(x.view_of(), y_ds.view_of(), lo, hi, ml) == 0
+        assert vr2t_best_lag(x.view_of(), y_az_l.view_of(), lo, hi, ml) == 0
+        // LR4 crossover at 1.5 kHz adds ~0.2 ms sub-ms group delay (<< 8 ms lookahead = 353..768 frames).
+        let md_lag = vr2t_best_lag(x.view_of(), y_md.view_of(), lo, hi, ml)
+        let md_max = (sr.frames_ms(0.5)).to_i64()
+        assert md_lag.abs() <= md_max
+
+        // Exact 0-sample impulse alignment on bypass and empty input safety.
+        let imp: Vec<f32> = Vec.filled(513, 0.0)
+        imp[200] = 0.75
+        let b_md = voice_mouth_declick(imp.view_of(), sr, RtMouthDeclickSpec { bypass: true })
+        assert b_md.len() == 513 && b_md[200] == 0.75 && b_md[199] == 0.0 && b_md[201] == 0.0
+        let b_db = voice_debuzz(imp.view_of(), sr, LiveDeBuzzSpec.dimmer_60())
+        assert b_db[199] == 0.0 && b_db[200] > 0.5 && b_db[200] > b_db[201].abs()
+        assert voice_mouth_declick([], sr, RtMouthDeclickSpec {}).len() == 0
+        assert voice_derustle([], sr, LiveDeRustleSpec {}).len() == 0
+        assert voice_debuzz([], sr, LiveDeBuzzSpec {}).len() == 0
+        assert voice_dewhine([], sr, RtFeedbackSuppressorSpec {}).len() == 0
+        assert voice_spectral_deess([], sr, LiveSpectralDeEssSpec {}).len() == 0
+        assert voice_azimuth_align(AudioBuffer.silent(rates[ri], 0), RtAzimuthSpec {}).frames() == 0
+
+        // Determinism check.
+        let y_dr2 = voice_derustle(x.view_of(), sr, LiveDeRustleSpec.lav_gentle())
+        for i in 0..n { assert std.f32.to_bits(y_dr[i]) == std.f32.to_bits(y_dr2[i]) }
+    }
+
+    // NaN/Inf sanitization across all 6 wrappers.
+    let sr = SampleRate.studio()
+    let bad: Vec<f32> = Vec.filled(512, 0.05)
+    bad[17] = std.f32.NAN; bad[99] = std.f32.INFINITY; bad[250] = -std.f32.INFINITY
+    vr2t_assert_finite(voice_mouth_declick(bad.view_of(), sr, RtMouthDeclickSpec {}).view_of())
+    vr2t_assert_finite(voice_derustle(bad.view_of(), sr, LiveDeRustleSpec {}).view_of())
+    vr2t_assert_finite(voice_debuzz(bad.view_of(), sr, LiveDeBuzzSpec {}).view_of())
+    vr2t_assert_finite(voice_dewhine(bad.view_of(), sr, RtFeedbackSuppressorSpec {}).view_of())
+    vr2t_assert_finite(voice_spectral_deess(bad.view_of(), sr, LiveSpectralDeEssSpec {}).view_of())
+    let az_b = voice_azimuth_align(buf_from_mono(48000u32, bad.view_of()), RtAzimuthSpec {})
+    vr2t_assert_finite(az_b.samples.view_of())
+}
+
+test "voice_repair_v2: mouth_declick cuts wet clicks >= 12 dB and spares vowel/sibilant <= 0.1 dB" {
+    let sr = SampleRate.studio(); let fs = sr.hz()
+    let n = sr.frames(0.80)
+    let x: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() / fs
+        x[i] = (0.16 * std.f64.sin(std.f64.TAU * 135.0 * t)
+            + 0.10 * std.f64.sin(std.f64.TAU * 540.0 * t)
+            + 0.05 * std.f64.sin(std.f64.TAU * 945.0 * t)).to_f32()
+    }
+    let c_pos: [u64; 3] = [6000, 14000, 22000]
+    let c_len: [u64; 3] = [72, 96, 120]
+    let c_hz: [f64; 3] = [2500.0, 4800.0, 7500.0]
+    for ci in 0..3 {
+        let p0 = c_pos[ci]; let ln = c_len[ci]; let hz = c_hz[ci]
+        for k in 0..ln {
+            let env = 0.5 * (1.0 - std.f64.cos(std.f64.TAU * k.to_f64() / ln.to_f64()))
+            x[p0 + k] += (0.35 * env * std.f64.sin(std.f64.TAU * hz * k.to_f64() / fs)).to_f32()
+        }
+    }
+    let sp = RtMouthDeclickSpec.close_mic_podcast()
+    let (y, rem) = voice_mouth_declick_delta(x.view_of(), sr, sp)
+    let hi_in = filtfilt_hp(x.view_of(), sr, 1800.0, 4u32)
+    let hi_out = filtfilt_hp(y.view_of(), sr, 1800.0, 4u32)
+    for ci in 0..3 {
+        let p0 = c_pos[ci]; let ln = c_len[ci]
+        let cut = vr2t_rms_db(hi_in.view_of(), p0, p0 + ln + 24) - vr2t_rms_db(hi_out.view_of(), p0, p0 + ln + 24)
+        assert cut >= 12.0
+    }
+    // Delta captures click energy at exact aligned index and stays silent on clean vowel.
+    assert vr2t_rms(rem.view_of(), c_pos[1], c_pos[1] + 120) > 0.05
+    assert vr2t_rms(rem.view_of(), 26000, 34000) < 1.0e-4
+    // Clean vowel preserved within <= 0.1 dB.
+    let vw_diff = (vr2t_rms_db(y.view_of(), 26000, 34000) - vr2t_rms_db(x.view_of(), 26000, 34000)).abs()
+    assert vw_diff <= 0.1
+
+    // Sustained 6 kHz sibilant (300 ms) preserved within <= 0.1 dB.
+    let bp = RateBiquad64.bandpass(sr, 6000.0, 2.5)
+    let sd: u64 = 0x1234_5678_9ABC_DEF0u64
+    let sib: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let env = if i < 2400 || i > 20000 { 0.0 }
+            else if i < 3600 { (i - 2400).to_f64() / 1200.0 }
+            else if i > 18800 { (20000 - i).to_f64() / 1200.0 }
+            else { 1.0 }
+        sib[i] = (env * 0.35).to_f32() * bp.step(rng_bipolar(mut sd))
+    }
+    let sib_y = voice_mouth_declick(sib.view_of(), sr, RtMouthDeclickSpec.natural_speech())
+    let sib_diff = (vr2t_rms_db(sib_y.view_of(), 4800, 18000) - vr2t_rms_db(sib.view_of(), 4800, 18000)).abs()
+    assert sib_diff <= 0.1
+}
+
+test "voice_repair_v2: derustle, debuzz, dewhine (with pre-warm), spectral_deess, and azimuth" {
+    let sr = SampleRate.studio(); let fs = sr.hz()
+    let n = sr.frames(1.0)
+
+    // 1) voice_derustle: 400..8000 Hz broadband cloth-scrape noise suppressed >= 10 dB.
+    let sd: u64 = 0xBEEF_0001u64
+    let r_hp = RateBiquad.highpass(sr, 400.0, 0.707)
+    let r_lp = RateBiquad.lowpass(sr, 8000.0, 0.707)
+    let rustle: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { rustle[i] = r_lp.step(r_hp.step(rng_bipolar(mut sd) * 0.25)) }
+    let r_out = voice_derustle(rustle.view_of(), sr, LiveDeRustleSpec.cloth_scrape())
+    let r_cut = vr2t_rms_db(rustle.view_of(), sr.frames(0.15), sr.frames(0.85))
+        - vr2t_rms_db(r_out.view_of(), sr.frames(0.15), sr.frames(0.85))
+    assert r_cut >= 10.0
+
+    // 2) voice_debuzz: 60 / 120 / 180 / 240 Hz suppressed, 330 Hz spared.
+    let bz: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() / fs
+        bz[i] = (0.12 * std.f64.sin(std.f64.TAU * 60.0 * t)
+            + 0.10 * std.f64.sin(std.f64.TAU * 120.0 * t)
+            + 0.08 * std.f64.sin(std.f64.TAU * 180.0 * t)
+            + 0.07 * std.f64.sin(std.f64.TAU * 240.0 * t)
+            + 0.15 * std.f64.sin(std.f64.TAU * 330.0 * t)).to_f32()
+    }
+    let bz_y = voice_debuzz(bz.view_of(), sr, LiveDeBuzzSpec { base_hz: 60.0, q: 24.0, reduction_db: 28.0, harmonics: 16u8 })
+    let hzs: [f64; 4] = [60.0, 120.0, 180.0, 240.0]
+    for hi in 0..4 {
+        let cut = vr2t_tone_db(bz.view_of(), 12000, 44000, hzs[hi], fs)
+            - vr2t_tone_db(bz_y.view_of(), 12000, 44000, hzs[hi], fs)
+        assert cut >= 15.0
+    }
+    let keep330 = (vr2t_tone_db(bz_y.view_of(), 12000, 44000, 330.0, fs)
+        - vr2t_tone_db(bz.view_of(), 12000, 44000, 330.0, fs)).abs()
+    assert keep330 <= 1.0
+
+    // 3) voice_dewhine: >= 18 dB on 3.1 kHz whine INCLUDING the first 100 ms (pre-warm!).
+    let wh: Vec<f32> = Vec.filled(n, 0.0)
+    let sd2: u64 = 0xCAFE_3100u64
+    for i in 0..n {
+        let t = i.to_f64() / fs
+        wh[i] = (0.20 * std.f64.sin(std.f64.TAU * 3100.0 * t)
+            + 0.12 * std.f64.sin(std.f64.TAU * 440.0 * t)
+            + 0.02 * rng_bipolar(mut sd2).to_f64()).to_f32()
+    }
+    let wh_y = voice_dewhine(wh.view_of(), sr, RtFeedbackSuppressorSpec.coil_whine_cut())
+    let cut_head = vr2t_tone_db(wh.view_of(), 0, sr.frames(0.10), 3100.0, fs)
+        - vr2t_tone_db(wh_y.view_of(), 0, sr.frames(0.10), 3100.0, fs)
+    let cut_body = vr2t_tone_db(wh.view_of(), sr.frames(0.40), sr.frames(0.90), 3100.0, fs)
+        - vr2t_tone_db(wh_y.view_of(), sr.frames(0.40), sr.frames(0.90), 3100.0, fs)
+    let keep440 = (vr2t_tone_db(wh_y.view_of(), sr.frames(0.10), sr.frames(0.90), 440.0, fs)
+        - vr2t_tone_db(wh.view_of(), sr.frames(0.10), sr.frames(0.90), 440.0, fs)).abs()
+    assert cut_head >= 18.0 && cut_body >= 18.0 && keep440 <= 0.5
+
+    // 4) voice_spectral_deess: cuts bright 6.5 kHz sibilant burst while preserving vowel.
+    let bp = RateBiquad64.bandpass(sr, 6500.0, 2.0)
+    let sd3: u64 = 0x51B1_0007u64
+    let ds_in: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let t = i.to_f64() / fs
+        if t < 0.35 {
+            ds_in[i] = (0.18 * std.f64.sin(std.f64.TAU * 220.0 * t)
+                + 0.10 * std.f64.sin(std.f64.TAU * 660.0 * t)).to_f32()
+        } else if t < 0.70 {
+            ds_in[i] = 0.65 * bp.step(rng_bipolar(mut sd3))
+        }
+    }
+    let ds_y = voice_spectral_deess(ds_in.view_of(), sr, LiveSpectralDeEssSpec.harsh_sibilance())
+    let ds_v = (vr2t_rms_db(ds_y.view_of(), sr.frames(0.05), sr.frames(0.30))
+        - vr2t_rms_db(ds_in.view_of(), sr.frames(0.05), sr.frames(0.30))).abs()
+    let ds_cut = vr2t_rms_db(ds_in.view_of(), sr.frames(0.40), sr.frames(0.65))
+        - vr2t_rms_db(ds_y.view_of(), sr.frames(0.40), sr.frames(0.65))
+    assert ds_v <= 0.5 && ds_cut >= 3.0
+
+    // 5) voice_azimuth_align: recovers 0.35 ms L/R timing skew.
+    let in_l: Vec<f32> = Vec.filled(n, 0.0); let in_r: Vec<f32> = Vec.filled(n, 0.0)
+    let freqs: [f64; 5] = [310.0, 890.0, 1428.57, 4285.71, 7142.86]
+    let amps: [f64; 5] = [0.16, 0.16, 0.14, 0.12, 0.10]
+    for i in 0..n {
+        let t = i.to_f64() / fs; let td = t - 0.00035
+        let sl = 0.0; let sr_v = 0.0
+        for k in 0..5 {
+            sl += amps[k] * std.f64.sin(std.f64.TAU * freqs[k] * t + k.to_f64() * 0.7)
+            sr_v += amps[k] * std.f64.sin(std.f64.TAU * freqs[k] * td + k.to_f64() * 0.7)
+        }
+        in_l[i] = sl.to_f32(); in_r[i] = sr_v.to_f32()
+    }
+    let az_out = voice_azimuth_align(
+        buf_from_lr(48000u32, in_l.view_of(), in_r.view_of()),
+        RtAzimuthSpec { mode: .Auto, max_skew_ms: 1.5, track_speed: 0.75 },
+    )
+    let ol = channel_from_buf(az_out, 0); let or_v = channel_from_buf(az_out, 1)
+    let c_in = vr2t_corr(in_l.view_of(), in_r.view_of(), 32000, n)
+    let c_out = vr2t_corr(ol.view_of(), or_v.view_of(), 32000, n)
+    assert c_out > 0.90 && c_out > c_in + 0.5
+}
+
+test "voice_repair_v2: voice_diagnose detects each defect, 0 false positives on clean, JSON round-trip" {
+    let sr = SampleRate.studio(); let fs = sr.hz()
+
+    // Clean dry synthetic vowel (with pauses and continuous): 0 false-positive flags.
+    let clean_p = vr2t_clean_vowel(sr, 1.4, true)
+    let d_clean = voice_diagnose(buf_from_mono(48000u32, clean_p.view_of()))
+    assert d_clean.recommended_flags.len() == 0
+    assert d_clean.clipped_samples == 0 && d_clean.hum_hz == 0.0 && d_clean.mouth_click_count == 0u32
+    assert d_clean.plosive_count == 0u32 && d_clean.channels == 1u32
+    assert (d_clean.lufs_dual_mono - d_clean.lufs_mono - 3.0103).abs() < 0.05
+
+    let clean_c = vr2t_clean_vowel(sr, 1.0, false)
+    let d_cont = voice_diagnose(buf_from_mono(48000u32, clean_c.view_of()))
+    assert d_cont.recommended_flags.len() == 0
+
+    // Empty buffer is safe.
+    let d_empty = voice_diagnose(AudioBuffer.silent(48000u32, 0))
+    assert d_empty.duration_s == 0.0 && d_empty.recommended_flags.len() == 0
+
+    // 1) Clipping.
+    let x_clip = clean_p.clone()
+    for k in 0..8u64 { x_clip[15000 + k] = 1.0; x_clip[20000 + k] = -0.999 }
+    let d_clip = voice_diagnose(buf_from_mono(48000u32, x_clip.view_of()))
+    assert d_clip.clipped_samples == 16 && d_clip.clipped_runs == 2
+    assert vr2t_has_flag(d_clip.recommended_flags.view_of(), "--declip")
+
+    // 2) 60 Hz & 50 Hz buzz.
+    let x_b60 = clean_p.clone()
+    for i in 0..x_b60.len() {
+        let t = i.to_f64() / fs
+        x_b60[i] += (0.04 * std.f64.sin(std.f64.TAU * 60.0 * t)
+            + 0.03 * std.f64.sin(std.f64.TAU * 120.0 * t)
+            + 0.025 * std.f64.sin(std.f64.TAU * 180.0 * t)
+            + 0.02 * std.f64.sin(std.f64.TAU * 240.0 * t)).to_f32()
+    }
+    let d_b60 = voice_diagnose(buf_from_mono(48000u32, x_b60.view_of()))
+    assert d_b60.hum_hz == 60.0 && d_b60.buzz_harmonics >= 3u32
+    assert vr2t_has_flag(d_b60.recommended_flags.view_of(), "--debuzz")
+
+    let x_b50 = clean_p.clone()
+    for i in 0..x_b50.len() {
+        let t = i.to_f64() / fs
+        x_b50[i] += (0.04 * std.f64.sin(std.f64.TAU * 50.0 * t)
+            + 0.03 * std.f64.sin(std.f64.TAU * 100.0 * t)
+            + 0.025 * std.f64.sin(std.f64.TAU * 150.0 * t)).to_f32()
+    }
+    let d_b50 = voice_diagnose(buf_from_mono(48000u32, x_b50.view_of()))
+    assert d_b50.hum_hz == 50.0 && d_b50.buzz_harmonics >= 2u32
+
+    // 3) 3.1 kHz coil whine.
+    let x_wh = clean_p.clone()
+    for i in 0..x_wh.len() {
+        x_wh[i] += (0.04 * std.f64.sin(std.f64.TAU * 3100.0 * i.to_f64() / fs)).to_f32()
+    }
+    let d_wh = voice_diagnose(buf_from_mono(48000u32, x_wh.view_of()))
+    assert (d_wh.whine_hz - 3100.0).abs() < 25.0 && d_wh.whine_prominence_db >= 18.0
+    assert vr2t_has_flag(d_wh.recommended_flags.view_of(), "--dewhine")
+
+    // 4) Mouth clicks.
+    let x_mc = clean_p.clone()
+    let mpos: [u64; 4] = [sr.frames(0.30), sr.frames(0.50), sr.frames(0.72), sr.frames(1.00)]
+    for ci in 0..4 {
+        for k in 0..96u64 {
+            let w = std.f64.sin(std.f64.PI * k.to_f64() / 96.0)
+            x_mc[mpos[ci] + k] += (0.28 * w * std.f64.sin(std.f64.TAU * 4800.0 * k.to_f64() / fs)).to_f32()
+        }
+    }
+    let d_mc = voice_diagnose(buf_from_mono(48000u32, x_mc.view_of()))
+    assert d_mc.mouth_click_count >= 3u32 && d_mc.mouth_clicks_per_min > 60.0
+    assert vr2t_has_flag(d_mc.recommended_flags.view_of(), "--mouth-declick")
+
+    // 5) Plosive pops (< 120 Hz).
+    let x_pl = clean_p.clone()
+    let ppos: [u64; 2] = [sr.frames(0.18), sr.frames(0.76)]
+    let plen = sr.frames(0.055)
+    for pi in 0..2 {
+        for k in 0..plen {
+            let w = std.f64.sin(std.f64.PI * k.to_f64() / plen.to_f64())
+            x_pl[ppos[pi] + k] += (0.45 * w * std.f64.sin(std.f64.TAU * 68.0 * k.to_f64() / fs)).to_f32()
+        }
+    }
+    let d_pl = voice_diagnose(buf_from_mono(48000u32, x_pl.view_of()))
+    assert d_pl.plosive_count >= 2u32
+    assert vr2t_has_flag(d_pl.recommended_flags.view_of(), "--deplosive")
+
+    // 6) Sustained < 80 Hz wind rumble.
+    let x_wd = clean_p.clone()
+    let lp = RateBiquad64.lowpass(sr, 55.0, 0.707)
+    let sd: u64 = 0x771D_0001u64
+    for i in 0..x_wd.len() { x_wd[i] += 2.2 * lp.step(rng_bipolar(mut sd)) }
+    let d_wd = voice_diagnose(buf_from_mono(48000u32, x_wd.view_of()))
+    assert d_wd.wind_rumble_db >= -6.0
+    assert vr2t_has_flag(d_wd.recommended_flags.view_of(), "--dewind")
+    assert d_wd.recommended_preset == "field_rescue"
+
+    // 7) Harsh sibilance.
+    let x_sb = clean_p.clone()
+    let bp = RateBiquad64.bandpass(sr, 6800.0, 2.5)
+    for i in sr.frames(0.64)..sr.frames(0.82) { x_sb[i] += 0.55 * bp.step(rng_bipolar(mut sd)) }
+    let d_sb = voice_diagnose(buf_from_mono(48000u32, x_sb.view_of()))
+    assert d_sb.sibilance_ratio_db >= 10.0 && d_sb.sibilant_frame_pct >= 6.0
+    assert vr2t_has_flag(d_sb.recommended_flags.view_of(), "--spectral-deess")
+
+    // 8) Stereo azimuth skew + JSON round-trip.
+    let sk_r: Vec<f32> = Vec.filled(clean_p.len(), 0.0)
+    let shift: u64 = 24 // 0.5 ms
+    for i in shift..clean_p.len() { sk_r[i] = clean_p[i - shift] }
+    let d_az = voice_diagnose(buf_from_lr(48000u32, clean_p.view_of(), sk_r.view_of()))
+    assert d_az.channels == 2u32 && d_az.stereo_corr < 0.99
+    let encoded = std.json.encode(d_b60)
+    let decoded = std.json.decode<VoiceDiagnosis>(encoded) catch {
+        std.json.Bad { .. } => { assert false; return }
+    }
+    assert decoded.hum_hz == d_b60.hum_hz && decoded.buzz_harmonics == d_b60.buzz_harmonics
+    assert decoded.sample_rate == 48000u32 && decoded.recommended_flags.len() == d_b60.recommended_flags.len()
+}
+
+test "voice_repair_v2: tail-safe trailing /s/ tapers smoothly without upward HF pop" {
+    assert std.mem.size_of<AdaptiveDeessSpec>() == 64
+    let sr = SampleRate.studio(); let fs = sr.hz()
+    let n = sr.frames(0.65)
+    let x: Vec<f32> = Vec.filled(n, 0.0)
+    // Vowel 0.0..0.30 s.
+    for i in 0..sr.frames(0.30) {
+        let t = i.to_f64() / fs
+        let env = if t < 0.02 { t / 0.02 } else if t > 0.28 { (0.30 - t) / 0.02 } else { 1.0 }
+        x[i] = (env * (0.14 * std.f64.sin(std.f64.TAU * 150.0 * t)
+            + 0.09 * std.f64.sin(std.f64.TAU * 600.0 * t)
+            + 0.05 * std.f64.sin(std.f64.TAU * 1200.0 * t))).to_f32()
+    }
+    // Bright 6.5 kHz /s/ 0.30..0.48 s: brief peak then smooth taper -18 -> -60 dBFS into silence.
+    let bp_w = RateBiquad64.bandpass(sr, 6500.0, 2.2)
+    let bp_r = RateBiquad64.bandpass(sr, 6800.0, 5.5)
+    let sd: u64 = 0x5A1E_5501u64
+    let s0 = sr.frames(0.30); let s1 = sr.frames(0.48)
+    for i in s0..s1 {
+        let t = (i - s0).to_f64() / fs
+        let db = if t < 0.04 { -12.0 } else { -12.0 - 48.0 * ((t - 0.04) / 0.14) }
+        let atk = if t < 0.01 { t / 0.01 } else { 1.0 }
+        let amp = atk * std.f64.pow(10.0, db / 20.0)
+        let rn = rng_bipolar(mut sd)
+        let raw = bp_w.step(rn) * 1.4 + bp_r.step(rn) * 0.9
+        x[i] += (amp * raw.to_f64()).to_f32()
+    }
+    let sp = AdaptiveDeessSpec.close_mic_dry()
+    let (y, rep) = adaptive_deess_tail_safe_report(x.view_of(), sr, sp)
+    let y2 = adaptive_deess_tail_safe(x.view_of(), sr, sp)
+    assert y.len() == n && y2.len() == n && rep.max_cut_db >= 4.0
+    for i in 0..n { assert std.f32.to_bits(y[i]) == std.f32.to_bits(y2[i]) }
+
+    // Vowel preserved within 0.5 dB.
+    assert (vr2t_rms_db(y.view_of(), sr.frames(0.05), sr.frames(0.25))
+        - vr2t_rms_db(x.view_of(), sr.frames(0.05), sr.frames(0.25))).abs() < 0.5
+
+    // Check smooth decay across 10 ms bins from 0.34..0.47 s: no sudden upward HF pop or snap-open.
+    let hop = sr.frames(0.010)
+    let prev_out = vr2t_rms_db(y.view_of(), sr.frames(0.34), sr.frames(0.35))
+    let prev_g = prev_out - vr2t_rms_db(x.view_of(), sr.frames(0.34), sr.frames(0.35))
+    let max_up_pop: f64 = -100.0
+    let max_g_step: f64 = 0.0
+    for b in 1..13u64 {
+        let a0 = sr.frames(0.34) + b * hop
+        let in_db = vr2t_rms_db(x.view_of(), a0, a0 + hop)
+        let out_db = vr2t_rms_db(y.view_of(), a0, a0 + hop)
+        let g = out_db - in_db
+        if out_db - prev_out > max_up_pop { max_up_pop = out_db - prev_out }
+        if g - prev_g > max_g_step { max_g_step = g - prev_g }
+        prev_out = out_db; prev_g = g
+    }
+    assert max_up_pop <= 0.5
+    assert max_g_step <= 2.2
+}
+
+test "voice_repair_v2: CloseMicDry, PodcastBroadcast, and FieldRescue presets" {
+    let sr = SampleRate.studio(); let fs = sr.hz()
+    let x = vr2t_clean_vowel(sr, 1.2, true)
+    // Inject mild buzz, 3.1 kHz whine, and a wet click for FieldRescue efficacy check.
+    let dirty = x.clone()
+    for i in 0..dirty.len() {
+        let t = i.to_f64() / fs
+        dirty[i] += (0.04 * std.f64.sin(std.f64.TAU * 60.0 * t)
+            + 0.03 * std.f64.sin(std.f64.TAU * 180.0 * t)
+            + 0.05 * std.f64.sin(std.f64.TAU * 3100.0 * t)).to_f32()
+    }
+    for k in 0..96u64 {
+        let w = std.f64.sin(std.f64.PI * k.to_f64() / 96.0)
+        dirty[sr.frames(0.40) + k] += (0.30 * w * std.f64.sin(std.f64.TAU * 5200.0 * k.to_f64() / fs)).to_f32()
+    }
+    let buf = buf_from_mono(48000u32, dirty.view_of())
+    let names: [str; 3] = ["close_mic_dry", "podcast_broadcast", "field_rescue"]
+    for ni in 0..3 {
+        let p = clean_preset(names[ni]) catch { _ => { assert false; return } }
+        assert p.name() == names[ni]
+        let sp = p.spec(); sp.residuals = true
+        let r = clean_voice(buf, sp) catch { _ => { assert false; return } }
+        assert r.audio.frames() == dirty.len()
+        assert r.clicks.frames() == dirty.len() && r.ess.frames() == dirty.len() && r.breaths.frames() == dirty.len()
+        vr2t_assert_finite(r.audio.samples.view_of())
+        assert r.report.true_peak_out <= -1.45
+        if p == .FieldRescue {
+            let out_m = channel_from_buf(r.audio, 0)
+            let wh_in = vr2t_tone_db(dirty.view_of(), sr.frames(0.25), sr.frames(0.58), 3100.0, fs)
+            let wh_out = vr2t_tone_db(out_m.view_of(), sr.frames(0.25), sr.frames(0.58), 3100.0, fs)
+            let bz_in = vr2t_tone_db(dirty.view_of(), sr.frames(0.25), sr.frames(0.58), 60.0, fs)
+            let bz_out = vr2t_tone_db(out_m.view_of(), sr.frames(0.25), sr.frames(0.58), 60.0, fs)
+            assert wh_in - wh_out >= 12.0 && bz_in - bz_out >= 12.0
+        }
+    }
+}

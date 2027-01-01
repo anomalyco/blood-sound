@@ -1,0 +1,561 @@
+/// Offline latency-compensated voice-repair wrappers (`voice_mouth_declick`,
+/// `voice_mouth_declick_delta`, `voice_derustle`, `voice_debuzz`, `voice_dewhine`,
+/// `voice_spectral_deess`, `voice_azimuth_align`) and deterministic forensic
+/// recording scanner (`VoiceDiagnosis`, `voice_diagnose`).
+/// (`namespace sounds`, `caps: []`, `priv` prefix `vrm_` / `VRM_`).
+namespace sounds
+
+priv const VRM_MIN_DB: f32 = -120.0
+priv const VRM_CLIP_THR: f32 = 0.995
+priv const VRM_MAX_SCAN_FRAMES: u64 = 64
+priv const VRM_WARM_S: f64 = 0.35
+priv const VRM_WARM_MIN_S: f64 = 0.25
+priv const VRM_SETTLE_S: f64 = 0.025
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vrm_san(v: f32) -> f32 { if std.f32.is_finite(v) { v } else { 0.0 } }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vrm_amp_db(v: f64) -> f32 { if v <= 1.0e-6 { VRM_MIN_DB } else { (20.0 * std.f64.log10(v)).to_f32() } }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vrm_pow_db(p: f64) -> f32 { if p <= 1.0e-12 { VRM_MIN_DB } else { (10.0 * std.f64.log10(p)).to_f32() } }
+
+/// Runs an already-prepared `Effect` in full 64-frame quantums, flushing `latency()`
+/// tail frames and slicing `[lat .. lat + n]` for exact zero-sample-shift alignment.
+priv fn vrm_run_mono_prepared<E: Effect>(mut fx: E, x: [f32], start_frame: u64) -> Vec<f32> {
+    let n = x.len()
+    if n == 0 { return [] }
+    let lat = fx.latency().to_u64()
+    let total = n + lat
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let io = StereoBlock {}; let key = StereoBlock {}; let m = Meter {}
+    let pos: u64 = 0
+    while pos < total {
+        for i in 0..QUANTUM {
+            let idx = pos + i
+            let s = if idx < n { vrm_san(x[idx]) } else { 0.0 }
+            io.l[i] = s; io.r[i] = s
+        }
+        m.clear()
+        fx.process(ProcessContext { frame: start_frame + pos, lo: 0, hi: QUANTUM, bpm: 120.0 }, key, mut io, mut m)
+        for i in 0..QUANTUM {
+            let idx = pos + i
+            if idx >= lat && idx < total { out[idx - lat] = vrm_san(io.l[i]) }
+        }
+        pos += QUANTUM
+    }
+    out
+}
+
+priv fn vrm_run_mono<E: Module + Effect>(mut fx: E, x: [f32], sr: SampleRate) -> Vec<f32> {
+    if x.len() == 0 { return [] }
+    fx.prepare(StreamSpec { rate: sr, seed: 1u64 })
+    vrm_run_mono_prepared(mut fx, x, 0u64)
+}
+
+priv fn vrm_run_stereo<E: Module + Effect>(mut fx: E, in_l: [f32], in_r: [f32], sr: SampleRate) -> (Vec<f32>, Vec<f32>) {
+    let n = std.num.min(in_l.len(), in_r.len())
+    if n == 0 { return ([], []) }
+    fx.prepare(StreamSpec { rate: sr, seed: 1u64 })
+    let lat = fx.latency().to_u64()
+    let total = n + lat
+    let out_l: Vec<f32> = Vec.filled(n, 0.0); let out_r: Vec<f32> = Vec.filled(n, 0.0)
+    let io = StereoBlock {}; let key = StereoBlock {}; let m = Meter {}
+    let pos: u64 = 0
+    while pos < total {
+        for i in 0..QUANTUM {
+            let idx = pos + i
+            io.l[i] = if idx < n { vrm_san(in_l[idx]) } else { 0.0 }
+            io.r[i] = if idx < n { vrm_san(in_r[idx]) } else { 0.0 }
+        }
+        m.clear()
+        fx.process(ProcessContext { frame: pos, lo: 0, hi: QUANTUM, bpm: 120.0 }, key, mut io, mut m)
+        for i in 0..QUANTUM {
+            let idx = pos + i
+            if idx >= lat && idx < total {
+                out_l[idx - lat] = vrm_san(io.l[i]); out_r[idx - lat] = vrm_san(io.r[i])
+            }
+        }
+        pos += QUANTUM
+    }
+    (out_l, out_r)
+}
+
+/// Offline exact-latency-compensated 4-band wet-speech and mouth-click suppressor.
+pub fn voice_mouth_declick(x: [f32], sr: SampleRate, spec: RtMouthDeclickSpec) -> Vec<f32> {
+    if x.len() == 0 { return [] }
+    if spec.bypass || spec.mix <= 0.0 { return sanitize_mono(x) }
+    let fx = RtMouthDeclick.new(spec)
+    vrm_run_mono(mut fx, x, sr)
+}
+
+/// Runs [[voice_mouth_declick]] and returns `(cleaned, removed_clicks)` using the
+/// crossover-aligned `clicks_only` delta so untouched vowels stay silent.
+pub fn voice_mouth_declick_delta(x: [f32], sr: SampleRate, spec: RtMouthDeclickSpec) -> (Vec<f32>, Vec<f32>) {
+    let n = x.len()
+    if n == 0 { return ([], []) }
+    if spec.bypass || spec.mix <= 0.0 { return (sanitize_mono(x), Vec.filled(n, 0.0)) }
+    let clean_sp = spec; clean_sp.clicks_only = false
+    let fx_c = RtMouthDeclick.new(clean_sp)
+    let cleaned = vrm_run_mono(mut fx_c, x, sr)
+    let delta_sp = spec; delta_sp.clicks_only = true; delta_sp.mix = 1.0
+    let fx_d = RtMouthDeclick.new(delta_sp)
+    let removed = vrm_run_mono(mut fx_d, x, sr)
+    let mx = clamp_f32(spec.mix, 0.0, 1.0)
+    if mx < 0.999999 { for i in 0..n { removed[i] = removed[i] * mx } }
+    (cleaned, removed)
+}
+
+/// Offline exact-latency-compensated lavalier cloth-rustle and mic-handling suppressor.
+pub fn voice_derustle(x: [f32], sr: SampleRate, spec: LiveDeRustleSpec) -> Vec<f32> {
+    if x.len() == 0 { return [] }
+    if spec.bypass || spec.mix <= 0.0 { return sanitize_mono(x) }
+    let fx = LiveDeRustle.new(spec)
+    vrm_run_mono(mut fx, x, sr)
+}
+
+/// Offline harmonic-comb electrical buzz and ground-loop suppressor (zero sample shift).
+pub fn voice_debuzz(x: [f32], sr: SampleRate, spec: LiveDeBuzzSpec) -> Vec<f32> {
+    if x.len() == 0 { return [] }
+    if spec.bypass || spec.mix <= 0.0 || spec.reduction_db <= 0.0 { return sanitize_mono(x) }
+    let fx = LiveDeBuzz.new(spec)
+    vrm_run_mono(mut fx, x, sr)
+}
+
+/// Pre-warms `RtFeedbackSuppressor` on the opening `~0.25..0.35 s`, then freezes the locked
+/// notches across a brief silent settle so biquad state rings down before sample 0.
+priv fn vrm_prewarm_dewhine(mut fx: RtFeedbackSuppressor, x: [f32], sr: SampleRate, spec: RtFeedbackSuppressorSpec) -> u64 {
+    let src_len = std.num.min(x.len(), sr.frames(VRM_WARM_S))
+    if src_len == 0 { return 0u64 }
+    let warm_n = std.num.max(src_len, sr.frames(VRM_WARM_MIN_S))
+    let io = StereoBlock {}; let key = StereoBlock {}; let m = Meter {}
+    let pos: u64 = 0
+    while pos < warm_n {
+        for i in 0..QUANTUM {
+            let s = vrm_san(x[(pos + i) % src_len])
+            io.l[i] = s; io.r[i] = s
+        }
+        m.clear()
+        fx.process(ProcessContext { frame: pos, lo: 0, hi: QUANTUM, bpm: 120.0 }, key, mut io, mut m)
+        pos += QUANTUM
+    }
+    let fz = spec; fz.freeze = true; fx.set_spec(fz)
+    let s_end = pos + sr.frames(VRM_SETTLE_S)
+    while pos < s_end {
+        io.clear(); m.clear()
+        fx.process(ProcessContext { frame: pos, lo: 0, hi: QUANTUM, bpm: 120.0 }, key, mut io, mut m)
+        pos += QUANTUM
+    }
+    fx.set_spec(spec)
+    pos
+}
+
+/// Offline adaptive narrowband coil-whine, whistle, and feedback suppressor with opening
+/// pre-warm so steady whine is notched cleanly from sample 0 without an un-notched lead-in.
+pub fn voice_dewhine(x: [f32], sr: SampleRate, spec: RtFeedbackSuppressorSpec) -> Vec<f32> {
+    if x.len() == 0 { return [] }
+    if spec.bypass || spec.mix <= 0.0 || spec.sensitivity <= 0.001 { return sanitize_mono(x) }
+    let fx = RtFeedbackSuppressor.new(spec)
+    fx.prepare(StreamSpec { rate: sr, seed: 1u64 })
+    let start_fr = if spec.freeze { 0u64 } else { vrm_prewarm_dewhine(mut fx, x, sr, spec) }
+    vrm_run_mono_prepared(mut fx, x, start_fr)
+}
+
+/// Offline exact-latency-compensated STFT spectral de-esser wrapping [[LiveSpectralDeEss]].
+pub fn voice_spectral_deess(x: [f32], sr: SampleRate, spec: LiveSpectralDeEssSpec) -> Vec<f32> {
+    if x.len() == 0 { return [] }
+    if spec.bypass || spec.mix <= 0.0 || spec.max_reduction_db <= 0.0 { return sanitize_mono(x) }
+    let fx = LiveSpectralDeEss.new(spec)
+    vrm_run_mono(mut fx, x, sr)
+}
+
+/// Offline exact-latency-compensated stereo tape/dual-mic azimuth and timing-skew alignment.
+pub fn voice_azimuth_align(buf: AudioBuffer, spec: RtAzimuthSpec) -> AudioBuffer {
+    if buf.frames() == 0 { return AudioBuffer.silent(buf.sample_rate, 0) }
+    let sr = voice_rate(buf)
+    let in_l = channel_from_buf(buf, 0); let in_r = channel_from_buf(buf, 1)
+    if spec.bypass || spec.mix <= 0.0 {
+        let sl = sanitize_mono(in_l.view_of()); let sr_v = sanitize_mono(in_r.view_of())
+        return buf_from_lr(buf.sample_rate, sl.view_of(), sr_v.view_of())
+    }
+    let fx = RtAzimuth.new(spec)
+    let (ol, or_v) = vrm_run_stereo(mut fx, in_l.view_of(), in_r.view_of(), sr)
+    buf_from_lr(buf.sample_rate, ol.view_of(), or_v.view_of())
+}
+
+// ── Shared helpers for `clean_voice` opt-in stages ───────────────────────────
+
+priv fn vrm_chain_pre(move cur: Vec<f32>, sr: SampleRate, spec: VocalChainSpec) -> Vec<f32> {
+    let y = cur
+    if spec.dewind { y = dewind_mono(y.view_of(), sr, DewindSpec {}).0 }
+    if spec.derustle { y = voice_derustle(y.view_of(), sr, LiveDeRustleSpec.lav_gentle()) }
+    if spec.debuzz {
+        let (sp, bin_hz) = vrm_sustained_spectrum(y.view_of(), sr)
+        let (hz, _, _, _) = vrm_scan_hum(sp.view_of(), bin_hz)
+        let bsp = if hz == 50.0 { LiveDeBuzzSpec.fluorescent_50() } else { LiveDeBuzzSpec.dimmer_60() }
+        bsp.track_range_pct = 1.0
+        y = voice_debuzz(y.view_of(), sr, bsp)
+    }
+    if spec.dewhine { y = voice_dewhine(y.view_of(), sr, RtFeedbackSuppressorSpec.coil_whine_cut()) }
+    if spec.phase_rotate { y = phase_rotate_mono(y.view_of(), sr, PhaseRotateSpec { stages: 4u32, hpf_hz: 0.0 }) }
+    y
+}
+
+priv fn vrm_chain_rider(x: [f32], sr: SampleRate) -> Vec<f32> {
+    let sp = AutoLevelSpec {
+        target_db: -18.0, floor_db: -42.0, max_boost_db: 6.0, max_cut_db: 8.0,
+        speed: 0.50, lookahead_ms: 20.0, hold_ms: 100.0, range_amount: 0.85,
+    }
+    channel_from_buf(auto_level(buf_from_mono(sr.hz_u32(), x), sp).audio, 0)
+}
+
+priv fn vrm_chain_mouth_declick(before: [f32], after_dc: [f32], sr: SampleRate, want_res: bool) -> (Vec<f32>, AudioBuffer, f32, u32) {
+    let sp = RtMouthDeclickSpec.close_mic_podcast()
+    let fx_c = RtMouthDeclick.new(sp)
+    let cleaned = vrm_run_mono(mut fx_c, after_dc, sr)
+    let cnt = fx_c.clicks_removed().to_u32()
+    let dsp = sp; dsp.clicks_only = true; dsp.mix = 1.0
+    let fx_d = RtMouthDeclick.new(dsp)
+    let removed = vrm_run_mono(mut fx_d, after_dc, sr)
+    let n = before.len(); let pk: f32 = 0.0
+    for i in 0..n {
+        let d = ((before[i] - after_dc[i]) + removed[i]).abs()
+        if d > pk { pk = d }
+    }
+    let rbuf = if want_res {
+        let d: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n { d[i] = (before[i] - after_dc[i]) + removed[i] }
+        buf_from_mono(sr.hz_u32(), d.view_of())
+    } else { AudioBuffer.silent(sr.hz_u32(), 0) }
+    (cleaned, rbuf, pk, cnt)
+}
+
+// ── Offline forensic diagnosis (`VoiceDiagnosis`, `voice_diagnose`) ─────────
+
+/// Deterministic offline forensic scan produced by [[voice_diagnose]].
+@derive(std.Json, Eq, Show)
+pub struct VoiceDiagnosis {
+    pub duration_s: f64 = 0.0
+    pub sample_rate: u32 = 48000u32
+    pub channels: u32 = 1u32
+    pub lufs_dual_mono: f32 = -120.0
+    pub lufs_mono: f32 = -120.0
+    pub peak_dbfs: f32 = -120.0
+    pub dc_offset: f32 = 0.0
+    pub noise_floor_dbfs: f32 = -120.0
+    pub snr_db: f32 = 0.0
+    pub clipped_samples: u64 = 0
+    pub clipped_runs: u64 = 0
+    pub hum_hz: f32 = 0.0
+    pub hum_db_above_floor: f32 = 0.0
+    pub buzz_harmonics: u32 = 0u32
+    pub whine_hz: f32 = 0.0
+    pub whine_prominence_db: f32 = 0.0
+    pub mouth_click_count: u32 = 0u32
+    pub mouth_clicks_per_min: f32 = 0.0
+    pub plosive_count: u32 = 0u32
+    pub sibilance_ratio_db: f32 = -60.0
+    pub sibilant_frame_pct: f32 = 0.0
+    pub wind_rumble_db: f32 = -60.0
+    pub stereo_corr: f32 = 1.0
+    pub crest_db: f32 = 0.0
+    pub recommended_preset: str = "institute"
+    pub recommended_flags: Vec<str> = []
+}
+
+/// Per-bin 25th-percentile Hann-windowed magnitude spectrum (dBFS, sine-peak normalized)
+/// across up to `VRM_MAX_SCAN_FRAMES` evenly spaced windows so sustained tones stand out.
+priv fn vrm_sustained_spectrum(x: [f32], sr: SampleRate) -> (Vec<f32>, f64) {
+    let n = x.len()
+    if n < 2048 { return ([], 0.0) }
+    let want = fft_next_pow2((0.16 * sr.hz()).to_u64())
+    let n_fft = if n >= want { want } else if n >= 4096 { 4096u64 } else { 2048u64 }
+    let bins = (n_fft >> 1) + 1
+    let span = n - n_fft
+    let nf = std.num.min(span / (n_fft >> 1) + 1, VRM_MAX_SCAN_FRAMES)
+    let plan = FftPlan.new(n_fft)
+    let win = fft_sqrt_hann(n_fft)
+    for v in mut win { v = v * v }
+    let re: Vec<f32> = Vec.filled(n_fft, 0.0); let im: Vec<f32> = Vec.filled(n_fft, 0.0)
+    let mat: Vec<f32> = Vec.filled(nf * bins, VRM_MIN_DB)
+    let inv_n = 4.0 / n_fft.to_f64(); let inv_n2 = inv_n * inv_n
+    for f in 0..nf {
+        let start = if nf <= 1 { 0u64 } else { (span * f) / (nf - 1) }
+        for k in 0..n_fft { re[k] = x[start + k] * win[k]; im[k] = 0.0 }
+        plan.exec(mut re, mut im)
+        let row = f * bins
+        for k in 0..bins {
+            let rk = re[k].to_f64(); let ik = im[k].to_f64()
+            mat[row + k] = vrm_pow_db((rk * rk + ik * ik) * inv_n2)
+        }
+    }
+    let out: Vec<f32> = Vec.filled(bins, VRM_MIN_DB)
+    let col: Vec<f32> = Vec.filled(nf, VRM_MIN_DB)
+    for k in 0..bins {
+        for f in 0..nf { col[f] = mat[f * bins + k] }
+        out[k] = if nf == 1 { col[0] } else { percentile_f32(col.view_of(), 25.0) }
+    }
+    (out, sr.hz() / n_fft.to_f64())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vrm_flank_floor(spec_db: [f32], k: u64, d0: u64, d1: u64) -> f32 {
+    let bins = spec_db.len()
+    let sum: f64 = 0.0; let cnt: u64 = 0; let top1: f64 = -200.0; let top2: f64 = -200.0
+    for d in d0..=d1 {
+        if k > d {
+            let v = spec_db[k - d].to_f64(); sum += v; cnt += 1
+            if v > top1 { top2 = top1; top1 = v } else if v > top2 { top2 = v }
+        }
+        if k + d < bins {
+            let v = spec_db[k + d].to_f64(); sum += v; cnt += 1
+            if v > top1 { top2 = top1; top1 = v } else if v > top2 { top2 = v }
+        }
+    }
+    if cnt > 4 { ((sum - top1 - top2) / (cnt - 2).to_f64()).to_f32() }
+    else if cnt > 0 { (sum / cnt.to_f64()).to_f32() } else { VRM_MIN_DB }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vrm_peak_near(spec_db: [f32], bin_hz: f64, hz: f64) -> (u64, f32) {
+    let kc = std.f64.round(hz / bin_hz).to_u64()
+    if kc < 2 || kc + 2 >= spec_db.len() { return (0u64, VRM_MIN_DB) }
+    let bk = kc; let bv = spec_db[kc]
+    if spec_db[kc - 1] > bv { bk = kc - 1; bv = spec_db[kc - 1] }
+    if spec_db[kc + 1] > bv { bk = kc + 1; bv = spec_db[kc + 1] }
+    (bk, bv)
+}
+
+priv fn vrm_eval_hum_base(spec_db: [f32], bin_hz: f64, base: f64) -> (f32, u32, f32, bool) {
+    if spec_db.len() < 32 || bin_hz <= 0.0 || bin_hz > 14.0 { return (0.0, 0u32, VRM_MIN_DB, false) }
+    let cnt: u32 = 0u32; let max_p: f32 = 0.0; let f1_db: f32 = VRM_MIN_DB
+    let p1: f32 = 0.0; let p2: f32 = 0.0; let p4: f32 = 0.0; let p6: f32 = 0.0
+    for h in 1..=10u64 {
+        let (bk, bv) = vrm_peak_near(spec_db, bin_hz, base * h.to_f64())
+        if bk == 0 { continue }
+        let pr = if bv > -76.0 { std.f32.max(0.0, bv - vrm_flank_floor(spec_db, bk, 3, 5)) } else { 0.0 }
+        if h == 1 { p1 = pr; f1_db = bv } else if h == 2 { p2 = pr }
+        else if h == 4 { p4 = pr } else if h == 6 { p6 = pr }
+        if pr >= 10.0 && bv > -76.0 { cnt += 1u32; if pr > max_p { max_p = pr } }
+    }
+    let valid = (p1 >= 12.0 && f1_db > -72.0) || (p2 >= 14.0 && p4 >= 10.0 && p6 >= 10.0)
+    (max_p, cnt, f1_db, valid)
+}
+
+priv fn vrm_scan_hum(spec_db: [f32], bin_hz: f64) -> (f32, f32, u32, f32) {
+    let (p50, c50, f50, v50) = vrm_eval_hum_base(spec_db, bin_hz, 50.0)
+    let (p60, c60, f60, v60) = vrm_eval_hum_base(spec_db, bin_hz, 60.0)
+    if v60 && (!v50 || p60 + c60.to_f32() * 2.0 >= p50 + c50.to_f32() * 2.0) { (60.0, p60, c60, f60) }
+    else if v50 { (50.0, p50, c50, f50) } else { (0.0, 0.0, 0u32, VRM_MIN_DB) }
+}
+
+/// Rejects harmonics of a strong sustained voiced fundamental (`80..350 Hz`) below `2.8 kHz`.
+@budget(max_heap_allocs: 0)
+priv fn vrm_is_voiced_harmonic(spec_db: [f32], bin_hz: f64, hz: f64, peak_db: f32) -> bool {
+    if hz >= 2800.0 { return false }
+    for m in 2..=16u64 {
+        let f0 = hz / m.to_f64()
+        if f0 < 80.0 || f0 > 350.0 { continue }
+        let (bk, bv) = vrm_peak_near(spec_db, bin_hz, f0)
+        if bk > 0 && bv > peak_db - 14.0 && bv - vrm_flank_floor(spec_db, bk, 3, 6) >= 10.0 { return true }
+    }
+    false
+}
+
+priv fn vrm_scan_whine(spec_db: [f32], bin_hz: f64, sr: SampleRate, hum_hz: f32) -> (f32, f32) {
+    let bins = spec_db.len()
+    let hi_hz = std.f64.min(16000.0, sr.hz() * 0.45)
+    if bins < 64 || bin_hz <= 0.0 || hi_hz <= 420.0 { return (0.0, 0.0) }
+    let k_lo = std.num.max(6u64, std.f64.ceil(400.0 / bin_hz).to_u64())
+    let k_hi = std.num.min(bins - 6, std.f64.floor(hi_hz / bin_hz).to_u64())
+    let best_hz: f32 = 0.0; let best_pr: f32 = 0.0
+    for k in k_lo..=k_hi {
+        let y1 = spec_db[k]
+        if y1 <= -70.0 || y1 <= spec_db[k - 1] || y1 < spec_db[k + 1] { continue }
+        let hz = k.to_f64() * bin_hz
+        if hum_hz > 0.0 && hz <= 1200.0 {
+            let nearest = std.f64.round(hz / hum_hz.to_f64()) * hum_hz.to_f64()
+            if (hz - nearest).abs() <= bin_hz * 1.5 { continue }
+        }
+        let pr = y1 - vrm_flank_floor(spec_db, k, 4, 14)
+        if pr <= best_pr || pr < 14.0 || vrm_is_voiced_harmonic(spec_db, bin_hz, hz, y1) { continue }
+        let y0 = spec_db[k - 1]; let y2 = spec_db[k + 1]; let den = y0 - 2.0 * y1 + y2
+        let delta = if den < -1.0e-6 { clamp_f32(0.5 * (y0 - y2) / den, -0.5, 0.5) } else { 0.0 }
+        best_pr = pr; best_hz = ((k.to_f64() + delta.to_f64()) * bin_hz).to_f32()
+    }
+    (best_hz, best_pr)
+}
+
+priv fn vrm_count_mouth_clicks(x: [f32], sr: SampleRate, active_ref_db: f32) -> u32 {
+    let hi = std.f32.min(10000.0, (sr.hz() * 0.44).to_f32())
+    if hi <= 2400.0 || x.len() < sr.frames(0.05) { return 0u32 }
+    let hf = filtfilt_bp(x, sr, 2000.0, hi, 2u32)
+    let hop = std.num.max(8u64, std.f64.round(0.001 * sr.hz()).to_u64())
+    let env = block_rms_db(hf.view_of(), hop, 0.0)
+    let nb = env.len()
+    if nb < 24 { return 0u32 }
+    let base = median_filter_1d(env.view_of(), 21)
+    let floor_db = std.f32.max(-52.0, active_ref_db - 36.0)
+    let count: u32 = 0u32; let i: u64 = 4; let last_end: u64 = 0
+    while i + 4 < nb {
+        if env[i] > floor_db && env[i] - base[i] >= 12.0 {
+            let s0 = i; let pk = env[i]
+            while i + 4 < nb && env[i] > floor_db - 3.0 && env[i] - base[i] >= 8.0 {
+                if env[i] > pk { pk = env[i] }
+                i += 1
+            }
+            let w = i - s0
+            if w >= 1 && w <= 6 && (count == 0u32 || s0 >= last_end + 10) {
+                let post = env[std.num.min(nb - 1, i + 2)]
+                if pk - env[s0 - 3] >= 9.0 && pk - post >= 9.0 { count += 1u32; last_end = i }
+            }
+        } else { i += 1 }
+    }
+    count
+}
+
+priv fn vrm_count_plosives(x: [f32], mid_db: [f32], sr: SampleRate, hop10: u64) -> u32 {
+    if x.len() < sr.frames(0.15) { return 0u32 }
+    let lf = filtfilt_lp(x, sr, 120.0, 2u32)
+    let lf_db = block_rms_db(lf.view_of(), hop10, 0.0)
+    let nb = std.num.min(lf_db.len(), mid_db.len())
+    if nb < 16 { return 0u32 }
+    let base = median_filter_1d(lf_db.view_of(), 25)
+    let count: u32 = 0u32; let i: u64 = 0; let last_end: u64 = 0
+    while i < nb {
+        if lf_db[i] > -28.0 && lf_db[i] - base[i] >= 10.0 && lf_db[i] - mid_db[i] >= 6.0 {
+            let s0 = i
+            while i < nb && lf_db[i] > -32.0 && lf_db[i] - base[i] >= 6.0 { i += 1 }
+            let w = i - s0
+            if w >= 1 && w <= 12 && (count == 0u32 || s0 >= last_end + 8) { count += 1u32; last_end = i }
+        } else { i += 1 }
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vrm_stereo_corr(buf: AudioBuffer) -> f32 {
+    let n = buf.frames()
+    if n == 0 { return 1.0 }
+    let sll: f64 = 0.0; let srr: f64 = 0.0; let slr: f64 = 0.0
+    for i in 0..n {
+        let l = vrm_san(buf.samples[i * 2]).to_f64(); let r = vrm_san(buf.samples[i * 2 + 1]).to_f64()
+        sll += l * l; srr += r * r; slr += l * r
+    }
+    let den = std.f64.sqrt(sll * srr)
+    if den <= 1.0e-12 { 1.0 } else { clamp_f32((slr / den).to_f32(), -1.0, 1.0) }
+}
+
+/// Runs a fast, deterministic offline forensic scan of `buf` and returns measured
+/// defect metrics plus strictly truthful `recommended_preset` and `recommended_flags`.
+pub fn voice_diagnose(buf: AudioBuffer) -> VoiceDiagnosis {
+    let n = buf.frames()
+    let sr = voice_rate(buf)
+    let sr_u = if buf.sample_rate > 0u32 { buf.sample_rate } else { sr.hz_u32() }
+    let ch: u32 = if buf_is_mono(buf) { 1u32 } else { 2u32 }
+    if n == 0 { return VoiceDiagnosis { sample_rate: sr_u, channels: ch } }
+    let dur_s = n.to_f64() / sr_u.to_f64()
+    let x = voice_mono_input(buf)
+
+    let pk: f64 = 0.0; let sum: f64 = 0.0; let sq: f64 = 0.0
+    let clipped: u64 = 0; let runs: u64 = 0; let in_clip = false
+    for i in 0..n {
+        let v = x[i].to_f64(); sum += v; sq += v * v
+        let al = vrm_san(buf.samples[i * 2]).abs(); let ar = vrm_san(buf.samples[i * 2 + 1]).abs()
+        let am = if al > ar { al } else { ar }
+        if am.to_f64() > pk { pk = am.to_f64() }
+        if am >= VRM_CLIP_THR { clipped += 1; if !in_clip { runs += 1; in_clip = true } }
+        else { in_clip = false }
+    }
+    let dc = (sum / n.to_f64()).to_f32()
+    let rms = std.f64.sqrt(sq / n.to_f64())
+    let crest_db = if rms <= 1.0e-12 || pk <= 1.0e-12 { 0.0 } else { (20.0 * std.f64.log10(pk / rms)).to_f32() }
+    let st_dual = dual_mono_lufs(x.view_of(), sr); let st_mono = mono_lufs(x.view_of(), sr)
+    let corr = if ch == 1u32 { 1.0 } else { vrm_stereo_corr(buf) }
+
+    let hop20 = std.num.max(16u64, std.f64.round(0.020 * sr.hz()).to_u64())
+    let rms20 = block_rms_db(x.view_of(), hop20, 0.0)
+    let nf_db = if rms20.len() > 0 { percentile_f32(rms20.view_of(), 10.0) } else { VRM_MIN_DB }
+    let p90_db = if rms20.len() > 0 { percentile_f32(rms20.view_of(), 90.0) } else { VRM_MIN_DB }
+    let snr_db = if p90_db > -100.0 { std.f32.max(0.0, p90_db - nf_db) } else { 0.0 }
+
+    let (sub_p50, wind_db) = if n >= sr.frames(0.10) && p90_db > -80.0 {
+        let s20 = block_rms_db(filtfilt_lp(x.view_of(), sr, 80.0, 2u32).view_of(), hop20, 0.0)
+        let sp50 = if s20.len() > 0 { percentile_f32(s20.view_of(), 50.0) } else { VRM_MIN_DB }
+        (sp50, clamp_f32(sp50 - std.f32.max(p90_db - 6.0, -60.0), -60.0, 24.0))
+    } else { (VRM_MIN_DB, -60.0f32) }
+
+    let (sus_sp, bin_hz) = vrm_sustained_spectrum(x.view_of(), sr)
+    let (hum_hz, hum_pr, buzz_h, hum_f1_db) = vrm_scan_hum(sus_sp.view_of(), bin_hz)
+    let (whine_hz, whine_pr) = vrm_scan_whine(sus_sp.view_of(), bin_hz, sr, hum_hz)
+
+    let hop10 = std.num.max(16u64, std.f64.round(0.010 * sr.hz()).to_u64())
+    let mid_hi = std.f32.min(3000.0, (sr.hz() * 0.42).to_f32())
+    let mid_db = if mid_hi > 400.0 && n >= 256 {
+        block_rms_db(filtfilt_bp(x.view_of(), sr, 300.0, mid_hi, 2u32).view_of(), hop10, 0.0)
+    } else { [] }
+    let plosives = if mid_db.len() > 0 { vrm_count_plosives(x.view_of(), mid_db.view_of(), sr, hop10) } else { 0u32 }
+
+    let sib_hi = std.f32.min(10000.0, (sr.hz() * 0.44).to_f32())
+    let (sib_ratio, sib_pct, n_sib) = if sib_hi > 5000.0 && mid_db.len() > 0 {
+        let sib_db = block_rms_db(filtfilt_bp(x.view_of(), sr, 4500.0, sib_hi, 2u32).view_of(), hop10, 0.0)
+        let nb = std.num.min(mid_db.len(), sib_db.len())
+        let act_thr = std.f32.max(-55.0, p90_db - 26.0); let sib_thr = std.f32.max(-48.0, p90_db - 18.0)
+        let n_act: u64 = 0; let ratios: Vec<f32> = []
+        for i in 0..nb {
+            if std.f32.max(mid_db[i], sib_db[i]) > act_thr {
+                n_act += 1
+                let r = sib_db[i] - mid_db[i]
+                if r > 0.0 && sib_db[i] > sib_thr { ratios.push(r) }
+            }
+        }
+        let ns = ratios.len()
+        let sr_db = if ns > 0 { percentile_f32(ratios.view_of(), 75.0) } else { -60.0 }
+        let pct = if n_act > 0 { (100.0 * ns.to_f64() / n_act.to_f64()).to_f32() } else { 0.0 }
+        (sr_db, pct, ns)
+    } else { (-60.0f32, 0.0f32, 0u64) }
+
+    let clicks = vrm_count_mouth_clicks(x.view_of(), sr, p90_db)
+    let cpm = if dur_s > 0.05 { (clicks.to_f64() * 60.0 / dur_s).to_f32() } else { 0.0 }
+
+    let has_clip = clipped >= 4 && runs >= 1
+    let has_wind = sub_p50 > -38.0 && wind_db >= -6.0 && (hum_hz == 0.0 || sub_p50 > hum_f1_db + 4.0)
+    let has_buzz = hum_hz > 0.0 && (buzz_h >= 2u32 || hum_pr >= 14.0)
+    let has_whine = whine_hz > 0.0 && whine_pr >= 18.0
+    let has_clicks = clicks >= 2u32 && cpm >= 6.0
+    let has_sib = n_sib >= 3 && sib_ratio >= 10.0 && sib_pct >= 6.0
+    let has_az = ch == 2u32 && corr < 0.65 && corr > -0.95 && p90_db > -55.0
+
+    let flags: Vec<str> = []
+    if has_az { flags.push("--azimuth") }
+    if has_clip { flags.push("--declip") }
+    if has_wind { flags.push("--dewind") }
+    if has_buzz { flags.push("--debuzz") }
+    if has_whine { flags.push("--dewhine") }
+    if has_clicks { flags.push("--mouth-declick") }
+    if plosives >= 1u32 { flags.push("--deplosive"); flags.push("5") }
+    if has_sib { flags.push("--spectral-deess") }
+
+    let preset = if has_wind || (has_buzz && has_whine) || (nf_db > -42.0 && snr_db < 22.0 && p90_db > -50.0) {
+        "field_rescue"
+    } else if has_clicks || has_sib { "close_mic_dry" }
+    else if nf_db > -52.0 && snr_db < 30.0 && p90_db > -50.0 { "podcast_broadcast" }
+    else { "institute" }
+
+    VoiceDiagnosis {
+        duration_s: dur_s, sample_rate: sr_u, channels: ch,
+        lufs_dual_mono: st_dual.integrated_lufs, lufs_mono: st_mono.integrated_lufs,
+        peak_dbfs: vrm_amp_db(pk), dc_offset: dc, noise_floor_dbfs: nf_db, snr_db,
+        clipped_samples: clipped, clipped_runs: runs,
+        hum_hz, hum_db_above_floor: hum_pr, buzz_harmonics: buzz_h,
+        whine_hz, whine_prominence_db: whine_pr,
+        mouth_click_count: clicks, mouth_clicks_per_min: cpm, plosive_count: plosives,
+        sibilance_ratio_db: sib_ratio, sibilant_frame_pct: sib_pct,
+        wind_rumble_db: wind_db, stereo_corr: corr, crest_db,
+        recommended_preset: preset, recommended_flags: flags,
+    }
+}
