@@ -259,6 +259,23 @@ priv fn arr_mic_sat1(mut m: CaptureMic, x: f32) -> f32 {
     ((y - m.sat_bias_y) * m.sat_inv).to_f32()
 }
 
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn arr_mic_sat2(
+    mut xfmr_lp: RatePole, u0: f32, u1: f32,
+    xk: simd<f64, 2>, sk: simd<f64, 2>, sb: simd<f64, 2>, sby: simd<f64, 2>, sinv: simd<f64, 2>,
+) -> (f32, f32) {
+    let lf0 = clamp_f32(xfmr_lp.step_lp(u0), -2.0, 2.0).to_f64()
+    let lf1 = clamp_f32(xfmr_lp.step_lp(u1), -2.0, 2.0).to_f64()
+    let lf = std.simd.f64x2.from_array([lf0, lf1])
+    let xv = std.simd.f64x2.from_array([u0.to_f64(), u1.to_f64()])
+    let c0 = std.simd.f64x2.splat(0.35); let c1 = std.simd.f64x2.splat(0.18)
+    let u = xv + xk * (lf * lf) * (c0 - c1 * lf)
+    let y = arr_tanh_fast2(u * sk + sb)
+    let oa = std.simd.f64x2.to_array((y - sby) * sinv)
+    (oa[0].to_f32(), oa[1].to_f32())
+}
+
 /// Processes one mono sample through capsule EQ, proximity, off-axis shading, and 2x-OS preamp.
 @budget(max_heap_allocs: 0)
 pub fn CaptureMic.step(mut m: CaptureMic, x_in: f32) -> f32 {
@@ -273,8 +290,11 @@ pub fn CaptureMic.step(mut m: CaptureMic, x_in: f32) -> f32 {
     if m.has_sat {
         let ys = if m.use_os {
             let (u0, u1) = m.up.upsample(x)
-            let s0 = arr_mic_sat1(mut m, u0)
-            let s1 = arr_mic_sat1(mut m, u1)
+            let (s0, s1) = arr_mic_sat2(
+                mut m.xfmr_lp, u0, u1,
+                std.simd.f64x2.splat(m.xfmr_k), std.simd.f64x2.splat(m.sat_k),
+                std.simd.f64x2.splat(m.sat_bias), std.simd.f64x2.splat(m.sat_bias_y), std.simd.f64x2.splat(m.sat_inv),
+            )
             m.dn.downsample(s0, s1)
         } else {
             arr_mic_sat1(mut m, x)
@@ -284,6 +304,69 @@ pub fn CaptureMic.step(mut m: CaptureMic, x_in: f32) -> f32 {
     arr_flush_out(x * m.out_g)
 }
 
+/// Stage-by-stage block renderer for [[CaptureMic]] (strictly bit-identical to `take` calls to `step`).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn arr_mic_step_block(mut m: CaptureMic, mut buf: [f32; 64], take: u64) {
+    let n = if take > QUANTUM { QUANTUM } else { take }
+    let pg = m.pad_g
+    for i in 0..n { buf[i] = arr_clean(buf[i]) * pg }
+    if m.has_hp {
+        let hp = m.hp
+        for i in 0..n { buf[i] = arr_bq64_step(mut hp, buf[i].to_f64()).to_f32() }
+        m.hp = hp
+    }
+    if m.has_prox {
+        let pr = m.prox
+        for i in 0..n { buf[i] = pr.step(buf[i]) }
+        m.prox = pr
+    }
+    if m.has_mid {
+        let bd = m.body; let ps = m.pres
+        for i in 0..n { buf[i] = ps.step(bd.step(buf[i])) }
+        m.body = bd; m.pres = ps
+    }
+    if m.has_top {
+        let hs = m.hi_sh; let lp = m.lp
+        for i in 0..n { buf[i] = lp.step(hs.step(buf[i])) }
+        m.hi_sh = hs; m.lp = lp
+    }
+    if m.has_off {
+        let os = m.off_sh; let ol = m.off_lp
+        for i in 0..n { buf[i] = ol.step_lp(os.step(buf[i])) }
+        m.off_sh = os; m.off_lp = ol
+    }
+    if m.has_sat {
+        if m.use_os {
+            let xk = std.simd.f64x2.splat(m.xfmr_k); let sk = std.simd.f64x2.splat(m.sat_k)
+            let sb = std.simd.f64x2.splat(m.sat_bias); let sby = std.simd.f64x2.splat(m.sat_bias_y)
+            let sinv = std.simd.f64x2.splat(m.sat_inv)
+            let xlp = m.xfmr_lp; let dc = m.dc
+            for i in 0..n {
+                let (u0, u1) = m.up.upsample(buf[i])
+                let (s0, s1) = arr_mic_sat2(mut xlp, u0, u1, xk, sk, sb, sby, sinv)
+                buf[i] = dc.step(m.dn.downsample(s0, s1))
+            }
+            m.xfmr_lp = xlp; m.dc = dc
+        } else {
+            for i in 0..n { buf[i] = m.dc.step(arr_mic_sat1(mut m, buf[i])) }
+        }
+    }
+    let og = m.out_g
+    for i in 0..n { buf[i] = arr_flush_out(buf[i] * og) }
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn arr_mic_store_pair(mut dst: [f32], pos: u64, bl: [f32; 64], br: [f32; 64], n: u64) {
+    if n > QUANTUM || pos > dst.len() / 2 || n > dst.len() / 2 - pos { return }
+    for i in 0..n {
+        let o = (pos + i) * 2
+        dst[o] = bl[i]; dst[o + 1] = br[i]
+    }
+}
+
 /// Processes a stereo buffer as dual-mono/linked pair through two identical [[CaptureMic]] instances.
 pub fn capture_mic_process_buffer(spec: CaptureMicSpec, input: AudioBuffer) -> AudioBuffer {
     let rate = SampleRate.from_hz(input.sample_rate) ?? SampleRate.studio()
@@ -291,10 +374,17 @@ pub fn capture_mic_process_buffer(spec: CaptureMicSpec, input: AudioBuffer) -> A
     ml.prepare(rate); mr.prepare(rate)
     let n = input.frames()
     let out = AudioBuffer.silent(rate.hz_u32(), n)
-    for i in 0..n {
-        if (i & 63) == 0 { ml.flush(); mr.flush() }
-        out.samples[i * 2] = ml.step(input.samples[i * 2])
-        out.samples[i * 2 + 1] = mr.step(input.samples[i * 2 + 1])
+    let src = input.samples.view_of()
+    let bl: [f32; 64] = [0.0; 64]; let br: [f32; 64] = [0.0; 64]
+    let pos: u64 = 0
+    while pos < n {
+        let take = if n - pos < QUANTUM { n - pos } else { QUANTUM }
+        ml.flush(); mr.flush()
+        for i in 0..take { let o = (pos + i) * 2; bl[i] = src[o]; br[i] = src[o + 1] }
+        arr_mic_step_block(mut ml, mut bl, take)
+        arr_mic_step_block(mut mr, mut br, take)
+        arr_mic_store_pair(mut out.samples, pos, bl, br, take)
+        pos += take
     }
     out
 }
