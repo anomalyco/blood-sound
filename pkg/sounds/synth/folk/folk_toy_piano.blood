@@ -1,0 +1,609 @@
+/// Pure physical-modeled miniature struck metal-rod toy piano (`ToyPianoSpec`, `ToyPiano`,
+/// `C4..C7`, playable across the full MIDI range). Models 20 polyphonic voices with 12
+/// `simd<f32, 4>` damped-rotor modes per voice (fundamental + eerie beating doublet, weak
+/// overtones, and bright inharmonic clamped-free stiff-rod clang partials), charming
+/// deterministic per-key tuning imperfection, quick woody/plastic hammer and key-return knock,
+/// a shared 8-mode miniature wooden cabinet resonator, 4-mode rod-rail sympathetic shimmer,
+/// and an optional [[FdnReverb]] room. Uses explicit `*` and `+` on `f32x4` (no `fma`),
+/// `+1.0e-18` denormal bias, and `fast_exp`. Zero heap allocations in `run`, `send`, `set_spec`.
+namespace sounds
+
+priv const FLP_VOICES: u64 = 20
+priv const FLP_QUADS: u64 = 3
+priv const FLP_CASE_MODES: u64 = 8
+priv const FLP_SYMP_MODES: u64 = 4
+priv const FLP_DENORM: f32 = 1.0e-18
+priv const FLP_SALT: u64 = 0x544F_5950_4941_4E4Fu64
+
+/// 12 stiff metal-rod / tine modal ratios fitted from CC0 train single-note recordings
+/// (dominant 1.00, 2.98, 5.96, 9.88, 12.97, and 14.82 rod modes with minimal 2nd harmonic).
+priv const FLP_RATIO: [f32; 12] = [
+    1.0, 1.0028, 2.01, 2.978,
+    2.987, 4.18, 5.962, 5.979,
+    7.62, 9.88, 12.97, 14.82,
+]
+/// Base modal amplitudes (normalized relative to fundamental).
+priv const FLP_AMP: [f32; 12] = [
+    0.72, 0.22, 0.04, 0.50,
+    0.15, 0.08, 0.72, 0.21,
+    0.12, 0.34, 0.25, 0.16,
+]
+/// Relative T60 decay multipliers per mode (crisp metallic clang settling into eerie bell chime).
+priv const FLP_T60_MUL: [f32; 12] = [
+    1.00, 0.86, 0.20, 0.48,
+    0.38, 0.16, 0.32, 0.25,
+    0.11, 0.18, 0.14, 0.09,
+]
+/// Velocity-to-brightness exponent weight per mode.
+priv const FLP_VEL_WT: [f32; 12] = [
+    0.0, 0.05, 0.30, 0.45,
+    0.45, 0.65, 0.60, 0.60,
+    0.85, 0.80, 0.95, 1.05,
+]
+
+/// Shared 8-mode miniature wooden case resonator (compact, crisp, minimal low-end boom).
+priv const FLP_CASE_HZ: [f32; 8] = [380.0, 590.0, 880.0, 1320.0, 1980.0, 2950.0, 4450.0, 6600.0]
+priv const FLP_CASE_Q: [f32; 8] = [4.5, 5.4, 6.2, 6.8, 6.5, 5.8, 5.2, 4.6]
+priv const FLP_CASE_G: [f32; 8] = [0.22, 0.34, 0.44, 0.48, 0.46, 0.44, 0.38, 0.28]
+priv const FLP_CASE_PAN: [f32; 8] = [-0.18, 0.16, -0.24, 0.22, -0.15, 0.20, -0.22, 0.18]
+priv const FLP_CASE_POL: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+
+/// Shared 4-mode steel mounting-rail sympathetic shimmer.
+priv const FLP_SYMP_HZ: [f32; 4] = [880.0, 1396.9, 2093.0, 3322.4]
+priv const FLP_SYMP_Q: [f32; 4] = [34.0, 38.0, 42.0, 36.0]
+
+/// Declarative recipe for [[ToyPiano]] (`Copy`, `<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct ToyPianoSpec {
+    /// Inharmonic stiff-rod metallic clang level in `[0, 1]`.
+    pub clang: f32 = 0.72
+    /// Woody/plastic hammer strike and key-return knock level in `[0, 1]`.
+    pub hammer: f32 = 0.88
+    /// Miniature wooden case resonator blend in `[0, 1]`.
+    pub case_mix: f32 = 0.46
+    /// Per-key charming tuning imperfection scale in `[0, 1]` (`1` = roughly +/-14 cents).
+    pub detune: f32 = 0.82
+    /// Bell-like rod decay-time multiplier in `[0.25, 2.5]`.
+    pub ring: f32 = 0.78
+    /// Global brightness tilt in `[0, 1]` (`0.5` = neutral).
+    pub bright: f32 = 0.50
+    /// Internal intimate-room reverb send in `[0, 0.8]` (ignored when `dry` is true).
+    pub room_mix: f32 = 0.10
+    /// Output gain in dB (`-24..12`).
+    pub gain_db: f32 = 6.8
+    /// When true, bypasses the internal room reverb while keeping the wooden case.
+    pub dry: bool = false
+}
+
+/// Returns the default [[ToyPianoSpec]] with `dry` configured.
+pub fn ToyPianoSpec.standard(dry: bool) -> ToyPianoSpec {
+    ToyPianoSpec { dry }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flp_clean(s: ToyPianoSpec) -> ToyPianoSpec {
+    ToyPianoSpec {
+        clang: clamp_f32(s.clang, 0.0, 1.0),
+        hammer: clamp_f32(s.hammer, 0.0, 1.0),
+        case_mix: clamp_f32(s.case_mix, 0.0, 1.0),
+        detune: clamp_f32(s.detune, 0.0, 1.0),
+        ring: clamp_f32(if std.f32.is_finite(s.ring) { s.ring } else { 1.0 }, 0.25, 2.5),
+        bright: clamp_f32(s.bright, 0.0, 1.0),
+        room_mix: clamp_f32(s.room_mix, 0.0, 0.8),
+        gain_db: clamp_f32(if std.f32.is_finite(s.gain_db) { s.gain_db } else { 0.0 }, -24.0, 12.0),
+        dry: s.dry,
+    }
+}
+
+priv fn flp_param_descs(s: ToyPianoSpec) -> Vec<ParamDesc> {
+    [
+        ParamDesc { key: "toy_piano.clang", label: "Rod Clang", lo: 0.0, hi: 1.0, nominal: s.clang, role: .Macro, smooth_ms: 15.0 },
+        ParamDesc { key: "toy_piano.hammer", label: "Hammer Knock", lo: 0.0, hi: 1.0, nominal: s.hammer, role: .Physics, smooth_ms: 10.0 },
+        ParamDesc { key: "toy_piano.case_mix", label: "Wood Case", lo: 0.0, hi: 1.0, nominal: s.case_mix, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "toy_piano.detune", label: "Tuning Drift", lo: 0.0, hi: 1.0, nominal: s.detune, role: .Physics, smooth_ms: 20.0 },
+        ParamDesc { key: "toy_piano.ring", label: "Decay Ring", lo: 0.25, hi: 2.5, nominal: s.ring, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "toy_piano.bright", label: "Brightness", lo: 0.0, hi: 1.0, nominal: s.bright, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "toy_piano.room_mix", label: "Room Mix", lo: 0.0, hi: 0.8, nominal: s.room_mix, role: .Mix, smooth_ms: 25.0 },
+        ParamDesc { key: "toy_piano.gain_db", label: "Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db, unit: .Db, role: .Mix, smooth_ms: 15.0 },
+    ]
+}
+
+priv struct FlpVoice {
+    live: bool = false
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 60u8, channel: 0u8 }
+    seq: u64 = 0
+    base_hz: [f32; 12] = [0.0; 12]
+    base_t60: [f32; 12] = [0.1; 12]
+    zr: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(0.0); 3]
+    zi: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(0.0); 3]
+    cr: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(1.0); 3]
+    ci: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(0.0); 3]
+    wt: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(1.0); 3]
+    atk: f32 = 1.0
+    atk_step: f32 = 0.2
+    damp_gain: f32 = 1.0
+    damp_mul: f32 = 1.0
+    touch_damp: f32 = 0.0
+    last_damp: f32 = 0.0
+    touch_bright: f32 = 0.0
+    last_bright: f32 = 0.0
+    bend_st: f32 = 0.0
+    bend_to: f32 = 0.0
+    bend_step: f32 = 0.0
+    last_bend: f32 = 0.0
+    gl: f32 = 0.707
+    gr: f32 = 0.707
+    energy: f32 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn flp_matches(v: FlpVoice, target: Option<NoteRef>) -> bool {
+    if !v.live { return false }
+    match target {
+        .None => true
+        .Some(nr) => v.note.key == nr.key && v.note.channel == nr.channel
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flp_set_rotors(mut v: FlpVoice, rate: SampleRate, pitch_mul: f32, damp: f32) {
+    let sr = rate.hz()
+    let nyq = 0.46 * sr.to_f32()
+    let d_scale = clamp_f32(1.0 - 0.78 * damp, 0.14, 1.0)
+    for q in 0..FLP_QUADS {
+        let cra: [f32; 4] = [0.0; 4]
+        let cia: [f32; 4] = [0.0; 4]
+        for ln in 0..4 {
+            let idx = q * 4 + ln
+            let hz = v.base_hz[idx] * pitch_mul
+            if hz > 20.0 && hz < nyq {
+                let t60 = std.num.max(0.012, v.base_t60[idx] * d_scale)
+                let rad = fast_exp((-6.9077553 / (t60.to_f64() * sr)).to_f32())
+                let (sn, cs) = std.f64.sin_cos(std.f64.TAU * hz.to_f64() / sr)
+                cra[ln] = rad * cs.to_f32()
+                cia[ln] = rad * sn.to_f32()
+            }
+        }
+        v.cr[q] = std.simd.f32x4.from_array(cra)
+        v.ci[q] = std.simd.f32x4.from_array(cia)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flp_pick_voice(voices: [FlpVoice], note: NoteRef) -> u64 {
+    for i in 0..voices.len() {
+        if !voices[i].live { return i }
+    }
+    for i in 0..voices.len() {
+        if voices[i].note.key == note.key && voices[i].note.channel == note.channel { return i }
+    }
+    let best: u64 = 0
+    let best_e = voices[0].energy
+    for i in 1..voices.len() {
+        if voices[i].energy < best_e {
+            best_e = voices[i].energy
+            best = i
+        }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flp_key_detune_cents(key: u8, scale: f32) -> f32 {
+    let ks = hash_event_seed(FLP_SALT, 19u32, key.to_u32())
+    let jitter = rng_bipolar(mut ks) * 13.5 * scale
+    // Subtle eerie upward treble stretch typical of short stiff rods.
+    let stretch = clamp_f32((key.to_f32() - 60.0) * 0.16, -3.0, 7.5) * (0.4 + 0.6 * scale)
+    jitter + stretch
+}
+
+priv fn flp_room_spec() -> RoomSpec {
+    RoomSpec { t60_s: 0.78, predelay_ms: 8.0, damp: 0.50, size: 0.58, width: 0.88, hp_hz: 160.0 }
+}
+
+/// Charming, slightly eerie miniature struck metal-rod toy piano (`C4..C7`, playable wider).
+///
+/// Supports `PedalKind.Sustain`, `Bend`, `AllNotesOff`, `TouchAxis.Bright` (tilt), and
+/// `TouchAxis.Pressure` (gentle hand damping).
+pub struct ToyPiano {
+    priv spec: ToyPianoSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv voices: Vec<FlpVoice> = []
+    priv case_bp: [RateBiquad; 8] = [RateBiquad.identity(); 8]
+    priv symp_bp: [RateBiquad; 4] = [RateBiquad.identity(); 4]
+    priv click_bp: RateSvf = RateSvf.new()
+    priv knock_bp: RateSvf = RateSvf.new()
+    priv tilt_l: RateBiquad = RateBiquad.identity()
+    priv tilt_r: RateBiquad = RateBiquad.identity()
+    priv lp_l: RateBiquad = RateBiquad.identity()
+    priv lp_r: RateBiquad = RateBiquad.identity()
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv room: FdnReverb
+    priv pitch: f64 = 1.0
+    priv sustain: bool = false
+    priv seq: u64 = 0
+    priv seed: u64 = 1u64
+    priv click_env: f32 = 0.0
+    priv click_dec: f32 = 0.98
+    priv knock_env: f32 = 0.0
+    priv knock_dec: f32 = 0.994
+    priv knock_ph: f32 = 0.0
+    priv knock_hz: f32 = 285.0
+    priv rel_mul: f32 = 0.9999
+    priv stop_mul: f32 = 0.999
+    priv dirty_eq: bool = true
+}
+
+/// Creates a new [[ToyPiano]] with `spec`.
+pub fn ToyPiano.new(spec: ToyPianoSpec) -> ToyPiano {
+    ToyPiano {
+        spec: flp_clean(spec),
+        room: FdnReverb.from_room(flp_room_spec()),
+    }
+}
+
+/// Updates [[ToyPianoSpec]] live with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ToyPiano.set_spec(mut p: ToyPiano, spec: ToyPianoSpec) {
+    p.spec = flp_clean(spec)
+    p.dirty_eq = true
+}
+
+/// Sets global tuning as a frequency ratio (e.g. `2^(cents / 1200)`).
+@budget(max_heap_allocs: 0)
+pub fn ToyPiano.set_pitch(mut p: ToyPiano, ratio: f64) {
+    p.pitch = if std.f64.is_finite(ratio) { clamp_f64(ratio, 0.5, 2.0) } else { 1.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flp_update_eq(mut p: ToyPiano) {
+    let r = p.rate
+    let br = p.spec.bright - 0.5
+    let sh = RateBiquad.high_shelf(r, 2400.0, 0.7, clamp_f32(br * 10.0, -9.0, 9.0))
+    let lp = RateBiquad.lowpass(r, clamp_f32(17200.0 + br * 3000.0, 8000.0, 20000.0), 0.68)
+    p.tilt_l.set_coeffs(sh); p.tilt_r.set_coeffs(sh)
+    p.lp_l.set_coeffs(lp); p.lp_r.set_coeffs(lp)
+    p.dirty_eq = false
+}
+
+priv fn flp_prepare(mut p: ToyPiano, spec: StreamSpec) {
+    p.rate = spec.rate
+    if p.voices.len() != FLP_VOICES {
+        p.voices = []
+        for _ in 0..FLP_VOICES { p.voices.push(FlpVoice {}) }
+    }
+    for i in 0..FLP_CASE_MODES {
+        p.case_bp[i] = RateBiquad.bandpass(spec.rate, FLP_CASE_HZ[i], FLP_CASE_Q[i])
+    }
+    for i in 0..FLP_SYMP_MODES {
+        p.symp_bp[i] = RateBiquad.bandpass(spec.rate, FLP_SYMP_HZ[i], FLP_SYMP_Q[i])
+    }
+    p.click_bp.set(spec.rate, 3850.0, 1.2)
+    p.knock_bp.set(spec.rate, 960.0, 1.6)
+    p.dc_l.prepare(spec.rate, 22.0)
+    p.dc_r.prepare(spec.rate, 22.0)
+    let sr = spec.rate.hz()
+    p.click_dec = fast_exp((-1.0 / (0.0018 * sr)).to_f32())
+    p.knock_dec = fast_exp((-1.0 / (0.0065 * sr)).to_f32())
+    // Real toy pianos are lightly damped on key release (bell-like tail, shorter than full sustain).
+    p.rel_mul = spec.rate.radius(0.95)
+    p.stop_mul = spec.rate.radius(0.06)
+    p.room.prepare(spec)
+    flp_update_eq(mut p)
+    flp_reset(mut p, spec.seed)
+}
+
+priv fn flp_reset(mut p: ToyPiano, seed: u64) {
+    let sd = if seed == 0 { 1u64 } else { seed }
+    p.seed = sd ^ FLP_SALT
+    p.seq = 0; p.sustain = false
+    for i in 0..p.voices.len() { p.voices[i] = FlpVoice {} }
+    for i in 0..FLP_CASE_MODES { p.case_bp[i].reset() }
+    for i in 0..FLP_SYMP_MODES { p.symp_bp[i].reset() }
+    p.click_bp.reset(); p.knock_bp.reset()
+    p.tilt_l.reset(); p.tilt_r.reset(); p.lp_l.reset(); p.lp_r.reset()
+    p.dc_l.reset(); p.dc_r.reset()
+    p.click_env = 0.0; p.knock_env = 0.0; p.knock_ph = 0.0; p.knock_hz = 285.0
+    p.room.reset(sd ^ 0x83u64)
+    p.dirty_eq = true
+    flp_update_eq(mut p)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flp_note_on(mut p: ToyPiano, note: NoteRef, vel: f32) {
+    if p.voices.is_empty() { return }
+    let vr = clamp_f32(vel, 0.02, 1.0)
+    let vi = flp_pick_voice(p.voices.view_of(), note)
+    p.seq += 1
+    let ns = hash_event_seed(p.seed, p.seq.to_u32(), note.key.to_u32())
+    let det_c = flp_key_detune_cents(note.key, p.spec.detune) + rng_bipolar(mut ns) * 1.1
+    let f0 = midi_to_hz(note.key.to_f32() + det_c * 0.01) * p.pitch.to_f32()
+    let reg = clamp_f32((note.key.to_f32() - 60.0) / 36.0, -0.5, 1.2)
+    let base_t60 = clamp_f32((2.35 - 1.15 * reg) * p.spec.ring, 0.22, 4.8)
+    let amp_scale = 0.22 * (0.18 + 0.82 * vr * vr)
+    let clang_k = 0.25 + 1.35 * p.spec.clang
+    let nyq = 0.46 * p.rate.hz_f32()
+
+    let v = FlpVoice {}
+    v.live = true; v.held = true; v.sustained = false
+    v.note = note; v.seq = p.seq
+    v.atk = 0.0
+    let atk_s = clamp_f32(0.0014 - 0.0008 * vr, 0.0005, 0.002)
+    v.atk_step = clamp_f32(p.rate.dt_f32() / atk_s, 0.01, 1.0)
+    let pan = clamp_f32((note.key.to_f32() - 74.0) / 28.0, -0.42, 0.42)
+    let sp = if p.spec.dry { pan * 0.35 } else { pan }
+    v.gl = 0.707 - 0.35 * sp
+    v.gr = 0.707 + 0.35 * sp
+
+    for q in 0..FLP_QUADS {
+        let zra: [f32; 4] = [0.0; 4]
+        let zia: [f32; 4] = [0.0; 4]
+        for ln in 0..4 {
+            let idx = q * 4 + ln
+            let r_jit = if idx >= 2 { 1.0 + rng_bipolar(mut ns) * 0.0045 * (0.4 + p.spec.detune) } else { 1.0 }
+            let hz = f0 * FLP_RATIO[idx] * r_jit
+            v.base_hz[idx] = hz
+            v.base_t60[idx] = base_t60 * FLP_T60_MUL[idx] * (0.88 + 0.24 * rng_u01(mut ns))
+            if hz > 20.0 && hz < nyq {
+                let is_clang = idx == 3 || idx >= 6
+                let ck = if is_clang { clang_k } else { 1.0 }
+                let vk = fast_exp2((vr - 0.72) * 1.45 * FLP_VEL_WT[idx])
+                let hf_roll = 1.0 / (1.0 + (hz / 15500.0) * (hz / 15500.0))
+                let a = amp_scale * FLP_AMP[idx] * ck * vk * hf_roll * (0.90 + 0.20 * rng_u01(mut ns))
+                let ph = rng_u01(mut ns)
+                zra[ln] = a * fast_sin01(ph)
+                zia[ln] = a * fast_sin01(wrap01(ph + 0.25))
+            }
+        }
+        v.zr[q] = std.simd.f32x4.from_array(zra)
+        v.zi[q] = std.simd.f32x4.from_array(zia)
+    }
+    flp_set_rotors(mut v, p.rate, 1.0, 0.0)
+    v.energy = amp_scale * amp_scale
+    p.voices[vi] = move v
+
+    // Crisp plastic/wood hammer click + miniature cabinet knock.
+    p.click_env = std.num.max(p.click_env, 0.22 * (0.35 + 0.65 * vr))
+    p.knock_env = std.num.max(p.knock_env, 0.19 * (0.40 + 0.60 * vr))
+    p.knock_hz = clamp_f32(280.0 + (note.key.to_f32() - 60.0) * 3.8 + rng_bipolar(mut ns) * 24.0, 210.0, 540.0)
+}
+
+impl Module for ToyPiano {
+    fn prepare(mut m: Self, spec: StreamSpec) { flp_prepare(mut m, spec) }
+    fn reset(mut m: Self, seed: u64) { flp_reset(mut m, seed) }
+    fn describe(m: Self, mut rows: Vec<ParamDesc>) {
+        for d in flp_param_descs(m.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut m: Self, v: [f32]) {
+        let sp = m.spec
+        if v.len() > 0 { sp.clang = v[0] }
+        if v.len() > 1 { sp.hammer = v[1] }
+        if v.len() > 2 { sp.case_mix = v[2] }
+        if v.len() > 3 { sp.detune = v[3] }
+        if v.len() > 4 { sp.ring = v[4] }
+        if v.len() > 5 { sp.bright = v[5] }
+        if v.len() > 6 { sp.room_mix = v[6] }
+        if v.len() > 7 { sp.gain_db = v[7] }
+        m.set_spec(sp)
+    }
+}
+
+impl Playable for ToyPiano {
+    fn prepare(mut p: Self, spec: StreamSpec) { flp_prepare(mut p, spec) }
+    fn reset(mut p: Self, seed: u64) { flp_reset(mut p, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut p: Self, g: Gesture, _frame: u64) {
+        match g {
+            .NoteOn { note, vel } => {
+                if vel.raw() > 0.0 {
+                    flp_note_on(mut p, note, vel.raw())
+                } else {
+                    for i in 0..p.voices.len() {
+                        if p.voices[i].live && p.voices[i].held && p.voices[i].note == note {
+                            p.voices[i].held = false
+                            if p.sustain { p.voices[i].sustained = true }
+                            else { p.voices[i].damp_mul = p.rel_mul }
+                        }
+                    }
+                }
+            }
+            .NoteOff { note, .. } => {
+                for i in 0..p.voices.len() {
+                    if p.voices[i].live && p.voices[i].held && p.voices[i].note == note {
+                        p.voices[i].held = false
+                        if p.sustain { p.voices[i].sustained = true }
+                        else { p.voices[i].damp_mul = p.rel_mul }
+                        p.knock_env = std.num.max(p.knock_env, 0.016)
+                    }
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let on = to.raw() >= 0.5
+                    p.sustain = on
+                    if !on {
+                        for i in 0..p.voices.len() {
+                            if p.voices[i].live && p.voices[i].sustained {
+                                p.voices[i].sustained = false
+                                p.voices[i].damp_mul = p.rel_mul
+                            }
+                        }
+                    }
+                }
+            }
+            .Touch { note, axis, to, .. } => {
+                let u = to.raw()
+                for i in 0..p.voices.len() {
+                    if !flp_matches(p.voices[i], note) { continue }
+                    match axis {
+                        .Bright => p.voices[i].touch_bright = 2.0 * u - 1.0
+                        .Pressure => p.voices[i].touch_damp = u
+                        _ => {}
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                let st = if std.f32.is_finite(semitones) { clamp_f32(semitones, -24.0, 24.0) } else { 0.0 }
+                let ms = if std.f32.is_finite(over_ms) && over_ms > 0.0 { over_ms } else { 0.0 }
+                let frames = ms * 0.001 * p.rate.hz_f32()
+                for i in 0..p.voices.len() {
+                    if !flp_matches(p.voices[i], note) { continue }
+                    p.voices[i].bend_to = st
+                    if frames <= 1.0 { p.voices[i].bend_st = st; p.voices[i].bend_step = 0.0 }
+                    else { p.voices[i].bend_step = (st - p.voices[i].bend_st) / frames }
+                }
+            }
+            .AllNotesOff => {
+                p.sustain = false
+                for i in 0..p.voices.len() {
+                    if p.voices[i].live {
+                        p.voices[i].held = false; p.voices[i].sustained = false
+                        p.voices[i].damp_mul = p.stop_mul
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut p: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 {
+            if p.dirty_eq { flp_update_eq(mut p) }
+            let rate = p.rate
+            for vi in 0..p.voices.len() {
+                if !p.voices[vi].live { continue }
+                let bs = p.voices[vi].bend_st
+                let td = p.voices[vi].touch_damp
+                if (bs - p.voices[vi].last_bend).abs() > 1.0e-4 || (td - p.voices[vi].last_damp).abs() > 1.0e-4 {
+                    flp_set_rotors(mut p.voices[vi], rate, fast_exp2(bs / 12.0), td)
+                    p.voices[vi].last_bend = bs; p.voices[vi].last_damp = td
+                }
+                let tb = p.voices[vi].touch_bright
+                if (tb - p.voices[vi].last_bright).abs() > 1.0e-4 {
+                    let wm = fast_exp2(0.75 * tb)
+                    let wh = fast_exp2(1.25 * tb)
+                    p.voices[vi].wt[0] = std.simd.f32x4.from_array([1.0, 1.0, wm, wm])
+                    p.voices[vi].wt[1] = std.simd.f32x4.from_array([wm, wm, wh, wh])
+                    p.voices[vi].wt[2] = std.simd.f32x4.splat(wh)
+                    p.voices[vi].last_bright = tb
+                }
+                let e0 = std.simd.f32x4.reduce_add(p.voices[vi].zr[0] * p.voices[vi].zr[0] + p.voices[vi].zi[0] * p.voices[vi].zi[0])
+                let e1 = std.simd.f32x4.reduce_add(p.voices[vi].zr[1] * p.voices[vi].zr[1] + p.voices[vi].zi[1] * p.voices[vi].zi[1])
+                let dg = p.voices[vi].damp_gain
+                let en = (e0 + e1) * dg * dg
+                p.voices[vi].energy = en
+                if en < 1.0e-11 && !p.voices[vi].held { p.voices[vi].live = false }
+            }
+        }
+        let bias = std.simd.f32x4.splat(FLP_DENORM)
+        let dt = p.rate.dt_f32()
+        let hm = p.spec.hammer
+        let cm = p.spec.case_mix
+        let dir_g = 1.0 - 0.30 * cm
+        let nv = p.voices.len()
+        for i in ctx.lo..hi {
+            let dir_l: f32 = 0.0
+            let dir_r: f32 = 0.0
+            let rod_sum: f32 = 0.0
+            for vi in 0..nv {
+                if !p.voices[vi].live { continue }
+                if p.voices[vi].bend_step != 0.0 {
+                    p.voices[vi].bend_st = p.voices[vi].bend_st + p.voices[vi].bend_step
+                    if (p.voices[vi].bend_step > 0.0) == (p.voices[vi].bend_st >= p.voices[vi].bend_to) {
+                        p.voices[vi].bend_st = p.voices[vi].bend_to
+                        p.voices[vi].bend_step = 0.0
+                    }
+                }
+                let acc = std.simd.f32x4.splat(0.0)
+                for q in 0..FLP_QUADS {
+                    let r0 = p.voices[vi].zr[q]
+                    let i0 = p.voices[vi].zi[q]
+                    let cr = p.voices[vi].cr[q]
+                    let ci = p.voices[vi].ci[q]
+                    acc = acc + r0 * p.voices[vi].wt[q]
+                    p.voices[vi].zr[q] = r0 * cr - i0 * ci + bias - bias
+                    p.voices[vi].zi[q] = r0 * ci + i0 * cr + bias - bias
+                }
+                if p.voices[vi].atk < 1.0 {
+                    p.voices[vi].atk = std.num.min(1.0, p.voices[vi].atk + p.voices[vi].atk_step)
+                }
+                if p.voices[vi].damp_mul < 1.0 {
+                    p.voices[vi].damp_gain = p.voices[vi].damp_gain * p.voices[vi].damp_mul
+                }
+                let y = std.simd.f32x4.reduce_add(acc) * p.voices[vi].atk * p.voices[vi].damp_gain
+                dir_l = dir_l + y * p.voices[vi].gl
+                dir_r = dir_r + y * p.voices[vi].gr
+                rod_sum = rod_sum + y
+            }
+            let wn = rng_bipolar(mut p.seed)
+            let ck_sig = p.click_bp.step_bp(wn) * p.click_env * hm
+            p.click_env = p.click_env * p.click_dec
+            let kn_sig: f32 = if p.knock_env > 1.0e-5 && hm > 0.001 {
+                p.knock_ph = wrap01(p.knock_ph + p.knock_hz * dt)
+                let k = (0.58 * fast_sin01(p.knock_ph) + 0.42 * p.knock_bp.step_bp(wn)) * p.knock_env * hm
+                p.knock_env = p.knock_env * p.knock_dec
+                k
+            } else {
+                0.0
+            }
+            let case_in = rod_sum + 1.8 * kn_sig + 0.55 * ck_sig
+            let cl: f32 = 0.0
+            let cr: f32 = 0.0
+            for bi in 0..FLP_CASE_MODES {
+                let bm = p.case_bp[bi].step(case_in) * FLP_CASE_G[bi] * FLP_CASE_POL[bi]
+                let pan = FLP_CASE_PAN[bi]
+                cl = cl + bm * (0.707 - 0.35 * pan)
+                cr = cr + bm * (0.707 + 0.35 * pan)
+            }
+            let s0 = p.symp_bp[0].step(rod_sum)
+            let s1 = p.symp_bp[1].step(rod_sum)
+            let s2 = p.symp_bp[2].step(rod_sum)
+            let s3 = p.symp_bp[3].step(rod_sum)
+            let sl = 0.045 * (0.7 * s0 + 0.4 * s1 + 0.6 * s2 + 0.3 * s3)
+            let sr_s = 0.045 * (0.4 * s0 + 0.7 * s1 + 0.3 * s2 + 0.6 * s3)
+            let ml = dir_g * dir_l + 0.58 * cm * cl + sl + 0.55 * ck_sig + 0.48 * kn_sig
+            let mr = dir_g * dir_r + 0.58 * cm * cr + sr_s + 0.50 * ck_sig + 0.48 * kn_sig
+            out.l[i] = p.dc_l.step(p.lp_l.step(p.tilt_l.step(tanh7(ml * 1.05) * 0.95)))
+            out.r[i] = p.dc_r.step(p.lp_r.step(p.tilt_r.step(tanh7(mr * 1.05) * 0.95)))
+        }
+        if !p.spec.dry && p.spec.room_mix > 0.0005 {
+            let wet = StereoBlock {}
+            let quiet = StereoBlock {}
+            let meter = Meter {}
+            wet.copy_range(out, ctx.lo, hi)
+            p.room.process(ctx, quiet, mut wet, mut meter)
+            let rm = p.spec.room_mix
+            for i in ctx.lo..hi {
+                out.l[i] = out.l[i] + wet.l[i] * rm
+                out.r[i] = out.r[i] + wet.r[i] * rm
+            }
+        }
+        let gain = db_to_lin(p.spec.gain_db)
+        for i in ctx.lo..hi {
+            out.l[i] = out.l[i] * gain
+            out.r[i] = out.r[i] * gain
+        }
+        if hi == QUANTUM {
+            for bi in 0..FLP_CASE_MODES { p.case_bp[bi].flush() }
+            for si in 0..FLP_SYMP_MODES { p.symp_bp[si].flush() }
+            p.click_bp.flush(); p.knock_bp.flush()
+            p.tilt_l.flush(); p.tilt_r.flush(); p.lp_l.flush(); p.lp_r.flush()
+            p.dc_l.flush(); p.dc_r.flush()
+            if p.click_env < FLP_DENORM { p.click_env = 0.0 }
+            if p.knock_env < FLP_DENORM { p.knock_env = 0.0 }
+        }
+    }
+
+    fn tail_s(p: Self) -> f32 {
+        let rt = if p.spec.dry { 0.0 } else { 0.85 }
+        rt + clamp_f32(2.4 * p.spec.ring, 0.3, 5.0)
+    }
+}
