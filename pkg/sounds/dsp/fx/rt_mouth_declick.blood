@@ -1,0 +1,447 @@
+/// Real-time low-latency zero-allocation wet-speech, mouth-click, and
+/// saliva-pop suppressor (`RtMouthDeclick`, `RtMouthDeclickSpec`). Distinct
+/// from single-split `LiveDeClick`: splits audio into 4 phase-coherent `f64`
+/// LR4 bands (`MbcXover4` at `1.5 / 3.5 / 7.0 kHz`), leaves `< 1.5 kHz` voiced
+/// body and plosives completely untouched, and runs 3 independent
+/// burst-width-validated transient-ratio detectors across `1.5..12 kHz` with
+/// `freq_skew` weighting and `8 ms` constant lookahead (`353 / 384 / 768`
+/// frames at `44.1 / 48 / 96 kHz`). Only bursts that return to baseline within
+/// `max_width_ms` (`0.5..=6.0 ms`) receive a per-band smooth raised-cosine
+/// attenuation window, preserving sustained sibilants and vowels. Includes
+/// `clicks_only` delta audition and latency-aligned `mix`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RMD_LOOKAHEAD_S: f64 = 0.008
+priv const RMD_PAD_S: f64 = 0.0009
+priv const RMD_MIN_W_S: f64 = 0.00015
+priv const RMD_FLOOR: f32 = 6.0e-4
+priv const RMD_BANDS: u64 = 3
+priv const RMD_F1: f32 = 1500.0
+priv const RMD_F2: f32 = 3500.0
+priv const RMD_F3: f32 = 7000.0
+priv const RMD_DET_TOP_HZ: f32 = 12000.0
+
+/// Configuration for [[RtMouthDeclick]] (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtMouthDeclickSpec {
+    /// Wet-click detection sensitivity in `0..=1` (`0` = off).
+    pub sensitivity: f32 = 0.65
+    /// Frequency bias in `-1..=1` (`-1` = lower lip smacks, `+1` = crisp saliva ticks).
+    pub freq_skew: f32 = 0.0
+    /// Maximum suppressed burst width in ms (`0.5..=6.0`).
+    pub max_width_ms: f32 = 4.5
+    /// Maximum per-band attenuation in dB (`0..=36`).
+    pub max_reduction_db: f32 = 24.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the removed wet-click residual (delta audition).
+    pub clicks_only: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced transparent cleanup for spoken narration and dialogue.
+pub fn RtMouthDeclickSpec.natural_speech() -> RtMouthDeclickSpec {
+    RtMouthDeclickSpec {
+        sensitivity: 0.65, freq_skew: 0.0, max_width_ms: 4.5, max_reduction_db: 24.0,
+    }
+}
+
+/// Slightly skewed toward upper saliva ticks on close-miked voiceovers.
+pub fn RtMouthDeclickSpec.close_mic_podcast() -> RtMouthDeclickSpec {
+    RtMouthDeclickSpec {
+        sensitivity: 0.78, freq_skew: 0.35, max_width_ms: 5.0, max_reduction_db: 28.0,
+    }
+}
+
+/// Light touch preserving delicate sung consonants and bright breath.
+pub fn RtMouthDeclickSpec.gentle_vocal() -> RtMouthDeclickSpec {
+    RtMouthDeclickSpec {
+        sensitivity: 0.45, freq_skew: 0.2, max_width_ms: 3.0, max_reduction_db: 14.0,
+    }
+}
+
+/// Stronger repair for pronounced lip smacks and wet mouth pops.
+pub fn RtMouthDeclickSpec.heavy_wet_repair() -> RtMouthDeclickSpec {
+    RtMouthDeclickSpec {
+        sensitivity: 0.90, freq_skew: -0.2, max_width_ms: 5.8, max_reduction_db: 32.0,
+    }
+}
+
+/// Real-time 4-band streaming mouth-click suppressor (`Module` + `Effect`).
+pub struct RtMouthDeclick {
+    priv spec: RtMouthDeclickSpec
+    priv rate: SampleRate
+    priv lat: u64
+    priv pad: u64
+    priv min_w: u64
+    priv max_w: u64
+    priv ring_len: u64
+    priv ring_mask: u64
+    priv wpos: u64
+    priv dry: DryLine
+    priv xo_l: MbcXover4
+    priv xo_r: MbcXover4
+    priv top_lp: RatePole
+    priv band_l: Vec<f32>
+    priv band_r: Vec<f32>
+    priv gain_ring: Vec<f32>
+    priv ef: [f32; 3]
+    priv eb: [f32; 3]
+    priv thr: [f32; 3]
+    priv run_len: [u64; 3]
+    priv peak_ef: [f32; 3]
+    priv peak_ratio: [f32; 3]
+    priv a_ef_att: f32
+    priv a_ef_rel: f32
+    priv a_eb_att: f32
+    priv a_eb_slow: f32
+    priv a_eb_catch: f32
+    priv a_eb_rel: f32
+    priv max_red_db: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv removed_cnt: u64
+    priv active: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rmd_lat_frames(rate: SampleRate) -> u64 {
+    std.f64.ceil(RMD_LOOKAHEAD_S * rate.hz()).to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rmd_recalc(mut e: RtMouthDeclick) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let nyq = (sr * 0.44).to_f32()
+    let f1 = std.f32.min(RMD_F1, nyq * 0.30)
+    let f2 = std.f32.max(f1 * 1.4, std.f32.min(RMD_F2, nyq * 0.55))
+    let f3 = std.f32.max(f2 * 1.4, std.f32.min(RMD_F3, nyq * 0.85))
+    mbc_xo4_set(mut e.xo_l, r, f1, f2, f3)
+    mbc_xo4_set(mut e.xo_r, r, f1, f2, f3)
+    e.top_lp.set_lp(r, std.f32.min(RMD_DET_TOP_HZ, nyq))
+
+    let sens = peq_san_f32(sp.sensitivity, 0.65, 0.0, 1.0)
+    let skew = peq_san_f32(sp.freq_skew, 0.0, -1.0, 1.0)
+    let max_red = peq_san_f32(sp.max_reduction_db, 24.0, 0.0, 36.0)
+    e.max_red_db = max_red
+    e.active = sens > 0.001 && max_red > 0.01
+
+    // Base ratio threshold: 9.0 (gentle) down to 2.9 (aggressive); ~5.0 at 0.65.
+    let base_thr = 9.0 - 6.1 * sens
+    let skew_w: [f32; 3] = [-1.0, 0.0, 1.0]
+    for k in 0..RMD_BANDS {
+        // Positive skew lowers the upper-band threshold and raises the lower-band threshold.
+        let bias = 1.0 - 0.25 * skew * skew_w[k]
+        e.thr[k] = clamp_f32(base_thr * bias, 2.4, 14.0)
+    }
+
+    let mw_ms = peq_san_f32(sp.max_width_ms, 4.5, 0.5, 6.0).to_f64()
+    let mw = std.f64.round(mw_ms * 0.001 * sr).to_u64()
+    let cap_w = if e.lat > e.pad + 4 { e.lat - e.pad - 2 } else { 1 }
+    e.max_w = std.num.max(e.min_w, std.num.min(mw, cap_w))
+
+    e.a_ef_att = r.smooth_alpha(0.12, 1)
+    e.a_ef_rel = r.smooth_alpha(0.24, 1)
+    e.a_eb_att = r.smooth_alpha(18.0, 1)
+    e.a_eb_slow = r.smooth_alpha(150.0, 1)
+    e.a_eb_catch = r.smooth_alpha(2.5, 1)
+    e.a_eb_rel = r.smooth_alpha(25.0, 1)
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = r.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rmd_stamp_click(mut e: RtMouthDeclick, band: u64, run: u64, ratio: f32) {
+    let thr = e.thr[band]
+    let excess = clamp_f32((ratio - thr) / std.f32.max(thr * 1.1, 1.0), 0.15, 1.0)
+    let red_db = e.max_red_db * excess
+    let min_g = fast_exp(-red_db * 0.11512925)
+    let depth = 1.0 - min_g
+
+    let pad = e.pad
+    let start_back = std.num.min(run + pad, e.lat - 1)
+    let pre_len = if start_back > run { start_back - run } else { 0 }
+    let total = start_back + pad + 1
+    let rlen = e.ring_len
+    let mask = e.ring_mask
+    let base_off = band * rlen
+    let wp = e.wpos
+
+    for t in 0..total {
+        let w: f32 = 1.0
+        if t < pre_len {
+            let u = (t + 1).to_f32() / (pre_len + 1).to_f32()
+            w = 0.5 * (1.0 - fast_sin01(0.25 + 0.5 * u))
+        } else if t > start_back {
+            let u = (total - t).to_f32() / (pad + 1).to_f32()
+            w = 0.5 * (1.0 - fast_sin01(0.25 + 0.5 * u))
+        }
+        let g = 1.0 - clamp_f32(w, 0.0, 1.0) * depth
+        let slot = base_off + ((wp + rlen - start_back + t) & mask)
+        if g < e.gain_ring[slot] {
+            e.gain_ring[slot] = g
+        }
+    }
+    e.removed_cnt += 1
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rmd_detect_band(mut e: RtMouthDeclick, k: u64, lv: f32) {
+    let cf = if lv > e.ef[k] { e.a_ef_att } else { e.a_ef_rel }
+    let ef = e.ef[k] + cf * (lv - e.ef[k])
+    e.ef[k] = ef
+
+    let eb = e.eb[k]
+    let base = std.f32.max(eb, RMD_FLOOR)
+    let thr = e.thr[k]
+    let rl = e.run_len[k]
+
+    if rl == 0 {
+        if ef > thr * base {
+            e.run_len[k] = 1
+            e.peak_ef[k] = ef
+            e.peak_ratio[k] = ef / base
+            e.eb[k] = eb + e.a_eb_slow * (ef - eb)
+        } else {
+            let cb = if ef > eb { e.a_eb_att } else { e.a_eb_rel }
+            e.eb[k] = eb + cb * (ef - eb)
+        }
+    } else {
+        if ef > e.peak_ef[k] { e.peak_ef[k] = ef }
+        let ratio = ef / base
+        if ratio > e.peak_ratio[k] { e.peak_ratio[k] = ratio }
+
+        let exit_thr = 0.75 * thr * base
+        if e.peak_ef[k] > 4.0 * thr * base {
+            exit_thr = std.f32.max(exit_thr, 0.06 * e.peak_ef[k])
+        }
+        if ef > exit_thr {
+            let nrl = rl + 1
+            e.run_len[k] = nrl
+            // Once a burst exceeds max_width_ms it is a consonant/sibilant: adapt baseline quickly.
+            let cb = if nrl > e.max_w { e.a_eb_catch } else { e.a_eb_slow }
+            e.eb[k] = eb + cb * (ef - eb)
+        } else {
+            if rl >= e.min_w && rl <= e.max_w {
+                rmd_stamp_click(mut e, k, rl, e.peak_ratio[k])
+            }
+            e.run_len[k] = 0
+            e.peak_ef[k] = 0.0
+            e.peak_ratio[k] = 0.0
+            let cb = if ef > eb { e.a_eb_att } else { e.a_eb_rel }
+            e.eb[k] = eb + cb * (ef - eb)
+        }
+    }
+}
+
+/// Creates a new [[RtMouthDeclick]]; call `prepare` before `process`.
+pub fn RtMouthDeclick.new(spec: RtMouthDeclickSpec) -> RtMouthDeclick {
+    let rate = SampleRate.studio()
+    let lat = rmd_lat_frames(rate)
+    let pad = std.num.max(2, std.f64.round(RMD_PAD_S * rate.hz()).to_u64())
+    let min_w = std.num.max(1, std.f64.round(RMD_MIN_W_S * rate.hz()).to_u64())
+    let e = RtMouthDeclick {
+        spec, rate, lat, pad, min_w, max_w: lat / 2,
+        ring_len: 1, ring_mask: 0, wpos: 0,
+        dry: DryLine.new(),
+        xo_l: mbc_xo4_new(), xo_r: mbc_xo4_new(),
+        top_lp: RatePole.new(),
+        band_l: [], band_r: [], gain_ring: [],
+        ef: [0.0; 3], eb: [0.0; 3], thr: [5.0; 3],
+        run_len: [0; 3], peak_ef: [0.0; 3], peak_ratio: [0.0; 3],
+        a_ef_att: 0.15, a_ef_rel: 0.08,
+        a_eb_att: 0.001, a_eb_slow: 0.0001, a_eb_catch: 0.008, a_eb_rel: 0.0008,
+        max_red_db: 24.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        removed_cnt: 0, active: true, ready: false,
+    }
+    rmd_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates mouth-declick parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn RtMouthDeclick.set_spec(mut e: RtMouthDeclick, spec: RtMouthDeclickSpec) {
+    e.spec = spec
+    rmd_recalc(mut e)
+}
+
+/// Returns the current [[RtMouthDeclickSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtMouthDeclick.spec(e: RtMouthDeclick) -> RtMouthDeclickSpec {
+    e.spec
+}
+
+/// Returns the cumulative number of per-band click bursts suppressed since `reset`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtMouthDeclick.clicks_removed(e: RtMouthDeclick) -> u64 {
+    e.removed_cnt
+}
+
+impl Module for RtMouthDeclick {
+    fn prepare(mut e: RtMouthDeclick, spec: StreamSpec) {
+        e.rate = spec.rate
+        let sr = spec.rate.hz()
+        let lat = rmd_lat_frames(spec.rate)
+        let pad = std.num.max(2, std.f64.round(RMD_PAD_S * sr).to_u64())
+        let min_w = std.num.max(1, std.f64.round(RMD_MIN_W_S * sr).to_u64())
+        let rlen = fft_next_pow2(lat + pad * 4 + 32)
+        e.lat = lat; e.pad = pad; e.min_w = min_w
+        e.ring_len = rlen; e.ring_mask = rlen - 1
+        e.dry.prepare(lat.to_u32())
+        e.band_l = Vec.filled(4 * rlen, 0.0)
+        e.band_r = Vec.filled(4 * rlen, 0.0)
+        e.gain_ring = Vec.filled(RMD_BANDS * rlen, 1.0)
+        e.ready = true
+        rmd_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: RtMouthDeclick, _seed: u64) {
+        e.wpos = 0
+        e.dry.reset()
+        mbc_xo4_reset(mut e.xo_l)
+        mbc_xo4_reset(mut e.xo_r)
+        e.top_lp.reset()
+        for v in mut e.band_l { v = 0.0 }
+        for v in mut e.band_r { v = 0.0 }
+        for v in mut e.gain_ring { v = 1.0 }
+        e.ef = [0.0; 3]
+        e.eb = [0.0; 3]
+        e.run_len = [0; 3]
+        e.peak_ef = [0.0; 3]
+        e.peak_ratio = [0.0; 3]
+        e.removed_cnt = 0
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: RtMouthDeclick, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "freq_skew", label: "Freq Skew", lo: -1.0, hi: 1.0, nominal: s.freq_skew, role: .Mix })
+        rows.push(ParamDesc { key: "max_width_ms", label: "Max Width", lo: 0.5, hi: 6.0, nominal: s.max_width_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "max_reduction_db", label: "Max Reduction", lo: 0.0, hi: 36.0, nominal: s.max_reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "clicks_only", label: "Clicks Only", lo: 0.0, hi: 1.0, nominal: if s.clicks_only { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: RtMouthDeclick, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = e.spec
+        s.sensitivity = v[0]
+        s.freq_skew = v[1]
+        s.max_width_ms = v[2]
+        s.max_reduction_db = v[3]
+        s.mix = v[4]
+        s.clicks_only = v[5] >= 0.5
+        s.bypass = v[6] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtMouthDeclick {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtMouthDeclick, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            mbc_xo4_flush(mut e.xo_l)
+            mbc_xo4_flush(mut e.xo_r)
+            e.top_lp.flush()
+            for k in 0..RMD_BANDS {
+                e.ef[k] = cl_flush_f32(e.ef[k])
+                e.eb[k] = cl_flush_f32(e.eb[k])
+            }
+        }
+
+        let rlen = e.ring_len
+        let mask = e.ring_mask
+        let lat = e.lat
+        let active = e.active
+        let delta = e.spec.clicks_only
+        let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt
+        let ma = e.mix_a
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+
+            let bl = mbc_xo4_step(mut e.xo_l, xl.to_f64())
+            let br = mbc_xo4_step(mut e.xo_r, xr.to_f64())
+            let wp = e.wpos
+            for b in 0..4 {
+                let idx = b * rlen + wp
+                e.band_l[idx] = bl[b].to_f32()
+                e.band_r[idx] = br[b].to_f32()
+            }
+
+            if active {
+                let lv0 = std.f32.min(std.f64.max(bl[1].abs(), br[1].abs()).to_f32(), 8.0)
+                let lv1 = std.f32.min(std.f64.max(bl[2].abs(), br[2].abs()).to_f32(), 8.0)
+                let top_m = 0.5 * (bl[3] + br[3]).to_f32()
+                let top_f = e.top_lp.step_lp(top_m).abs()
+                let top_pk = std.f64.max(bl[3].abs(), br[3].abs()).to_f32()
+                let lv2 = std.f32.min(std.f32.max(top_f, 0.5 * top_pk), 8.0)
+                rmd_detect_band(mut e, 0, lv0)
+                rmd_detect_band(mut e, 1, lv1)
+                rmd_detect_band(mut e, 2, lv2)
+            }
+
+            let rp = (wp + rlen - lat) & mask
+            let d_xo_l = e.band_l[rp]
+            let d_xo_r = e.band_r[rp]
+            let rep_l = d_xo_l
+            let rep_r = d_xo_r
+            for k in 0..RMD_BANDS {
+                let bi = (k + 1) * rlen + rp
+                let gi = k * rlen + rp
+                let g = e.gain_ring[gi]
+                e.gain_ring[gi] = 1.0
+                let sl = e.band_l[bi]
+                let sr_v = e.band_r[bi]
+                d_xo_l = d_xo_l + sl
+                d_xo_r = d_xo_r + sr_v
+                rep_l = rep_l + sl * g
+                rep_r = rep_r + sr_v * g
+            }
+            e.wpos = (wp + 1) & mask
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let wl = if delta { d_xo_l - rep_l } else { rep_l }
+                let wr = if delta { d_xo_r - rep_r } else { rep_r }
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(d_xo_l * dg + wl * mx)
+                    io.r[i] = arr_flush_out(d_xo_r * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: RtMouthDeclick) -> u32 { e.lat.to_u32() }
+    fn tail_s(e: RtMouthDeclick) -> f32 { (e.lat.to_f64() / e.rate.hz()).to_f32() + 0.005 }
+}

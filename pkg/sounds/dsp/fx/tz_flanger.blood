@@ -1,0 +1,348 @@
+/// Real-time zero-allocation dual-delay through-zero tape flanger
+/// (`ThroughZeroFlanger`, `ThroughZeroFlangerSpec`, `TzfPolarity`). Pairs a
+/// fixed dry reference delay (`DryLine`, exact constant `latency()` of
+/// `ceil(0.006 * sr) + 2` frames: `267 / 290 / 578` at `44.1 / 48 / 96 kHz`)
+/// with a 4-point Lagrange-interpolated modulated delay that sweeps smoothly
+/// across zero relative offset for a true null-point cancellation swoop.
+/// Includes positive/negative polarity, manual offset, LFO rate/depth/stereo
+/// phase, optional envelope follower, HF-damped feedback, and `mix`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const TZF_REF_S: f64 = 0.006
+priv const TZF_MAX_OFFSET_MS: f32 = 5.0
+priv const TZF_MAX_FB: f32 = 0.92
+priv const TZF_FB_CLAMP: f32 = 4.0
+
+/// Polarity of the modulated delay tap when summed with the reference tap.
+@derive(Copy, Eq, Show)
+pub enum TzfPolarity {
+    /// Constructive sum at zero crossing (unity pass-through when unmodulated).
+    Positive
+    /// Inverted sum at zero crossing (true full-band null-point swoop).
+    Negative
+}
+
+/// Configuration for [[ThroughZeroFlanger]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ThroughZeroFlangerSpec {
+    /// LFO sweep rate in Hz (`0.01..=10.0`).
+    pub rate_hz: f32 = 0.25
+    /// LFO sweep half-depth in milliseconds (`0.0..=5.0`).
+    pub depth_ms: f32 = 2.5
+    /// Static offset of the modulated tap relative to zero in ms (`-5.0..=5.0`).
+    pub manual_ms: f32 = 0.0
+    /// Right-channel LFO phase offset in degrees (`0.0..=180.0`).
+    pub stereo_phase_deg: f32 = 90.0
+    /// Envelope-follower delay modulation in milliseconds (`-5.0..=5.0`).
+    pub env_depth_ms: f32 = 0.0
+    /// Modulated-deck feedback amount in `-0.92..=0.92`.
+    pub feedback: f32 = 0.25
+    /// Feedback-loop 1-pole high-frequency damping cutoff in Hz (`500..=20000`).
+    pub damp_hz: f32 = 7500.0
+    /// Dry/wet mix in `0..=1` (`0` = latency-aligned dry, `1` = full 50/50 sum).
+    pub mix: f32 = 1.0
+    /// Polarity of the modulated tap relative to the fixed reference tap.
+    pub polarity: TzfPolarity = .Negative
+    /// When true, outputs the latency-aligned dry reference unchanged.
+    pub bypass: bool = false
+}
+
+/// Classic inverted-polarity tape swoop crossing cleanly through a deep null.
+pub fn ThroughZeroFlangerSpec.classic_tape_null() -> ThroughZeroFlangerSpec {
+    ThroughZeroFlangerSpec {
+        rate_hz: 0.22, depth_ms: 2.8, manual_ms: 0.0, stereo_phase_deg: 60.0,
+        feedback: 0.30, damp_hz: 6800.0, mix: 1.0, polarity: .Negative,
+    }
+}
+
+/// Resonant positive-polarity jet sweep with strong damped feedback.
+pub fn ThroughZeroFlangerSpec.positive_jet() -> ThroughZeroFlangerSpec {
+    ThroughZeroFlangerSpec {
+        rate_hz: 0.35, depth_ms: 3.4, manual_ms: 0.35, stereo_phase_deg: 90.0,
+        feedback: 0.68, damp_hz: 5800.0, mix: 0.9, polarity: .Positive,
+    }
+}
+
+/// Wide, slow stereo through-zero swirl for pads, guitars, and drum buses.
+pub fn ThroughZeroFlangerSpec.wide_slow_swoop() -> ThroughZeroFlangerSpec {
+    ThroughZeroFlangerSpec {
+        rate_hz: 0.11, depth_ms: 4.2, manual_ms: 0.0, stereo_phase_deg: 180.0,
+        feedback: 0.22, damp_hz: 8500.0, mix: 0.85, polarity: .Negative,
+    }
+}
+
+/// Dynamic envelope-driven sweep that pushes across zero on loud hits.
+pub fn ThroughZeroFlangerSpec.envelope_sweep() -> ThroughZeroFlangerSpec {
+    ThroughZeroFlangerSpec {
+        rate_hz: 0.15, depth_ms: 0.6, manual_ms: -1.4, stereo_phase_deg: 45.0,
+        env_depth_ms: 3.8, feedback: 0.42, damp_hz: 6200.0, mix: 1.0, polarity: .Negative,
+    }
+}
+
+/// Dual-delay through-zero stereo tape flanger (`Module` + `Effect`).
+pub struct ThroughZeroFlanger {
+    priv spec: ThroughZeroFlangerSpec
+    priv rate: SampleRate
+    priv ref_samp: u64
+    priv dry: DryLine
+    priv mod_l: RateDelay
+    priv mod_r: RateDelay
+    priv damp_l: RatePole
+    priv damp_r: RatePole
+    priv fb_l: f32
+    priv fb_r: f32
+    priv phase: f64
+    priv phase_inc: f64
+    priv r_off: f64
+    priv depth_tgt: f64
+    priv depth_cur: f64
+    priv man_tgt: f64
+    priv man_cur: f64
+    priv env_d_tgt: f64
+    priv env_d_cur: f64
+    priv fb_tgt: f32
+    priv fb_cur: f32
+    priv pol_tgt: f32
+    priv pol_cur: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv env: f32
+    priv env_att: f32
+    priv env_rel: f32
+    priv sm_a: f64
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tzf_ref_frames(rate: SampleRate) -> u64 {
+    std.f64.ceil(TZF_REF_S * rate.hz()).to_u64() + 2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tzf_recalc(mut e: ThroughZeroFlanger) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let rate_hz = peq_san_f32(sp.rate_hz, 0.25, 0.01, 10.0).to_f64()
+    e.phase_inc = rate_hz / sr
+    e.r_off = peq_san_f32(sp.stereo_phase_deg, 90.0, 0.0, 180.0).to_f64() / 360.0
+
+    let ms_to_s = 0.001 * sr
+    e.depth_tgt = peq_san_f32(sp.depth_ms, 2.5, 0.0, TZF_MAX_OFFSET_MS).to_f64() * ms_to_s
+    e.man_tgt = peq_san_f32(sp.manual_ms, 0.0, -TZF_MAX_OFFSET_MS, TZF_MAX_OFFSET_MS).to_f64() * ms_to_s
+    e.env_d_tgt = peq_san_f32(sp.env_depth_ms, 0.0, -TZF_MAX_OFFSET_MS, TZF_MAX_OFFSET_MS).to_f64() * ms_to_s
+    e.fb_tgt = peq_san_f32(sp.feedback, 0.25, -TZF_MAX_FB, TZF_MAX_FB)
+
+    let nyq = (sr * 0.46).to_f32()
+    let dhz = peq_san_f32(sp.damp_hz, 7500.0, 500.0, std.f32.min(20000.0, nyq))
+    e.damp_l.set_lp(r, dhz)
+    e.damp_r.set_lp(r, dhz)
+
+    e.pol_tgt = match sp.polarity { .Positive => 1.0, .Negative => -1.0 }
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.env_att = r.smooth_alpha(8.0, 1)
+    e.env_rel = r.smooth_alpha(120.0, 1)
+    e.sm_a = r.smooth_alpha(10.0, 1).to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tzf_snap(mut e: ThroughZeroFlanger) {
+    e.depth_cur = e.depth_tgt
+    e.man_cur = e.man_tgt
+    e.env_d_cur = e.env_d_tgt
+    e.fb_cur = e.fb_tgt
+    e.pol_cur = e.pol_tgt
+    e.mix_cur = e.mix_tgt
+}
+
+/// Creates a new [[ThroughZeroFlanger]]; call `prepare` before `process`.
+pub fn ThroughZeroFlanger.new(spec: ThroughZeroFlangerSpec) -> ThroughZeroFlanger {
+    let rate = SampleRate.studio()
+    let rs = tzf_ref_frames(rate)
+    let e = ThroughZeroFlanger {
+        spec, rate, ref_samp: rs,
+        dry: DryLine.new(),
+        mod_l: RateDelay.new(), mod_r: RateDelay.new(),
+        damp_l: RatePole.new(), damp_r: RatePole.new(),
+        fb_l: 0.0, fb_r: 0.0,
+        phase: 0.0, phase_inc: 0.25 / rate.hz(), r_off: 0.25,
+        depth_tgt: 0.0, depth_cur: 0.0,
+        man_tgt: 0.0, man_cur: 0.0,
+        env_d_tgt: 0.0, env_d_cur: 0.0,
+        fb_tgt: 0.0, fb_cur: 0.0,
+        pol_tgt: -1.0, pol_cur: -1.0,
+        mix_tgt: 1.0, mix_cur: 1.0,
+        env: 0.0, env_att: 0.002, env_rel: 0.0002,
+        sm_a: 0.002, ready: false,
+    }
+    tzf_recalc(mut e)
+    tzf_snap(mut e)
+    e
+}
+
+/// Updates flanger parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn ThroughZeroFlanger.set_spec(mut e: ThroughZeroFlanger, spec: ThroughZeroFlangerSpec) {
+    e.spec = spec
+    tzf_recalc(mut e)
+}
+
+/// Returns the current [[ThroughZeroFlangerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn ThroughZeroFlanger.spec(e: ThroughZeroFlanger) -> ThroughZeroFlangerSpec {
+    e.spec
+}
+
+impl Module for ThroughZeroFlanger {
+    fn prepare(mut e: ThroughZeroFlanger, spec: StreamSpec) {
+        e.rate = spec.rate
+        let rs = tzf_ref_frames(spec.rate)
+        e.ref_samp = rs
+        e.dry.prepare(rs.to_u32())
+        let max_mod = rs * 2 + 8
+        e.mod_l.prepare_samples(max_mod)
+        e.mod_r.prepare_samples(max_mod)
+        e.ready = true
+        tzf_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: ThroughZeroFlanger, _seed: u64) {
+        e.dry.reset()
+        e.mod_l.reset()
+        e.mod_r.reset()
+        e.damp_l.reset()
+        e.damp_r.reset()
+        e.fb_l = 0.0
+        e.fb_r = 0.0
+        e.phase = 0.0
+        e.env = 0.0
+        tzf_snap(mut e)
+    }
+
+    fn describe(e: ThroughZeroFlanger, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        let pv = match s.polarity { .Positive => 0.0, .Negative => 1.0 }
+        rows.push(ParamDesc { key: "rate_hz", label: "Rate", lo: 0.01, hi: 10.0, nominal: s.rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "depth_ms", label: "Depth", lo: 0.0, hi: 5.0, nominal: s.depth_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "manual_ms", label: "Manual", lo: -5.0, hi: 5.0, nominal: s.manual_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_phase_deg", label: "Stereo Phase", lo: 0.0, hi: 180.0, nominal: s.stereo_phase_deg, role: .Mix })
+        rows.push(ParamDesc { key: "env_depth_ms", label: "Env Depth", lo: -5.0, hi: 5.0, nominal: s.env_depth_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: -0.92, hi: 0.92, nominal: s.feedback, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "HF Damp", lo: 500.0, hi: 20000.0, nominal: s.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "polarity", label: "Polarity", lo: 0.0, hi: 1.0, nominal: pv, scale: .Choice, choices: "Positive|Negative", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: ThroughZeroFlanger, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.rate_hz = v[0]
+        s.depth_ms = v[1]
+        s.manual_ms = v[2]
+        s.stereo_phase_deg = v[3]
+        s.env_depth_ms = v[4]
+        s.feedback = v[5]
+        s.damp_hz = v[6]
+        s.mix = v[7]
+        s.polarity = if v[8] >= 0.5 { .Negative } else { .Positive }
+        s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for ThroughZeroFlanger {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: ThroughZeroFlanger, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.damp_l.flush()
+            e.damp_r.flush()
+            e.fb_l = cl_flush_f32(e.fb_l)
+            e.fb_r = cl_flush_f32(e.fb_r)
+            e.env = cl_flush_f32(e.env)
+        }
+
+        let ref_f = e.ref_samp.to_f64()
+        let d_min = 2.0
+        let d_max = ref_f * 2.0 - 2.0
+        let sa = e.sm_a
+        let sa32 = sa.to_f32()
+        let pinc = e.phase_inc
+        let roff = e.r_off
+        let ea = e.env_att
+        let er = e.env_rel
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (rl, rr) = e.dry.step(xl, xr)
+
+            let lv = std.f32.min(std.f32.max(xl.abs(), xr.abs()), 2.0)
+            let ec = if lv > e.env { ea } else { er }
+            e.env = e.env + ec * (lv - e.env)
+
+            e.depth_cur = e.depth_cur + sa * (e.depth_tgt - e.depth_cur)
+            e.man_cur = e.man_cur + sa * (e.man_tgt - e.man_cur)
+            e.env_d_cur = e.env_d_cur + sa * (e.env_d_tgt - e.env_d_cur)
+            e.fb_cur = e.fb_cur + sa32 * (e.fb_tgt - e.fb_cur)
+            e.pol_cur = e.pol_cur + sa32 * (e.pol_tgt - e.pol_cur)
+            e.mix_cur = e.mix_cur + sa32 * (mtgt - e.mix_cur)
+
+            let ph = e.phase
+            let lfo_l = arr_sin01(ph)
+            let lfo_r = arr_sin01(ph + roff)
+            let nph = ph + pinc
+            e.phase = if nph >= 1.0 { nph - std.f64.floor(nph) } else { nph }
+
+            let base = ref_f + e.man_cur + e.env_d_cur * e.env.to_f64()
+            let dl = clamp_f64(base + e.depth_cur * lfo_l, d_min, d_max)
+            let dr = clamp_f64(base + e.depth_cur * lfo_r, d_min, d_max)
+
+            let fb = e.fb_cur
+            let in_l = if fb.abs() > 1.0e-7 { xl + fb * e.fb_l } else { xl }
+            let in_r = if fb.abs() > 1.0e-7 { xr + fb * e.fb_r } else { xr }
+            e.mod_l.write(denorm_guard(in_l))
+            e.mod_r.write(denorm_guard(in_r))
+
+            let ml = e.mod_l.read_lagrange3(dl)
+            let mr = e.mod_r.read_lagrange3(dr)
+            e.fb_l = clamp_f32(e.damp_l.step_lp(ml), -TZF_FB_CLAMP, TZF_FB_CLAMP)
+            e.fb_r = clamp_f32(e.damp_r.step_lp(mr), -TZF_FB_CLAMP, TZF_FB_CLAMP)
+
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = rl
+                io.r[i] = rr
+            } else {
+                let pol = e.pol_cur
+                let wl = 0.5 * (rl + pol * ml)
+                let wr = 0.5 * (rr + pol * mr)
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(rl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(rr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: ThroughZeroFlanger) -> u32 { e.ref_samp.to_u32() }
+    fn tail_s(e: ThroughZeroFlanger) -> f32 {
+        let fb = e.fb_tgt.abs()
+        let base = (e.ref_samp.to_f64() * 2.0 / e.rate.hz()).to_f32()
+        if fb < 0.05 { base } else { base + 0.012 * (1.0 / (1.0 - fb)) }
+    }
+}
