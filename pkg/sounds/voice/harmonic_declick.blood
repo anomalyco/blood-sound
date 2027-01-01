@@ -1,0 +1,732 @@
+/// AR10C v6 fractional-lag glide-compensated harmonic-residual + bidirectional-AR
+/// mouth de-clicker (`HarmonicDeclickSpec`, `HarmonicDeclickReport`, `HarmonicDeclickResult`,
+/// `harmonic_declick`). Pairs an optional gentle broadband pre-pass with an
+/// exact-partition fractional-lag voiced-vowel pass that retains pre-pass
+/// `> 4.5 kHz` click hits to guide `1.5-4.5 kHz` harmonic-residual repair.
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const ARXV_MIN_DB_DC: f32 = -120.0
+priv const ARXV_EDGES: [f32; 10] = [
+    1100.0, 1550.0, 2100.0, 2750.0, 3550.0, 4500.0, 5800.0, 7500.0, 10000.0, 13800.0,
+]
+
+/// Settings for `harmonic_declick`. Off (bit-identical) at `sensitivity <= 0.0`.
+/// Size: 40 bytes (`<= 64`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct HarmonicDeclickSpec {
+    pub sensitivity: f32 = 4.1
+    pub harmonic_strength: f32 = 1.05
+    pub mid_click_gain: f32 = 1.0
+    pub wetness: f32 = 0.86
+    pub pause_clean: f32 = 1.65
+    pub broadband_sens: f32 = 1.8
+    pub lpc_boost_db: f32 = 1.8
+    pub min_hz: f32 = 1550.0
+    pub pause_min_hz: f32 = 120.0
+    pub max_smack_ms: f32 = 14.0
+}
+
+/// Summary diagnostics returned by `harmonic_declick` (24 bytes, `<= 64`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct HarmonicDeclickReport {
+    pub harmonic_fixes: u32 = 0u32
+    pub ar_fixes: u32 = 0u32
+    pub pause_low_fixes: u32 = 0u32
+    pub tf_cells_fine: u32 = 0u32
+    pub tf_cells_med: u32 = 0u32
+    pub pause_tf_fixes: u32 = 0u32
+}
+
+/// Output of `harmonic_declick`.
+pub struct HarmonicDeclickResult {
+    pub audio: Vec<f32>
+    pub report: HarmonicDeclickReport
+}
+
+/// Disjoint candidate repair span inside one band of `arxv_v6_harmonic_pass`.
+@derive(Copy)
+priv struct ArxvV6Span {
+    s0: u64 = 0u64
+    s1: u64 = 0u64
+    mid_s: u64 = 0u64
+    fr: f32 = -120.0
+    fw: f32 = -120.0
+    ex: f32 = -1.0
+    is_p: bool = false
+    allow_raw: bool = false
+    any_hi: bool = false
+}
+
+/// Inserts `sp_in` into sorted, disjoint `spans`, merging same-kind overlaps, giving speech
+/// spans priority over pause spans, and preserving any trailing non-overlapping pause tail.
+priv fn arxv_v6_push_span(mut spans: Vec<ArxvV6Span>, sp_in: ArxvV6Span) {
+    let sp = sp_in
+    let has_tail = false
+    let tail = ArxvV6Span {}
+    while spans.len() > 0 && sp.s0 < spans[spans.len() - 1].s1 {
+        let li = spans.len() - 1
+        let pv = spans[li]
+        if pv.is_p == sp.is_p {
+            let take_new = sp.ex > pv.ex
+            sp = ArxvV6Span {
+                s0: std.num.min(pv.s0, sp.s0), s1: std.num.max(pv.s1, sp.s1),
+                mid_s: if take_new { sp.mid_s } else { pv.mid_s },
+                fr: if take_new { sp.fr } else { pv.fr },
+                fw: if sp.is_p { std.num.min(pv.fw, sp.fw) } else if take_new { sp.fw } else { pv.fw },
+                ex: std.num.max(pv.ex, sp.ex), is_p: sp.is_p,
+                allow_raw: pv.allow_raw || sp.allow_raw, any_hi: pv.any_hi || sp.any_hi,
+            }
+            let _ = spans.pop() catch { std.NotFound { .. } => ArxvV6Span {} }
+        } else if pv.is_p {
+            if pv.s1 > sp.s1 && (!has_tail || pv.s1 > tail.s1) {
+                tail = pv; tail.s0 = std.num.max(pv.s0, sp.s1); has_tail = true
+            }
+            if sp.s0 <= pv.s0 { let _ = spans.pop() catch { std.NotFound { .. } => ArxvV6Span {} } }
+            else { spans[li].s1 = sp.s0; break }
+        } else {
+            sp.s0 = pv.s1; break
+        }
+    }
+    if sp.s1 > sp.s0 + 3 { spans.push(sp) }
+    if has_tail {
+        tail.s0 = std.num.max(tail.s0, sp.s1)
+        if tail.s1 > tail.s0 + 3 { spans.push(tail) }
+    }
+}
+
+/// Repairs `[s0, s1)` in band `bp`. Returns `0` = skipped, `1` = harmonic/Wiener, `2` = AR.
+priv fn arxv_v6_repair_span(
+    bp: [f32], pf: [f64], sp: ArxvV6Span, vo: f32, hl: u64, hr: u64,
+    band_idx: u64, sr: SampleRate, strength: f32, mut delta: Vec<f32>,
+) -> u8 {
+    let s0 = sp.s0; let s1 = sp.s1; let fl_res_db = sp.fr; let fl_raw_db = sp.fw
+    let is_pause = sp.is_p; let allow_raw = sp.allow_raw; let hi_trig = sp.any_hi
+    let n = bp.len(); let fs = sr.hz(); let glen = s1 - s0
+    if glen < 4 || s1 > n { return 0u8 }
+    let fade = std.num.max(3u64, std.f64.round(0.00016 * fs).to_u64())
+    let fd = if fade * 2 > glen { std.num.max(1u64, glen / 2) } else { fade }
+    let hw_s = if band_idx <= 2 { 0.00022 } else { 0.00015 }
+    let hwin = std.num.max(3u64, std.f64.round(hw_s * fs).to_u64())
+    let st_k = clamp_f32(strength, 0.25, 1.8).to_f64() * (if hi_trig && band_idx <= 4 { 1.35 } else { 1.0 })
+
+    if is_pause {
+        let p_fl = std.f64.pow(10.0, fl_raw_db.to_f64() / 10.0)
+        for i in 0..glen {
+            let idx = s0 + i
+            let a = if idx > hwin { idx - hwin } else { 0 }; let b = std.num.min(n, idx + hwin + 1)
+            let lp = (pf[b] - pf[a]) / (b - a).to_f64()
+            if lp > p_fl * 1.15 {
+                let g = clamp_f64(p_fl / (lp + 1.0e-22), 0.001, 1.0)
+                delta[idx] += (arxv_span_win(i, glen, fd).to_f64() * (g - 1.0) * bp[idx].to_f64()).to_f32()
+            }
+        }
+        return 1u8
+    }
+
+    // 1. Glide-compensated 4-period fractional-lag harmonic-residual MMSE repair.
+    if vo >= 0.48 && hl >= 48 && hr >= 48 && band_idx <= 5 {
+        let ctx = std.num.max(44u64, std.f64.round(0.0024 * fs).to_u64())
+        if s0 > ctx + 4 && s1 + ctx + 4 < n {
+            let e_fl = (pf[s0] - pf[s0 - ctx]) + (pf[s1 + ctx] - pf[s1])
+            let rms = std.f64.sqrt(e_fl / (2 * ctx).to_f64())
+            if rms > 1.0e-6 {
+                let cv = rms * 1.9
+                let rad = std.num.max(6u64, hl / 14)
+                let hints: [u64; 4] = [hl, hr, hl * 2, hr * 2]
+                let dirs: [i64; 4] = [-1, 1, -1, 1]
+                let pri: [f64; 4] = [1.0, 1.0, 0.50, 0.50]
+                let ol: [f64; 4] = [0.0; 4]; let or_: [f64; 4] = [0.0; 4]
+                let rs: [f32; 4] = [0.0; 4]; let edb: [f32; 4] = [ARXV_MIN_DB_DC; 4]
+                let ok: [bool; 4] = [false; 4]
+                let escr: Vec<f32> = Vec.filled(4, 0.0); let ec: u64 = 0
+                let nf = n.to_f64()
+                let max_glide = std.num.max(3.5, 0.045 * hl.to_f64())
+                for k in 0..4 {
+                    let rk_rad = if k < 2 { rad } else { rad + 3 }
+                    let (oj, rj) = arxv_v6_frac_lag(bp, s0 - ctx, s0, s1, s1 + ctx, hints[k], rk_rad, dirs[k], cv)
+                    if rj < 0.45 { continue }
+                    let (o_left, rl) = arxv_v6_frac_lag(bp, s0 - ctx, s0, 0, 0, std.f64.round(oj.abs()).to_u64(), 4, dirs[k], cv)
+                    let (o_right, rr) = arxv_v6_frac_lag(bp, s1, s1 + ctx, 0, 0, std.f64.round(oj.abs()).to_u64(), 4, dirs[k], cv)
+                    let use_g = rl >= 0.52 && rr >= 0.52 && (o_left - o_right).abs() <= max_glide
+                    let la = if use_g { o_left } else { oj }
+                    let lb = if use_g { o_right } else { oj }
+                    let lo_o = if la < lb { la } else { lb }
+                    let hi_o = if la > lb { la } else { lb }
+                    if (s0 - ctx).to_f64() + lo_o < 2.0 || (s1 + ctx).to_f64() + hi_o >= nf - 3.0 { continue }
+                    let r_eff = if use_g { std.num.max(rj, 0.5 * (rl + rr)) } else { rj }
+                    if r_eff < 0.48 { continue }
+                    ol[k] = la; or_[k] = lb; rs[k] = r_eff
+                    let om = 0.5 * (la + lb)
+                    let a_u = std.f64.round(s0.to_f64() + om).to_u64()
+                    let b_u = std.num.min(n, std.f64.round(s1.to_f64() + om).to_u64())
+                    let d = if b_u > a_u { vk_range_db(pf, a_u, b_u) } else { ARXV_MIN_DB_DC }
+                    edb[k] = d; ok[k] = true; escr[ec] = d; ec += 1
+                }
+                if ec >= 1 {
+                    let ref_e = if ec >= 3 { arxv_med_scratch(mut escr, ec, 35) }
+                        else if ec == 2 { std.num.min(escr[0], escr[1]) } else { escr[0] }
+                    let e_cur = vk_range_db(pf, s0, s1)
+                    let ws: [f64; 4] = [0.0; 4]; let wsum: f64 = 0.0
+                    for k in 0..4 {
+                        if !ok[k] || (ec >= 2 && edb[k] > ref_e + 3.2) { continue }
+                        if ec == 1 && edb[k] > e_cur - 1.5 { continue }
+                        let u = (rs[k] - 0.36).to_f64()
+                        let w = u * u * pri[k]
+                        ws[k] = w; wsum += w
+                    }
+                    if wsum > 1.0e-6 {
+                        let inv_w = 1.0 / wsum
+                        let i0 = (s0 - ctx / 2).to_f64()
+                        let i1 = (s1 + ctx / 2).to_f64()
+                        let inv_sp = 1.0 / std.num.max(1.0, i1 - i0)
+                        // Doublet-robust flank LS fit (soft-clipped at 2.6*rms).
+                        let c2 = rms * 2.6
+                        let num: f64 = 0.0; let ep: f64 = 0.0; let ex: f64 = 0.0
+                        for i in (s0 - ctx)..s0 {
+                            let pv = clamp_f64(arxv_v6_pred_at(bp, i, i0, inv_sp, ol, or_, ws, inv_w), -c2, c2)
+                            let xv = clamp_f64(bp[i].to_f64(), -c2, c2)
+                            num += xv * pv; ep += pv * pv; ex += xv * xv
+                        }
+                        for i in s1..(s1 + ctx) {
+                            let pv = clamp_f64(arxv_v6_pred_at(bp, i, i0, inv_sp, ol, or_, ws, inv_w), -c2, c2)
+                            let xv = clamp_f64(bp[i].to_f64(), -c2, c2)
+                            num += xv * pv; ep += pv * pv; ex += xv * xv
+                        }
+                        let den = std.f64.sqrt(ep * ex)
+                        let r_ps = if den > 1.0e-16 { num / den } else { 0.0 }
+                        let r_need: f64 = if band_idx == 0 { 0.89 }
+                        else if band_idx == 1 { if hi_trig { 0.78 } else { 0.82 } }
+                        else if band_idx == 2 { if hi_trig { 0.70 } else { 0.75 } }
+                        else if band_idx == 3 { if hi_trig { 0.64 } else { 0.68 } }
+                        else { 0.58 }
+                        if r_ps >= r_need {
+                            let alpha = clamp_f64(num / (ep + 1.0e-18), 0.0, 1.30)
+                            let mse_ls = std.num.max(0.0, (ex - 2.0 * alpha * num + alpha * alpha * ep) / (2 * ctx).to_f64())
+                            // 8-subblock 75th-percentile flank residual MSE protects GCI while ignoring 1 sibling click.
+                            let sb = std.num.max(8u64, ctx / 4)
+                            let mscr: Vec<f32> = Vec.filled(8, 0.0); let mc: u64 = 0
+                            for side in 0..2 {
+                                let base = if side == 0 { s0 - ctx } else { s1 }
+                                for q in 0..4 {
+                                    let qa = base + q * sb
+                                    let qb = std.num.min(base + ctx, qa + sb)
+                                    if qb <= qa { continue }
+                                    let acc: f64 = 0.0
+                                    for i in qa..qb {
+                                        let pv = arxv_v6_pred_at(bp, i, i0, inv_sp, ol, or_, ws, inv_w) * alpha
+                                        let rv = bp[i].to_f64() - pv
+                                        acc += rv * rv
+                                    }
+                                    mscr[mc] = (acc / (qb - qa).to_f64()).to_f32(); mc += 1
+                                }
+                            }
+                            let mse_q = if mc >= 4 { arxv_med_scratch(mut mscr, mc, 75).to_f64() } else { mse_ls }
+                            let mse_rob = std.num.max(mse_q, mse_ls * 0.65)
+                            let fl_p = if fl_res_db > -110.0 && fl_res_db < fl_raw_db - 0.3 {
+                                std.f64.pow(10.0, fl_res_db.to_f64() / 10.0)
+                            } else { 0.0 }
+
+                            let sig_base = std.num.max(mse_rob, fl_p)
+                            let unexp = std.num.max(0.06, 1.0 - r_ps * r_ps)
+                            let has_pair = ok[0] && ok[1] && ws[0] > 0.0 && ws[1] > 0.0
+                            let rbuf: Vec<f64> = Vec.filled(glen, 0.0)
+                            let rsq: Vec<f64> = Vec.filled(glen + 1, 0.0)
+                            let psq: Vec<f64> = Vec.filled(glen + 1, 0.0)
+                            let ssq: Vec<f64> = Vec.filled(glen + 1, 0.0)
+                            for i in 0..glen {
+                                let idx = s0 + i
+                                let pv = arxv_v6_pred_at(bp, idx, i0, inv_sp, ol, or_, ws, inv_w) * alpha
+                                let rv = bp[idx].to_f64() - pv
+                                rbuf[i] = rv; rsq[i + 1] = rsq[i] + rv * rv
+                                psq[i + 1] = psq[i] + pv * pv
+                                let sv = if has_pair {
+                                    let fi = idx.to_f64()
+                                    let u = clamp_f64((fi - i0) * inv_sp, 0.0, 1.0)
+                                    let p0 = arxv_v6_cubic(bp, fi + ol[0] + (or_[0] - ol[0]) * u)
+                                    let p1 = arxv_v6_cubic(bp, fi + ol[1] + (or_[1] - ol[1]) * u)
+                                    let d = (p0 - p1) * alpha
+                                    0.5 * d * d
+                                } else { 0.0 }
+                                ssq[i + 1] = ssq[i] + sv
+                            }
+                            // Local GCI-proportional prediction-error variance prevents erasing
+                            // natural glottal-closure residuals when flanks sit in a quiet tail.
+                            let p_k: f64 = if band_idx == 0 { 2.0 } else if band_idx == 1 { 1.65 } else { 1.35 }
+                            let pk_rat: f64 = 0.0; let sum_rat: f64 = 0.0
+                            for i in 0..glen {
+                                let a = if i > hwin { i - hwin } else { 0 }
+                                let b = std.num.min(glen, i + hwin + 1)
+                                let inv_l = 1.0 / (b - a).to_f64()
+                                let lr2 = (rsq[b] - rsq[a]) * inv_l
+                                let lp2 = (psq[b] - psq[a]) * inv_l
+                                let ls2 = (ssq[b] - ssq[a]) * inv_l
+                                let lsig = std.num.max(sig_base, std.num.max(unexp * lp2 * p_k, ls2 * 1.45))
+                                let rat = lr2 / (lsig + 1.0e-22)
+                                if rat > pk_rat { pk_rat = rat }
+                                sum_rat += rat
+                            }
+                            let mn_rat = sum_rat / glen.to_f64()
+                            let min_pk: f64 = if hi_trig {
+                                if band_idx == 0 { 9.5 } else if band_idx == 1 { 5.2 } else if band_idx == 2 { 3.8 } else { 3.0 }
+                            } else if band_idx == 0 { 11.0 }
+                            else if band_idx == 1 { 6.8 }
+                            else if band_idx == 2 { 5.0 }
+                            else { 3.8 }
+                            let min_mn: f64 = if band_idx == 0 { 3.2 } else if band_idx == 1 { 2.0 } else { 1.5 }
+                            if (pk_rat >= min_pk && mn_rat >= min_mn) || (allow_raw && pk_rat >= 2.8) {
+                                let gate_k: f64 = if hi_trig { 1.45 } else { 1.65 }
+                                let touched = false
+                                for i in 0..glen {
+                                    let a = if i > hwin { i - hwin } else { 0 }
+                                    let b = std.num.min(glen, i + hwin + 1)
+                                    let inv_l = 1.0 / (b - a).to_f64()
+                                    let loc_r2 = (rsq[b] - rsq[a]) * inv_l
+                                    let lp2 = (psq[b] - psq[a]) * inv_l
+                                    let ls2 = (ssq[b] - ssq[a]) * inv_l
+                                    let lsig = std.num.max(sig_base, std.num.max(unexp * lp2 * p_k, ls2 * 1.45))
+                                    if loc_r2 > lsig * gate_k {
+                                        let g = clamp_f64((lsig / st_k) / (loc_r2 + 1.0e-22), 0.0, 1.0)
+                                        delta[s0 + i] += (arxv_span_win(i, glen, fd).to_f64() * (g - 1.0) * rbuf[i]).to_f32()
+                                        touched = true
+                                    }
+                                }
+                                return if touched { 1u8 } else { 0u8 }
+                            }
+                            // Below 4.5 kHz, trust harmonic rejection; above 4.5 kHz, let raw HF Wiener check.
+                            if !allow_raw || band_idx <= 3 { return 0u8 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Short-window bidirectional order-10 AR fallback for transient/breathy voiced spans.
+    let max_ar = std.num.max(24u64, std.f64.round(0.0022 * fs).to_u64())
+    let ar_fl = std.num.max(64u64, std.f64.round(0.0036 * fs).to_u64())
+    if allow_raw && vo >= 0.25 && vo < 0.62 && fl_raw_db > -100.0 && band_idx >= 1 && band_idx <= 3 && glen <= max_ar && s0 >= ar_fl && s1 + ar_fl <= n {
+        let (af, ef, rf) = arxv_v6_ar10(bp, s0 - ar_fl, ar_fl, false)
+        let (ab, eb, rb) = arxv_v6_ar10(bp, s1, ar_fl, true)
+        let r_avg = 0.5 * (rf + rb); let e_avg = 0.5 * (ef + eb)
+        if r_avg > 1.0e-12 && e_avg < r_avg * 0.45 {
+            let fwd: Vec<f64> = Vec.filled(glen + 10, 0.0)
+            let bwd: Vec<f64> = Vec.filled(glen + 10, 0.0)
+            for k in 0..10 { fwd[k] = bp[s0 - 10 + k].to_f64(); bwd[k] = bp[s1 + 9 - k].to_f64() }
+            let cap = std.f64.sqrt(r_avg) * 4.0
+            for i in 0..glen {
+                let pf_v: f64 = 0.0; let pb_v: f64 = 0.0
+                for k in 1..=10 { pf_v += af[k] * fwd[10 + i - k]; pb_v += ab[k] * bwd[10 + i - k] }
+                fwd[10 + i] = clamp_f64(pf_v, -cap, cap)
+                bwd[10 + i] = clamp_f64(pb_v, -cap, cap)
+            }
+            let rbuf: Vec<f64> = Vec.filled(glen, 0.0)
+            let rsq: Vec<f64> = Vec.filled(glen + 1, 0.0)
+            for i in 0..glen {
+                let u = (i + 1).to_f64() / (glen + 1).to_f64()
+                let w = 0.5 - 0.5 * std.f64.cos(std.f64.PI * u)
+                let xp = (1.0 - w) * fwd[10 + i] + w * bwd[10 + glen - 1 - i]
+                let rv = bp[s0 + i].to_f64() - xp
+                rbuf[i] = rv; rsq[i + 1] = rsq[i] + rv * rv
+            }
+            let p_fl = std.f64.pow(10.0, fl_raw_db.to_f64() / 10.0)
+            let sig_a2 = std.num.max(std.num.max(e_avg * 6.0, r_avg * 0.85), p_fl * 1.05)
+            let pk_a2: f64 = 0.0
+            for i in 0..glen {
+                let a = if i > hwin { i - hwin } else { 0 }; let b = std.num.min(glen, i + hwin + 1)
+                let v = (rsq[b] - rsq[a]) / (b - a).to_f64()
+                if v > pk_a2 { pk_a2 = v }
+            }
+            let need_a: f64 = if hi_trig { 3.6 } else { 5.0 }
+            if pk_a2 > sig_a2 * need_a {
+                for i in 0..glen {
+                    let a = if i > hwin { i - hwin } else { 0 }; let b = std.num.min(glen, i + hwin + 1)
+                    let v = (rsq[b] - rsq[a]) / (b - a).to_f64()
+                    if v > sig_a2 * 1.4 {
+                        let g = clamp_f64(sig_a2 / (v + 1.0e-22), 0.0, 1.0)
+                        delta[s0 + i] += (arxv_span_win(i, glen, fd).to_f64() * (g - 1.0) * rbuf[i]).to_f32()
+                    }
+                }
+                return 2u8
+            }
+        }
+    }
+
+    // 3. Raw MMSE Wiener fallback (primarily `>= 4.5 kHz` and unvoiced/boundary spikes).
+    if !allow_raw { return 0u8 }
+    let p_fl = std.f64.pow(10.0, fl_raw_db.to_f64() / 10.0)
+    let ex_raw = vk_range_db(pf, s0, s1) - fl_raw_db
+    // For >= 4.5 kHz (band_idx >= 4), also check peak local window so padded/merged spans don't dilute a short click.
+    let pk_lp: f64 = 0.0
+    if band_idx >= 4 {
+        let si: u64 = 0
+        while si < glen {
+            let idx = s0 + si
+            let a = if idx > hwin { idx - hwin } else { 0 }; let b = std.num.min(n, idx + hwin + 1)
+            let lp = (pf[b] - pf[a]) / (b - a).to_f64()
+            if lp > pk_lp { pk_lp = lp }
+            si += std.num.max(1u64, hwin / 2)
+        }
+    }
+    let pk_ex = if pk_lp > 1.0e-22 { (10.0 * std.f64.log10(pk_lp / (p_fl + 1.0e-22))).to_f32() } else { -120.0 }
+    let need_ex: f32 = if hi_trig {
+        if band_idx == 0 { 9.5 } else if band_idx == 1 { 6.0 } else if band_idx == 2 { 4.6 } else if band_idx == 3 { 3.2 } else { 2.0 }
+    } else if band_idx <= 1 { 10.0 } else if band_idx == 2 { 7.0 } else if band_idx == 3 { 5.0 } else { 2.6 }
+    let hf_pk_ok = band_idx >= 4 && pk_ex > (if hi_trig { 3.8 } else { 5.2 })
+    if ex_raw <= need_ex && !hf_pk_ok { return 0u8 }
+    let g_min: f64 = if band_idx >= 4 { 0.002 } else { 0.015 }
+    let gate_m: f64 = if band_idx >= 4 { 1.18 } else { 1.35 }
+    let hf_k: f64 = if band_idx >= 4 { clamp_f64(st_k * 1.25, 0.8, 2.0) } else { 1.0 }
+    for i in 0..glen {
+        let idx = s0 + i
+        let a = if idx > hwin { idx - hwin } else { 0 }; let b = std.num.min(n, idx + hwin + 1)
+        let lp = (pf[b] - pf[a]) / (b - a).to_f64()
+        if lp > p_fl * gate_m {
+            let g = clamp_f64((p_fl / hf_k) / (lp + 1.0e-22), g_min, 1.0)
+            delta[idx] += (arxv_span_win(i, glen, fd).to_f64() * (g - 1.0) * bp[idx].to_f64()).to_f32()
+        }
+    }
+    1u8
+}
+
+/// Stage 1: 10-band exact-partition fractional-lag harmonic-residual + HF-coincident pass.
+priv fn arxv_v6_harmonic_pass(
+    mut cur: Vec<f32>, orig_x: [f32], pitch: VkPitch, meta: ArxvMaskMeta,
+    fry: [bool], pause: [bool], fric: [bool], full_db: [f32],
+    sr: SampleRate, spec: HarmonicDeclickSpec, nyq_hz: f32,
+) -> (u32, u32) {
+    let p_step = meta.p_step; let hop1 = meta.hop1; let ref_v = meta.ref_v
+    let n = cur.len(); let fs = sr.hz()
+    let step = std.num.max(1u64, std.f64.round(0.00016 * fs).to_u64())
+    let ns = n / step; if ns < 280 { return (0u32, 0u32) }
+    let sms = 1000.0 * step.to_f64() / fs
+    let hi_lim = clamp_f32(nyq_hz * 0.92, 0.0, (0.46 * fs).to_f32())
+    let edges: Vec<f32> = []
+    for i in 0..ARXV_EDGES.len() {
+        let e = ARXV_EDGES[i]
+        if e >= spec.min_hz * 0.95 && e < hi_lim * 0.92 { edges.push(e) }
+    }
+    let nb = edges.len(); if nb == 0 { return (0u32, 0u32) }
+    let hps: Vec<Vec<f32>> = Vec.with_capacity(nb)
+    for b in 0..nb { hps.push(filtfilt_hp(cur.view_of(), sr, edges[b], 2u32)) }
+
+    let g_hop = std.num.max(64u64, std.f64.round(0.0040 * fs).to_u64())
+    let mid_ref = filtfilt_bp(cur.view_of(), sr, 120.0, clamp_f32(2400.0, 500.0, hi_lim), 2u32)
+    let (ll_g, lr_g, vo_g) = arxv5_pitch_grid(mid_ref.view_of(), pitch, p_step, g_hop, fs)
+    let lpc_src: u64 = 0u64
+    let lpc_ex = if spec.lpc_boost_db > 0.05 {
+        arxv5_lpc_excess(hps[lpc_src].view_of(), pitch, p_step, step, ns, fs)
+    } else { Vec.filled(ns, 0.0) }
+
+    let base_th = clamp_f32(17.8 - 1.05 * spec.sensitivity, 7.5, 23.0)
+    let mid_off = clamp_f32((1.0 - spec.mid_click_gain) * 3.5, -3.5, 6.0)
+    let n0 = std.num.max(4u64, std.f64.round(2.4 / sms).to_u64())
+    let n1 = std.num.max(n0 + 4, std.f64.round(7.5 / sms).to_u64())
+    let f0 = std.num.max(n1 + 2, std.f64.round(12.5 / sms).to_u64())
+    let f1 = std.num.max(f0 + 8, std.f64.round(27.0 / sms).to_u64())
+    let win_s = std.num.max(3u64, std.f64.round(0.00028 * fs).to_u64())
+    let win_m = std.num.max(6u64, std.f64.round(0.00105 * fs).to_u64())
+    let max_w_sp = std.num.max(12u64, std.f64.round(4.8 / sms).to_u64())
+    let max_w_hf = std.num.max(16u64, std.f64.round(6.8 / sms).to_u64())
+    let max_w_pa = std.num.max(18u64, std.f64.round(spec.max_smack_ms.to_f64() / sms).to_u64())
+    let scr: Vec<f32> = Vec.filled(64, 0.0); let pscr: Vec<f32> = Vec.filled(8, 0.0)
+    let nf1 = fry.len(); let ng = ll_g.len()
+
+    let bps: Vec<Vec<f32>> = Vec.with_capacity(nb)
+    let pfs: Vec<Vec<f64>> = Vec.with_capacity(nb)
+    let renvs: Vec<Vec<f32>> = Vec.with_capacity(nb)
+    let ex_res_m: Vec<f32> = Vec.filled(nb * ns, 0.0)
+    let ex_raw_m: Vec<f32> = Vec.filled(nb * ns, 0.0)
+    let fl_res_m: Vec<f32> = Vec.filled(nb * ns, ARXV_MIN_DB_DC)
+    let fl_raw_m: Vec<f32> = Vec.filled(nb * ns, ARXV_MIN_DB_DC)
+    let bp_tmp: Vec<f32> = Vec.filled(n, 0.0); let res_tmp: Vec<f32> = Vec.filled(n, 0.0)
+    let ps_ok: Vec<bool> = Vec.filled(ng, false)
+    let pre_th = std.num.max(2.6, base_th - 8.8)
+
+    for b in 0..nb {
+        if b + 1 < nb { for i in 0..n { bp_tmp[i] = hps[b][i] - hps[b + 1][i] } }
+        else { for i in 0..n { bp_tmp[i] = hps[b][i] } }
+        let pf = vk_sq_prefix(bp_tmp.view_of())
+        let rw_s = vk_env_db(pf.view_of(), n, step, win_s, ns)
+        let rw_m = vk_env_db(pf.view_of(), n, step, win_m, ns)
+        let use_h = edges[b] < 6000.0
+        let (es, em) = if use_h {
+            arxv_v6_band_hres(bp_tmp.view_of(), pf.view_of(), ll_g.view_of(), lr_g.view_of(), vo_g.view_of(), g_hop, fs, mut res_tmp, mut ps_ok)
+            let rpf = vk_sq_prefix(res_tmp.view_of())
+            (vk_env_db(rpf.view_of(), n, step, win_s, ns), vk_env_db(rpf.view_of(), n, step, win_m, ns))
+        } else { (rw_s.clone(), rw_m.clone()) }
+        let nc = (ns + 5) / 6; let sub: Vec<f32> = Vec.filled(nc, ARXV_MIN_DB_DC)
+        for i in 0..nc { sub[i] = es[i * 6] }
+        let cm = median_filter_1d(sub.view_of(), 11)
+        for t in 0..ns {
+            let ev = std.num.max(es[t], em[t])
+            if ev < ref_v - 60.0 || ev < -76.0 { continue }
+            let tc = t / 6
+            let cmin = std.num.min(cm[if tc > 10 { tc - 10 } else { 0 }], cm[std.num.min(nc - 1, tc + 10)])
+            if ev - cmin < pre_th { continue }
+            let cs = t * step; let fm = std.num.min(nf1 - 1, cs / hop1)
+            if fry[fm] { continue }
+            let is_p = pause[fm] && spec.pause_clean > 0.0
+            let gi = std.num.min(ng - 1, cs / g_hop)
+            let vi = std.num.min(pitch.voicing.len() - 1, cs / pitch.hop)
+            let tl_s = if !is_p && vo_g[gi] >= 0.45 && ll_g[gi] >= 48 { ll_g[gi] / step }
+                else if !is_p && pitch.voicing[vi] >= 0.36 { (pitch.period_steps[vi] * p_step) / step } else { 0 }
+            let tr_s = if !is_p && vo_g[gi] >= 0.45 && lr_g[gi] >= 48 { lr_g[gi] / step } else { tl_s }
+
+            let (rfl_s, rp75_s) = arxv_dual_flank(rw_s.view_of(), t, n0, n1, f0, f1, mut scr)
+            let (rfl_m, rp75_m) = arxv_dual_flank(rw_m.view_of(), t, n0 + 3, n1 + 6, f0 + 6, f1 + 12, mut scr)
+            let r_um = rw_m[t] - rfl_m > rw_s[t] - rfl_s
+            let r_cur = if r_um { rw_m[t] } else { rw_s[t] }
+            let r_med = if r_um { rfl_m } else { rfl_s }
+            let r_q75 = if r_um { rp75_m } else { rp75_s }
+            let r_fl = if is_p { r_med } else if edges[b] >= 4400.0 { 0.85 * r_med + 0.15 * r_q75 } else { r_q75 }
+            let r_ex = r_cur - r_med
+            let r_p75 = r_cur - r_q75
+            if tl_s >= 8 {
+                let (okp, pr) = arxv_v6_ps_guard(if r_um { rw_m.view_of() } else { rw_s.view_of() }, t, ns, tl_s, tr_s, 10, 50, mut pscr)
+                if okp {
+                    if r_cur - pr < r_ex { r_ex = r_cur - pr }
+                    if pr > r_fl { r_fl = pr }
+                }
+            }
+            let r_need_p75: f32 = if is_p { 1.5 } else if edges[b] < 2700.0 { 5.8 } else if edges[b] < 4400.0 { 4.4 } else { 2.6 }
+            if r_p75 >= r_need_p75 && r_ex > 0.0 { ex_raw_m[b * ns + t] = r_ex }
+            fl_raw_m[b * ns + t] = r_fl
+
+            // Allow 1-sided voicing neighbor so wet 2-4 kHz clicks at vowel/pause boundaries are checked.
+            let h_steady = use_h && !is_p && ps_ok[gi]
+                && ((gi > 0 && ps_ok[gi - 1]) || (gi + 1 < ng && ps_ok[gi + 1]) || ng <= 1)
+            if h_steady {
+                let (fl_s, p75_s) = arxv_dual_flank(es.view_of(), t, n0, n1, f0, f1, mut scr)
+                let (fl_m, p75_m) = arxv_dual_flank(em.view_of(), t, n0 + 3, n1 + 6, f0 + 6, f1 + 12, mut scr)
+                let um = em[t] - fl_m > es[t] - fl_s
+                let cv = if um { em[t] } else { es[t] }
+                let h_med = if um { fl_m } else { fl_s }
+                let h_q75 = if um { p75_m } else { p75_s }
+                let h_ex = cv - h_med
+                let h_fl = h_q75
+                let h_p75 = cv - h_q75
+                if tl_s >= 8 {
+                    let (okp, pr) = arxv_v6_ps_guard(if um { em.view_of() } else { es.view_of() }, t, ns, tl_s, tr_s, 10, 50, mut pscr)
+                    if okp {
+                        if cv - pr < h_ex { h_ex = cv - pr }
+                        if pr > h_fl { h_fl = pr }
+                    }
+                }
+                if h_p75 >= 4.2 && h_ex > 0.0 { ex_res_m[b * ns + t] = h_ex; fl_res_m[b * ns + t] = h_fl }
+                else { fl_res_m[b * ns + t] = h_fl }
+            } else { fl_res_m[b * ns + t] = r_fl }
+        }
+        bps.push(bp_tmp.clone()); pfs.push(pf); renvs.push(es)
+    }
+
+    // Cross-band coincidence on the untouched pre-declick spectrum.
+    let coin: Vec<u8> = Vec.filled(ns, 0u8)
+    let coin_hi: Vec<u8> = Vec.filled(ns, 0u8)
+    let coin_res: Vec<u8> = Vec.filled(ns, 0u8)
+    let max_hi: Vec<f32> = Vec.filled(ns, 0.0)
+    for t in 0..ns {
+        let cnt: u8 = 0u8; let ch: u8 = 0u8; let cr: u8 = 0u8; let mh: f32 = 0.0
+        for b in 0..nb {
+            let er = ex_raw_m[b * ns + t]; let eh = ex_res_m[b * ns + t]
+            let emx = if er > eh { er } else { eh }
+            if emx >= base_th + 0.8 { cnt += 1u8 }
+            if edges[b] >= 4400.0 {
+                if er >= 7.8 { ch += 1u8 }
+                if er > mh { mh = er }
+            }
+            if edges[b] >= 2050.0 && edges[b] < 6000.0 && eh >= 9.6 { cr += 1u8 }
+        }
+        coin[t] = cnt; coin_hi[t] = ch; coin_res[t] = cr; max_hi[t] = mh
+    }
+    // Mark frames where Stage 0 broadband de-click removed a click (guides both HF tails and 2-4.5 kHz body).
+    let d0_hit: Vec<bool> = Vec.filled(ns, false)
+    let d0_thr = db_to_lin(ref_v - 34.0).to_f64()
+    let d0_thr2 = d0_thr * d0_thr
+    for t in 0..ns {
+        let s0 = t * step; let s1 = std.num.min(n, s0 + step)
+        let acc: f64 = 0.0
+        for i in s0..s1 { let d = (orig_x[i] - cur[i]).to_f64(); acc += d * d }
+        if acc > d0_thr2 * (s1 - s0).to_f64() { d0_hit[t] = true }
+    }
+    let hi_burst: Vec<bool> = Vec.filled(ns, false)
+    let d0_near: Vec<bool> = Vec.filled(ns, false)
+    for t in 0..ns {
+        let a = if t >= 3 { t - 3 } else { 0 }; let b = std.num.min(ns - 1, t + 3)
+        for u in a..=b {
+            if d0_hit[u] { d0_near[t] = true; hi_burst[t] = true; break }
+            if coin_hi[u] >= 2u8 || max_hi[u] >= 13.5 { hi_burst[t] = true }
+        }
+    }
+    // Mark 1 ms frames within +/- 14 ms of a pause (vowel/pause boundary wet-mouth zone).
+    let near_p: Vec<bool> = Vec.filled(nf1, false)
+    for fm in 0..nf1 {
+        let a = if fm >= 14 { fm - 14 } else { 0 }; let b = std.num.min(nf1 - 1, fm + 14)
+        for u in a..=b { if pause[u] { near_p[fm] = true; break } }
+    }
+
+    let delta: Vec<f32> = Vec.filled(n, 0.0)
+    let fixes_h: u32 = 0u32; let fixes_a: u32 = 0u32
+    let lpc_b = clamp_f32(spec.lpc_boost_db, 0.0, 3.8)
+    for b in 0..nb {
+        let hz = edges[b]
+        let raw_add: f32 = if hz < 1500.0 { 17.5 } else if hz < 2050.0 { 14.2 }
+            else if hz < 2700.0 { 11.2 } else if hz < 3500.0 { 8.4 }
+            else if hz < 4400.0 { 5.6 } else if hz < 5700.0 { -1.8 }
+            else if hz < 7400.0 { -2.8 } else { -3.4 }
+        let res_add: f32 = if hz < 1500.0 { 9.8 + mid_off } else if hz < 2050.0 { 8.0 + mid_off }
+            else if hz < 2700.0 { 5.4 + mid_off } else if hz < 3500.0 { 3.6 + mid_off }
+            else if hz < 4400.0 { 2.2 + mid_off * 0.7 } else { -0.8 }
+        let flag: Vec<bool> = Vec.filled(ns, false)
+        let f_raw: Vec<bool> = Vec.filled(ns, false)
+        let f_hi: Vec<bool> = Vec.filled(ns, false)
+        for t in 0..ns {
+            let er = ex_raw_m[b * ns + t]; let eh = ex_res_m[b * ns + t]
+            let hb = hi_burst[t]
+            if er <= 0.0 && eh <= 0.0 && !hb { continue }
+            let cs = t * step; let fm = std.num.min(nf1 - 1, cs / hop1)
+            let is_p = pause[fm] && spec.pause_clean > 0.0
+            let gi = std.num.min(ng - 1, cs / g_hop)
+            if (is_p || vo_g[gi] < 0.58) && arxv_is_stop_1ms(full_db, fm, ref_v, is_p, mut scr) { continue }
+            let mb: f32 = if coin[t] >= 3u8 { -2.8 } else if coin[t] >= 2u8 { -1.6 }
+                else if coin_res[t] >= 2u8 { -1.4 } else { 0.0 }
+            let lh = lpc_ex[t] >= 10.2 || (t > 0 && lpc_ex[t - 1] >= 10.8) || (t + 1 < ns && lpc_ex[t + 1] >= 10.8)
+            let bonus = clamp_f32(mb + (if lh { -lpc_b } else { 0.0 }), -3.8, 0.0)
+            let fr_add: f32 = if fric[fm] { if hz >= 4400.0 { 8.5 } else { 6.5 } } else { 0.0 }
+            if is_p {
+                if er >= clamp_f32(base_th - 5.6 * spec.pause_clean, 3.0, 14.0) {
+                    flag[t] = true; f_raw[t] = true
+                }
+            } else {
+                let bnd_b: f32 = if near_p[fm] && !fric[fm] && hz >= 2050.0 { -2.4 } else { 0.0 }
+                let hi_b: f32 = if hz >= 4400.0 {
+                    (if coin_hi[t] >= 2u8 { -2.0 } else { 0.0 }) + (if d0_near[t] { -2.2 } else { 0.0 })
+                } else { 0.0 }
+                let th_raw = clamp_f32(base_th + (if hz >= 4400.0 { 0.0 } else { 2.0 }) + raw_add + bnd_b + (if hz >= 4400.0 { bonus * 0.85 + hi_b } else { bonus * 0.25 }) + fr_add, if hz >= 4400.0 { 4.6 } else { 6.0 }, 32.0)
+                let th_res = clamp_f32(base_th - 0.8 + res_add + bnd_b * 0.6 + bonus * 0.85 + fr_add, 5.0, 24.0)
+                let ht_raw_need: f32 = if hz < 2700.0 { 12.0 } else if hz < 3500.0 { 9.5 } else { 7.8 }
+                let ok_hr = hb && !fric[fm] && hz >= 2050.0 && hz < 4400.0 && (vo_g[gi] < 0.45 || near_p[fm]) && er >= ht_raw_need + bnd_b * 0.5 && fl_raw_m[b * ns + t] > -110.0
+                let ok_hf_d0 = hz >= 4400.0 && !fric[fm] && (d0_near[t] || coin_hi[t] >= 2u8) && er >= 5.2 && fl_raw_m[b * ns + t] > -110.0
+                let ok_r = (er >= th_raw && fl_raw_m[b * ns + t] > -110.0) || ok_hr || ok_hf_d0
+                // Only inspect a mid-band body when THAT band itself shows real harmonic-residual excess.
+                let ht_need: f32 = if hz < 2700.0 { 7.2 } else if hz < 3500.0 { 6.0 } else { 5.2 }
+                let ok_ht = hb && !fric[fm] && hz >= 2050.0 && hz < 4400.0 && vo_g[gi] >= 0.78 && fl_res_m[b * ns + t] > -110.0 && eh >= ht_need
+                let ok_h = (eh >= th_res && fl_res_m[b * ns + t] > -110.0) || ok_ht
+                if ok_r || ok_h { flag[t] = true; f_raw[t] = ok_r; f_hi[t] = ok_ht || ok_hr || ok_hf_d0 }
+            }
+        }
+        // Build extended/padded spans, then merge/clamp overlaps so `delta` is never added twice.
+        let spans: Vec<ArxvV6Span> = []
+        let t: u64 = 0
+        while t < ns {
+            if !flag[t] { t += 1; continue }
+            let r0 = t; let r1 = t + 1
+            while r1 < ns && (flag[r1] || (r1 + 1 < ns && flag[r1 + 1])) { r1 += 1 }
+            t = r1
+            let mid_t = (r0 + r1) / 2; let mid_s = mid_t * step
+            let fm = std.num.min(nf1 - 1, mid_s / hop1)
+            let is_p = pause[fm] && spec.pause_clean > 0.0
+            let w_lim = if is_p { max_w_pa } else if hz >= 4400.0 { max_w_hf } else { max_w_sp }
+            if r1 - r0 > w_lim { continue }
+            let best_fr: f32 = ARXV_MIN_DB_DC; let best_fw: f32 = ARXV_MIN_DB_DC
+            let best_ex: f32 = -1.0; let pk_t = mid_t; let allow_raw = false; let any_hi = false
+            for u in r0..r1 {
+                if f_raw[u] { allow_raw = true }
+                if f_hi[u] { any_hi = true }
+                let eu = std.num.max(ex_raw_m[b * ns + u], ex_res_m[b * ns + u])
+                if eu > best_ex { best_ex = eu; best_fr = fl_res_m[b * ns + u]; best_fw = fl_raw_m[b * ns + u]; pk_t = u }
+            }
+            let rl = r0; let rr = r1
+            let sh_ref = if is_p { best_fw } else if best_fr > -110.0 { std.num.min(best_fr, best_fw) } else { best_fw }
+            let sh_cut = std.num.max(renvs[b][pk_t] - 26.0, sh_ref + (if hz >= 4400.0 { 1.6 } else { 2.2 }))
+            let max_ext: u64 = if is_p { 16 } else if hz >= 4400.0 { 8 } else { 4 }
+            while rl > 0 && r0 - rl < max_ext && renvs[b][rl - 1] >= sh_cut { rl -= 1 }
+            while rr < ns && rr - r1 < max_ext && renvs[b][rr] >= sh_cut { rr += 1 }
+            let pad = if is_p { step * 5 } else { step }
+            let s0 = if rl * step > pad { rl * step - pad } else { 0 }
+            let s1 = std.num.min(n, rr * step + pad)
+            arxv_v6_push_span(mut spans, ArxvV6Span { s0, s1, mid_s, fr: best_fr, fw: best_fw, ex: best_ex, is_p, allow_raw, any_hi })
+        }
+        for si in 0..spans.len() {
+            let sp = spans[si]
+            let gi = std.num.min(ng - 1, sp.mid_s / g_hop)
+            let kind = arxv_v6_repair_span(
+                bps[b].view_of(), pfs[b].view_of(), sp, vo_g[gi], ll_g[gi], lr_g[gi], b, sr, spec.harmonic_strength, mut delta,
+            )
+            if kind == 1u8 { fixes_h += 1u32 }
+            else if kind == 2u8 { fixes_a += 1u32 }
+        }
+    }
+    for i in 0..n { cur[i] += delta[i] }
+    (fixes_h, fixes_a)
+}
+
+/// Nyquist-capped entry point for `harmonic_declick`.
+priv fn arxv_declick_v6_lim(x: [f32], sr: SampleRate, spec: HarmonicDeclickSpec, nyq_hz: f32) -> HarmonicDeclickResult {
+    let rep = HarmonicDeclickReport {}; let n = x.len()
+    if n == 0 || spec.sensitivity <= 0.0 || n < sr.frames(0.08) {
+        return HarmonicDeclickResult { audio: vs_copy_f32(x), report: rep }
+    }
+    let fs = sr.hz(); let hi_lim = clamp_f32(nyq_hz * 0.92, 0.0, (0.46 * fs).to_f32())
+    let low = filtfilt_bp(x, sr, 100.0, clamp_f32(900.0, 200.0, hi_lim), 2u32)
+    let p_step = std.num.max(1u64, std.f64.round(0.00025 * fs).to_u64())
+    let pitch = vk_track_pitch(low.view_of(), fs, p_step)
+    let (fry, pause_v5, deep_p, fric, full_db, ref_v, hop1) =
+        arxv5_masks(x, low.view_of(), pitch, p_step, sr, nyq_hz)
+
+    // Stage 0: gentle broadband pass; untouched `x` is passed into Stage 1 so removed
+    // `> 4.5 kHz` clicks still guide `2.1-4.5 kHz` pitch-synchronous body repair.
+    let cur = if spec.broadband_sens > 0.0 {
+        let d0 = vd_mouth_declick_lim(x, sr, DeclickSpec { sensitivity: spec.broadband_sens }, nyq_hz)
+        rep.harmonic_fixes += d0.fixes.len().to_u32()
+        d0.audio
+    } else { vs_copy_f32(x) }
+    let meta = ArxvMaskMeta { p_step, hop1, ref_v }
+    if spec.harmonic_strength > 0.0 {
+        let (fh, fa) = arxv_v6_harmonic_pass(
+            mut cur, x, pitch, meta,
+            fry.view_of(), pause_v5.view_of(), fric.view_of(), full_db.view_of(),
+            sr, spec, nyq_hz,
+        )
+        rep.harmonic_fixes += fh; rep.ar_fixes += fa
+    }
+    // Stage 3: strictly pause-gated 120-1550 Hz lip-pop stub cleaner.
+    if spec.pause_clean > 0.0 {
+        rep.pause_low_fixes = arxv5_pause_low_pass(
+            mut cur, deep_p.view_of(), full_db.view_of(), ref_v, hop1,
+            sr, spec.pause_clean, spec.pause_min_hz, spec.max_smack_ms,
+        )
+    }
+    // Stage 4: dual-scale STFT wetness & sticky-saliva pause-smack suppressor.
+    if spec.wetness > 0.0 || spec.pause_clean > 0.0 {
+        let tf_spec = ArxvWetSpec {
+            sensitivity: clamp_f32(spec.sensitivity + 0.4, 0.5, 10.0),
+            wetness: spec.wetness, pause_clean: clamp_f32(spec.pause_clean, 0.0, 2.0),
+            max_tf_cut_db: 40.0,
+            min_hz: std.num.max(1750.0, spec.min_hz),
+            pause_min_hz: 650.0,
+        }
+        let n_fine = fft_next_pow2((0.0045 * fs).to_u64())
+        let cf: u32 = 0u32; let pf: u32 = 0u32
+        let wc_f = ArxvWetConfig { sr_hz: fs, n_fft: n_fine, gap_ms: 4.0, win_ms: 20.0, nyq_hz, th_off_db: 1.0 }
+        cur = arxv_stft_wet_pass(
+            cur.view_of(), pitch, meta, fry.view_of(), pause_v5.view_of(), fric.view_of(), full_db.view_of(),
+            tf_spec, wc_f, mut cf, mut pf,
+        )
+        rep.tf_cells_fine = cf
+        let cm: u32 = 0u32; let pm: u32 = 0u32
+        let wc_m = ArxvWetConfig { sr_hz: fs, n_fft: n_fine * 2, gap_ms: 7.0, win_ms: 28.0, nyq_hz, th_off_db: 2.4 }
+        cur = arxv_stft_wet_pass(
+            cur.view_of(), pitch, meta, fry.view_of(), pause_v5.view_of(), fric.view_of(), full_db.view_of(),
+            tf_spec, wc_m, mut cm, mut pm,
+        )
+        rep.tf_cells_med = cm; rep.pause_tf_fixes = pf + pm
+    }
+    HarmonicDeclickResult { audio: cur, report: rep }
+}
+
+/// Runs the AR10C v6 fractional-lag harmonic-residual mouth de-clicker.
+/// Bit-identical copy when `spec.sensitivity <= 0.0`.
+pub fn harmonic_declick(x: [f32], sr: SampleRate, spec: HarmonicDeclickSpec) -> HarmonicDeclickResult {
+    arxv_declick_v6_lim(x, sr, spec, sr.hz_f32() * 0.5)
+}

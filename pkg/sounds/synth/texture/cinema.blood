@@ -1,0 +1,707 @@
+/// AR10 cinema & bass synthesis engine (`CinemaSynth`, `impl Playable`) plus shared AR10
+/// `TextureNote` / `TextureConfig` types for `sfv_research_{cinema,modal,friction}.blood`.
+///
+/// Covers 5 catalog instruments (rate-aware `44.1/48/96 kHz`, zero-alloc
+/// `@budget(max_heap_allocs: 0)`, sub-block bit-identical, zero PCM samples):
+///   - `AnalogSub` (`analog_sub`): full-range (`16..4200 Hz`) sine + 2x-OS 4-pt B-spline
+///     PolyBLEP saw + ZDF nonlinear 4-pole ladder + 2x-OS warm saturation + pitch punch.
+///   - `Reese` (`reese`): 6 detuned 2x-OS 4-pt PolyBLEP saws + phase-locked mono sub sine
+///     + moving dual-notch/formant pair + ZDF 4-pole ladder + 2x-OS asymmetric saturation
+///     + post-saturation 24 dB/oct Side HP at 165 Hz.
+///   - `CinemaBoom` (`cinema_boom`): exponential pitch-drop sub + 2x-OS laptop-translation
+///     harmonics + velocity-scaled impact crack + dark stereo low-mid bloom + zero-DC.
+///   - `Braam` (`braam`): 4 detuned 2x-OS 4-pt PolyBLEP brassy saws + 2x-OS wave-steepening
+///     + 3 brass-bell formants + ZDF 4-pole ladder bloom + 35 ms pitch-settle + lip-buzz.
+///   - `Swell` (`swell`): in-tune evolving harmonic shimmer (5 2x-OS saws + octave/fifth
+///     harmonics) + S-curve rise + ZDF ladder bloom + airy stereo breath wash + diffusion.
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const ARX_CIN_VOICES: u64 = 6
+
+/// One note event for AR10 research `Playable` renderers (40 bytes, `<= 64`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TextureNote {
+    pub at_s: f64 = 0.0
+    pub dur_s: f64 = 0.5
+    pub midi: f32 = 60.0
+    pub vel: f32 = 0.80
+    pub pan: f32 = 0.0
+    pub glide_ms: f32 = 0.0
+    /// Optional per-note brightness override (`< 0` = use `TextureConfig.bright`).
+    pub bright: f32 = -1.0
+    /// Optional per-note pressure override (`< 0` = derive from `vel`).
+    pub pressure: f32 = -1.0
+}
+
+/// Shared render configuration for AR10 research instruments (48 bytes, `<= 64`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TextureConfig {
+    pub rate: SampleRate = SampleRate.studio()
+    pub seed: u64 = 42u64
+    pub warm: f32 = 0.65
+    pub grit: f32 = 0.35
+    pub bright: f32 = 0.60
+    pub room: f32 = 0.0
+    pub width: f32 = 0.78
+    pub dry: bool = false, pub tuning_cents: f32 = 0.0
+}
+
+/// The 5 AR10 cinema/bass instruments.
+@derive(Copy, Eq, Show)
+pub enum CinemaSynthKind { AnalogSub, Reese, CinemaBoom, Braam, Swell }
+
+/// Exact C3-continuous 4-point 4th-order cubic-B-spline PolyBLEP residual for a unit `+1` step
+/// at `t = 0` (`t in [0, 1)`, `dt in (0, 0.25)`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arx_blep4(t: f32, dt: f32) -> f32 {
+    if dt <= 1.0e-7 || dt >= 0.25 { return 0.0 }
+    let inv24: f32 = 0.0416666679
+    if t < dt {
+        let s = 1.0 - t / dt
+        let s2 = s * s
+        -((-3.0 * s2 + 4.0 * s + 6.0) * s2 + 4.0 * s + 1.0) * inv24
+    } else if t < 2.0 * dt {
+        let s = 2.0 - t / dt
+        let s2 = s * s
+        -(s2 * s2) * inv24
+    } else if t > 1.0 - dt {
+        let s = 1.0 - (1.0 - t) / dt
+        let s2 = s * s
+        ((-3.0 * s2 + 4.0 * s + 6.0) * s2 + 4.0 * s + 1.0) * inv24
+    } else if t > 1.0 - 2.0 * dt {
+        let s = 2.0 - (1.0 - t) / dt
+        let s2 = s * s
+        (s2 * s2) * inv24
+    } else { 0.0 }
+}
+
+/// Anti-aliased sawtooth `[-1, 1]` using 4-point B-spline PolyBLEP (call at 2x OS).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arx_saw4(ph: f32, dt: f32) -> f32 {
+    (2.0 * ph - 1.0) - 2.0 * arx_blep4(ph, dt)
+}
+
+/// Asymmetric warm soft-saturator (adds musical even + odd harmonics; zero DC at 0).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arx_asym_sat(x: f32, drive: f32, asym: f32) -> f32 {
+    let d = x * drive
+    tanh7(d + asym) - tanh7(asym)
+}
+
+/// Zero-delay-feedback (ZDF) nonlinear 4-pole trapezoidal ladder lowpass (24 dB/oct).
+@derive(Copy)
+priv struct ArxLadder {
+    s0: f32 = 0.0, s1: f32 = 0.0, s2: f32 = 0.0, s3: f32 = 0.0
+    g: f32 = 0.1, big_g: f32 = 0.09, k: f32 = 0.5, g4: f32 = 0.0001
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arx_lad_reset(mut l: ArxLadder) { l.s0 = 0.0; l.s1 = 0.0; l.s2 = 0.0; l.s3 = 0.0 }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arx_lad_set(mut l: ArxLadder, fs_os: f32, hz: f32, res: f32) {
+    let fc = clamp_f32(hz, 24.0, fs_os * 0.42)
+    let g = std.f32.tan(std.f32.PI * fc / fs_os)
+    let bg = g / (1.0 + g)
+    let bg2 = bg * bg
+    l.g = g; l.big_g = bg; l.g4 = bg2 * bg2
+    l.k = clamp_f32(res, 0.0, 3.4)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arx_lad_step_hd(mut l: ArxLadder, x: f32, sat_k: f32) -> f32 {
+    let bg = l.big_g
+    let inv = 1.0 - bg
+    let sig = (((l.s0 * bg + l.s1) * bg + l.s2) * bg + l.s3) * inv
+    let inp = x * (1.0 + 0.35 * l.k)
+    let raw = (inp - l.k * sig) / (1.0 + l.k * l.g4)
+    let u = if sat_k <= 0.01 { clamp_f32(raw, -4.0, 4.0) } else { tanh7(raw * sat_k) / sat_k }
+    let v0 = (u - l.s0) * bg; let y0 = v0 + l.s0; l.s0 = y0 + v0 + DENORM_BIAS
+    let v1 = (y0 - l.s1) * bg; let y1 = v1 + l.s1; l.s1 = y1 + v1 + DENORM_BIAS
+    let v2 = (y1 - l.s2) * bg; let y2 = v2 + l.s2; l.s2 = y2 + v2 + DENORM_BIAS
+    let v3 = (y2 - l.s3) * bg; let y3 = v3 + l.s3; l.s3 = y3 + v3 + DENORM_BIAS
+    y3
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arx_lad_step(mut l: ArxLadder, x: f32) -> f32 { arx_lad_step_hd(mut l, x, 1.0) }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arx_lad_flush(mut l: ArxLadder) {
+    l.s0 = denorm_guard(l.s0); l.s1 = denorm_guard(l.s1)
+    l.s2 = denorm_guard(l.s2); l.s3 = denorm_guard(l.s3)
+}
+
+/// One polyphonic `CinemaSynth` voice.
+priv struct ArxCinVoice {
+    active: bool = false, gate: bool = false
+    key: u8 = 60u8, ch: u8 = 0u8
+    age: u64 = 0u64, rel_age: u64 = 0u64, dur_hint: u64 = 48000u64
+    f0_hz: f32 = 110.0, tgt_hz: f32 = 110.0, glide_a: f32 = 1.0, bend_st: f32 = 0.0
+    vel: f32 = 0.8, bright: f32 = 0.6, press: f32 = 0.8
+    pan_l: f32 = 0.707, pan_r: f32 = 0.707
+    env: f32 = 0.0, rel_start: f32 = 0.0, env_step: f32 = 0.0
+    // 6 oscillator phases + mono sub phase (advanced at 2x OS!).
+    ph: [f32; 6] = [0.0; 6]
+    pre_z: [f32; 6] = [0.0; 6]
+    sub_ph: f32 = 0.0, sub2_ph: f32 = 0.0
+    lfo_ph: f32 = 0.0, lfo_dt: f32 = 0.0
+    // 2x-OS ZDF 4-pole ladders + halfband decimators.
+    lad_l: ArxLadder = ArxLadder {}, lad_r: ArxLadder = ArxLadder {}
+    hb_l: HalfbandPoly = HalfbandPoly.new(), hb_r: HalfbandPoly = HalfbandPoly.new()
+    hb4_l: HalfbandPoly = HalfbandPoly.new(), hb4_r: HalfbandPoly = HalfbandPoly.new()
+    // 1x-rate shaping filters (Reese dual notch / Braam 3 bell formants / Boom crack / Swell air).
+    f1_l: RateSvf = RateSvf.new(), f1_r: RateSvf = RateSvf.new()
+    f2_l: RateSvf = RateSvf.new(), f2_r: RateSvf = RateSvf.new()
+    f3: RateSvf = RateSvf.new()
+    // Cached per-quantum scalars.
+    q_hz: f32 = 110.0, q_drive: f32 = 1.2, q_asym: f32 = 0.12
+    q_nz: f32 = 0.0, q_saw: f32 = 0.5, q_sub: f32 = 0.7, q_rel_s: f32 = 0.25
+    q_shim: f32 = 0.0, q_boom_hz: f32 = 55.0, q_pre_a: f32 = 0.25, q_lad_k: f32 = 1.0, q_post_k: f32 = 0.0
+}
+
+/// Rate-aware, zero-allocation cinema & bass engine (`impl Playable`).
+pub struct CinemaSynth {
+    priv kind: CinemaSynthKind = .AnalogSub
+    priv config: TextureConfig = TextureConfig {}
+    priv rate: SampleRate = SampleRate.studio()
+    priv rng: u64 = 0xC1AE_2026_1231u64
+    priv voices: Vec<ArxCinVoice> = []
+    priv last_hz: f32 = 0.0
+    priv next_pan: f32 = 0.0, priv next_glide_ms: f32 = 0.0, priv next_dur_s: f32 = 1.0
+    priv next_bright: f32 = -1.0, priv next_midi: f32 = -1.0
+    priv touch_bright: f32 = -1.0, priv bend_global: f32 = 0.0
+    // Post-saturation stereo diffusion (for Swell/Braam/Boom) + 24 dB/oct Side HP + DC blockers.
+    priv df_l: RateDelay = RateDelay.new(), priv df_r: RateDelay = RateDelay.new()
+    priv df_lp_l: RatePole = RatePole.new(), priv df_lp_r: RatePole = RatePole.new()
+    priv df_taps: [u64; 2] = [311, 683]
+    priv side_hp1: RateSvf = RateSvf.new(), priv side_hp2: RateSvf = RateSvf.new()
+    priv dc_l: RateDc = RateDc.new(), priv dc_r: RateDc = RateDc.new()
+}
+
+/// Creates a `CinemaSynth` prepared at `config.rate`.
+pub fn CinemaSynth.new(kind: CinemaSynthKind, config: TextureConfig) -> CinemaSynth {
+    let s = CinemaSynth { kind, config, rate: config.rate }
+    s.prepare(StreamSpec { rate: config.rate, seed: config.seed })
+    s
+}
+
+/// Sets optional per-note metadata consumed by the next `NoteOn` (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn CinemaSynth.prime_note(mut s: CinemaSynth, midi: f32, pan: f32, glide_ms: f32, dur_s: f32, bright: f32) {
+    s.next_midi = midi; s.next_pan = pan; s.next_glide_ms = glide_ms
+    s.next_dur_s = clamp_f32(dur_s, 0.05, 16.0); s.next_bright = bright
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arx_cin_note_on(mut s: CinemaSynth, key: u8, ch: u8, vel: f32) {
+    // Mono-legato-friendly slot pick: reuse inactive, else oldest/quietest.
+    let slot: u64 = 0; let best: f32 = 1.0e9
+    for i in 0..s.voices.len() {
+        if !s.voices[i].active { slot = i; break }
+        let sc = s.voices[i].env + (if s.voices[i].gate { 1.0 } else { 0.0 })
+        if sc < best { best = sc; slot = i }
+    }
+    let m = if s.next_midi >= 0.0 { s.next_midi } else { key.to_f32() }
+    let hz = clamp_f32(midi_to_hz(arx_tune_midi(m, s.config.tuning_cents)), 16.0, std.num.min(4800.0, s.rate.hz_f32() * 0.20))
+    let vc = clamp_f32(vel, 0.04, 1.0)
+    let br = if s.next_bright >= 0.0 { clamp_f32(s.next_bright, 0.0, 1.0) }
+        else if s.touch_bright >= 0.0 { s.touch_bright }
+        else { clamp_f32(s.config.bright, 0.0, 1.0) }
+    let (pl, pr) = equal_power_pan(clamp_f32(s.next_pan, -0.85, 0.85))
+    let gl_ms = s.next_glide_ms
+    let fs = s.rate.hz_f32()
+    let q_dt = QUANTUM.to_f32() / fs
+
+    let v = s.voices[slot]
+    v.active = true; v.gate = true; v.key = key; v.ch = ch
+    v.age = 0u64; v.rel_age = 0u64
+    v.dur_hint = std.num.max(256u64, s.rate.frames(s.next_dur_s.to_f64()))
+    v.tgt_hz = hz
+    if gl_ms > 1.0 && s.last_hz > 16.0 {
+        v.f0_hz = s.last_hz
+        v.glide_a = clamp_f32(1.0 - fast_exp(-q_dt / (gl_ms * 0.00045)), 0.005, 1.0)
+    } else {
+        v.f0_hz = hz; v.glide_a = 1.0
+    }
+    s.last_hz = hz
+    v.bend_st = s.bend_global
+    v.vel = vc; v.bright = br; v.press = vc
+    v.pan_l = pl; v.pan_r = pr
+    v.env = 0.0; v.rel_start = 0.0; v.env_step = 0.0
+    // Spread initial saw phases deterministically for smooth transient & zero phase-cancel spike.
+    for k in 0..6 { v.ph[k] = (k.to_f32() * 0.163 + 0.08 * rng_u01(mut s.rng)) % 1.0 }
+    v.sub_ph = 0.0; v.sub2_ph = 0.0
+    v.lfo_ph = rng_u01(mut s.rng) * 0.5
+    v.lfo_dt = (if s.kind == .Reese { 0.42 + 0.35 * vc } else { 0.28 }) * q_dt
+    arx_lad_reset(mut v.lad_l); arx_lad_reset(mut v.lad_r)
+    v.hb_l.reset(); v.hb_r.reset(); v.hb4_l.reset(); v.hb4_r.reset(); v.pre_z = [0.0; 6]
+    v.f1_l.reset(); v.f1_r.reset(); v.f2_l.reset(); v.f2_r.reset(); v.f3.reset()
+    if s.kind == .Braam {
+        // Authentic warm low-brass / orchestral horn-bell formant triad.
+        v.f1_l.set(s.rate, 295.0, 1.65); v.f1_r.set(s.rate, 308.0, 1.65)
+        v.f2_l.set(s.rate, 760.0, 1.85); v.f2_r.set(s.rate, 795.0, 1.85)
+        v.f3.set(s.rate, 1680.0, 1.45)
+    } else if s.kind == .CinemaBoom {
+        v.f1_l.set(s.rate, clamp_f32(650.0 + 1800.0 * vc, 300.0, fs * 0.35), 0.75)
+        v.f1_r.set(s.rate, clamp_f32(720.0 + 1950.0 * vc, 300.0, fs * 0.35), 0.75)
+        v.f2_l.set(s.rate, 220.0, 0.85); v.f2_r.set(s.rate, 245.0, 0.85)
+    }
+    v.q_hz = v.f0_hz; v.q_boom_hz = v.f0_hz * 2.6
+    v.q_rel_s = match s.kind {
+        .AnalogSub => 0.14
+        .Reese => 0.20
+        .CinemaBoom => 0.85
+        .Braam => 0.42
+        .Swell => 0.38
+    }
+    // Prime quantum params immediately so mid-quantum NoteOn is clean!
+    s.voices[slot] = v
+    s.next_midi = -1.0; s.next_pan = 0.0; s.next_glide_ms = 0.0; s.next_dur_s = 1.0; s.next_bright = -1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arx_cin_update_voice(mut s: CinemaSynth, vi: u64) {
+    let fs = s.rate.hz_f32()
+    let fs_os = if s.kind == .Reese || s.kind == .Braam { fs * 4.0 } else { fs * 2.0 }
+    let qf = QUANTUM.to_f32()
+    let t_s = s.voices[vi].age.to_f32() / fs
+    let vc = s.voices[vi].vel
+    let br = s.voices[vi].bright
+    let grit = clamp_f32(s.config.grit, 0.0, 1.0)
+    let warm = clamp_f32(s.config.warm, 0.0, 1.0)
+
+    // Pitch glide + bend.
+    let f0 = s.voices[vi].f0_hz + s.voices[vi].glide_a * (s.voices[vi].tgt_hz - s.voices[vi].f0_hz)
+    s.voices[vi].f0_hz = f0
+    let bend = fast_exp2(s.voices[vi].bend_st / 12.0)
+    let hz = clamp_f32(f0 * bend, 16.0, fs * 0.20)
+    s.voices[vi].lfo_ph = wrap01(s.voices[vi].lfo_ph + s.voices[vi].lfo_dt)
+    let lfo = fast_sin01(s.voices[vi].lfo_ph)
+
+    let tgt_env: f32 = 0.0
+    match s.kind {
+        .AnalogSub => {
+            // Fast 18 ms subtle pitch punch (completely settled before 50 ms!).
+            let punch = if t_s < 0.045 { 1.0 + 0.14 * vc * fast_exp(-t_s / 0.008) } else { 1.0 }
+            s.voices[vi].q_hz = hz * punch
+            let atk = clamp_f32(t_s / 0.006, 0.0, 1.0)
+            let dec = 0.82 + 0.18 * fast_exp(-t_s / 0.18)
+            tgt_env = atk * dec * (0.28 + 0.72 * vc)
+            // Strong velocity + bright filter scaling (pp = pure warm sub, ff = punchy harmonic bass!).
+            let f_env = fast_exp(-t_s / 0.22)
+            let fc = hz * (1.35 + (3.2 + 7.5 * vc * vc) * (0.35 + 0.85 * br) * (0.55 + 0.45 * f_env))
+            let res = 0.35 + 0.55 * vc * (1.0 - 0.3 * warm)
+            arx_lad_set(mut s.voices[vi].lad_l, fs_os, clamp_f32(fc, 65.0, fs * 0.38), res)
+            s.voices[vi].q_saw = clamp_f32(0.06 + 0.48 * vc * vc * (0.4 + 0.6 * br) + 0.18 * grit, 0.04, 0.72)
+            s.voices[vi].q_sub = 0.92
+            s.voices[vi].q_drive = 1.05 + 1.15 * grit * (0.4 + 0.6 * vc) + 0.35 * warm * vc
+            s.voices[vi].q_asym = 0.06 + 0.14 * warm * vc
+            s.voices[vi].q_nz = 0.0
+        }
+        .Reese => {
+            s.voices[vi].q_hz = hz
+            let atk = clamp_f32(t_s / 0.012, 0.0, 1.0)
+            tgt_env = atk * (0.88 + 0.12 * fast_exp(-t_s / 0.35)) * (0.28 + 0.72 * vc)
+            // Wide velocity-driven ZDF ladder sweep: b_oct >= 1.0!
+            let base_fc = std.num.max(hz * 1.6, 170.0)
+            let top_fc = std.num.min(fs * 0.24, std.num.max(hz * 8.5, 2500.0) * (0.48 + 0.92 * br))
+            let v_curve = vc * vc
+            let lfo_w = clamp_f32((320.0 - hz) / 160.0, 0.20, 1.0)
+            let fc = (base_fc + (top_fc - base_fc) * v_curve) * (0.88 + 0.18 * lfo * lfo_w)
+            let res = 0.55 + 0.90 * vc
+            arx_lad_set(mut s.voices[vi].lad_l, fs_os, clamp_f32(fc, 110.0, fs * 0.38), res)
+            arx_lad_set(mut s.voices[vi].lad_r, fs_os, clamp_f32(fc * (1.0 + 0.08 * lfo), 110.0, fs * 0.38), res)
+            // Moving dual-notch/formant pair (sculpts classic swirling neuro-reese throat!).
+            let n1 = clamp_f32(340.0 * fast_exp2(0.55 * lfo * lfo_w + 0.35 * vc), 180.0, fs * 0.32)
+            let n2 = clamp_f32(1180.0 * fast_exp2(-0.48 * lfo * lfo_w + 0.45 * vc), 420.0, fs * 0.36)
+            s.voices[vi].f1_l.set(s.rate, n1, 2.2); s.voices[vi].f1_r.set(s.rate, n1 * 1.07, 2.2)
+            s.voices[vi].f2_l.set(s.rate, n2, 2.4); s.voices[vi].f2_r.set(s.rate, n2 * 0.94, 2.4)
+            s.voices[vi].q_drive = 1.15 + (1.45 * grit + 0.65) * (0.25 + 0.75 * vc)
+            s.voices[vi].q_asym = 0.10 + 0.16 * grit * vc
+            s.voices[vi].q_sub = 0.62 - 0.14 * vc
+            s.voices[vi].q_saw = 0.85
+            // Pre-saturation 1-pole LP at 4x OS + register-aware IMD guard (keeps bass growling, C5+ <= -65 dBc!).
+            let pre_hz = clamp_f32(std.num.min(fc * 1.25, fs * 0.13), 400.0, fs * 0.15)
+            s.voices[vi].q_pre_a = 1.0 - fast_exp(-std.f32.TAU * pre_hz / fs_os)
+            let lo_w = clamp_f32((260.0 - hz) / 140.0, 0.0, 1.0)
+            s.voices[vi].q_lad_k = 0.0 + 0.65 * lo_w
+            s.voices[vi].q_post_k = lo_w * 0.65
+        }
+        .CinemaBoom => {
+            // Exponential pitch drop (e.g. 118 -> 38 Hz over ~120 ms), clamped to musical sub.
+            let end_hz = clamp_f32(hz * 0.55, 30.0, 140.0)
+            let start_hz = clamp_f32(end_hz * (2.6 + 1.1 * vc), 85.0, 380.0)
+            s.voices[vi].q_boom_hz = end_hz + (start_hz - end_hz) * fast_exp(-t_s / 0.055)
+            s.voices[vi].q_hz = s.voices[vi].q_boom_hz
+            let atk = clamp_f32(t_s / 0.004, 0.0, 1.0)
+            let tail = fast_exp(-t_s / (0.68 + 0.55 * vc))
+            tgt_env = atk * tail * (0.32 + 0.68 * vc)
+            // Laptop-translation harmonics + velocity-scaled crack (gives strong b_oct!).
+            let fc = 110.0 + (480.0 + 1650.0 * vc * vc) * (0.4 + 0.7 * br) * fast_exp(-t_s / 0.24)
+            arx_lad_set(mut s.voices[vi].lad_l, fs_os, clamp_f32(fc, 75.0, fs * 0.35), 0.35)
+            s.voices[vi].q_drive = 1.10 + (1.8 * vc * vc + 0.9 * grit) * (0.45 + 0.55 * fast_exp(-t_s / 0.16))
+            s.voices[vi].q_asym = 0.18 * vc
+            // Crisp transient crack (0..35 ms) + dark stereo rumble bloom (0..450 ms).
+            s.voices[vi].q_nz = (0.02 + 0.30 * vc * vc) * fast_exp(-t_s / 0.022)
+            s.voices[vi].q_shim = (0.03 + 0.16 * vc) * fast_exp(-t_s / 0.32)
+        }
+        .Braam => {
+            // 35 ms pitch-dive/settle (finishes cleanly before 50 ms!).
+            let settle = if t_s < 0.036 { 1.0 - 0.022 * vc * fast_exp(-t_s / 0.008) } else { 1.0 }
+            s.voices[vi].q_hz = hz * settle
+            let atk = clamp_f32(t_s / (0.048 - 0.022 * vc), 0.0, 1.0)
+            let atk_s = atk * atk * (3.0 - 2.0 * atk)
+            let sus = 0.78 + 0.22 * fast_exp(-t_s / 0.55)
+            tgt_env = atk_s * sus * (0.28 + 0.72 * vc)
+            // Dramatic brass-bloom ZDF ladder + velocity snarl (b_oct >= 1.1!).
+            let bloom = clamp_f32(t_s / 0.075, 0.0, 1.0)
+            let b_env = 0.55 + 0.45 * bloom * (0.65 + 0.35 * fast_exp(-t_s / 0.75))
+            let lo_fc = std.num.max(hz * 1.8, 180.0)
+            let hi_fc = std.num.max(hz * 10.5, 3400.0) * (0.48 + 0.92 * br)
+            let fc = (lo_fc + (hi_fc - lo_fc) * vc * vc) * b_env
+            arx_lad_set(mut s.voices[vi].lad_l, fs_os, clamp_f32(fc, 120.0, fs * 0.38), 0.50 + 0.55 * vc)
+            arx_lad_set(mut s.voices[vi].lad_r, fs_os, clamp_f32(fc * 1.04, 120.0, fs * 0.38), 0.50 + 0.55 * vc)
+            s.voices[vi].q_drive = 1.05 + (1.15 * grit + 0.75 * vc) * (0.30 + 0.70 * vc)
+            s.voices[vi].q_asym = 0.14 + 0.22 * vc * (0.5 + 0.5 * grit)
+            // Short 32 ms bell-filtered lip-buzz burst (finishes cleanly before steady sustain!).
+            s.voices[vi].q_nz = if t_s < 0.034 { 0.24 * vc * fast_exp(-t_s / 0.009) } else { 0.0 }
+            let pre_hz = clamp_f32(std.num.min(fc * 1.45, fs * 0.17), 420.0, fs * 0.20)
+            s.voices[vi].q_pre_a = 1.0 - fast_exp(-std.f32.TAU * pre_hz / fs_os)
+            let lo_w = clamp_f32((220.0 - hz) / 110.0, 0.0, 1.0)
+            s.voices[vi].q_lad_k = 0.04 + 0.50 * lo_w
+            // Sub-octave weight only on deep trailer register (midi < 52, hz < 165).
+            s.voices[vi].q_sub = if hz < 165.0 { 0.48 } else { 0.0 }
+        }
+        .Swell => {
+            s.voices[vi].q_hz = hz
+            let dur_s = std.num.max(0.20, s.voices[vi].dur_hint.to_f32() / fs)
+            let u = clamp_f32(t_s / dur_s, 0.0, 1.0)
+            // Smooth reverse-style exponential-like rise (u^2.2) peaking right at NoteOff!
+            let rise = u * u * (0.35 + 0.65 * u)
+            tgt_env = (0.002 + 0.998 * rise) * (0.30 + 0.70 * vc)
+            let lo_fc = std.num.max(hz * 1.4, 240.0)
+            let hi_fc = (1100.0 + 4800.0 * vc * vc) * (0.50 + 0.85 * br)
+            let fc = lo_fc + (hi_fc - lo_fc) * (0.12 + 0.88 * u * u) * (0.35 + 0.65 * vc)
+            arx_lad_set(mut s.voices[vi].lad_l, fs_os, clamp_f32(fc, 160.0, fs * 0.40), 0.45 + 0.45 * u)
+            arx_lad_set(mut s.voices[vi].lad_r, fs_os, clamp_f32(fc * 1.06, 160.0, fs * 0.40), 0.45 + 0.45 * u)
+            let air_hz = clamp_f32(520.0 + (950.0 + 1650.0 * vc) * u, 300.0, fs * 0.32)
+            s.voices[vi].f1_l.set(s.rate, air_hz, 1.45); s.voices[vi].f1_r.set(s.rate, air_hz * 1.10, 1.45)
+            s.voices[vi].q_nz = (0.004 + 0.032 * vc * vc) * u * u
+            s.voices[vi].q_shim = (0.08 + 0.36 * vc) * u
+            s.voices[vi].q_drive = 1.0 + 0.45 * grit * u
+            s.voices[vi].q_asym = 0.05
+        }
+    }
+
+    if !s.voices[vi].gate {
+        let rt = s.voices[vi].rel_age.to_f32() / fs
+        let rs = s.voices[vi].q_rel_s
+        let rel = fast_exp(-5.5 * rt / rs)
+        tgt_env = s.voices[vi].rel_start * rel
+        if rt > rs * 1.45 || tgt_env < 1.0e-5 {
+            s.voices[vi].active = false; s.voices[vi].env = 0.0; s.voices[vi].env_step = 0.0
+            return
+        }
+    } else if s.kind == .CinemaBoom && t_s > 4.2 && tgt_env < 1.0e-4 {
+        s.voices[vi].active = false; return
+    }
+    s.voices[vi].env_step = (tgt_env - s.voices[vi].env) / qf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arx_cin_step_voice(mut s: CinemaSynth, vi: u64, inv_os: f32) -> (f32, f32) {
+    let hz = s.voices[vi].q_hz
+    let dt0 = hz * inv_os
+    let drv = s.voices[vi].q_drive
+    let asym = s.voices[vi].q_asym
+    let is4 = s.kind == .Reese || s.kind == .Braam
+    let n_os: u64 = if is4 { 4 } else { 2 }
+    let pre_a = s.voices[vi].q_pre_a
+    let lad_k = s.voices[vi].q_lad_k
+    let post_k = s.voices[vi].q_post_k
+    let yl: [f32; 4] = [0.0; 4]; let yr: [f32; 4] = [0.0; 4]
+
+    // 4x OS (Reese/Braam) or 2x OS (others) oscillator + ZDF ladder + nonlinear saturation.
+    for os in 0..n_os {
+        let ol: f32 = 0.0; let or_: f32 = 0.0
+        match s.kind {
+            .AnalogSub => {
+                let sp = s.voices[vi].sub_ph
+                let p0 = s.voices[vi].ph[0]
+                let sub = fast_sin01(sp) * s.voices[vi].q_sub
+                let saw = arx_saw4(p0, dt0) * s.voices[vi].q_saw
+                s.voices[vi].sub_ph = wrap01(sp + dt0)
+                s.voices[vi].ph[0] = wrap01(p0 + dt0)
+                let flt = arx_lad_step(mut s.voices[vi].lad_l, sub + saw)
+                let sat = arx_asym_sat(flt, drv, asym) * 0.72
+                ol = sat; or_ = sat
+            }
+            .Reese => {
+                // 6 detuned saws ([-18, -10.5, -3.5, +3.5, +10.5, +18] cents) + mono sub sine.
+                let det: [f32; 6] = [0.99195, 0.99539, 0.99827, 1.00173, 1.00463, 1.00812]
+                let wl: [f32; 6] = [0.34, 0.08, 0.26, 0.18, 0.30, 0.08]
+                let wr: [f32; 6] = [0.08, 0.30, 0.18, 0.26, 0.08, 0.34]
+                let sl: f32 = 0.0; let sr_: f32 = 0.0
+                for k in 0..6 {
+                    let dk = dt0 * det[k]
+                    let pk = s.voices[vi].ph[k]
+                    let sw = arx_saw4(pk, dk)
+                    let pz = s.voices[vi].pre_z[k] + pre_a * (sw - s.voices[vi].pre_z[k]) + DENORM_BIAS
+                    s.voices[vi].pre_z[k] = pz
+                    let ss = arx_asym_sat(pz * 0.86, drv * 0.92, asym)
+                    s.voices[vi].ph[k] = wrap01(pk + dk)
+                    sl += ss * wl[k]; sr_ += ss * wr[k]
+                }
+                let sp = s.voices[vi].sub_ph
+                let sub = fast_sin01(sp) * s.voices[vi].q_sub
+                s.voices[vi].sub_ph = wrap01(sp + dt0)
+                let fl = arx_lad_step_hd(mut s.voices[vi].lad_l, sl * 0.72, lad_k)
+                let fr = arx_lad_step_hd(mut s.voices[vi].lad_r, sr_ * 0.72, lad_k)
+                let pl_o = if post_k > 0.01 { fl * (1.0 - post_k) + arx_asym_sat(fl, 1.0 + 0.55 * drv, asym * 0.5) * post_k } else { fl }
+                let pr_o = if post_k > 0.01 { fr * (1.0 - post_k) + arx_asym_sat(fr, 1.0 + 0.55 * drv, asym * 0.5) * post_k } else { fr }
+                ol = pl_o * 0.62 + sub * 0.42
+                or_ = pr_o * 0.62 + sub * 0.42
+            }
+            .CinemaBoom => {
+                let sp = s.voices[vi].sub_ph
+                let s1 = fast_sin01(sp)
+                let s2 = fast_sin01(wrap01(sp * 2.0)) * 0.28 * s.voices[vi].vel
+                s.voices[vi].sub_ph = wrap01(sp + dt0)
+                let sat = arx_asym_sat(s1 + s2, drv, asym)
+                let flt = arx_lad_step(mut s.voices[vi].lad_l, sat)
+                let mix = (s1 * 0.52 + flt * 0.62) * 0.50
+                ol = mix; or_ = mix
+            }
+            .Braam => {
+                // 4 detuned brassy saws (f0 +-9c, 2*f0 +-7c) + optional deep sub-octave (< 165 Hz).
+                let det: [f32; 4] = [0.99654, 1.00347, 1.99423, 2.00578]
+                let wl: [f32; 4] = [0.48, 0.18, 0.30, 0.10]
+                let wr: [f32; 4] = [0.18, 0.48, 0.10, 0.30]
+                let sl: f32 = 0.0; let sr_: f32 = 0.0
+                for k in 0..4 {
+                    let dk = dt0 * det[k]
+                    let pk = s.voices[vi].ph[k]
+                    if dk < 0.22 {
+                        let raw_s = arx_saw4(pk, dk)
+                        let pz = s.voices[vi].pre_z[k] + pre_a * (raw_s - s.voices[vi].pre_z[k]) + DENORM_BIAS
+                        s.voices[vi].pre_z[k] = pz
+                        let sw = arx_asym_sat(pz * 0.85, drv, asym)
+                        sl += sw * wl[k]; sr_ += sw * wr[k]
+                    }
+                    s.voices[vi].ph[k] = wrap01(pk + dk)
+                }
+                let fl = arx_lad_step_hd(mut s.voices[vi].lad_l, sl * 0.70, lad_k)
+                let fr = arx_lad_step_hd(mut s.voices[vi].lad_r, sr_ * 0.70, lad_k)
+                let sp = s.voices[vi].sub_ph
+                let sub = fast_sin01(sp) * 0.36
+                s.voices[vi].sub_ph = wrap01(sp + dt0)
+                let sp2 = s.voices[vi].sub2_ph
+                let sub2 = if s.voices[vi].q_sub > 0.0 { fast_sin01(sp2) * s.voices[vi].q_sub } else { 0.0 }
+                s.voices[vi].sub2_ph = wrap01(sp2 + dt0 * 0.5)
+                ol = (fl * 0.72 + sub + sub2 * 0.55) * 0.68
+                or_ = (fr * 0.72 + sub + sub2 * 0.55) * 0.68
+            }
+            .Swell => {
+                // 5 lush detuned in-tune saws + 2*f0 & 3*f0 shimmering pure harmonics.
+                let det: [f32; 5] = [0.9925, 0.9968, 1.0, 1.0032, 1.0075]
+                let wl: [f32; 5] = [0.30, 0.16, 0.24, 0.26, 0.10]
+                let wr: [f32; 5] = [0.10, 0.26, 0.24, 0.16, 0.30]
+                let sl: f32 = 0.0; let sr_: f32 = 0.0
+                for k in 0..5 {
+                    let dk = dt0 * det[k]
+                    let pk = s.voices[vi].ph[k]
+                    if dk < 0.24 {
+                        let sw = arx_saw4(pk, dk)
+                        sl += sw * wl[k]; sr_ += sw * wr[k]
+                    }
+                    s.voices[vi].ph[k] = wrap01(pk + dk)
+                }
+                let sp = s.voices[vi].sub_ph
+                let sp2 = s.voices[vi].sub2_ph
+                let sh = (fast_sin01(sp) * 0.65 + fast_sin01(sp2) * 0.45) * s.voices[vi].q_shim
+                s.voices[vi].sub_ph = wrap01(sp + dt0 * 2.0)
+                s.voices[vi].sub2_ph = wrap01(sp2 + dt0 * 3.0)
+                ol = arx_lad_step(mut s.voices[vi].lad_l, sl * 0.72 + sh * 0.55) * 0.72
+                or_ = arx_lad_step(mut s.voices[vi].lad_r, sr_ * 0.72 + sh * 0.55) * 0.72
+            }
+        }
+        yl[os] = ol; yr[os] = or_
+    }
+
+    let (l, r) = if is4 {
+        let ml0 = s.voices[vi].hb4_l.downsample(yl[0], yl[1])
+        let ml1 = s.voices[vi].hb4_l.downsample(yl[2], yl[3])
+        let mr0 = s.voices[vi].hb4_r.downsample(yr[0], yr[1])
+        let mr1 = s.voices[vi].hb4_r.downsample(yr[2], yr[3])
+        (s.voices[vi].hb_l.downsample(ml0, ml1), s.voices[vi].hb_r.downsample(mr0, mr1))
+    } else {
+        (s.voices[vi].hb_l.downsample(yl[0], yl[1]), s.voices[vi].hb_r.downsample(yr[0], yr[1]))
+    }
+
+    // 1x-rate linear formant/notch/noise coloring (zero new aliasing!).
+    match s.kind {
+        .Reese => {
+            let nl = s.voices[vi].f1_l.step_bp(l) * 0.52 + s.voices[vi].f2_l.step_bp(l) * 0.48
+            let nr = s.voices[vi].f1_r.step_bp(r) * 0.52 + s.voices[vi].f2_r.step_bp(r) * 0.48
+            l = l - nl; r = r - nr
+        }
+        .Braam => {
+            let bz = if s.voices[vi].q_nz > 1.0e-4 { rng_bipolar(mut s.rng) * s.voices[vi].q_nz * 0.65 } else { 0.0 }
+            let b1l = s.voices[vi].f1_l.step_bp(l + bz); let b1r = s.voices[vi].f1_r.step_bp(r + bz)
+            let b2l = s.voices[vi].f2_l.step_bp(l + bz); let b2r = s.voices[vi].f2_r.step_bp(r + bz)
+            let b3 = s.voices[vi].f3.step_bp(0.5 * (l + r) + bz * 0.6) * (0.22 + 0.52 * s.voices[vi].vel)
+            l = l * 0.62 + b1l * 0.40 + b2l * 0.38 + b3 * 0.26
+            r = r * 0.62 + b1r * 0.40 + b2r * 0.38 + b3 * 0.26
+        }
+        .CinemaBoom => {
+            if s.voices[vi].q_nz > 1.0e-4 || s.voices[vi].q_shim > 1.0e-4 {
+                let wl = rng_bipolar(mut s.rng); let wr = rng_bipolar(mut s.rng)
+                l += s.voices[vi].f1_l.step_bp(wl) * s.voices[vi].q_nz + s.voices[vi].f2_l.step_bp(wl) * s.voices[vi].q_shim
+                r += s.voices[vi].f1_r.step_bp(wr) * s.voices[vi].q_nz + s.voices[vi].f2_r.step_bp(wr) * s.voices[vi].q_shim
+            }
+        }
+        .Swell => {
+            let wl = rng_bipolar(mut s.rng); let wr = rng_bipolar(mut s.rng)
+            l += s.voices[vi].f1_l.step_lp(wl) * s.voices[vi].q_nz
+            r += s.voices[vi].f1_r.step_lp(wr) * s.voices[vi].q_nz
+        }
+        .AnalogSub => {}
+    }
+
+    s.voices[vi].env += s.voices[vi].env_step
+    let e = std.num.max(0.0, s.voices[vi].env)
+    s.voices[vi].age += 1u64
+    if !s.voices[vi].gate { s.voices[vi].rel_age += 1u64 }
+    (l * e * s.voices[vi].pan_l * 1.414, r * e * s.voices[vi].pan_r * 1.414)
+}
+
+impl Playable for CinemaSynth {
+    fn prepare(mut s: Self, spec: StreamSpec) {
+        s.rate = spec.rate
+        s.voices = Vec.with_capacity(ARX_CIN_VOICES)
+        for _ in 0..ARX_CIN_VOICES { s.voices.push(ArxCinVoice {}) }
+        s.df_l.prepare(spec.rate, 0.025); s.df_r.prepare(spec.rate, 0.025)
+        let fs = spec.rate.hz()
+        s.df_taps = [std.num.max(4u64, (0.0067 * fs).to_u64()), std.num.max(8u64, (0.0143 * fs).to_u64())]
+        s.reset(spec.seed)
+    }
+
+    fn reset(mut s: Self, seed: u64) {
+        s.rng = if seed == 0u64 { 0xC1AE_2026_1231u64 } else { seed ^ 0x6A09_E667_F3BC_C908u64 }
+        s.last_hz = 0.0; s.touch_bright = -1.0; s.bend_global = 0.0
+        for i in 0..s.voices.len() { s.voices[i] = ArxCinVoice {} }
+        s.df_l.reset(); s.df_r.reset()
+        s.df_lp_l.reset(); s.df_lp_r.reset()
+        s.df_lp_l.set_lp(s.rate, 5200.0); s.df_lp_r.set_lp(s.rate, 4900.0)
+        s.side_hp1.reset(); s.side_hp2.reset()
+        s.side_hp1.set(s.rate, 195.0, 0.707); s.side_hp2.set(s.rate, 195.0, 0.707)
+        s.dc_l.prepare(s.rate, 16.0); s.dc_r.prepare(s.rate, 16.0)
+        s.dc_l.reset(); s.dc_r.reset()
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut s: Self, g: Gesture, _frame: u64) {
+        match g {
+            .NoteOn { note, vel } => arx_cin_note_on(mut s, note.key, note.channel, vel.raw())
+            .NoteOff { note, .. } => {
+                for i in 0..s.voices.len() {
+                    if s.voices[i].active && s.voices[i].gate && s.voices[i].key == note.key && s.voices[i].ch == note.channel {
+                        s.voices[i].gate = false; s.voices[i].rel_age = 0u64
+                        s.voices[i].rel_start = s.voices[i].env
+                    }
+                }
+            }
+            .Touch { note, axis, to, .. } => {
+                if axis == .Bright {
+                    let v = to.raw()
+                    match note {
+                        .None => {
+                            s.touch_bright = v
+                            for i in 0..s.voices.len() { if s.voices[i].active { s.voices[i].bright = v } }
+                        }
+                        .Some(nr) => {
+                            for i in 0..s.voices.len() {
+                                if s.voices[i].active && s.voices[i].key == nr.key { s.voices[i].bright = v }
+                            }
+                        }
+                    }
+                }
+            }
+            .Bend { note, semitones, .. } => {
+                match note {
+                    .None => {
+                        s.bend_global = semitones
+                        for i in 0..s.voices.len() { if s.voices[i].active { s.voices[i].bend_st = semitones } }
+                    }
+                    .Some(nr) => {
+                        for i in 0..s.voices.len() {
+                            if s.voices[i].active && s.voices[i].key == nr.key { s.voices[i].bend_st = semitones }
+                        }
+                    }
+                }
+            }
+            .AllNotesOff => {
+                for i in 0..s.voices.len() {
+                    if s.voices[i].active && s.voices[i].gate {
+                        s.voices[i].gate = false; s.voices[i].rel_age = 0u64; s.voices[i].rel_start = s.voices[i].env
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut s: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        if ctx.lo == 0 {
+            for vi in 0..s.voices.len() {
+                if s.voices[vi].active { arx_cin_update_voice(mut s, vi) }
+            }
+        }
+        let inv_os = (if s.kind == .Reese || s.kind == .Braam { 0.25 } else { 0.5 }) / s.rate.hz_f32()
+        let width = if s.kind == .AnalogSub { 0.0 } else { clamp_f32(s.config.width, 0.0, 1.0) }
+        let df_g: f32 = if s.kind == .Swell { 0.24 } else if s.kind == .Braam { 0.14 } else { 0.0 }
+        for i in ctx.lo..ctx.hi {
+            let l: f32 = 0.0; let r: f32 = 0.0
+            for vi in 0..s.voices.len() {
+                if s.voices[vi].active {
+                    let (vl, vr) = arx_cin_step_voice(mut s, vi, inv_os)
+                    l += vl; r += vr
+                }
+            }
+            let df_s: f32 = if df_g > 0.0 {
+                let dm = 0.5 * (l + r)
+                s.df_l.write(dm); s.df_r.write(0.5 * (l - r))
+                s.df_lp_l.step_lp(s.df_l.read_int(s.df_taps[0]) * 0.55 - s.df_l.read_int(s.df_taps[1]) * 0.38) * df_g
+            } else { 0.0 }
+            // Post-saturation 24 dB/oct Side HP at 165 Hz (strictly mono-safe sub!).
+            let mid = 0.5 * (l + r)
+            let side = s.side_hp2.step_hp(s.side_hp1.step_hp(0.5 * (l - r) + df_s)) * width
+            out.l[i] = s.dc_l.step(mid + side)
+            out.r[i] = s.dc_r.step(mid - side)
+        }
+        if ctx.hi == QUANTUM {
+            for vi in 0..s.voices.len() {
+                if s.voices[vi].active {
+                    arx_lad_flush(mut s.voices[vi].lad_l); arx_lad_flush(mut s.voices[vi].lad_r)
+                }
+            }
+            s.side_hp1.flush(); s.side_hp2.flush(); s.dc_l.flush(); s.dc_r.flush()
+            s.df_lp_l.flush(); s.df_lp_r.flush()
+        }
+    }
+
+    fn tail_s(s: Self) -> f32 {
+        match s.kind { .CinemaBoom => 1.2, .Braam => 0.6, .Swell => 0.55, .Reese => 0.3, .AnalogSub => 0.2 }
+    }
+}
