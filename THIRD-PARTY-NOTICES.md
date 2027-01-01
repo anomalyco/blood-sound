@@ -204,6 +204,7 @@ raw audio, PCM, samples, or residual fragments are retained or redistributed in 
 | Texture and hybrid synth voicing refinements | `pkg/sounds/synth/texture/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | World, orchestral, and folk voicing refinements | `pkg/sounds/synth/{world,orch,folk}/*.blood` | Freesound CC0 1.0 and University of Iowa MIS 2014 (unrestricted, bass clarinet and bassoon) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
 | Horizon world and cinematic pack F (plucks, hammered zither, balafon, drums, bowed saw) | `pkg/sounds/synth/horizon/*.blood` | Freesound CC0 1.0 and Wikimedia Commons Public Domain (guqin) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Public Domain |
+| Solstice acoustic, folk, orchestral, and prepared pack G (harp, zither, prepared piano, pump organ, sarod, bass flute, jaw harp, berimbau) | `pkg/sounds/synth/solstice/*.blood` | Freesound CC0 1.0 and University of Iowa MIS 2014 (unrestricted, bass flute) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
 
 ### 1.5 Offline Parametric Tuning References (CC BY 3.0 / 4.0)
 
@@ -261,6 +262,8 @@ synthesized output).
 | [Freesound 825367](https://freesound.org/s/825367/) ("cimbalom street musician Wilhelminabrug 's-Hertogenbosch 1214 pm 250905_0012") | klankbeeld | `cimbalom` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 98724](https://freesound.org/s/98724/) ("ball 9.aiff") | marini24 | `balafon` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 679005](https://freesound.org/s/679005/) ("Edakka.wav") | prasad86 | `talking_drum` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 95726](https://freesound.org/s/95726/) ("Pump Organ - Sharps_Flats - Mid Octave.wav") | elankford | `pump_organ` (`pkg/sounds/synth/solstice/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 126404](https://freesound.org/s/126404/) ("Parag-Chordia-2.wav") | xserra | `sarod` (`pkg/sounds/synth/solstice/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
