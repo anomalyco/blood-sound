@@ -79,7 +79,9 @@ Four lanes shape a note after it starts. Values run from 0 to 1.
 
 ## Check a render
 
-`QaReport` answers one question: is this file technically sound?
+`QaReport` lists each failed check and its limit in the text report. In JSON, read
+`failed_checks` for the check names. For example, `["integrated_lufs"]` means only loudness
+missed its target. A passing report has an empty array.
 
 | Field | Expect |
 | --- | --- |
