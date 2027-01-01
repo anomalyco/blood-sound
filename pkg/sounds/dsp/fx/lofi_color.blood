@@ -1,0 +1,715 @@
+/// Color and lo-fi effects: 4x linear-phase oversampled `Wavefolder`, deterministic
+/// procedural `VinylLofi` (silent on default/clean spec, zero PCM), and 4x oversampled
+/// dual-band `HarmonicExciter`.
+namespace sounds
+
+priv const LFC_BW_Q: f32 = 0.70710678
+priv const LFC_WOW_BASE_MS: f32 = 4.0
+priv const LFC_WOW_MAX_MS: f32 = 2.6
+priv const LFC_FLT_MAX_MS: f32 = 0.45
+priv const LFC_NOISE_OFF_DB: f32 = -120.0
+
+// ============================================================================
+// Wavefolder (4x linear-phase oversampled, exact 19-sample latency)
+// ============================================================================
+
+/// Folding transfer curve for [[Wavefolder]].
+@derive(Copy, Eq, Show)
+pub enum FoldShape {
+    Sine
+    Triangle
+    Soft
+}
+
+/// Configuration for [[Wavefolder]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct WavefolderSpec {
+    pub shape: FoldShape = .Sine
+    /// Input drive multiplier (`0.1..20.0`).
+    pub drive: f32 = 1.0
+    /// Fold stage multiplier (`1.0..6.0`).
+    pub folds: f32 = 1.0
+    /// DC bias before folding (`-1..+1`; introduces even harmonics, stripped at output).
+    pub bias: f32 = 0.0
+    /// Post-fold lowpass damping cutoff in Hz (`500..20000`).
+    pub damp_hz: f32 = 16000.0
+    /// Latency-compensated wet/dry mix (`0..1`).
+    pub mix: f32 = 1.0
+    /// Output trim in dB (`-24..+12`).
+    pub output_db: f32 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lfc_tri_fold(x: f64) -> f64 {
+    // Periodic triangle wave with slope +1 on [-1, 1], folding cleanly at +-1.
+    let u = 0.25 * (x + 1.0)
+    let f = u - std.f64.floor(u)
+    if f < 0.5 { 4.0 * f - 1.0 } else { 3.0 - 4.0 * f }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lfc_fold_eval(x: f64, shape: FoldShape, folds: f64) -> f64 {
+    let u = clamp_f64(x * folds, -48.0, 48.0)
+    match shape {
+        .Sine => std.f64.sin(u * (std.f64.PI * 0.5))
+        .Triangle => lfc_tri_fold(u)
+        .Soft => {
+            let t = lfc_tri_fold(u)
+            arr_tanh_fast(1.35 * t) / 0.874053287886
+        }
+    }
+}
+
+/// 4x linear-phase FIR oversampled stereo wavefolder (`Module` + `Effect`, 19-sample latency).
+pub struct Wavefolder {
+    priv spec: WavefolderSpec
+    priv rate: SampleRate
+    priv os_l: SclOs4
+    priv os_r: SclOs4
+    priv dry: DryLine
+    priv lp_l: RateBiquad64
+    priv lp_r: RateBiquad64
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv use_lp: bool
+    priv use_dc: bool
+    priv drive: f64
+    priv folds: f64
+    priv bias: f64
+    priv bias_y: f64
+    priv mix: f64
+    priv out_gain: f64
+}
+
+priv fn lfc_wf_recalc(mut w: Wavefolder) {
+    let s = w.spec
+    w.drive = peq_san_f32(s.drive, 1.0, 0.1, 20.0).to_f64()
+    w.folds = peq_san_f32(s.folds, 1.0, 1.0, 6.0).to_f64()
+    w.bias = peq_san_f32(s.bias, 0.0, -1.0, 1.0).to_f64()
+    w.bias_y = lfc_fold_eval(w.bias, s.shape, w.folds)
+    w.use_dc = w.bias.abs() > 1.0e-4
+    if !w.use_dc { w.dc_l.reset(); w.dc_r.reset() }
+    let max_lp = (0.46 * w.rate.hz()).to_f32()
+    if std.f32.is_finite(s.damp_hz) && s.damp_hz > 0.0 && s.damp_hz < max_lp {
+        let lp = RateBiquad64.lowpass(w.rate, clamp_f32(s.damp_hz, 500.0, max_lp), LFC_BW_Q)
+        w.lp_l.set_coeffs(lp); w.lp_r.set_coeffs(lp)
+        w.use_lp = true
+    } else {
+        w.lp_l.reset(); w.lp_r.reset(); w.use_lp = false
+    }
+    w.mix = peq_san_f32(s.mix, 1.0, 0.0, 1.0).to_f64()
+    w.out_gain = db_to_lin(peq_san_f32(s.output_db, 0.0, -24.0, 12.0)).to_f64()
+}
+
+/// Creates a [[Wavefolder]] from `spec` (call `prepare` before `process`).
+pub fn Wavefolder.new(spec: WavefolderSpec) -> Wavefolder {
+    let id = RateBiquad64.identity()
+    let w = Wavefolder {
+        spec, rate: SampleRate.studio(),
+        os_l: scl_os4_new(), os_r: scl_os4_new(), dry: DryLine.new(),
+        lp_l: id, lp_r: id, dc_l: RateDc.new(), dc_r: RateDc.new(),
+        use_lp: false, use_dc: false,
+        drive: 1.0, folds: 1.0, bias: 0.0, bias_y: 0.0, mix: 1.0, out_gain: 1.0,
+    }
+    lfc_wf_recalc(mut w)
+    w
+}
+
+/// Updates live wavefolder parameters without reallocating.
+pub fn Wavefolder.set_spec(mut w: Wavefolder, spec: WavefolderSpec) {
+    w.spec = spec
+    lfc_wf_recalc(mut w)
+}
+
+impl Module for Wavefolder {
+    fn prepare(mut w: Wavefolder, spec: StreamSpec) {
+        w.rate = spec.rate
+        w.dry.prepare(SCL_OS4_LATENCY)
+        w.dc_l.prepare(spec.rate, 10.0)
+        w.dc_r.prepare(spec.rate, 10.0)
+        lfc_wf_recalc(mut w)
+        w.reset(spec.seed)
+    }
+
+    fn reset(mut w: Wavefolder, _seed: u64) {
+        scl_os4_reset(mut w.os_l); scl_os4_reset(mut w.os_r)
+        w.dry.reset()
+        w.lp_l.reset(); w.lp_r.reset()
+        w.dc_l.reset(); w.dc_r.reset()
+    }
+
+    fn describe(w: Wavefolder, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.1, hi: 20.0, nominal: w.spec.drive, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "folds", label: "Folds", lo: 1.0, hi: 6.0, nominal: w.spec.folds, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "bias", label: "Bias", lo: -1.0, hi: 1.0, nominal: w.spec.bias, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "Damp", lo: 500.0, hi: 20000.0, nominal: w.spec.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: w.spec.mix, scale: .Linear, role: .Mix })
+    }
+
+    fn configure(mut w: Wavefolder, v: [f32]) {
+        if v.len() < 5 { return }
+        let s = w.spec
+        s.drive = v[0]; s.folds = v[1]; s.bias = v[2]; s.damp_hz = v[3]; s.mix = v[4]
+        w.set_spec(s)
+    }
+}
+
+impl Effect for Wavefolder {
+    @budget(max_heap_allocs: 0)
+    fn process(mut w: Wavefolder, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            if w.use_lp { w.lp_l.flush(); w.lp_r.flush() }
+            if w.use_dc { w.dc_l.flush(); w.dc_r.flush() }
+        }
+        let sh = w.spec.shape
+        let drv = w.drive
+        let fld = w.folds
+        let bs = w.bias
+        let by = w.bias_y
+        let mx = w.mix
+        let dry_w = 1.0 - mx
+        let og = w.out_gain
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = w.dry.step(xl, xr)
+            let ul = scl_os4_up(mut w.os_l, xl.to_f64() * drv)
+            let ur = scl_os4_up(mut w.os_r, xr.to_f64() * drv)
+            let sl: [f64; 4] = [
+                lfc_fold_eval(ul[0] + bs, sh, fld) - by,
+                lfc_fold_eval(ul[1] + bs, sh, fld) - by,
+                lfc_fold_eval(ul[2] + bs, sh, fld) - by,
+                lfc_fold_eval(ul[3] + bs, sh, fld) - by,
+            ]
+            let sr: [f64; 4] = [
+                lfc_fold_eval(ur[0] + bs, sh, fld) - by,
+                lfc_fold_eval(ur[1] + bs, sh, fld) - by,
+                lfc_fold_eval(ur[2] + bs, sh, fld) - by,
+                lfc_fold_eval(ur[3] + bs, sh, fld) - by,
+            ]
+            let wl0 = scl_os4_dn(mut w.os_l, sl)
+            let wr0 = scl_os4_dn(mut w.os_r, sr)
+            let wl1 = if w.use_lp { w.lp_l.step_f64(wl0) } else { wl0 }
+            let wr1 = if w.use_lp { w.lp_r.step_f64(wr0) } else { wr0 }
+            let (wl, wr) = if w.use_dc {
+                (w.dc_l.step(wl1.to_f32()).to_f64(), w.dc_r.step(wr1.to_f32()).to_f64())
+            } else {
+                (wl1, wr1)
+            }
+            io.l[i] = arr_flush_out(((dry_w * dl.to_f64() + mx * wl) * og).to_f32())
+            io.r[i] = arr_flush_out(((dry_w * dr.to_f64() + mx * wr) * og).to_f32())
+        }
+    }
+
+    fn latency(_w: Wavefolder) -> u32 { SCL_OS4_LATENCY }
+    fn tail_s(_w: Wavefolder) -> f32 { 0.005 }
+}
+
+// ============================================================================
+// VinylLofi (seeded procedural wear, wow/flutter, crackle, hiss, dropout)
+// ============================================================================
+
+/// Voicing character for [[VinylLofi]].
+@derive(Copy, Eq, Show)
+pub enum LofiMode {
+    Vinyl
+    Cassette
+    BrokenRadio
+}
+
+/// Configuration for [[VinylLofi]] (`Copy`). Defaults are strictly silent on silence.
+@derive(Copy, Eq, Show)
+pub struct VinylLofiSpec {
+    pub mode: LofiMode = .Vinyl
+    /// Slow pitch-drift depth (`0..1`; engages 4 ms modulated delay when `> 0`).
+    pub wow_depth: f32 = 0.0
+    /// Slow wow rate in Hz (`0.1..4.0`).
+    pub wow_hz: f32 = 0.55
+    /// Faster flutter depth (`0..1`; engages 4 ms modulated delay when `> 0`).
+    pub flutter_depth: f32 = 0.0
+    /// Band-limiting and mild saturation wear (`0..1`).
+    pub wear: f32 = 0.0
+    /// Seeded procedural dust/pop crackle density and level (`0..1`; default `0` silent).
+    pub crackle: f32 = 0.0
+    /// Shaped noise floor in dBFS (`<= -120` disables; default `-160` silent).
+    pub noise_db: f32 = -160.0
+    /// Seeded smooth cassette-style micro-dropout amount (`0..1`).
+    pub dropout: f32 = 0.0
+    /// Wet/dry mix (`0..1`, latency-aligned when wow/flutter is active).
+    pub mix: f32 = 1.0
+    /// Deterministic PRNG seed mixed with `StreamSpec.seed`.
+    pub seed: u32 = 1u32
+}
+
+/// Clean silent-floor default preset.
+pub fn VinylLofiSpec.clean() -> VinylLofiSpec { VinylLofiSpec {} }
+
+/// Dusty vintage record preset with gentle wow, warm wear, and sparse crackle.
+pub fn VinylLofiSpec.dusty_vinyl() -> VinylLofiSpec {
+    VinylLofiSpec {
+        mode: .Vinyl, wow_depth: 0.28, wow_hz: 0.55, flutter_depth: 0.08,
+        wear: 0.45, crackle: 0.55, noise_db: -58.0, dropout: 0.0,
+    }
+}
+
+/// Warm worn-cassette preset with wow/flutter, rolled-off highs, soft hiss, and micro-dropouts.
+pub fn VinylLofiSpec.warm_cassette() -> VinylLofiSpec {
+    VinylLofiSpec {
+        mode: .Cassette, wow_depth: 0.35, wow_hz: 0.85, flutter_depth: 0.32,
+        wear: 0.55, crackle: 0.0, noise_db: -52.0, dropout: 0.35,
+    }
+}
+
+/// Narrowband distressed radio preset.
+pub fn VinylLofiSpec.broken_radio() -> VinylLofiSpec {
+    VinylLofiSpec {
+        mode: .BrokenRadio, wow_depth: 0.12, wow_hz: 1.4, flutter_depth: 0.2,
+        wear: 0.85, crackle: 0.35, noise_db: -46.0, dropout: 0.5,
+    }
+}
+
+/// Deterministic procedural vinyl, cassette, and broken-radio color effect (`Module` + `Effect`).
+pub struct VinylLofi {
+    priv spec: VinylLofiSpec
+    priv rate: SampleRate
+    priv hp_l: RateBiquad64
+    priv hp_r: RateBiquad64
+    priv lp_l: RateBiquad64
+    priv lp_r: RateBiquad64
+    priv nz_lp_l: RatePole
+    priv nz_lp_r: RatePole
+    priv cr_hp_l: RatePole
+    priv cr_hp_r: RatePole
+    priv dl: RateDelay
+    priv dr: RateDelay
+    priv dry: DryLine
+    priv use_wf: bool
+    priv use_wear: bool
+    priv wf_base: f64
+    priv wow_amp: f64
+    priv flt_amp: f64
+    priv wow_inc: f64
+    priv flt_inc: f64
+    priv wow_ph: f64
+    priv flt_ph: f64
+    priv sat_drv: f64
+    priv dust_prob: f32
+    priv pop_prob: f32
+    priv cr_gain: f32
+    priv pop_env_l: f32
+    priv pop_env_r: f32
+    priv pop_dec: f32
+    priv nz_gain: f32
+    priv drop_prob: f32
+    priv drop_depth: f32
+    priv drop_rem: u64
+    priv drop_env: f32
+    priv drop_a: f32
+    priv mix: f64
+    priv rng: u64
+}
+
+priv fn lfc_vl_recalc(mut v: VinylLofi) {
+    let s = v.spec
+    let sr = v.rate.hz()
+    let dt = v.rate.dt()
+    let wear = peq_san_f32(s.wear, 0.0, 0.0, 1.0)
+    v.use_wear = wear > 1.0e-4
+    if v.use_wear {
+        let (hp_hz, lp_hz, drv) = match s.mode {
+            .Vinyl => (25.0 + 55.0 * wear, 18000.0 - 11500.0 * wear, 1.0 + 0.9 * wear)
+            .Cassette => (35.0 + 65.0 * wear, 15000.0 - 10500.0 * wear, 1.0 + 1.4 * wear)
+            .BrokenRadio => (180.0 + 380.0 * wear, 6500.0 - 3800.0 * wear, 1.0 + 2.8 * wear)
+        }
+        let hp = RateBiquad64.highpass(v.rate, hp_hz, LFC_BW_Q)
+        let lp = RateBiquad64.lowpass(v.rate, std.f32.min(lp_hz, (0.46 * sr).to_f32()), LFC_BW_Q)
+        v.hp_l.set_coeffs(hp); v.hp_r.set_coeffs(hp)
+        v.lp_l.set_coeffs(lp); v.lp_r.set_coeffs(lp)
+        v.sat_drv = drv.to_f64()
+    } else {
+        v.hp_l.reset(); v.hp_r.reset(); v.lp_l.reset(); v.lp_r.reset()
+        v.sat_drv = 1.0
+    }
+    let wd = peq_san_f32(s.wow_depth, 0.0, 0.0, 1.0).to_f64()
+    let fd = peq_san_f32(s.flutter_depth, 0.0, 0.0, 1.0).to_f64()
+    v.wow_amp = wd * LFC_WOW_MAX_MS.to_f64() * 0.001 * sr
+    v.flt_amp = fd * LFC_FLT_MAX_MS.to_f64() * 0.001 * sr
+    v.wow_inc = peq_san_f32(s.wow_hz, 0.55, 0.1, 4.0).to_f64() * dt
+    v.flt_inc = 6.7 * dt
+
+    let cr = peq_san_f32(s.crackle, 0.0, 0.0, 1.0)
+    // Rate-independent events/sec: up to ~28 dust ticks/s and ~2.5 pops/s.
+    v.dust_prob = (cr * 28.0) * dt.to_f32()
+    v.pop_prob = (cr * cr * 2.5) * dt.to_f32()
+    v.cr_gain = cr * 0.18
+    v.pop_dec = v.rate.radius(0.003)
+
+    let ndb = if std.f32.is_finite(s.noise_db) { clamp_f32(s.noise_db, -160.0, -12.0) } else { -160.0 }
+    v.nz_gain = if ndb <= LFC_NOISE_OFF_DB { 0.0 } else { db_to_lin(ndb) }
+    let nz_fc = match s.mode { .Vinyl => 4500.0, .Cassette => 9000.0, .BrokenRadio => 3200.0 }
+    v.nz_lp_l.set_lp(v.rate, nz_fc); v.nz_lp_r.set_lp(v.rate, nz_fc)
+    v.cr_hp_l.set_lp(v.rate, 1800.0); v.cr_hp_r.set_lp(v.rate, 1800.0)
+
+    let dp = peq_san_f32(s.dropout, 0.0, 0.0, 1.0)
+    v.drop_prob = (dp * 2.2) * dt.to_f32()
+    v.drop_depth = dp * 0.72
+    v.drop_a = v.rate.smooth_alpha(8.0, 1)
+    v.mix = peq_san_f32(s.mix, 1.0, 0.0, 1.0).to_f64()
+}
+
+/// Creates a [[VinylLofi]] from `spec` (call `prepare` before `process`).
+pub fn VinylLofi.new(spec: VinylLofiSpec) -> VinylLofi {
+    let id = RateBiquad64.identity()
+    let v = VinylLofi {
+        spec, rate: SampleRate.studio(),
+        hp_l: id, hp_r: id, lp_l: id, lp_r: id,
+        nz_lp_l: RatePole.new(), nz_lp_r: RatePole.new(),
+        cr_hp_l: RatePole.new(), cr_hp_r: RatePole.new(),
+        dl: RateDelay.new(), dr: RateDelay.new(), dry: DryLine.new(),
+        use_wf: false, use_wear: false, wf_base: 0.0,
+        wow_amp: 0.0, flt_amp: 0.0, wow_inc: 0.0, flt_inc: 0.0, wow_ph: 0.0, flt_ph: 0.0,
+        sat_drv: 1.0, dust_prob: 0.0, pop_prob: 0.0, cr_gain: 0.0,
+        pop_env_l: 0.0, pop_env_r: 0.0, pop_dec: 0.9,
+        nz_gain: 0.0, drop_prob: 0.0, drop_depth: 0.0, drop_rem: 0, drop_env: 1.0, drop_a: 0.002,
+        mix: 1.0, rng: 1,
+    }
+    lfc_vl_recalc(mut v)
+    v
+}
+
+/// Updates live lo-fi parameters without reallocating; toggling wow/flutter delay applies on `prepare`.
+pub fn VinylLofi.set_spec(mut v: VinylLofi, spec: VinylLofiSpec) {
+    v.spec = spec
+    lfc_vl_recalc(mut v)
+}
+
+impl Module for VinylLofi {
+    fn prepare(mut v: VinylLofi, spec: StreamSpec) {
+        v.rate = spec.rate
+        let want_wf = peq_san_f32(v.spec.wow_depth, 0.0, 0.0, 1.0) > 1.0e-5
+            || peq_san_f32(v.spec.flutter_depth, 0.0, 0.0, 1.0) > 1.0e-5
+        v.use_wf = want_wf
+        if want_wf {
+            let base = spec.rate.frames_ms(LFC_WOW_BASE_MS)
+            let max_s = spec.rate.frames_ms(LFC_WOW_BASE_MS + LFC_WOW_MAX_MS + LFC_FLT_MAX_MS + 1.0) + 8
+            v.dl.prepare_samples(max_s)
+            v.dr.prepare_samples(max_s)
+            v.dry.prepare(base.to_u32())
+            v.wf_base = base.to_f64()
+        } else {
+            v.dl.reset(); v.dr.reset(); v.dry.prepare(0u32); v.wf_base = 0.0
+        }
+        lfc_vl_recalc(mut v)
+        v.reset(spec.seed)
+    }
+
+    fn reset(mut v: VinylLofi, seed: u64) {
+        v.hp_l.reset(); v.hp_r.reset(); v.lp_l.reset(); v.lp_r.reset()
+        v.nz_lp_l.reset(); v.nz_lp_r.reset(); v.cr_hp_l.reset(); v.cr_hp_r.reset()
+        v.dl.reset(); v.dr.reset(); v.dry.reset()
+        v.wow_ph = 0.0; v.flt_ph = 0.19
+        v.pop_env_l = 0.0; v.pop_env_r = 0.0
+        v.drop_rem = 0; v.drop_env = 1.0
+        v.rng = arr_mix_seed(seed, v.spec.seed.to_u64(), 0x5649_4E59_4C30_0001u64)
+    }
+
+    fn describe(v: VinylLofi, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "wear", label: "Wear", lo: 0.0, hi: 1.0, nominal: v.spec.wear, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "crackle", label: "Crackle", lo: 0.0, hi: 1.0, nominal: v.spec.crackle, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "noise_db", label: "Noise", lo: -160.0, hi: -12.0, nominal: v.spec.noise_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "dropout", label: "Dropout", lo: 0.0, hi: 1.0, nominal: v.spec.dropout, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: v.spec.mix, scale: .Linear, role: .Mix })
+    }
+
+    fn configure(mut v: VinylLofi, vals: [f32]) {
+        if vals.len() < 5 { return }
+        let s = v.spec
+        s.wear = vals[0]; s.crackle = vals[1]; s.noise_db = vals[2]; s.dropout = vals[3]; s.mix = vals[4]
+        v.set_spec(s)
+    }
+}
+
+impl Effect for VinylLofi {
+    @budget(max_heap_allocs: 0)
+    fn process(mut v: VinylLofi, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            if v.use_wear { v.hp_l.flush(); v.hp_r.flush(); v.lp_l.flush(); v.lp_r.flush() }
+            v.nz_lp_l.flush(); v.nz_lp_r.flush()
+            v.cr_hp_l.flush(); v.cr_hp_r.flush()
+        }
+        let mx = v.mix
+        let dry_w = 1.0 - mx
+        let has_cr = v.cr_gain > 0.0
+        let has_nz = v.nz_gain > 0.0
+        let has_dp = v.drop_depth > 0.0
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = v.dry.step(xl, xr)
+            let (wl0, wr0) = if v.use_wf {
+                v.dl.write(xl); v.dr.write(xr)
+                let wm = v.wow_amp * arr_sin01(v.wow_ph) + v.flt_amp * arr_sin01(v.flt_ph)
+                v.wow_ph += v.wow_inc; if v.wow_ph >= 1.0 { v.wow_ph -= 1.0 }
+                v.flt_ph += v.flt_inc; if v.flt_ph >= 1.0 { v.flt_ph -= 1.0 }
+                let d_s = std.f64.max(1.0, v.wf_base + wm).to_f32()
+                (v.dl.read_hermite(d_s).to_f64(), v.dr.read_hermite(d_s).to_f64())
+            } else {
+                (xl.to_f64(), xr.to_f64())
+            }
+            let (wl1, wr1) = if v.use_wear {
+                let drv = v.sat_drv
+                let sl = arr_tanh_fast(v.hp_l.step_f64(wl0) * drv) / drv
+                let sr = arr_tanh_fast(v.hp_r.step_f64(wr0) * drv) / drv
+                (v.lp_l.step_f64(sl), v.lp_r.step_f64(sr))
+            } else {
+                (wl0, wr0)
+            }
+            let wl = wl1
+            let wr = wr1
+            if has_dp {
+                if v.drop_rem > 0 {
+                    v.drop_rem -= 1
+                } else if rng_u01(mut v.rng) < v.drop_prob {
+                    let dur_ms = 18.0 + 90.0 * rng_u01(mut v.rng)
+                    v.drop_rem = v.rate.frames_ms(dur_ms)
+                }
+                let tgt = if v.drop_rem > 0 { 1.0 - v.drop_depth } else { 1.0 }
+                v.drop_env = v.drop_env + v.drop_a * (tgt - v.drop_env)
+                let dg = v.drop_env.to_f64()
+                wl *= dg; wr *= dg
+            }
+            if has_cr {
+                let imp_l: f32 = if rng_u01(mut v.rng) < v.dust_prob { rng_bipolar(mut v.rng) * 0.35 } else { 0.0 }
+                let imp_r: f32 = if rng_u01(mut v.rng) < v.dust_prob { rng_bipolar(mut v.rng) * 0.35 } else { 0.0 }
+                if rng_u01(mut v.rng) < v.pop_prob {
+                    let amp = rng_bipolar(mut v.rng)
+                    v.pop_env_l += amp
+                    v.pop_env_r += amp * (0.4 + 0.6 * rng_u01(mut v.rng))
+                }
+                let cl = v.cr_hp_l.step_hp(imp_l + v.pop_env_l) * v.cr_gain
+                let cr = v.cr_hp_r.step_hp(imp_r + v.pop_env_r) * v.cr_gain
+                v.pop_env_l *= v.pop_dec
+                v.pop_env_r *= v.pop_dec
+                if v.pop_env_l.abs() < 1.0e-12 { v.pop_env_l = 0.0 }
+                if v.pop_env_r.abs() < 1.0e-12 { v.pop_env_r = 0.0 }
+                wl += cl.to_f64(); wr += cr.to_f64()
+            }
+            if has_nz {
+                let nl = v.nz_lp_l.step_lp(rng_bipolar(mut v.rng)) * v.nz_gain
+                let nr = v.nz_lp_r.step_lp(rng_bipolar(mut v.rng)) * v.nz_gain
+                wl += nl.to_f64(); wr += nr.to_f64()
+            }
+            io.l[i] = arr_flush_out((dry_w * dl.to_f64() + mx * wl).to_f32())
+            io.r[i] = arr_flush_out((dry_w * dr.to_f64() + mx * wr).to_f32())
+        }
+    }
+
+    fn latency(v: VinylLofi) -> u32 { v.dry.latency() }
+    fn tail_s(v: VinylLofi) -> f32 { if v.use_wear { 0.02 } else { 0.0 } }
+}
+
+// ============================================================================
+// HarmonicExciter (4x oversampled air band + warm low-end harmonic weight)
+// ============================================================================
+
+/// Configuration for [[HarmonicExciter]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct HarmonicExciterSpec {
+    /// High-band harmonic cutoff in Hz (`1000..14000`).
+    pub air_hz: f32 = 4000.0
+    /// High-band excitation drive (`0..1`).
+    pub air_drive: f32 = 0.5
+    /// High-band added harmonic blend (`0..1`).
+    pub air_mix: f32 = 0.25
+    /// Low-band fundamental cutoff in Hz (`40..300`).
+    pub low_hz: f32 = 140.0
+    /// Low-band excitation drive (`0..1`).
+    pub low_drive: f32 = 0.3
+    /// Low-band added harmonic blend (`0..1`).
+    pub low_mix: f32 = 0.0
+    /// Harmonic balance (`0` = odd-only, `1` = even-heavy).
+    pub even_odd: f32 = 0.5
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lfc_excite_shape(x: f64, drv: f64, even_w: f64) -> f64 {
+    let u = x * drv
+    let odd = arr_tanh_fast(u)
+    // Pure even-order term (zero at x = 0; post-HPF / DC blocker removes DC offset).
+    let even = arr_tanh_fast(u * u)
+    (1.0 - 0.65 * even_w) * odd + 0.85 * even_w * even
+}
+
+/// Dual-band harmonic exciter with 4x linear-phase oversampled air band and latency-aligned
+/// dry path (`Module` + `Effect`, 19-sample latency).
+pub struct HarmonicExciter {
+    priv spec: HarmonicExciterSpec
+    priv rate: SampleRate
+    priv dry: DryLine
+    priv os_l: SclOs4
+    priv os_r: SclOs4
+    priv air_pre_l: RateBiquad64
+    priv air_pre_r: RateBiquad64
+    priv air_post_l: RateBiquad64
+    priv air_post_r: RateBiquad64
+    priv low_pre_l: RateBiquad64
+    priv low_pre_r: RateBiquad64
+    priv low_post_l: RateBiquad64
+    priv low_post_r: RateBiquad64
+    priv low_dc_l: RateDc
+    priv low_dc_r: RateDc
+    priv air_drv: f64
+    priv air_mix: f64
+    priv low_drv: f64
+    priv low_mix: f64
+    priv even_w: f64
+}
+
+priv fn lfc_ex_recalc(mut e: HarmonicExciter) {
+    let s = e.spec
+    let max_f = (0.45 * e.rate.hz()).to_f32()
+    let ahz = peq_san_f32(s.air_hz, 4000.0, 1000.0, std.f32.min(14000.0, max_f))
+    // Gentle pre-HPF one octave below air_hz lets upper-mid fundamentals generate harmonics
+    // above air_hz while keeping bass out of the waveshaper; post-HPF isolates only the air band.
+    let apre = RateBiquad64.highpass(e.rate, ahz * 0.5, 0.55)
+    let apost = RateBiquad64.highpass(e.rate, ahz, LFC_BW_Q)
+    e.air_pre_l.set_coeffs(apre); e.air_pre_r.set_coeffs(apre)
+    e.air_post_l.set_coeffs(apost); e.air_post_r.set_coeffs(apost)
+
+    let lhz = peq_san_f32(s.low_hz, 140.0, 40.0, 300.0)
+    let lpre = RateBiquad64.lowpass(e.rate, lhz, LFC_BW_Q)
+    let lpost = RateBiquad64.lowpass(e.rate, std.f32.min(lhz * 3.0, max_f), LFC_BW_Q)
+    e.low_pre_l.set_coeffs(lpre); e.low_pre_r.set_coeffs(lpre)
+    e.low_post_l.set_coeffs(lpost); e.low_post_r.set_coeffs(lpost)
+
+    e.air_drv = 1.0 + 7.0 * peq_san_f32(s.air_drive, 0.5, 0.0, 1.0).to_f64()
+    e.air_mix = peq_san_f32(s.air_mix, 0.25, 0.0, 1.0).to_f64()
+    e.low_drv = 1.0 + 5.0 * peq_san_f32(s.low_drive, 0.3, 0.0, 1.0).to_f64()
+    e.low_mix = peq_san_f32(s.low_mix, 0.0, 0.0, 1.0).to_f64()
+    e.even_w = peq_san_f32(s.even_odd, 0.5, 0.0, 1.0).to_f64()
+}
+
+/// Creates a [[HarmonicExciter]] from `spec` (call `prepare` before `process`).
+pub fn HarmonicExciter.new(spec: HarmonicExciterSpec) -> HarmonicExciter {
+    let id = RateBiquad64.identity()
+    let e = HarmonicExciter {
+        spec, rate: SampleRate.studio(), dry: DryLine.new(),
+        os_l: scl_os4_new(), os_r: scl_os4_new(),
+        air_pre_l: id, air_pre_r: id, air_post_l: id, air_post_r: id,
+        low_pre_l: id, low_pre_r: id, low_post_l: id, low_post_r: id,
+        low_dc_l: RateDc.new(), low_dc_r: RateDc.new(),
+        air_drv: 4.5, air_mix: 0.25, low_drv: 2.5, low_mix: 0.0, even_w: 0.5,
+    }
+    lfc_ex_recalc(mut e)
+    e
+}
+
+/// Updates live exciter parameters without reallocating.
+pub fn HarmonicExciter.set_spec(mut e: HarmonicExciter, spec: HarmonicExciterSpec) {
+    e.spec = spec
+    lfc_ex_recalc(mut e)
+}
+
+impl Module for HarmonicExciter {
+    fn prepare(mut e: HarmonicExciter, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dry.prepare(SCL_OS4_LATENCY)
+        e.low_dc_l.prepare(spec.rate, 20.0)
+        e.low_dc_r.prepare(spec.rate, 20.0)
+        lfc_ex_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: HarmonicExciter, _seed: u64) {
+        e.dry.reset()
+        scl_os4_reset(mut e.os_l); scl_os4_reset(mut e.os_r)
+        e.air_pre_l.reset(); e.air_pre_r.reset()
+        e.air_post_l.reset(); e.air_post_r.reset()
+        e.low_pre_l.reset(); e.low_pre_r.reset()
+        e.low_post_l.reset(); e.low_post_r.reset()
+        e.low_dc_l.reset(); e.low_dc_r.reset()
+    }
+
+    fn describe(e: HarmonicExciter, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "air_hz", label: "Air Hz", lo: 1000.0, hi: 14000.0, nominal: e.spec.air_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "air_drive", label: "Air Drive", lo: 0.0, hi: 1.0, nominal: e.spec.air_drive, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "air_mix", label: "Air Mix", lo: 0.0, hi: 1.0, nominal: e.spec.air_mix, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "low_mix", label: "Low Mix", lo: 0.0, hi: 1.0, nominal: e.spec.low_mix, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "even_odd", label: "Even/Odd", lo: 0.0, hi: 1.0, nominal: e.spec.even_odd, scale: .Linear, role: .Mix })
+    }
+
+    fn configure(mut e: HarmonicExciter, v: [f32]) {
+        if v.len() < 5 { return }
+        let s = e.spec
+        s.air_hz = v[0]; s.air_drive = v[1]; s.air_mix = v[2]; s.low_mix = v[3]; s.even_odd = v[4]
+        e.set_spec(s)
+    }
+}
+
+impl Effect for HarmonicExciter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: HarmonicExciter, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            e.air_pre_l.flush(); e.air_pre_r.flush()
+            e.air_post_l.flush(); e.air_post_r.flush()
+            e.low_pre_l.flush(); e.low_pre_r.flush()
+            e.low_post_l.flush(); e.low_post_r.flush()
+            e.low_dc_l.flush(); e.low_dc_r.flush()
+        }
+        let am = e.air_mix
+        let lm = e.low_mix
+        let ad = e.air_drv
+        let ld = e.low_drv
+        let ew = e.even_w
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl_f, dr_f) = e.dry.step(xl, xr)
+            let ol = dl_f.to_f64()
+            let or = dr_f.to_f64()
+            if am > 1.0e-5 {
+                let pl = e.air_pre_l.step_f64(xl.to_f64())
+                let pr = e.air_pre_r.step_f64(xr.to_f64())
+                let ul = scl_os4_up(mut e.os_l, pl)
+                let ur = scl_os4_up(mut e.os_r, pr)
+                let sl: [f64; 4] = [
+                    lfc_excite_shape(ul[0], ad, ew), lfc_excite_shape(ul[1], ad, ew),
+                    lfc_excite_shape(ul[2], ad, ew), lfc_excite_shape(ul[3], ad, ew),
+                ]
+                let sr: [f64; 4] = [
+                    lfc_excite_shape(ur[0], ad, ew), lfc_excite_shape(ur[1], ad, ew),
+                    lfc_excite_shape(ur[2], ad, ew), lfc_excite_shape(ur[3], ad, ew),
+                ]
+                let al = e.air_post_l.step_f64(scl_os4_dn(mut e.os_l, sl))
+                let ar = e.air_post_r.step_f64(scl_os4_dn(mut e.os_r, sr))
+                ol += al * am
+                or += ar * am
+            }
+            if lm > 1.0e-5 {
+                let ll0 = lfc_excite_shape(e.low_pre_l.step_f64(dl_f.to_f64()), ld, ew)
+                let lr0 = lfc_excite_shape(e.low_pre_r.step_f64(dr_f.to_f64()), ld, ew)
+                let ll = e.low_post_l.step_f64(e.low_dc_l.step(ll0.to_f32()).to_f64())
+                let lr = e.low_post_r.step_f64(e.low_dc_r.step(lr0.to_f32()).to_f64())
+                ol += ll * lm
+                or += lr * lm
+            }
+            io.l[i] = arr_flush_out(ol.to_f32())
+            io.r[i] = arr_flush_out(or.to_f32())
+        }
+    }
+
+    fn latency(_e: HarmonicExciter) -> u32 { SCL_OS4_LATENCY }
+    fn tail_s(_e: HarmonicExciter) -> f32 { 0.02 }
+}

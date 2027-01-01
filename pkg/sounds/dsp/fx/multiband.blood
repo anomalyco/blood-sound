@@ -1,0 +1,393 @@
+/// 4-band phase-coherent Linkwitz-Riley 24 dB/oct (LR4) multiband dynamics processor
+/// (`MultibandComp`) supporting per-band downward and upward compression/expansion,
+/// bypass, solo, external sidechain, phase-aligned parallel `mix`, and shared LR4/AP2
+/// helpers reused by [[MultibandSat]] and [[StereoImager]].
+namespace sounds
+
+priv const MBC_BW_Q: f32 = 0.70710678
+priv const MBC_UP_FLOOR_DB: f64 = -72.0
+priv const MBC_UP_GATE_DB: f64 = -84.0
+priv const MBC_MAX_UP_DB: f64 = 18.0
+priv const MBC_MAX_DOWN_DB: f64 = 48.0
+priv const MBC_LN10_OVER_20: f64 = 0.11512925464970229
+
+/// 2nd-order Butterworth allpass matching the exact phase of `LP4(hz) + HP4(hz)` in `f64`.
+@budget(max_heap_allocs: 0)
+priv fn mbc_ap2(rate: SampleRate, hz: f32) -> RateBiquad64 {
+    let (_, cs, alpha) = peq_trig(rate, hz, MBC_BW_Q)
+    arr_rbj64_norm(1.0 - alpha, -2.0 * cs, 1.0 + alpha, 1.0 + alpha, -2.0 * cs, 1.0 - alpha)
+}
+
+/// Mono 2-way Linkwitz-Riley 24 dB/oct (LR4) splitter in `f64`.
+priv struct MbcLr4 {
+    lp1: RateBiquad64
+    lp2: RateBiquad64
+    hp1: RateBiquad64
+    hp2: RateBiquad64
+}
+
+priv fn mbc_lr4_new() -> MbcLr4 {
+    let id = RateBiquad64.identity()
+    MbcLr4 { lp1: id, lp2: id, hp1: id, hp2: id }
+}
+
+priv fn mbc_lr4_set(mut x: MbcLr4, rate: SampleRate, hz: f32) {
+    let lp = RateBiquad64.lowpass(rate, hz, MBC_BW_Q)
+    let hp = RateBiquad64.highpass(rate, hz, MBC_BW_Q)
+    x.lp1.set_coeffs(lp); x.lp2.set_coeffs(lp)
+    x.hp1.set_coeffs(hp); x.hp2.set_coeffs(hp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbc_lr4_reset(mut x: MbcLr4) {
+    x.lp1.reset(); x.lp2.reset(); x.hp1.reset(); x.hp2.reset()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbc_lr4_flush(mut x: MbcLr4) {
+    x.lp1.flush(); x.lp2.flush(); x.hp1.flush(); x.hp2.flush()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbc_lr4_step(mut x: MbcLr4, s: f64) -> (f64, f64) {
+    let lo = x.lp2.step_f64(x.lp1.step_f64(s))
+    let hi = x.hp2.step_f64(x.hp1.step_f64(s))
+    (lo, hi)
+}
+
+/// Mono 4-way phase-coherent LR4 crossover tree (`sum == AP2(f1)*AP2(f2)*AP2(f3)`).
+priv struct MbcXover4 {
+    mid: MbcLr4
+    lo: MbcLr4
+    hi: MbcLr4
+    ap_lo_f3: RateBiquad64
+    ap_hi_f1: RateBiquad64
+}
+
+priv fn mbc_xo4_new() -> MbcXover4 {
+    let id = RateBiquad64.identity()
+    MbcXover4 { mid: mbc_lr4_new(), lo: mbc_lr4_new(), hi: mbc_lr4_new(), ap_lo_f3: id, ap_hi_f1: id }
+}
+
+priv fn mbc_xo4_set(mut x: MbcXover4, rate: SampleRate, f1: f32, f2: f32, f3: f32) {
+    mbc_lr4_set(mut x.mid, rate, f2)
+    mbc_lr4_set(mut x.lo, rate, f1)
+    mbc_lr4_set(mut x.hi, rate, f3)
+    x.ap_lo_f3.set_coeffs(mbc_ap2(rate, f3))
+    x.ap_hi_f1.set_coeffs(mbc_ap2(rate, f1))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbc_xo4_reset(mut x: MbcXover4) {
+    mbc_lr4_reset(mut x.mid); mbc_lr4_reset(mut x.lo); mbc_lr4_reset(mut x.hi)
+    x.ap_lo_f3.reset(); x.ap_hi_f1.reset()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbc_xo4_flush(mut x: MbcXover4) {
+    mbc_lr4_flush(mut x.mid); mbc_lr4_flush(mut x.lo); mbc_lr4_flush(mut x.hi)
+    x.ap_lo_f3.flush(); x.ap_hi_f1.flush()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbc_xo4_step(mut x: MbcXover4, s: f64) -> [f64; 4] {
+    let (lh, hh) = mbc_lr4_step(mut x.mid, s)
+    let lh_p = x.ap_lo_f3.step_f64(lh)
+    let hh_p = x.ap_hi_f1.step_f64(hh)
+    let (b0, b1) = mbc_lr4_step(mut x.lo, lh_p)
+    let (b2, b3) = mbc_lr4_step(mut x.hi, hh_p)
+    [b0, b1, b2, b3]
+}
+
+/// Per-band dynamics configuration for [[MultibandComp]] (`Copy`).
+///
+/// `down_ratio > 1` applies downward compression above `down_thresh_db` (`< 1` expands upward).
+/// `up_ratio > 1` applies upward compression below `up_thresh_db` (gated cleanly below `-72 dBFS`
+/// so silence stays silent); `up_ratio < 1` applies downward expansion below `up_thresh_db`.
+@derive(Copy, Eq, Show)
+pub struct MbBandSpec {
+    pub down_thresh_db: f32 = -18.0
+    pub down_ratio: f32 = 2.0
+    pub up_thresh_db: f32 = -42.0
+    pub up_ratio: f32 = 1.0
+    pub attack_ms: f32 = 10.0
+    pub release_ms: f32 = 120.0
+    pub knee_db: f32 = 4.0
+    pub gain_db: f32 = 0.0
+    pub bypass: bool = false
+    pub solo: bool = false
+}
+
+/// Configuration for [[MultibandComp]].
+@derive(Eq, Show)
+pub struct MultibandCompSpec {
+    /// Low / low-mid LR4 crossover in Hz (`40..500`).
+    pub cross_low_hz: f32 = 120.0
+    /// Low-mid / high-mid LR4 crossover in Hz (`250..4000`).
+    pub cross_mid_hz: f32 = 1000.0
+    /// High-mid / high LR4 crossover in Hz (`1500..16000`).
+    pub cross_high_hz: f32 = 5000.0
+    pub bands: [MbBandSpec; 4] = [MbBandSpec {}; 4]
+    pub key: KeySource = .Internal
+    /// Phase-aligned parallel wet/dry mix (`0..1`).
+    pub mix: f32 = 1.0
+    /// Global output gain in dB (`-36..+24`).
+    pub output_db: f32 = 0.0
+}
+
+/// Transparent unity-ratio preset (all 4 bands flat, useful as a starting point).
+pub fn MultibandCompSpec.transparent() -> MultibandCompSpec {
+    let b = MbBandSpec { down_thresh_db: -12.0, down_ratio: 1.0, up_ratio: 1.0 }
+    MultibandCompSpec { bands: [b, b, b, b] }
+}
+
+/// Vocal control preset: tames proximity lows, boxy low-mids, presence peaks, and air.
+pub fn MultibandCompSpec.vocal_control() -> MultibandCompSpec {
+    MultibandCompSpec {
+        cross_low_hz: 180.0, cross_mid_hz: 900.0, cross_high_hz: 4500.0,
+        bands: [
+            MbBandSpec { down_thresh_db: -22.0, down_ratio: 3.0, attack_ms: 15.0, release_ms: 140.0, knee_db: 6.0 },
+            MbBandSpec { down_thresh_db: -20.0, down_ratio: 2.2, attack_ms: 12.0, release_ms: 120.0, knee_db: 6.0 },
+            MbBandSpec { down_thresh_db: -18.0, down_ratio: 2.8, attack_ms: 4.0, release_ms: 90.0, knee_db: 5.0 },
+            MbBandSpec { down_thresh_db: -22.0, down_ratio: 3.5, attack_ms: 1.5, release_ms: 70.0, knee_db: 4.0 },
+        ],
+    }
+}
+
+/// Gentle mastering glue preset across four balanced bands.
+pub fn MultibandCompSpec.glue_master() -> MultibandCompSpec {
+    MultibandCompSpec {
+        cross_low_hz: 110.0, cross_mid_hz: 1200.0, cross_high_hz: 6000.0,
+        bands: [
+            MbBandSpec { down_thresh_db: -16.0, down_ratio: 1.6, attack_ms: 25.0, release_ms: 180.0, knee_db: 8.0 },
+            MbBandSpec { down_thresh_db: -18.0, down_ratio: 1.5, attack_ms: 18.0, release_ms: 150.0, knee_db: 8.0 },
+            MbBandSpec { down_thresh_db: -18.0, down_ratio: 1.5, attack_ms: 12.0, release_ms: 120.0, knee_db: 8.0 },
+            MbBandSpec { down_thresh_db: -20.0, down_ratio: 1.6, attack_ms: 8.0, release_ms: 100.0, knee_db: 8.0 },
+        ],
+    }
+}
+
+/// Energetic upward+downward density preset that lifts quiet detail and tames peaks.
+pub fn MultibandCompSpec.punch_upward() -> MultibandCompSpec {
+    MultibandCompSpec {
+        cross_low_hz: 130.0, cross_mid_hz: 1100.0, cross_high_hz: 4800.0,
+        bands: [
+            MbBandSpec { down_thresh_db: -16.0, down_ratio: 4.0, up_thresh_db: -38.0, up_ratio: 2.5, attack_ms: 10.0, release_ms: 140.0, knee_db: 4.0 },
+            MbBandSpec { down_thresh_db: -18.0, down_ratio: 3.5, up_thresh_db: -40.0, up_ratio: 2.2, attack_ms: 8.0, release_ms: 120.0, knee_db: 4.0 },
+            MbBandSpec { down_thresh_db: -18.0, down_ratio: 4.0, up_thresh_db: -40.0, up_ratio: 2.5, attack_ms: 4.0, release_ms: 90.0, knee_db: 4.0 },
+            MbBandSpec { down_thresh_db: -20.0, down_ratio: 4.5, up_thresh_db: -42.0, up_ratio: 3.0, attack_ms: 2.0, release_ms: 80.0, knee_db: 4.0 },
+        ],
+        mix: 0.5,
+    }
+}
+
+/// 4-band phase-coherent LR4 multiband compressor/expander (`Module` + `Effect`).
+pub struct MultibandComp {
+    priv spec: MultibandCompSpec
+    priv rate: SampleRate
+    priv xo_l: MbcXover4
+    priv xo_r: MbcXover4
+    priv sc_l: MbcXover4
+    priv sc_r: MbcXover4
+    priv att_a: [f64; 4]
+    priv rel_a: [f64; 4]
+    priv band_gain: [f64; 4]
+    priv det_env: [f64; 4]
+    priv det_rel_a: f64
+    priv env_db: [f64; 4]
+    priv last_gr: [f32; 4]
+    priv any_solo: bool
+    priv mix: f64
+    priv out_gain: f64
+}
+
+priv fn mbc_recalc(mut c: MultibandComp) {
+    let max_f = (0.44 * c.rate.hz()).to_f32()
+    let f1 = peq_san_f32(c.spec.cross_low_hz, 120.0, 30.0, std.f32.min(2000.0, max_f * 0.25))
+    let f2 = peq_san_f32(c.spec.cross_mid_hz, 1000.0, f1 * 1.3, std.f32.min(8000.0, max_f * 0.55))
+    let f3 = peq_san_f32(c.spec.cross_high_hz, 5000.0, f2 * 1.3, max_f)
+    mbc_xo4_set(mut c.xo_l, c.rate, f1, f2, f3)
+    mbc_xo4_set(mut c.xo_r, c.rate, f1, f2, f3)
+    mbc_xo4_set(mut c.sc_l, c.rate, f1, f2, f3)
+    mbc_xo4_set(mut c.sc_r, c.rate, f1, f2, f3)
+    let solo = false
+    for b in 0..4 {
+        let bs = c.spec.bands[b]
+        c.att_a[b] = c.rate.smooth_alpha(peq_san_f32(bs.attack_ms, 10.0, 0.1, 300.0), 1).to_f64()
+        c.rel_a[b] = c.rate.smooth_alpha(peq_san_f32(bs.release_ms, 120.0, 5.0, 2000.0), 1).to_f64()
+        c.band_gain[b] = db_to_lin(peq_san_f32(bs.gain_db, 0.0, -36.0, 24.0)).to_f64()
+        if bs.solo { solo = true }
+    }
+    c.any_solo = solo
+    c.det_rel_a = c.rate.smooth_alpha(25.0, 1).to_f64()
+    c.mix = peq_san_f32(c.spec.mix, 1.0, 0.0, 1.0).to_f64()
+    c.out_gain = db_to_lin(peq_san_f32(c.spec.output_db, 0.0, -36.0, 24.0)).to_f64()
+}
+
+/// Creates a [[MultibandComp]] from `spec` (call `prepare` before `process`).
+pub fn MultibandComp.new(move spec: MultibandCompSpec) -> MultibandComp {
+    let c = MultibandComp {
+        spec: move spec,
+        rate: SampleRate.studio(),
+        xo_l: mbc_xo4_new(), xo_r: mbc_xo4_new(),
+        sc_l: mbc_xo4_new(), sc_r: mbc_xo4_new(),
+        att_a: [0.01; 4], rel_a: [0.001; 4], band_gain: [1.0; 4],
+        det_env: [0.0; 4], det_rel_a: 0.001,
+        env_db: [0.0; 4], last_gr: [0.0; 4],
+        any_solo: false, mix: 1.0, out_gain: 1.0,
+    }
+    mbc_recalc(mut c)
+    c
+}
+
+/// Updates crossover and band settings without reallocating.
+pub fn MultibandComp.set_spec(mut c: MultibandComp, move spec: MultibandCompSpec) {
+    c.spec = move spec
+    mbc_recalc(mut c)
+}
+
+/// Returns per-band gain reduction in dB (positive = attenuation, negative = upward boost).
+@inline
+pub fn MultibandComp.band_gr_db(c: MultibandComp) -> [f32; 4] { c.last_gr }
+
+/// Computes signed gain reduction in dB (positive cuts, negative boosts) for one band.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbc_target_gr(in_db: f64, bs: MbBandSpec) -> f64 {
+    let d_thr = peq_san_f32(bs.down_thresh_db, -18.0, -72.0, 12.0).to_f64()
+    let d_rat = peq_san_f32(bs.down_ratio, 1.0, 0.25, 40.0).to_f64()
+    let u_thr = peq_san_f32(bs.up_thresh_db, -42.0, -72.0, 0.0).to_f64()
+    let u_rat = peq_san_f32(bs.up_ratio, 1.0, 0.25, 20.0).to_f64()
+    let knee = peq_san_f32(bs.knee_db, 4.0, 0.0, 24.0).to_f64()
+    let half = 0.5 * knee
+    let gr: f64 = 0.0
+
+    // Above down_thresh_db: downward compression (d_rat > 1) or upward expansion (d_rat < 1).
+    if (d_rat - 1.0).abs() > 1.0e-4 {
+        let over = in_db - d_thr
+        let slope = 1.0 - 1.0 / d_rat
+        if knee > 1.0e-6 && over > -half && over < half {
+            let t = over + half
+            gr += slope * (t * t) / (2.0 * knee)
+        } else if over >= half {
+            gr += slope * over
+        }
+    }
+
+    // Below up_thresh_db: upward compression (u_rat > 1) or downward expansion (u_rat < 1).
+    if (u_rat - 1.0).abs() > 1.0e-4 && in_db < u_thr {
+        let under = u_thr - std.f64.max(in_db, MBC_UP_FLOOR_DB)
+        if u_rat > 1.0 {
+            if in_db > MBC_UP_GATE_DB {
+                let gate = clamp_f64((in_db - MBC_UP_GATE_DB) / (MBC_UP_FLOOR_DB - MBC_UP_GATE_DB), 0.0, 1.0)
+                let boost = under * (1.0 - 1.0 / u_rat) * gate
+                gr -= boost
+            }
+        } else {
+            let cut = (u_thr - in_db) * (1.0 / u_rat - 1.0)
+            gr += cut
+        }
+    }
+    clamp_f64(gr, -MBC_MAX_UP_DB, MBC_MAX_DOWN_DB)
+}
+
+impl Module for MultibandComp {
+    fn prepare(mut c: MultibandComp, spec: StreamSpec) {
+        c.rate = spec.rate
+        mbc_recalc(mut c)
+        c.reset(spec.seed)
+    }
+
+    fn reset(mut c: MultibandComp, _seed: u64) {
+        mbc_xo4_reset(mut c.xo_l); mbc_xo4_reset(mut c.xo_r)
+        mbc_xo4_reset(mut c.sc_l); mbc_xo4_reset(mut c.sc_r)
+        c.det_env = [0.0; 4]
+        c.env_db = [0.0; 4]
+        c.last_gr = [0.0; 4]
+    }
+
+    fn describe(c: MultibandComp, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: c.spec.mix, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -36.0, hi: 24.0, nominal: c.spec.output_db, scale: .Db, unit: .Db, role: .Mix })
+    }
+
+    fn configure(mut c: MultibandComp, v: [f32]) {
+        if v.len() < 2 { return }
+        c.spec.mix = v[0]
+        c.spec.output_db = v[1]
+        c.mix = peq_san_f32(v[0], 1.0, 0.0, 1.0).to_f64()
+        c.out_gain = db_to_lin(peq_san_f32(v[1], 0.0, -36.0, 24.0)).to_f64()
+    }
+}
+
+impl Effect for MultibandComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut c: MultibandComp, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        let ext = c.spec.key is .External
+        if lo == 0 {
+            mbc_xo4_flush(mut c.xo_l); mbc_xo4_flush(mut c.xo_r)
+            if ext { mbc_xo4_flush(mut c.sc_l); mbc_xo4_flush(mut c.sc_r) }
+        }
+        let mx = c.mix
+        let dry_w = 1.0 - mx
+        let og = c.out_gain
+        let any_solo = c.any_solo
+        for i in lo..hi {
+            let xl = peq_san_in(io.l[i])
+            let xr = peq_san_in(io.r[i])
+            let bl = mbc_xo4_step(mut c.xo_l, xl)
+            let br = mbc_xo4_step(mut c.xo_r, xr)
+            let (sl, sr) = if ext {
+                (mbc_xo4_step(mut c.sc_l, peq_san_in(key.l[i])),
+                 mbc_xo4_step(mut c.sc_r, peq_san_in(key.r[i])))
+            } else {
+                (bl, br)
+            }
+            let dry_l = bl[0] + bl[1] + bl[2] + bl[3]
+            let dry_r = br[0] + br[1] + br[2] + br[3]
+            let wet_l: f64 = 0.0
+            let wet_r: f64 = 0.0
+            let gr_peak: f32 = 0.0
+            for b in 0..4 {
+                let bs = c.spec.bands[b]
+                if any_solo && !bs.solo {
+                    c.last_gr[b] = 0.0
+                    continue
+                }
+                if bs.bypass {
+                    c.last_gr[b] = 0.0
+                    wet_l += bl[b]
+                    wet_r += br[b]
+                    continue
+                }
+                let pk0 = std.f64.max(sl[b].abs(), sr[b].abs())
+                let de = if pk0 > c.det_env[b] { pk0 } else { c.det_env[b] + c.det_rel_a * (pk0 - c.det_env[b]) }
+                c.det_env[b] = if de < 1.0e-30 { 0.0 } else { de }
+                let in_db = if de > 1.0e-6 { 20.0 * std.f64.log10(de) } else { -120.0 }
+                let tgt = mbc_target_gr(in_db, bs)
+                let cur = c.env_db[b]
+                let a = if tgt.abs() > cur.abs() { c.att_a[b] } else { c.rel_a[b] }
+                let nxt = cur + a * (tgt - cur)
+                let gr = if nxt.abs() < 1.0e-7 { 0.0 } else { nxt }
+                c.env_db[b] = gr
+                let gr_f = gr.to_f32()
+                c.last_gr[b] = gr_f
+                if gr_f > gr_peak { gr_peak = gr_f }
+                let g = fast_exp((-MBC_LN10_OVER_20 * gr).to_f32()).to_f64() * c.band_gain[b]
+                wet_l += bl[b] * g
+                wet_r += br[b] * g
+            }
+            m.record(i, gr_peak)
+            io.l[i] = arr_flush_out(((dry_w * dry_l + mx * wet_l) * og).to_f32())
+            io.r[i] = arr_flush_out(((dry_w * dry_r + mx * wet_r) * og).to_f32())
+        }
+    }
+
+    fn latency(_c: MultibandComp) -> u32 { 0u32 }
+    fn tail_s(_c: MultibandComp) -> f32 { 0.04 }
+}

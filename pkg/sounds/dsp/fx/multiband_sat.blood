@@ -1,0 +1,241 @@
+/// 3-band phase-coherent Linkwitz-Riley 24 dB/oct (LR4) multiband saturator
+/// (`MultibandSat`) with per-band `SatMode` (`Soft`, `Tape`, `Tube`, `Fold`, `Rectify`),
+/// drive, mix, level, and bypass, plus phase-aligned global parallel `mix`.
+namespace sounds
+
+priv const MBS_TUBE_BIAS: f64 = 0.18
+priv const MBS_TAPE_BIAS: f64 = 0.04
+
+/// Waveshaping mode for one band of [[MultibandSat]].
+@derive(Copy, Eq, Show)
+pub enum SatMode {
+    /// Smooth symmetric hyperbolic-tangent soft saturation.
+    Soft
+    /// Warm subtly asymmetric tape-style saturation with gentle compression.
+    Tape
+    /// Even-harmonic-rich asymmetric tube-style overdrive (DC-blocked).
+    Tube
+    /// Smooth sine wavefolding for dense upper harmonics.
+    Fold
+    /// Softened full-wave rectification blended with input (DC-blocked).
+    Rectify
+}
+
+/// Per-band configuration for [[MultibandSat]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct MbSatBandSpec {
+    pub mode: SatMode = .Soft
+    /// Input drive in dB (`-12..+36`).
+    pub drive_db: f32 = 0.0
+    /// Per-band wet/dry blend (`0..1`).
+    pub mix: f32 = 1.0
+    /// Per-band output trim in dB (`-36..+24`).
+    pub level_db: f32 = 0.0
+    pub bypass: bool = false
+}
+
+/// Configuration for [[MultibandSat]] (`Copy`, 64 bytes).
+@derive(Copy, Eq, Show)
+pub struct MultibandSatSpec {
+    /// Low / mid LR4 crossover in Hz (`40..1500`).
+    pub cross_low_hz: f32 = 200.0
+    /// Mid / high LR4 crossover in Hz (`400..16000`).
+    pub cross_high_hz: f32 = 3000.0
+    pub bands: [MbSatBandSpec; 3] = [MbSatBandSpec {}; 3]
+    /// Phase-aligned global wet/dry mix (`0..1`).
+    pub mix: f32 = 1.0
+    /// Global output gain in dB (`-36..+24`).
+    pub output_db: f32 = 0.0
+}
+
+/// Mono 3-way phase-coherent LR4 crossover (`sum == AP2(f1)*AP2(f2)`).
+priv struct MbsXover3 {
+    lo: MbcLr4
+    hi: MbcLr4
+    ap_lo: RateBiquad64
+}
+
+priv fn mbs_xo3_new() -> MbsXover3 {
+    MbsXover3 { lo: mbc_lr4_new(), hi: mbc_lr4_new(), ap_lo: RateBiquad64.identity() }
+}
+
+priv fn mbs_xo3_set(mut x: MbsXover3, rate: SampleRate, f1: f32, f2: f32) {
+    mbc_lr4_set(mut x.lo, rate, f1)
+    mbc_lr4_set(mut x.hi, rate, f2)
+    x.ap_lo.set_coeffs(mbc_ap2(rate, f2))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbs_xo3_reset(mut x: MbsXover3) {
+    mbc_lr4_reset(mut x.lo); mbc_lr4_reset(mut x.hi); x.ap_lo.reset()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbs_xo3_flush(mut x: MbsXover3) {
+    mbc_lr4_flush(mut x.lo); mbc_lr4_flush(mut x.hi); x.ap_lo.flush()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbs_xo3_step(mut x: MbsXover3, s: f64) -> [f64; 3] {
+    let (lo, rest) = mbc_lr4_step(mut x.lo, s)
+    let lo_p = x.ap_lo.step_f64(lo)
+    let (mid, hi) = mbc_lr4_step(mut x.hi, rest)
+    [lo_p, mid, hi]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbs_shape(x: f64, drv: f64, mode: SatMode, tape_by: f64, tube_by: f64) -> f64 {
+    let u = x * drv
+    match mode {
+        .Soft => arr_tanh_fast(u)
+        .Tape => {
+            let y = arr_tanh_fast(u + MBS_TAPE_BIAS) - tape_by
+            y / (1.0 + 0.08 * y * y)
+        }
+        .Tube => {
+            let y = arr_tanh_fast(u + MBS_TUBE_BIAS) - tube_by
+            clamp_f64(y, -1.2, 1.2)
+        }
+        .Fold => std.f64.sin(clamp_f64(u, -24.0, 24.0))
+        .Rectify => {
+            let r = std.f64.sqrt(u * u + 1.0e-6) - 1.0e-3
+            arr_tanh_fast(0.75 * r + 0.25 * u)
+        }
+    }
+}
+
+/// 3-band phase-coherent LR4 multiband saturator (`Module` + `Effect`).
+pub struct MultibandSat {
+    priv spec: MultibandSatSpec
+    priv rate: SampleRate
+    priv xo_l: MbsXover3
+    priv xo_r: MbsXover3
+    priv dc_l: [RateDc; 3]
+    priv dc_r: [RateDc; 3]
+    priv drive: [f64; 3]
+    priv bmix: [f64; 3]
+    priv level: [f64; 3]
+    priv mix: f64
+    priv out_gain: f64
+    priv tape_by: f64
+    priv tube_by: f64
+}
+
+priv fn mbs_recalc(mut s: MultibandSat) {
+    let max_f = (0.44 * s.rate.hz()).to_f32()
+    let f1 = peq_san_f32(s.spec.cross_low_hz, 200.0, 30.0, std.f32.min(4000.0, max_f * 0.45))
+    let f2 = peq_san_f32(s.spec.cross_high_hz, 3000.0, f1 * 1.4, max_f)
+    mbs_xo3_set(mut s.xo_l, s.rate, f1, f2)
+    mbs_xo3_set(mut s.xo_r, s.rate, f1, f2)
+    for b in 0..3 {
+        let bs = s.spec.bands[b]
+        s.drive[b] = db_to_lin(peq_san_f32(bs.drive_db, 0.0, -12.0, 36.0)).to_f64()
+        s.bmix[b] = peq_san_f32(bs.mix, 1.0, 0.0, 1.0).to_f64()
+        s.level[b] = db_to_lin(peq_san_f32(bs.level_db, 0.0, -36.0, 24.0)).to_f64()
+    }
+    s.mix = peq_san_f32(s.spec.mix, 1.0, 0.0, 1.0).to_f64()
+    s.out_gain = db_to_lin(peq_san_f32(s.spec.output_db, 0.0, -36.0, 24.0)).to_f64()
+}
+
+/// Creates a [[MultibandSat]] from `spec` (call `prepare` before `process`).
+pub fn MultibandSat.new(spec: MultibandSatSpec) -> MultibandSat {
+    let dc = RateDc.new()
+    let s = MultibandSat {
+        spec,
+        rate: SampleRate.studio(),
+        xo_l: mbs_xo3_new(), xo_r: mbs_xo3_new(),
+        dc_l: [dc, dc, dc], dc_r: [dc, dc, dc],
+        drive: [1.0; 3], bmix: [1.0; 3], level: [1.0; 3],
+        mix: 1.0, out_gain: 1.0,
+        tape_by: arr_tanh_fast(MBS_TAPE_BIAS),
+        tube_by: arr_tanh_fast(MBS_TUBE_BIAS),
+    }
+    mbs_recalc(mut s)
+    s
+}
+
+/// Updates crossover and band saturation settings without reallocating.
+pub fn MultibandSat.set_spec(mut s: MultibandSat, spec: MultibandSatSpec) {
+    s.spec = spec
+    mbs_recalc(mut s)
+}
+
+impl Module for MultibandSat {
+    fn prepare(mut s: MultibandSat, spec: StreamSpec) {
+        s.rate = spec.rate
+        for b in 0..3 {
+            s.dc_l[b].prepare(spec.rate, 12.0)
+            s.dc_r[b].prepare(spec.rate, 12.0)
+        }
+        mbs_recalc(mut s)
+        s.reset(spec.seed)
+    }
+
+    fn reset(mut s: MultibandSat, _seed: u64) {
+        mbs_xo3_reset(mut s.xo_l); mbs_xo3_reset(mut s.xo_r)
+        for b in 0..3 {
+            s.dc_l[b].reset(); s.dc_r[b].reset()
+        }
+    }
+
+    fn describe(s: MultibandSat, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.spec.mix, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -36.0, hi: 24.0, nominal: s.spec.output_db, scale: .Db, unit: .Db, role: .Mix })
+    }
+
+    fn configure(mut s: MultibandSat, v: [f32]) {
+        if v.len() < 2 { return }
+        s.spec.mix = v[0]; s.spec.output_db = v[1]
+        s.mix = peq_san_f32(v[0], 1.0, 0.0, 1.0).to_f64()
+        s.out_gain = db_to_lin(peq_san_f32(v[1], 0.0, -36.0, 24.0)).to_f64()
+    }
+}
+
+impl Effect for MultibandSat {
+    @budget(max_heap_allocs: 0)
+    fn process(mut s: MultibandSat, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            mbs_xo3_flush(mut s.xo_l); mbs_xo3_flush(mut s.xo_r)
+            for b in 0..3 { s.dc_l[b].flush(); s.dc_r[b].flush() }
+        }
+        let mx = s.mix
+        let dry_w = 1.0 - mx
+        let og = s.out_gain
+        for i in lo..hi {
+            let bl = mbs_xo3_step(mut s.xo_l, peq_san_in(io.l[i]))
+            let br = mbs_xo3_step(mut s.xo_r, peq_san_in(io.r[i]))
+            let dry_l = bl[0] + bl[1] + bl[2]
+            let dry_r = br[0] + br[1] + br[2]
+            let wet_l: f64 = 0.0
+            let wet_r: f64 = 0.0
+            for b in 0..3 {
+                let bs = s.spec.bands[b]
+                if bs.bypass {
+                    wet_l += bl[b]; wet_r += br[b]
+                    continue
+                }
+                let sl0 = mbs_shape(bl[b], s.drive[b], bs.mode, s.tape_by, s.tube_by)
+                let sr0 = mbs_shape(br[b], s.drive[b], bs.mode, s.tape_by, s.tube_by)
+                let (sl, sr) = if bs.mode is .Tube || bs.mode is .Rectify || bs.mode is .Tape {
+                    (s.dc_l[b].step(sl0.to_f32()).to_f64(), s.dc_r[b].step(sr0.to_f32()).to_f64())
+                } else {
+                    (sl0, sr0)
+                }
+                let bm = s.bmix[b]
+                let lv = s.level[b]
+                wet_l += ((1.0 - bm) * bl[b] + bm * sl) * lv
+                wet_r += ((1.0 - bm) * br[b] + bm * sr) * lv
+            }
+            io.l[i] = arr_flush_out(((dry_w * dry_l + mx * wet_l) * og).to_f32())
+            io.r[i] = arr_flush_out(((dry_w * dry_r + mx * wet_r) * og).to_f32())
+        }
+    }
+
+    fn latency(_s: MultibandSat) -> u32 { 0u32 }
+    fn tail_s(_s: MultibandSat) -> f32 { 0.03 }
+}

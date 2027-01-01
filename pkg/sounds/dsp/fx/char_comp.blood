@@ -1,0 +1,401 @@
+/// Multi-topology channel compressor (`ChannelComp`) offering four distinct, brand-free
+/// dynamics circuits: `Vca`, `Opto`, `Fet` (with `smash` all-in mode), and `VariMu`.
+/// Supports external sidechain via [[KeySource]], sidechain HPF/LPF, exact-latency
+/// lookahead (`0..10 ms`), `stereo_link`, Stereo or Mid/Side routing, and
+/// latency-compensated parallel `mix`.
+namespace sounds
+
+priv const CCP_MAX_LOOKAHEAD_MS: f32 = 10.0
+priv const CCP_BW_Q: f32 = 0.70710678
+priv const CCP_LN10_OVER_20: f64 = 0.11512925464970229
+priv const CCP_VARIMU_BIAS: f64 = 0.08
+priv const CCP_FET_BIAS: f64 = 0.03
+
+/// Compressor circuit topology for [[ChannelComp]].
+@derive(Copy, Eq, Show)
+pub enum CompStyle {
+    /// Clean, tight RMS/peak feedforward compressor (`1:1..20:1`).
+    Vca
+    /// Smooth soft-knee optical-style compressor with dual-stage program-dependent release.
+    Opto
+    /// Ultra-fast peak compressor (down to `0.02 ms` attack) with subtle harmonic grit.
+    Fet
+    /// Gentle feedback-style variable-gain compressor whose ratio rises with overdrive.
+    VariMu
+}
+
+/// Channel routing for [[ChannelComp]].
+@derive(Copy, Eq, Show)
+pub enum CompRouting {
+    Stereo
+    MidSide
+}
+
+/// Configuration for [[ChannelComp]] (`Copy`, `<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct ChannelCompSpec {
+    pub style: CompStyle = .Vca
+    pub routing: CompRouting = .Stereo
+    pub key: KeySource = .Internal
+    /// Enables high-ratio all-in mode on `.Fet` (ignored on other styles).
+    pub smash: bool = false
+    /// Threshold in dBFS (`-60..0`).
+    pub thresh_db: f32 = -18.0
+    /// Compression ratio (`1..20`).
+    pub ratio: f32 = 4.0
+    /// Attack time in ms (`0.02..200`).
+    pub attack_ms: f32 = 10.0
+    /// Release time in ms (`10..2000`).
+    pub release_ms: f32 = 120.0
+    /// Soft-knee width in dB (`0..24`).
+    pub knee_db: f32 = 4.0
+    /// Makeup gain in dB (`-24..+24`).
+    pub makeup_db: f32 = 0.0
+    /// Sidechain highpass cutoff in Hz (`20..500`; `<= 10` disables).
+    pub sc_hp_hz: f32 = 0.0
+    /// Sidechain lowpass cutoff in Hz (`500..20000`; `<= 0` disables).
+    pub sc_lp_hz: f32 = 0.0
+    /// Lookahead delay in ms (`0..10`; takes effect on `prepare`).
+    pub lookahead_ms: f32 = 0.0
+    /// Stereo/M-S detector linking (`0` = dual-mono, `1` = fully linked).
+    pub stereo_link: f32 = 1.0
+    /// Parallel wet/dry mix (`0..1`, dry path is latency-compensated).
+    pub mix: f32 = 1.0
+}
+
+/// Clean, transparent VCA channel preset.
+pub fn ChannelCompSpec.vca_clean() -> ChannelCompSpec {
+    ChannelCompSpec { style: .Vca, thresh_db: -18.0, ratio: 3.0, attack_ms: 10.0, release_ms: 100.0, knee_db: 3.0 }
+}
+
+/// Smooth optical vocal-leveling preset with program-dependent release.
+pub fn ChannelCompSpec.opto_vocal() -> ChannelCompSpec {
+    ChannelCompSpec { style: .Opto, thresh_db: -20.0, ratio: 3.5, attack_ms: 12.0, release_ms: 250.0, knee_db: 10.0, sc_hp_hz: 80.0 }
+}
+
+/// Fast, punchy FET tracking preset.
+pub fn ChannelCompSpec.fet_punch() -> ChannelCompSpec {
+    ChannelCompSpec { style: .Fet, thresh_db: -16.0, ratio: 4.0, attack_ms: 0.3, release_ms: 80.0, knee_db: 1.5 }
+}
+
+/// Aggressive FET all-in parallel drum-room preset.
+pub fn ChannelCompSpec.fet_smash() -> ChannelCompSpec {
+    ChannelCompSpec { style: .Fet, smash: true, thresh_db: -22.0, ratio: 20.0, attack_ms: 0.05, release_ms: 120.0, knee_db: 1.0, mix: 0.5 }
+}
+
+/// Warm, gentle variable-mu bus/program preset.
+pub fn ChannelCompSpec.vari_mu_warm() -> ChannelCompSpec {
+    ChannelCompSpec { style: .VariMu, thresh_db: -16.0, ratio: 2.5, attack_ms: 15.0, release_ms: 220.0, knee_db: 12.0, sc_hp_hz: 60.0 }
+}
+
+/// Multi-topology stereo/M-S channel compressor (`Module` + `Effect`).
+pub struct ChannelComp {
+    priv spec: ChannelCompSpec
+    priv rate: SampleRate
+    priv delay: DryLine
+    priv sc_hp_l: RateBiquad64
+    priv sc_hp_r: RateBiquad64
+    priv sc_lp_l: RateBiquad64
+    priv sc_lp_r: RateBiquad64
+    priv use_hp: bool
+    priv use_lp: bool
+    priv att_a: f64
+    priv rel_fast_a: f64
+    priv rel_slow_a: f64
+    priv mem_att_a: f64
+    priv rms_a: f64
+    priv thresh: f64
+    priv ratio: f64
+    priv knee: f64
+    priv makeup: f64
+    priv link: f64
+    priv mix: f64
+    priv rms_l: f64
+    priv rms_r: f64
+    priv gr_l: f64
+    priv gr_r: f64
+    priv mem_l: f64
+    priv mem_r: f64
+    priv last_gr_db: f32
+    priv vm_bias_y: f64
+    priv fet_bias_y: f64
+}
+
+priv fn ccp_recalc(mut c: ChannelComp) {
+    let s = c.spec
+    let smash = s.style is .Fet && s.smash
+    let thr = peq_san_f32(s.thresh_db, -18.0, -60.0, 12.0) - (if smash { 4.0 } else { 0.0 })
+    c.thresh = thr.to_f64()
+    c.ratio = if smash { 20.0 } else { peq_san_f32(s.ratio, 4.0, 1.0, 20.0).to_f64() }
+    let raw_knee = peq_san_f32(s.knee_db, 4.0, 0.0, 24.0)
+    let raw_att = peq_san_f32(s.attack_ms, 10.0, 0.02, 200.0)
+    let raw_rel = peq_san_f32(s.release_ms, 120.0, 10.0, 2000.0)
+    match s.style {
+        .Vca => {
+            c.knee = raw_knee.to_f64()
+            c.att_a = c.rate.smooth_alpha(raw_att, 1).to_f64()
+            c.rel_fast_a = c.rate.smooth_alpha(raw_rel, 1).to_f64()
+            c.rel_slow_a = c.rel_fast_a
+            c.mem_att_a = 0.0
+        }
+        .Opto => {
+            c.knee = std.f32.max(raw_knee, 8.0).to_f64()
+            c.att_a = c.rate.smooth_alpha(std.f32.max(raw_att, 5.0), 1).to_f64()
+            let fast_ms = clamp_f32(raw_rel * 0.28, 45.0, 120.0)
+            let slow_ms = clamp_f32(raw_rel * 4.5, 500.0, 1500.0)
+            c.rel_fast_a = c.rate.smooth_alpha(fast_ms, 1).to_f64()
+            c.rel_slow_a = c.rate.smooth_alpha(slow_ms, 1).to_f64()
+            c.mem_att_a = c.rate.smooth_alpha(180.0, 1).to_f64()
+        }
+        .Fet => {
+            c.knee = std.f32.min(raw_knee, 2.0).to_f64()
+            let att_ms = clamp_f32(raw_att, 0.02, 80.0)
+            let rel_ms = if smash { clamp_f32(raw_rel * 0.75, 25.0, 1200.0) } else { raw_rel }
+            c.att_a = c.rate.smooth_alpha(att_ms, 1).to_f64()
+            c.rel_fast_a = c.rate.smooth_alpha(rel_ms, 1).to_f64()
+            c.rel_slow_a = c.rel_fast_a
+            c.mem_att_a = 0.0
+        }
+        .VariMu => {
+            c.knee = std.f32.max(raw_knee, 10.0).to_f64()
+            c.att_a = c.rate.smooth_alpha(std.f32.max(raw_att, 2.0), 1).to_f64()
+            c.rel_fast_a = c.rate.smooth_alpha(raw_rel, 1).to_f64()
+            c.rel_slow_a = c.rate.smooth_alpha(clamp_f32(raw_rel * 2.5, 150.0, 1500.0), 1).to_f64()
+            c.mem_att_a = c.rate.smooth_alpha(140.0, 1).to_f64()
+        }
+    }
+    c.rms_a = c.rate.smooth_alpha(8.0, 1).to_f64()
+    c.makeup = db_to_lin(peq_san_f32(s.makeup_db, 0.0, -24.0, 24.0)).to_f64()
+    c.link = peq_san_f32(s.stereo_link, 1.0, 0.0, 1.0).to_f64()
+    c.mix = peq_san_f32(s.mix, 1.0, 0.0, 1.0).to_f64()
+
+    if std.f32.is_finite(s.sc_hp_hz) && s.sc_hp_hz > 10.0 {
+        let hp = RateBiquad64.highpass(c.rate, clamp_f32(s.sc_hp_hz, 20.0, 500.0), CCP_BW_Q)
+        c.sc_hp_l.set_coeffs(hp)
+        c.sc_hp_r.set_coeffs(hp)
+        c.use_hp = true
+    } else {
+        c.sc_hp_l.reset()
+        c.sc_hp_r.reset()
+        c.use_hp = false
+    }
+    let max_lp = (0.47 * c.rate.hz()).to_f32()
+    if std.f32.is_finite(s.sc_lp_hz) && s.sc_lp_hz > 0.0 && s.sc_lp_hz < max_lp {
+        let lp = RateBiquad64.lowpass(c.rate, clamp_f32(s.sc_lp_hz, 500.0, max_lp), CCP_BW_Q)
+        c.sc_lp_l.set_coeffs(lp)
+        c.sc_lp_r.set_coeffs(lp)
+        c.use_lp = true
+    } else {
+        c.sc_lp_l.reset()
+        c.sc_lp_r.reset()
+        c.use_lp = false
+    }
+}
+
+/// Creates a [[ChannelComp]] from `spec` (call `prepare` before `process`).
+pub fn ChannelComp.new(spec: ChannelCompSpec) -> ChannelComp {
+    let id = RateBiquad64.identity()
+    let c = ChannelComp {
+        spec,
+        rate: SampleRate.studio(),
+        delay: DryLine.new(),
+        sc_hp_l: id, sc_hp_r: id,
+        sc_lp_l: id, sc_lp_r: id,
+        use_hp: false, use_lp: false,
+        att_a: 0.01, rel_fast_a: 0.001, rel_slow_a: 0.0005, mem_att_a: 0.0, rms_a: 0.002,
+        thresh: -18.0, ratio: 4.0, knee: 4.0, makeup: 1.0, link: 1.0, mix: 1.0,
+        rms_l: 0.0, rms_r: 0.0, gr_l: 0.0, gr_r: 0.0, mem_l: 0.0, mem_r: 0.0,
+        last_gr_db: 0.0,
+        vm_bias_y: arr_tanh_fast(CCP_VARIMU_BIAS),
+        fet_bias_y: arr_tanh_fast(CCP_FET_BIAS),
+    }
+    ccp_recalc(mut c)
+    c
+}
+
+/// Updates live compressor parameters without reallocating; `lookahead_ms` applies on `prepare`.
+pub fn ChannelComp.set_spec(mut c: ChannelComp, spec: ChannelCompSpec) {
+    c.spec = spec
+    ccp_recalc(mut c)
+}
+
+/// Returns the most recent gain reduction in dB (`>= 0`).
+@inline
+pub fn ChannelComp.gain_reduction_db(c: ChannelComp) -> f32 { c.last_gr_db }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ccp_curve(in_db: f64, thresh: f64, ratio: f64, knee: f64, style: CompStyle) -> f64 {
+    let over = in_db - thresh
+    let half = 0.5 * knee
+    if over <= -half { return 0.0 }
+    let eff_ratio = if style is .VariMu {
+        // Ratio rises smoothly with overdrive above threshold.
+        let od = std.f64.max(0.0, over + half)
+        let lo_r = std.f64.min(1.5, ratio)
+        lo_r + (ratio * 1.4 - lo_r) * (od / (od + 12.0))
+    } else {
+        ratio
+    }
+    let slope = 1.0 - 1.0 / std.f64.max(1.0, eff_ratio)
+    if knee > 1.0e-6 && over < half {
+        let t = over + half
+        slope * (t * t) / (2.0 * knee)
+    } else {
+        slope * over
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ccp_step_env(
+    target: f64, mut gr: f64, mut mem: f64,
+    att_a: f64, rf_a: f64, rs_a: f64, mem_a: f64, style: CompStyle,
+) -> f64 {
+    if style is .Opto || style is .VariMu {
+        let ma = if target > mem { mem_a } else { rs_a }
+        mem = mem + ma * (target - mem)
+        if mem < 1.0e-9 { mem = 0.0 }
+        let a = if target > gr { att_a } else { rf_a }
+        gr = gr + a * (target - gr)
+        if gr < 1.0e-9 { gr = 0.0 }
+        let weight = if style is .Opto { 0.55 } else { 0.30 }
+        std.f64.max(gr, (1.0 - weight) * gr + weight * mem)
+    } else {
+        let a = if target > gr { att_a } else { rf_a }
+        gr = gr + a * (target - gr)
+        if gr < 1.0e-9 { gr = 0.0 }
+        gr
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ccp_color(x: f64, gr_db: f64, style: CompStyle, smash: bool, vm_by: f64, fet_by: f64) -> f64 {
+    match style {
+        .Fet => {
+            let drv = if smash { 1.35 + 0.03 * std.f64.min(gr_db, 20.0) } else { 1.0 + 0.015 * std.f64.min(gr_db, 16.0) }
+            (arr_tanh_fast(x * drv + CCP_FET_BIAS) - fet_by) / drv
+        }
+        .VariMu => {
+            let drv = 1.08 + 0.01 * std.f64.min(gr_db, 12.0)
+            (arr_tanh_fast(x * drv + CCP_VARIMU_BIAS) - vm_by) / drv
+        }
+        _ => x
+    }
+}
+
+impl Module for ChannelComp {
+    fn prepare(mut c: ChannelComp, spec: StreamSpec) {
+        c.rate = spec.rate
+        let la_ms = peq_san_f32(c.spec.lookahead_ms, 0.0, 0.0, CCP_MAX_LOOKAHEAD_MS)
+        let lat = spec.rate.frames_ms(la_ms).to_u32()
+        c.delay.prepare(lat)
+        ccp_recalc(mut c)
+        c.reset(spec.seed)
+    }
+
+    fn reset(mut c: ChannelComp, _seed: u64) {
+        c.delay.reset()
+        c.sc_hp_l.reset(); c.sc_hp_r.reset()
+        c.sc_lp_l.reset(); c.sc_lp_r.reset()
+        c.rms_l = 0.0; c.rms_r = 0.0
+        c.gr_l = 0.0; c.gr_r = 0.0
+        c.mem_l = 0.0; c.mem_r = 0.0
+        c.last_gr_db = 0.0
+    }
+
+    fn describe(c: ChannelComp, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "thresh_db", label: "Threshold", lo: -60.0, hi: 0.0, nominal: c.spec.thresh_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, nominal: c.spec.ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.02, hi: 200.0, nominal: c.spec.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 2000.0, nominal: c.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "knee_db", label: "Knee", lo: 0.0, hi: 24.0, nominal: c.spec.knee_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "makeup_db", label: "Makeup", lo: -24.0, hi: 24.0, nominal: c.spec.makeup_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: c.spec.mix, scale: .Linear, role: .Mix })
+    }
+
+    fn configure(mut c: ChannelComp, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = c.spec
+        s.thresh_db = v[0]; s.ratio = v[1]; s.attack_ms = v[2]; s.release_ms = v[3]
+        s.knee_db = v[4]; s.makeup_db = v[5]; s.mix = v[6]
+        c.set_spec(s)
+    }
+}
+
+impl Effect for ChannelComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut c: ChannelComp, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            if c.use_hp { c.sc_hp_l.flush(); c.sc_hp_r.flush() }
+            if c.use_lp { c.sc_lp_l.flush(); c.sc_lp_r.flush() }
+            if c.rms_l < 1.0e-30 { c.rms_l = 0.0 }
+            if c.rms_r < 1.0e-30 { c.rms_r = 0.0 }
+        }
+        let ext = c.spec.key is .External
+        let ms = c.spec.routing is .MidSide
+        let style = c.spec.style
+        let smash = style is .Fet && c.spec.smash
+        let is_vm = style is .VariMu
+        let is_vca = style is .Vca
+        let link = c.link
+        let mx = c.mix
+        let dry_w = 1.0 - mx
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let sl0 = if ext { peq_san_in(key.l[i]) } else { xl.to_f64() }
+            let sr0 = if ext { peq_san_in(key.r[i]) } else { xr.to_f64() }
+            let (sa, sb) = if ms { (0.5 * (sl0 + sr0), 0.5 * (sl0 - sr0)) } else { (sl0, sr0) }
+            let fa = if c.use_hp { c.sc_hp_l.step_f64(sa) } else { sa }
+            let fb = if c.use_hp { c.sc_hp_r.step_f64(sb) } else { sb }
+            let da = if c.use_lp { c.sc_lp_l.step_f64(fa) } else { fa }
+            let db = if c.use_lp { c.sc_lp_r.step_f64(fb) } else { fb }
+
+            c.rms_l = c.rms_l + c.rms_a * (da * da - c.rms_l)
+            c.rms_r = c.rms_r + c.rms_a * (db * db - c.rms_r)
+            let (la, lb) = if is_vca {
+                (0.55 * da.abs() + 0.45 * std.f64.sqrt(std.f64.max(0.0, c.rms_l)),
+                 0.55 * db.abs() + 0.45 * std.f64.sqrt(std.f64.max(0.0, c.rms_r)))
+            } else if style is .Opto {
+                (0.35 * da.abs() + 0.65 * std.f64.sqrt(std.f64.max(0.0, c.rms_l)),
+                 0.35 * db.abs() + 0.65 * std.f64.sqrt(std.f64.max(0.0, c.rms_r)))
+            } else {
+                (da.abs(), db.abs())
+            }
+            let pk = std.f64.max(la, lb)
+            let det_a = la + link * (pk - la)
+            let det_b = lb + link * (pk - lb)
+            let dba = if det_a > 1.0e-6 { 20.0 * std.f64.log10(det_a) } else { -120.0 }
+            let dbb = if det_b > 1.0e-6 { 20.0 * std.f64.log10(det_b) } else { -120.0 }
+            let fb_a = if is_vm { 0.35 * c.gr_l } else { 0.0 }
+            let fb_b = if is_vm { 0.35 * c.gr_r } else { 0.0 }
+            let ta = ccp_curve(dba - fb_a, c.thresh, c.ratio, c.knee, style)
+            let tb = ccp_curve(dbb - fb_b, c.thresh, c.ratio, c.knee, style)
+            let gra = ccp_step_env(ta, mut c.gr_l, mut c.mem_l, c.att_a, c.rel_fast_a, c.rel_slow_a, c.mem_att_a, style)
+            let grb = ccp_step_env(tb, mut c.gr_r, mut c.mem_r, c.att_a, c.rel_fast_a, c.rel_slow_a, c.mem_att_a, style)
+            let gr_pk = std.f64.max(gra, grb).to_f32()
+            c.last_gr_db = gr_pk
+            m.record(i, gr_pk)
+
+            let (dl_f, dr_f) = c.delay.step(xl, xr)
+            let dl = dl_f.to_f64()
+            let dr = dr_f.to_f64()
+            let (xa, xb) = if ms { (0.5 * (dl + dr), 0.5 * (dl - dr)) } else { (dl, dr) }
+            let ga = fast_exp((-CCP_LN10_OVER_20 * gra).to_f32()).to_f64() * c.makeup
+            let gb = fast_exp((-CCP_LN10_OVER_20 * grb).to_f32()).to_f64() * c.makeup
+            let wa = ccp_color(xa * ga, gra, style, smash, c.vm_bias_y, c.fet_bias_y)
+            let wb = ccp_color(xb * gb, grb, style, smash, c.vm_bias_y, c.fet_bias_y)
+            let (wl, wr) = if ms { (wa + wb, wa - wb) } else { (wa, wb) }
+            io.l[i] = arr_flush_out((dry_w * dl + mx * wl).to_f32())
+            io.r[i] = arr_flush_out((dry_w * dr + mx * wr).to_f32())
+        }
+    }
+
+    fn latency(c: ChannelComp) -> u32 { c.delay.latency() }
+    fn tail_s(_c: ChannelComp) -> f32 { 0.0 }
+}
