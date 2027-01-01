@@ -1,0 +1,467 @@
+/// Unified `PluginInstance` dispatching all 25 instruments and effects with sample-accurate
+/// event slicing, 64-frame quantum alignment, latency-compensated bypass, `BSP1` state
+/// serialization, NaN/Inf sanitization, and strictly zero-allocation `process()`.
+namespace sounds.plugins
+
+/// Prepared, single-owner DAW plugin instance stored behind an opaque `std.hot` handle.
+pub struct PluginInstance {
+    priv plugin_idx: u32
+    priv is_fx: bool
+    priv id_hash: u32
+    priv sample_rate: u32
+    priv preset_count: u32
+    priv param_count: u64
+    priv p_ids: [u32; 48]
+    priv p_flags: [u32; 48]
+    priv p_min: [f64; 48]
+    priv p_max: [f64; 48]
+    priv p_def: [f64; 48]
+    priv vals: [f64; 48]
+    priv bpm: f32
+    priv frame: u64
+    priv lat: u32
+    priv bypass_dry: sounds.DryLine
+    priv in_buf: Vec<PluginEvent>
+    priv piano: Vec<PlgPiano>
+    priv keys: Vec<PlgKeys>
+    priv organ: Vec<PlgSynthBank<sounds.TonewheelOrgan>>
+    priv poly: Vec<PlgSynthBank<sounds.AnalogPoly>>
+    priv fm: Vec<PlgSynthBank<sounds.FmSynth>>
+    priv wt: Vec<PlgSynthBank<sounds.WavetableSynth>>
+    priv wc: Vec<PlgSynthBank<sounds.WestCoastSynth>>
+    priv drums: Vec<PlgSynthBank<sounds.AnalogDrumSynth>>
+    priv fx_mix: Vec<PlgFxMix>
+    priv fx_cr: Vec<PlgFxCreative>
+}
+
+/// Constructs a prepared `PluginInstance`, or `.None` on invalid index or sample rate.
+pub fn PluginInstance.new(plugin_idx: u32, sample_rate: u32, _max_block: u32, seed: u64) -> Option<PluginInstance> {
+    if sample_rate < PLG_MIN_SR || sample_rate > PLG_MAX_SR { return .None }
+    let .Some(meta) = plg_meta(plugin_idx) else { return .None }
+    let rate = sounds.SampleRate.from_hz(sample_rate) catch { sounds.RateError { .. } => return .None }
+    let spec = sounds.StreamSpec { rate, taps: .Off, seed, trace_s: 0.0 }
+    let plist = plg_params(plugin_idx)
+    let pcount = std.num.min(plist.len(), PLG_MAX_PARAMS)
+    let p_ids: [u32; 48] = [0u32; 48]
+    let p_flags: [u32; 48] = [0u32; 48]
+    let p_min: [f64; 48] = [0.0; 48]
+    let p_max: [f64; 48] = [1.0; 48]
+    let p_def: [f64; 48] = [0.0; 48]
+    let vals: [f64; 48] = [0.0; 48]
+    for i in 0..pcount {
+        p_ids[i] = plist[i].id
+        p_flags[i] = plist[i].flags
+        p_min[i] = plist[i].min
+        p_max[i] = plist[i].max
+        let d = plg_snap_param(plist[i].flags, plist[i].min, plist[i].max, plist[i].def, plist[i].def)
+        p_def[i] = d
+        vals[i] = d
+    }
+
+    let inst = PluginInstance {
+        plugin_idx,
+        is_fx: meta.kind == KIND_EFFECT,
+        id_hash: plg_fnv1a_32(meta.id),
+        sample_rate,
+        preset_count: meta.preset_count,
+        param_count: pcount,
+        p_ids, p_flags, p_min, p_max, p_def, vals,
+        bpm: 120.0, frame: 0, lat: 0u32,
+        bypass_dry: sounds.DryLine.new(),
+        in_buf: Vec.with_capacity(PLG_MAX_IN_EVENTS),
+        piano: [], keys: [], organ: [], poly: [], fm: [], wt: [], wc: [], drums: [],
+        fx_mix: [], fx_cr: [],
+    }
+
+    match plugin_idx {
+        0u32 => { let .Some(e) = plg_piano_new(spec) else { return .None }; inst.piano.push(move e) }
+        1u32 => { let .Some(e) = plg_keys_new(spec) else { return .None }; inst.keys.push(move e) }
+        2u32 => { let .Some(e) = plg_organ_new(spec) else { return .None }; inst.organ.push(move e) }
+        3u32 => { let .Some(e) = plg_poly_new(spec) else { return .None }; inst.poly.push(move e) }
+        4u32 => { let .Some(e) = plg_fm_new(spec) else { return .None }; inst.fm.push(move e) }
+        5u32 => { let .Some(e) = plg_wt_new(spec) else { return .None }; inst.wt.push(move e) }
+        6u32 => { let .Some(e) = plg_wc_new(spec) else { return .None }; inst.wc.push(move e) }
+        7u32 => { let .Some(e) = plg_drums_new(spec) else { return .None }; inst.drums.push(move e) }
+        _ => {
+            if plg_is_fx_mix(plugin_idx) {
+                let fx = plg_fx_mix_new(plugin_idx, spec)
+                inst.fx_mix.push(move fx)
+            } else {
+                let fx = plg_fx_creative_new(plugin_idx, spec)
+                inst.fx_cr.push(move fx)
+            }
+        }
+    }
+
+    plg_inst_apply(mut inst)
+    let lat = if !inst.fx_mix.is_empty() {
+        plg_fx_mix_latency(inst.fx_mix[0])
+    } else if !inst.fx_cr.is_empty() {
+        plg_fx_creative_latency(inst.fx_cr[0])
+    } else if !inst.piano.is_empty() {
+        plg_piano_latency(inst.piano[0])
+    } else {
+        0u32
+    }
+    inst.lat = lat
+    if inst.is_fx && lat > 0u32 {
+        inst.bypass_dry.prepare(lat)
+    }
+    .Some(inst)
+}
+
+@inline
+priv fn plg_find_param(inst: PluginInstance, param_id: u32) -> Option<u64> {
+    let idx = param_id.to_u64()
+    if idx < inst.param_count && inst.p_ids[idx] == param_id { return .Some(idx) }
+    for i in 0..inst.param_count {
+        if inst.p_ids[i] == param_id { return .Some(i) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plg_inst_apply(mut inst: PluginInstance) {
+    let v = inst.vals
+    match inst.plugin_idx {
+        0u32 => plg_piano_apply_params(mut inst.piano[0], v)
+        1u32 => plg_keys_apply(mut inst.keys[0], v)
+        2u32 => plg_bank_apply(mut inst.organ[0], v)
+        3u32 => plg_bank_apply(mut inst.poly[0], v)
+        4u32 => plg_bank_apply(mut inst.fm[0], v)
+        5u32 => plg_bank_apply(mut inst.wt[0], v)
+        6u32 => plg_bank_apply(mut inst.wc[0], v)
+        7u32 => plg_bank_apply(mut inst.drums[0], v)
+        _ => {
+            if !inst.fx_mix.is_empty() { plg_fx_mix_apply(mut inst.fx_mix[0], v) }
+            else { plg_fx_creative_apply(mut inst.fx_cr[0], v, inst.bpm) }
+        }
+    }
+}
+
+/// Resets DSP state while preserving current parameter values.
+@budget(max_heap_allocs: 0)
+pub fn PluginInstance.reset(mut inst: PluginInstance) {
+    let v = inst.vals
+    inst.frame = 0
+    inst.bypass_dry.reset()
+    match inst.plugin_idx {
+        0u32 => plg_piano_reset(mut inst.piano[0], v)
+        1u32 => plg_keys_reset(mut inst.keys[0], v)
+        2u32 => plg_bank_reset(mut inst.organ[0], v)
+        3u32 => plg_bank_reset(mut inst.poly[0], v)
+        4u32 => plg_bank_reset(mut inst.fm[0], v)
+        5u32 => plg_bank_reset(mut inst.wt[0], v)
+        6u32 => plg_bank_reset(mut inst.wc[0], v)
+        7u32 => plg_bank_reset(mut inst.drums[0], v)
+        _ => {
+            if !inst.fx_mix.is_empty() { plg_fx_mix_reset(mut inst.fx_mix[0]) }
+            else { plg_fx_creative_reset(mut inst.fx_cr[0]) }
+        }
+    }
+}
+
+/// Returns processing latency in frames (for DAW PDC).
+pub fn PluginInstance.latency_frames(inst: PluginInstance) -> u32 { inst.lat }
+
+/// Returns estimated tail length in frames.
+pub fn PluginInstance.tail_frames(inst: PluginInstance) -> u32 {
+    let ts: f32 = if !inst.fx_mix.is_empty() {
+        plg_fx_mix_tail_s(inst.fx_mix[0])
+    } else if !inst.fx_cr.is_empty() {
+        plg_fx_creative_tail_s(inst.fx_cr[0])
+    } else {
+        match inst.plugin_idx {
+            0u32 => 4.0, 1u32 => 2.0, 2u32 => 1.0,
+            3u32 | 5u32 => 3.0, 4u32 | 6u32 => 2.0, _ => 1.5,
+        }
+    }
+    if !std.f32.is_finite(ts) || ts <= 0.0 { return 0u32 }
+    let capped = if ts > 60.0 { 60.0 } else { ts }
+    std.f64.ceil(capped.to_f64() * inst.sample_rate.to_f64()).to_u32()
+}
+
+/// Returns the current physical value of `param_id`, or `.None` if unknown.
+pub fn PluginInstance.get_param(inst: PluginInstance, param_id: u32) -> Option<f64> {
+    let .Some(i) = plg_find_param(inst, param_id) else { return .None }
+    .Some(inst.vals[i])
+}
+
+/// Sets `param_id` to `value` (clamped/snapped) and applies it immediately (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn PluginInstance.set_param(mut inst: PluginInstance, param_id: u32, value: f64) -> bool {
+    if !std.f64.is_finite(value) { return false }
+    let .Some(i) = plg_find_param(inst, param_id) else { return false }
+    inst.vals[i] = plg_snap_param(inst.p_flags[i], inst.p_min[i], inst.p_max[i], inst.p_def[i], value)
+    plg_inst_apply(mut inst)
+    true
+}
+
+/// Loads factory preset `preset_idx`, updating all parameter values cleanly.
+pub fn PluginInstance.load_preset(mut inst: PluginInstance, preset_idx: u32) -> bool {
+    if preset_idx >= inst.preset_count { return false }
+    for i in 0..inst.param_count { inst.vals[i] = inst.p_def[i] }
+    if inst.plugin_idx == PLG_PIANO {
+        plg_piano_preset_vals(preset_idx, mut inst.vals)
+    } else if inst.plugin_idx <= PLG_ANALOG_DRUMS {
+        plg_synth_preset_vals(inst.plugin_idx, preset_idx, mut inst.vals)
+    } else if plg_is_fx_mix(inst.plugin_idx) {
+        plg_fx_mix_preset_vals(inst.plugin_idx, preset_idx, mut inst.vals)
+    } else {
+        plg_fx_creative_preset_vals(inst.plugin_idx, preset_idx, mut inst.vals)
+    }
+    for i in 0..inst.param_count {
+        inst.vals[i] = plg_snap_param(inst.p_flags[i], inst.p_min[i], inst.p_max[i], inst.p_def[i], inst.vals[i])
+    }
+    plg_inst_apply(mut inst)
+    true
+}
+
+/// Returns the exact byte size of the `BSP1` state blob.
+pub fn PluginInstance.state_size(inst: PluginInstance) -> u64 {
+    PLG_STATE_HEADER + inst.param_count * PLG_STATE_ENTRY + PLG_STATE_TRAILER
+}
+
+/// Writes the `BSP1` state blob into `out`.
+pub fn PluginInstance.state_save(inst: PluginInstance, mut out: [u8]) -> bool {
+    let total = inst.state_size()
+    if out.len() < total { return false }
+    let body = total - PLG_STATE_TRAILER
+    out[0] = 'B'; out[1] = 'S'; out[2] = 'P'; out[3] = '1'
+    plg_put_u32_le(mut out, 4, PLG_STATE_VERSION)
+    plg_put_u32_le(mut out, 8, inst.id_hash)
+    plg_put_u32_le(mut out, 12, inst.param_count.to_u32())
+    for i in 0..inst.param_count {
+        let off = PLG_STATE_HEADER + i * PLG_STATE_ENTRY
+        plg_put_u32_le(mut out, off, inst.p_ids[i])
+        plg_put_u64_le(mut out, off + 4, std.f64.to_bits(inst.vals[i]))
+    }
+    let crc = plg_crc32(out, body)
+    plg_put_u32_le(mut out, body, crc)
+    true
+}
+
+/// Validates and atomically loads a `BSP1` state blob (no mutation on error).
+pub fn PluginInstance.state_load(mut inst: PluginInstance, data: [u8]) -> bool {
+    if data.len() < PLG_STATE_HEADER + PLG_STATE_TRAILER { return false }
+    if data[0] != 'B' || data[1] != 'S' || data[2] != 'P' || data[3] != '1' { return false }
+    if plg_get_u32_le(data, 4) != PLG_STATE_VERSION { return false }
+    if plg_get_u32_le(data, 8) != inst.id_hash { return false }
+    let cnt = plg_get_u32_le(data, 12).to_u64()
+    if cnt > PLG_MAX_PARAMS { return false }
+    let body = PLG_STATE_HEADER + cnt * PLG_STATE_ENTRY
+    if data.len() != body + PLG_STATE_TRAILER { return false }
+    if plg_crc32(data, body) != plg_get_u32_le(data, body) { return false }
+
+    let staged = inst.vals
+    for i in 0..cnt {
+        let off = PLG_STATE_HEADER + i * PLG_STATE_ENTRY
+        let pid = plg_get_u32_le(data, off)
+        let val = std.f64.from_bits(plg_get_u64_le(data, off + 4))
+        if !std.f64.is_finite(val) { return false }
+        let .Some(idx) = plg_find_param(inst, pid) else { return false }
+        staged[idx] = plg_snap_param(inst.p_flags[idx], inst.p_min[idx], inst.p_max[idx], inst.p_def[idx], val)
+    }
+    inst.vals = staged
+    plg_inst_apply(mut inst)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plg_dispatch_event(mut inst: PluginInstance, ev: PluginEvent, mut params_dirty: bool) {
+    if ev.kind == EV_PARAM_VALUE {
+        if !std.f64.is_finite(ev.value) { return }
+        if plg_find_param(inst, ev.param_id) is .Some(i) {
+            inst.vals[i] = plg_snap_param(inst.p_flags[i], inst.p_min[i], inst.p_max[i], inst.p_def[i], ev.value)
+            params_dirty = true
+        }
+        return
+    }
+    if ev.kind == EV_TRANSPORT {
+        if std.f64.is_finite(ev.value) && ev.value >= 20.0 && ev.value <= 400.0 {
+            let nb = ev.value.to_f32()
+            if (nb - inst.bpm).abs() > 1.0e-4 {
+                inst.bpm = nb
+                if inst.plugin_idx == PLG_DELAY { params_dirty = true }
+            }
+        }
+        if inst.is_fx { return }
+    }
+    if inst.is_fx { return }
+    if params_dirty {
+        plg_inst_apply(mut inst)
+        params_dirty = false
+    }
+    let v = inst.vals
+    match inst.plugin_idx {
+        0u32 => plg_piano_event(mut inst.piano[0], ev, v)
+        1u32 => plg_keys_event(mut inst.keys[0], ev, v)
+        2u32 => plg_bank_event(mut inst.organ[0], ev, v)
+        3u32 => plg_bank_event(mut inst.poly[0], ev, v)
+        4u32 => plg_bank_event(mut inst.fm[0], ev, v)
+        5u32 => plg_bank_event(mut inst.wt[0], ev, v)
+        6u32 => plg_bank_event(mut inst.wc[0], ev, v)
+        7u32 => plg_bank_event(mut inst.drums[0], ev, v)
+        _ => {}
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plg_render_fx_seg(
+    mut inst: PluginInstance,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+    lo: u64,
+    hi: u64,
+    mut gr_db: f32,
+) {
+    let bypassed = inst.vals[0] >= 0.5
+    let has_in = in_l.len() >= hi && in_r.len() >= hi
+    let is_mix = !inst.fx_mix.is_empty()
+    let ext_mix = if is_mix { inst.fx_mix[0].ext_mix } else { inst.fx_cr[0].ext_mix }
+    let ext_gain = if is_mix { inst.fx_mix[0].ext_gain } else { inst.fx_cr[0].ext_gain }
+    let io = sounds.StereoBlock {}
+    let key = sounds.StereoBlock {}
+    let meter = sounds.Meter {}
+    let pos = lo
+    while pos < hi {
+        let q_lo = inst.frame & 63u64
+        let n = std.num.min(hi - pos, sounds.QUANTUM - q_lo)
+        let q_hi = q_lo + n
+        for i in 0..n {
+            let sl = if has_in { plg_sanitize_f32(in_l[pos + i]) } else { 0.0 }
+            let sr = if has_in { plg_sanitize_f32(in_r[pos + i]) } else { 0.0 }
+            io.l[q_lo + i] = sl
+            io.r[q_lo + i] = sr
+            key.l[q_lo + i] = sl
+            key.r[q_lo + i] = sr
+        }
+        if bypassed {
+            for i in 0..n {
+                let (dl, dr) = inst.bypass_dry.step(key.l[q_lo + i], key.r[q_lo + i])
+                out_l[pos + i] = dl
+                out_r[pos + i] = dr
+            }
+        } else {
+            let ctx = sounds.ProcessContext { frame: inst.frame - q_lo, lo: q_lo, hi: q_hi, bpm: inst.bpm }
+            if is_mix {
+                let g = plg_fx_mix_process(mut inst.fx_mix[0], ctx, key, mut io, mut meter)
+                if g.abs() > gr_db.abs() { gr_db = g }
+            } else {
+                plg_fx_creative_process(mut inst.fx_cr[0], ctx, key, mut io, mut meter)
+            }
+            let dry_w = 1.0 - ext_mix
+            for i in 0..n {
+                let (dl, dr) = inst.bypass_dry.step(key.l[q_lo + i], key.r[q_lo + i])
+                let wl = plg_sanitize_f32(io.l[q_lo + i]) * ext_gain
+                let wr = plg_sanitize_f32(io.r[q_lo + i]) * ext_gain
+                out_l[pos + i] = plg_sanitize_f32(dl * dry_w + wl * ext_mix)
+                out_r[pos + i] = plg_sanitize_f32(dr * dry_w + wr * ext_mix)
+            }
+        }
+        inst.frame += n
+        pos += n
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plg_render_seg(
+    mut inst: PluginInstance,
+    in_l: [f32],
+    in_r: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+    lo: u64,
+    hi: u64,
+    mut gr_db: f32,
+) {
+    if lo >= hi { return }
+    if inst.is_fx {
+        plg_render_fx_seg(mut inst, in_l, in_r, mut out_l, mut out_r, lo, hi, mut gr_db)
+        return
+    }
+    match inst.plugin_idx {
+        0u32 => plg_piano_render(mut inst.piano[0], mut out_l, mut out_r, lo, hi)
+        1u32 => plg_keys_render(mut inst.keys[0], mut out_l, mut out_r, lo, hi)
+        2u32 => plg_bank_render(mut inst.organ[0], mut out_l, mut out_r, lo, hi)
+        3u32 => plg_bank_render(mut inst.poly[0], mut out_l, mut out_r, lo, hi)
+        4u32 => plg_bank_render(mut inst.fm[0], mut out_l, mut out_r, lo, hi)
+        5u32 => plg_bank_render(mut inst.wt[0], mut out_l, mut out_r, lo, hi)
+        6u32 => plg_bank_render(mut inst.wc[0], mut out_l, mut out_r, lo, hi)
+        7u32 => plg_bank_render(mut inst.drums[0], mut out_l, mut out_r, lo, hi)
+        _ => {}
+    }
+    inst.frame += hi - lo
+}
+
+/// Processes one planar stereo block with sample-accurate `events`. Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PluginInstance.process(
+    mut inst: PluginInstance,
+    events: [PluginEvent],
+    in_l: [f32],
+    in_r: [f32],
+    mut out_l: [f32],
+    mut out_r: [f32],
+    mut meters_out: [f32],
+) -> bool {
+    let n = out_l.len()
+    if out_r.len() != n { return false }
+    if inst.is_fx && in_l.len() != 0 && in_l.len() < n { return false }
+    let max_off: u32 = if n > 0 { (n - 1).to_u32() } else { 0u32 }
+
+    inst.in_buf.clear()
+    let take = std.num.min(events.len(), PLG_MAX_IN_EVENTS)
+    for i in 0..take {
+        let ev = events[i]
+        if ev.offset > max_off { ev.offset = max_off }
+        inst.in_buf.push(ev)
+        let j = inst.in_buf.len() - 1
+        while j > 0 && inst.in_buf[j].offset < inst.in_buf[j - 1].offset {
+            let prev = inst.in_buf[j - 1]
+            inst.in_buf[j - 1] = inst.in_buf[j]
+            inst.in_buf[j] = prev
+            j -= 1
+        }
+    }
+
+    let pos: u64 = 0
+    let gr_db: f32 = 0.0
+    let dirty = false
+    let en = inst.in_buf.len()
+    for i in 0..en {
+        let ev = inst.in_buf[i]
+        let off = ev.offset.to_u64()
+        if off > pos {
+            if dirty { plg_inst_apply(mut inst); dirty = false }
+            plg_render_seg(mut inst, in_l, in_r, mut out_l, mut out_r, pos, off, mut gr_db)
+            pos = off
+        }
+        plg_dispatch_event(mut inst, ev, mut dirty)
+    }
+    if dirty {
+        plg_inst_apply(mut inst)
+    }
+    if pos < n {
+        plg_render_seg(mut inst, in_l, in_r, mut out_l, mut out_r, pos, n, mut gr_db)
+    }
+
+    let pk_l: f32 = 0.0
+    let pk_r: f32 = 0.0
+    for i in 0..n {
+        let l = out_l[i]
+        let r = out_r[i]
+        if !std.f32.is_finite(l) || l.abs() < 1.1754944e-38 { out_l[i] = 0.0 }
+        else if l.abs() > pk_l { pk_l = l.abs() }
+        if !std.f32.is_finite(r) || r.abs() < 1.1754944e-38 { out_r[i] = 0.0 }
+        else if r.abs() > pk_r { pk_r = r.abs() }
+    }
+    if meters_out.len() >= 3 {
+        meters_out[0] = pk_l
+        meters_out[1] = pk_r
+        meters_out[2] = if std.f32.is_finite(gr_db) { gr_db } else { 0.0 }
+    }
+    true
+}
