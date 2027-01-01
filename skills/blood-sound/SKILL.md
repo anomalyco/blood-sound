@@ -16,7 +16,8 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 88 instruments.
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 88 instruments, and
+   `./scripts/sounds sfx --list --json` lists the 143 procedural SFX presets.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
 2. **Copy the nearest example** into `examples/scores/`. The runner finds any file there with a
@@ -24,7 +25,7 @@ Run commands from the repository root.
 3. **Lint before rendering.** Call `Piece.lint()` or `Score.lint()` and fix every error.
 4. **Render.** `./scripts/sounds render <name> target/<name>.wav`
 5. **Measure.** `./scripts/sounds qa target/<name>.wav --lufs -16.5 --json`
-6. **Look.** `./scripts/sounds spec target/<name>.wav target/<name>.png`, then open the PNG.
+6. **Look.** `./scripts/sounds spec target/<name>.wav target/<name>.png --lufs -16.5`, then open the PNG.
 7. **Report** the path, length, loudness, true peak and anything that failed.
 
 `./scripts/sounds check` is the full gate (plus `./scripts/sounds pkg-smoke` when changing
@@ -52,7 +53,8 @@ and beats start at 0.
 rejects them with an error pointing to `render_instrument_notes`.
 
 Read [first-piece.md](references/first-piece.md) to write a `Piece` or `Score`,
-[foley-and-voice.md](references/foley-and-voice.md) for sound effects and speech, and
+[foley-and-voice.md](references/foley-and-voice.md) for foley and speech,
+[sfx-pack.md](references/sfx-pack.md) for the 143-preset SFX catalog, and
 [catalog.md](references/catalog.md) for every instrument, kit and preset ID.
 
 ## Touch lanes
@@ -86,7 +88,7 @@ missed its target. A passing report has an empty array.
 
 | Field | Expect |
 | --- | --- |
-| `integrated_lufs` | The target you set, within the tolerance. Default -16.5, plus or minus 0.45. |
+| `integrated_lufs` | The target you set, within the tolerance. `qa` defaults to -16.5 (+/- 0.45); `spec` and `inspect` default to -18.0 (+/- 0.50), so pass `--lufs` to match. |
 | `true_peak_dbtp` | At or below -1.8 by default |
 | `click_count`, `non_finite_samples`, `clipped_samples` | 0 |
 | `sub_side_db` | Low. High values mean stereo bass that will cancel in mono. |
@@ -113,3 +115,6 @@ others, an abrupt ending and energy where there should be none. Compare two vers
 - Do not edit `pkg/sounds/*/data/`. Those tables are generated.
 - If you render at 96 kHz or 44.1 kHz, check the result at that rate. Pianos are resampled from
   48 kHz.
+- Ship [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) whenever you redistribute the
+  WebAssembly module, the piano app or anything else that embeds the fitted instrument tables
+  (such as `jazz_grand`), speaker-cabinet IRs or measured rooms.

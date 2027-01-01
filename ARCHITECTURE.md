@@ -45,21 +45,25 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
   automation curves, `ParamTable` and `Preset` morphing, `fast_math` (including exact per-sample
   `fast_exp`), FFT, `BeatGrid`, and harmony primitives.
 - **`dsp/`**: rate-aware filter/delay/K-weight cells (`cells.blood`), `Slot<F>` and typed-pool
-  `Chain`, `ModMatrix`, `fx/` (`dynamics`, `grit`, `rotary`, `space`, `tone`), oscillators,
-  filters, saturation, `Convolver`/`StereoConvolver`, `room/` (`Room3d`, 32-line FDN, early
-  scattering, measured IR loader), `data/` (4 embedded CC-BY room IRs and 3 short 42.7 ms speaker-cabinet IRs), `MicPreamp`, `TapeMachine`, and
+  `Chain`, `ModMatrix`, `fx/` (`dynamics`, `grit`, `rotary`, `space`, `tone`, `Amp`, studio bus
+  FX, plate/chamber and spring reverbs, analog tape), oscillators, filters, saturation,
+  `Convolver`/`StereoConvolver`, `room/` (`Room3d`, hybrid room, stage capture, 32-line FDN, early
+  scattering, measured IR loader), `data/` (4 embedded CC-BY room IRs and 9 short 42.7 ms speaker-cabinet IRs), `MicPreamp`, `TapeMachine`, and
   the 64-frame `Studio` console (`console.blood`, `kernel.blood`, `events.blood`, `riser.blood`).
 - **`phys/`**: 48 kHz physical-modeling primitives, `Soundboard2D`, `SympatheticBank`,
   `KeyedInstrument`, `piano/` (`WaveguideGrand`, `ModalGrand`, `CloseGrand`, `FeltUpright`,
   64-voice `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
-  `TactileSynth`), and `data/` (generated parametric tables).
-- **`synth/`**: sample-rate-aware composable synthesis (78 catalog instruments), `exciter/`,
+  `TactileSynth`, the 8-synth SFX pack, `FartSynth`, `BodyFoley`, `FireFoley`, `RainThunderFoley`,
+  close-mic foley engines, and the 143-preset `sfx_catalog`), and `data/` (generated parametric tables).
+- **`synth/`**: sample-rate-aware composable synthesis (88 catalog instruments across 11 families), `exciter/`,
   `horn/` (H+N+T v4 engine with bandwidth-enhanced partials, OU liveness, `HornFir`, dedicated
   Harmon table support, and `HarmonCavity`), `low_brass.blood`, `woodwinds.blood`, `bowed.blood`,
   and shared `wind_polish.blood`, `reeds/` (64-harmonic `Accordion`, `BarrelOrgan`, `PipeOrgan`,
   and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 10 styles,
   shared nonlinear cymbal plates, 2-hand 2D wire-brush snare), `bass/` (4-string 192-partial
-  `UprightBass`), `data/` (generated parametric tables and Harmon mute FIR), `Mandolin`,
+  `UprightBass`, `DoubleBass`, `ElectricBass`), `keys/` (concert keys, organs, and rotary cabinet),
+  `texture/` (18 cinema, modal, and friction texture synths), `vocal/` (glottis, vocal tract,
+  phoneme/talker speech, and choirs), `data/` (generated parametric tables and Harmon mute FIR), `Mandolin`,
   `Harpsichord`, `ChamberStrings`, `MusicBox`, `bells.blood`, `plucked.blood`, `TonewheelOrgan`,
   `BrassSection`, `Resampled<P>`, and `catalog.blood`.
 - **`voice/`**: COLA STFT/ISTFT, zero-phase `f64` filtering, LPC/LSAR gap interpolation, voice
@@ -126,7 +130,7 @@ giving `cli`, `examples`, `labs`, and `studio` shared measurement code:
 
 - `qa.blood`: ITU-R BS.1770-4 LUFS (dual-mono convention on decoded mono WAVs), 4x true peak, LRA,
   Welch FFT spectral balance, stereo correlation, DC offset, click detection, and
-  `stitched_wrap_clicks` for cyclic loops.
+  `stitched_wrap_clicks` for cyclic loops, and `failed_checks` explaining each failed check and limit.
 - `ear/`: 17-axis calibrated Real-Ears perceptual scoring, 5-band HNR, onset/texture/psychoacoustic
   axes, ISO-style IR metrics, and group-stratified CV probes.
 - `fit/`: offline table fitters for horns (LS SMS + IR deconvolution + mute), upright bass, drums,
