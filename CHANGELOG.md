@@ -29,7 +29,8 @@ All notable changes to `blood-sound` are documented in this file.
   now play a concert snare with its wires on, fitted from CC0 recordings, instead of the field drum
   `RopeSnare`, which keeps its own piece. `DrumPartBuilder.roll` and `push_closed_roll` play a closed
   roll that swells, and a held note 25 (the General MIDI 2 "Snare Roll") does in a MIDI file, with
-  aftertouch for its strength.
+  aftertouch for its strength. All Notes Off and All Sound Off stop it, and a note of no length is a
+  single stroke.
 
 ### Changed
 - **One breath over slurs and trills:** on `concert_flute`, `clarinet`, `oboe`, and `piccolo`, a
