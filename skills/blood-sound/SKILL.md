@@ -16,7 +16,7 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 78 instruments.
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 88 instruments.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
 2. **Copy the nearest example** into `examples/scores/`. The runner finds any file there with a
@@ -47,7 +47,7 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 68 of the 78 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
+`Piece` accepts 78 of the 88 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
 `braam`, `modal_wood`, `modal_metal`, `modal_glass` and `swell` are `Score` synths. `catalog_render`
 rejects them with an error pointing to `render_instrument_notes`.
 
@@ -65,6 +65,7 @@ Four lanes shape a note after it starts. Values run from 0 to 1.
 | Bowed cello, rubbed and brushed bodies | Loudness | Hand or bow speed | Vibrato depth |
 | Plucked strings and basses | Palm mute | Varies | Varies |
 | `tonewheel_organ` | Swell pedal | Rotary speaker, slow to fast | Not used |
+| Voices (`choir_*`, `solo_singer`, `throat_singer`, `vocal_tract`) | Loudness (defaults to velocity) | Vibrato depth (fry above 0.7 on `vocal_tract`) | Vowel morph `Ah..Mm` (overtone on `throat_singer`) |
 
 `Bright` tilts the tone everywhere. On `tonewheel_organ`, a value above 0.5 also adds upper drawbars.
 

@@ -1,0 +1,739 @@
+/// Polyphonic, multi-singer expressive choir and solo voice engine (`Choir`, implementing `Playable`).
+///
+/// Each active note drives `1..=6` independent virtual singers with 2x-oversampled, Nyquist-safe
+/// LF glottal excitation, 5 parallel alternating-polarity `RateSvf` formant resonators (including
+/// Sundberg's singer's formant and soprano F1 tracking), chest resonance, nasal branch,
+/// cycle-modulated aspiration, soft syllable-onset articulations, and (for `ThroatSinger`) a
+/// high-Q sweeping overtone resonator. Zero allocation in `run`, strictly sub-block bit-identical.
+///
+/// Touch lanes: `Pressure` = loudness/swell (defaults to note velocity if omitted), `Bright` =
+/// vocal effort and singer's formant, `Place` = vowel morph (`Ah -> Eh -> Ee -> Oh -> Oo -> Mm`,
+/// or overtone harmonic sweep on `throat_singer`), `Speed` = vibrato depth (`0.5` = preset default).
+namespace sounds
+
+priv const CHR_VOICES: u64 = 8
+priv const CHR_SALT: u64 = 0xC401_2A17u64
+priv const CHR_DENORM: f32 = 1.0e-18
+
+/// One independent virtual singer inside a [[Choir]] voice slot.
+priv struct ChrSinger {
+    phase: f32 = 0.0
+    half_phase: f32 = 0.0
+    cycle_odd: u32 = 0u32
+    lf: VglLf = VglLf {}
+    jit: f32 = 0.0
+    shim: f32 = 1.0
+    vib_ph: f32 = 0.0
+    drift_ph: f32 = 0.0
+    drift_ph2: f32 = 0.0
+    scoop_c: f32 = 0.0
+    scoop_dec: f32 = 0.999
+    delay_rem: u64 = 0
+    age_s: f32 = 0.0
+    env: f32 = 0.0
+    rel_breath: f32 = 0.0
+    pan_l: f32 = 0.707
+    pan_r: f32 = 0.707
+    fm: [RateSvf; 5] = [RateSvf.new(); 5]
+    fm_g: [f32; 5] = [0.0; 5]
+    chest: RateSvf = RateSvf.new()
+    nasal: RateSvf = RateSvf.new()
+    nasal_g: f32 = 0.0
+    overtone: RateSvf = RateSvf.new()
+    overtone_g: f32 = 0.0
+    aa_lp: RatePole = RatePole.new()
+    air_bp: RateSvf = RateSvf.new()
+    dc: RateDc = RateDc.new()
+    rng: u64 = 1
+    seat: ChdSeat = ChdSeat { pan: 0.0, detune_c: 0.0, formant_mul: 1.0, vib_hz: 5.4, vib_cents: 12.0, vib_delay_s: 0.28, drift_hz: 0.5, drift_cents: 3.0, lag_frac: 0.0, scoop_c: -20.0, bright_off: 0.0, breath_off: 0.0 }
+    cur_tense: f32 = 0.58
+    vowel_off: f32 = 0.0
+}
+
+priv struct ChrVoice {
+    active: bool = false
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 60u8 }
+    reg: ChoirRegister = .Alto
+    base_hz: f32 = 261.63
+    vel: f32 = 0.7
+    started: u64 = 0
+    press: RdRamp = RdRamp { val: 0.7, from: 0.7, to: 0.7 }
+    has_press: bool = false
+    bright: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    bright_own: bool = false
+    place: RdRamp = RdRamp { val: 0.0, from: 0.0, to: 0.0 }
+    place_own: bool = false
+    speed: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    speed_own: bool = false
+    bend: RdRamp = RdRamp {}
+    last_l: f32 = 0.0
+    last_r: f32 = 0.0
+    ot_ph: f32 = 0.0
+}
+
+/// Rate-aware, zero-allocation polyphonic choir and solo singer `Playable`.
+pub struct Choir {
+    priv spec: ChoirSpec
+    priv init_spec: ChoirSpec
+    priv spv: u64 = 4
+    priv rate: SampleRate = SampleRate.studio()
+    priv sr: f32 = 48000.0
+    priv inv_sr: f32 = 0.000020833333
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1
+    priv voices: Vec<ChrVoice> = []
+    priv singers: Vec<ChrSinger> = []
+    priv sustain: bool = false
+    priv press_active: bool = false
+    priv press: RdRamp = RdRamp { val: 0.7, from: 0.7, to: 0.7 }
+    priv bright: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    priv place: RdRamp = RdRamp { val: 0.0, from: 0.0, to: 0.0 }
+    priv place_active: bool = false
+    priv speed: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    priv steal_l: f32 = 0.0
+    priv steal_r: f32 = 0.0
+    priv steal_dec: f32 = 0.96
+    priv shared_rng: u64 = 0x5EED_C401u64
+    priv post: Chain
+    priv hall: Chain
+    priv table: ParamTable
+    priv last_phys: [f32; 10] = [0.0; 10]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+}
+
+/// Creates a new [[Choir]] instrument; voice and singer buffers are allocated in `prepare`.
+pub fn Choir.new(spec: ChoirSpec) -> Choir {
+    let spv = std.num.max(1u64, std.num.min(CHD_MAX_SPV, spec.singers.to_u64()))
+    let post_s = ChainSpec.new()
+    let hp = if spec.kind is .Bass || spec.kind is .ThroatSinger || spec.kind is .Cathedral { 26.0 } else { 42.0 }
+    let lp = if spec.kind is .Whisper { 6600.0 } else { 13500.0 }
+    let hi_db = if spec.kind is .Whisper { -5.5 } else { -1.0 }
+    post_s.then(.Eq(EqSpec {
+        hp_hz: hp, low_hz: 150.0, low_db: if spec.kind is .Bass || spec.kind is .Cathedral { 2.0 } else { 0.8 },
+        mid1_hz: 380.0, mid1_q: 0.9, mid1_db: -0.8,
+        mid2_hz: 2900.0, mid2_q: 1.0, mid2_db: if spec.kind is .Tenor { 1.4 } else { 0.6 },
+        high_hz: 6800.0, high_db: hi_db, lp_hz: lp,
+    }))
+    post_s.then(.Comp(CompSpec { thresh_db: -10.5, ratio: 1.8, attack_ms: 28.0, release_ms: 220.0, knee_db: 8.0, hp_hz: 45.0 }))
+    let hall_s = ChainSpec.new()
+    if !spec.dry {
+        hall_s.then(.Hall(HallSpec { t60_s: clamp_f32(spec.hall_t60_s, 0.6, 5.5), damp: 0.52, hp_hz: 90.0 }))
+    }
+    let table = ParamTable.new()
+    let rows = chd_param_descs_for(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => ParamGroup {} }
+    let last_phys: [f32; 10] = [0.0; 10]
+    let n = std.num.min(CHD_PARAMS, table.len())
+    for i in 0..n { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    Choir {
+        spec, init_spec: spec, spv,
+        bright: RdRamp { val: spec.bright, from: spec.bright, to: spec.bright },
+        place: RdRamp { val: spec.vowel, from: spec.vowel, to: spec.vowel },
+        post: Chain.from_spec(post_s),
+        hall: Chain.from_spec(hall_s),
+        table, last_phys,
+    }
+}
+
+/// Sets the global tuning multiplier (`1.0` = A440).
+pub fn Choir.set_pitch(mut c: Choir, ratio: f64) {
+    c.pitch = if std.f64.is_finite(ratio) && ratio > 0.25 && ratio < 4.0 { ratio } else { 1.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_update_pans(mut c: Choir) {
+    let w = clamp_f32(c.spec.width, 0.0, 1.0)
+    let norm = 1.0 / std.f32.sqrt(c.spv.to_f32())
+    for v in 0..c.voices.len() {
+        for s in 0..c.spv {
+            let idx = v * c.spv + s
+            let p = clamp_f32(c.singers[idx].seat.pan * w, -0.92, 0.92)
+            let ang = (p + 1.0) * 0.25 * PI_F32
+            c.singers[idx].pan_l = std.f32.cos(ang) * norm
+            c.singers[idx].pan_r = std.f32.sin(ang) * norm
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_sync_params(mut c: Choir) {
+    c.pending_sync = false
+    let n = std.num.min(CHD_PARAMS, c.table.len())
+    let repan = false
+    for i in 0..n {
+        let v = c.table.physical_at(i)
+        if v == c.last_phys[i] { continue }
+        c.last_phys[i] = v
+        match i {
+            0 => {
+                c.spec.vowel = clamp_f32(v, 0.0, 1.0)
+                rd_ramp_aim(mut c.place, c.spec.vowel, 12.0, c.sr)
+                for vi in 0..c.voices.len() {
+                    if !c.voices[vi].place_own { rd_ramp_aim(mut c.voices[vi].place, c.spec.vowel, 12.0, c.sr) }
+                }
+            }
+            1 => {
+                c.spec.bright = clamp_f32(v, 0.0, 1.0)
+                rd_ramp_aim(mut c.bright, c.spec.bright, 12.0, c.sr)
+                for vi in 0..c.voices.len() {
+                    if !c.voices[vi].bright_own { rd_ramp_aim(mut c.voices[vi].bright, c.spec.bright, 12.0, c.sr) }
+                }
+            }
+            2 => { c.spec.breath = clamp_f32(v, 0.0, 1.0) }
+            3 => { c.spec.vibrato = clamp_f32(v, 0.0, 2.0) }
+            4 => { c.spec.detune = clamp_f32(v, 0.0, 2.0) }
+            5 => { c.spec.width = clamp_f32(v, 0.0, 1.0); repan = true }
+            6 => { c.spec.attack_ms = clamp_f32(v, 15.0, 260.0) }
+            7 => { c.spec.release_ms = clamp_f32(v, 50.0, 900.0) }
+            8 => { c.spec.hall_mix = clamp_f32(v, 0.0, 0.65) }
+            9 => { c.spec.gain_db = clamp_f32(v, -24.0, 12.0) }
+            _ => {}
+        }
+    }
+    c.table.clear_dirty()
+    if repan { chr_update_pans(mut c) }
+}
+
+/// Updates a voice's 5-formant, chest, nasal, and (optional) overtone filters once per quantum.
+@budget(max_heap_allocs: 0)
+priv fn chr_update_voice_filters(mut c: Choir, vi: u64) {
+    let reg = c.voices[vi].reg
+    let f0 = c.voices[vi].base_hz * fast_exp2(c.voices[vi].bend.val / 12.0)
+    let br_base = clamp_f32(c.voices[vi].bright.val, 0.0, 1.0)
+    let effort = clamp_f32(0.35 + 0.65 * (if c.voices[vi].has_press { c.voices[vi].press.val } else { c.voices[vi].vel }), 0.1, 1.0)
+    let pl = clamp_f32(c.voices[vi].place.val, 0.0, 1.0)
+    let is_throat = c.spec.kind is .ThroatSinger
+    let is_cath = c.spec.kind is .Cathedral
+    let is_whisp = c.spec.kind is .Whisper
+    let hi_cap = std.num.min(14000.0, 0.43 * c.sr)
+    let atk_kind = c.spec.attack_kind
+    let place_touched = c.voices[vi].place_own || c.place_active
+
+    for s in 0..c.spv {
+        let idx = vi * c.spv + s
+        let age = c.singers[idx].age_s
+        // Soft syllable-onset vowel transition (first ~65 ms).
+        let base_v = if is_cath && !place_touched {
+            // Rich dark Oh/Ah blend across alternating cathedral singers.
+            if (s & 1u64) == 0u64 { 0.60 } else { 0.04 }
+        } else if is_throat {
+            0.58
+        } else {
+            clamp_f32(pl + c.singers[idx].vowel_off, 0.0, 1.0)
+        }
+        let onset_u = clamp_f32(age / 0.068, 0.0, 1.0)
+        let v_pos = match atk_kind {
+            .HumM | .SoftN => 1.0 + (base_v - 1.0) * onset_u
+            .SoftL => 0.72 + (base_v - 0.72) * clamp_f32(age / 0.048, 0.0, 1.0)
+            .Pure | .BreathH => base_v
+        }
+        let row = chd_morph_formants(reg, v_pos)
+        let fmul = c.singers[idx].seat.formant_mul
+        let br = clamp_f32(br_base + c.singers[idx].seat.bright_off + 0.25 * (effort - 0.5), 0.0, 1.0)
+        // Whisper slightly widens bandwidths and shifts formants subtly with MIDI pitch for playability.
+        let wh_mul = if is_whisp { clamp_f32(0.86 + 0.0045 * (c.voices[vi].note.key.to_f32() - 48.0), 0.78, 1.24) } else { 1.0 }
+        let bw_mul = if is_whisp { 1.45 } else { 1.0 }
+        let sf_boost = 0.42 + 1.75 * br * effort
+        for k in 0..5 {
+            let f_raw = row.hz[k] * fmul * wh_mul
+            // Sundberg (1975) soprano F1 tuning: open jaw when f0 exceeds F1 so high notes soar.
+            let f_tuned = if k == 0 && !is_whisp && f0 > f_raw * 0.96 {
+                std.num.min(f0 * 1.04, 1450.0)
+            } else {
+                f_raw
+            }
+            let f_hz = clamp_f32(f_tuned, 120.0, hi_cap)
+            let bw = std.num.max(38.0, row.bw[k] * bw_mul)
+            let q = clamp_f32(f_hz / bw, 1.5, 22.0)
+            c.singers[idx].fm[k].set(c.rate, f_hz, q)
+            // Alternating polarity (+, -, +, -, +) avoids destructive inter-formant dips (Klatt 1980).
+            let sign: f32 = if (k & 1u64) == 1u64 { -1.0 } else { 1.0 }
+            let tilt = if k == 0 { 1.0 } else if k == 1 { 0.80 + 0.42 * br } else { sf_boost }
+            // Divide by Q because RateSvf.step_bp has peak gain Q.
+            c.singers[idx].fm_g[k] = sign * row.amp[k] * tilt / q
+        }
+        let chest_hz = clamp_f32(if is_whisp { 220.0 } else { std.num.min(260.0, std.num.max(65.0, f0 * 1.05)) }, 55.0, 320.0)
+        c.singers[idx].chest.set(c.rate, chest_hz, 1.1)
+        let nas_hz = clamp_f32(255.0 * fmul, 180.0, 420.0)
+        c.singers[idx].nasal.set(c.rate, nas_hz, 4.2)
+        c.singers[idx].nasal_g = row.nasal * (1.0 / 4.2) * 0.85
+        c.singers[idx].cur_tense = if is_throat {
+            clamp_f32(0.80 + 0.14 * br, 0.70, 0.95)
+        } else if is_whisp {
+            0.18
+        } else {
+            clamp_f32(0.36 + 0.34 * br + 0.18 * effort, 0.22, 0.88)
+        }
+        if is_throat {
+            // Sweeping razor-sharp harmonic whistle (harmonics 5..12 of f0).
+            let lfo = if place_touched { 0.0 } else { 0.18 * fast_sin01(c.voices[vi].ot_ph) }
+            let h_pos = clamp_f32(pl + lfo, 0.0, 1.0)
+            let harm = 6.0 + 8.0 * h_pos
+            let ot_hz = clamp_f32(f0 * harm, 480.0, std.num.min(3800.0, hi_cap))
+            let ot_q: f32 = 38.0
+            c.singers[idx].overtone.set(c.rate, ot_hz, ot_q)
+            c.singers[idx].overtone_g = (1.35 + 1.05 * br) / ot_q
+        } else {
+            c.singers[idx].overtone_g = 0.0
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_pick_voice(c: Choir, note: NoteRef) -> u64 {
+    for i in 0..c.voices.len() {
+        if c.voices[i].active && c.voices[i].held && c.voices[i].note == note { return i }
+    }
+    for i in 0..c.voices.len() {
+        if !c.voices[i].active { return i }
+    }
+    let best: u64 = 0
+    let best_env: f32 = 1.0e9
+    let found_rel = false
+    for i in 0..c.voices.len() {
+        if !c.voices[i].held {
+            let e = c.singers[i * c.spv].env
+            if !found_rel || e < best_env { best_env = e; best = i; found_rel = true }
+        }
+    }
+    if found_rel { return best }
+    let oldest: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0..c.voices.len() {
+        if c.voices[i].started < oldest { oldest = c.voices[i].started; best = i }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_note_on(mut c: Choir, note: NoteRef, vel: f32, frame: u64) {
+    if !std.f32.is_finite(vel) || vel <= 0.0 { chr_note_off(mut c, note); return }
+    let hz = (midi_to_hz(note.key.to_f32()).to_f64() * c.pitch).to_f32()
+    if !std.f32.is_finite(hz) || hz < 18.0 || c.voices.is_empty() { return }
+    let vi = chr_pick_voice(c, note)
+    if c.voices[vi].active {
+        c.steal_l += c.voices[vi].last_l
+        c.steal_r += c.voices[vi].last_r
+    }
+    let v = clamp_f32(vel, 0.03, 1.0)
+    let pr = if c.press_active { c.press } else { RdRamp { val: v, from: v, to: v } }
+    c.voices[vi] = ChrVoice {
+        active: true, held: true, sustained: false, note,
+        reg: chd_register_for(c.spec.kind, note.key),
+        base_hz: hz, vel: v, started: frame,
+        press: pr, has_press: c.press_active,
+        bright: c.bright, bright_own: false,
+        place: c.place, place_own: false,
+        speed: c.speed, speed_own: false,
+        bend: RdRamp {},
+        ot_ph: 0.12,
+    }
+    let stag_ms = clamp_f32(c.spec.stagger_ms, 0.0, 45.0)
+    for s in 0..c.spv {
+        let idx = vi * c.spv + s
+        let sd = hash_event_seed(c.seed ^ CHR_SALT, (vi * 8 + s).to_u32(), note.key.to_u32() ^ (frame & 0xFFFFu64).to_u32())
+        let rng = sd
+        let seat = c.singers[idx].seat
+        let jit_ms = if s == 0 { 0.0 } else { rng_u01(mut rng) * 0.25 * stag_ms }
+        let d_ms = clamp_f32(seat.lag_frac * stag_ms + jit_ms, 0.0, 45.0)
+        c.singers[idx].delay_rem = (d_ms.to_f64() * 0.001 * c.rate.hz() + 0.5).to_u64()
+        c.singers[idx].phase = rng_u01(mut rng)
+        c.singers[idx].half_phase = rng_u01(mut rng)
+        c.singers[idx].cycle_odd = 0u32
+        c.singers[idx].jit = 0.0
+        c.singers[idx].shim = 1.0
+        c.singers[idx].vib_ph = rng_u01(mut rng)
+        c.singers[idx].drift_ph = rng_u01(mut rng)
+        c.singers[idx].drift_ph2 = rng_u01(mut rng)
+        c.singers[idx].scoop_c = seat.scoop_c * (0.7 + 0.3 * rng_u01(mut rng))
+        c.singers[idx].scoop_dec = c.rate.radius(0.11 + 0.05 * rng_u01(mut rng).to_f64())
+        c.singers[idx].age_s = 0.0
+        c.singers[idx].env = 0.0
+        c.singers[idx].rel_breath = 0.0
+        c.singers[idx].vowel_off = if c.spv > 1 { 0.025 * rng_bipolar(mut rng) } else { 0.0 }
+        c.singers[idx].rng = rng
+        for k in 0..5 { c.singers[idx].fm[k].reset() }
+        c.singers[idx].chest.reset()
+        c.singers[idx].nasal.reset()
+        c.singers[idx].overtone.reset()
+        c.singers[idx].aa_lp.reset()
+        c.singers[idx].air_bp.reset()
+        c.singers[idx].dc.reset()
+        c.singers[idx].lf = vgl_setup_lf(0.55, hz, c.sr * 2.0)
+    }
+    chr_update_voice_filters(mut c, vi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_note_off(mut c: Choir, note: NoteRef) {
+    for i in 0..c.voices.len() {
+        if c.voices[i].active && c.voices[i].held && c.voices[i].note == note {
+            c.voices[i].held = false
+            if c.sustain {
+                c.voices[i].sustained = true
+            } else {
+                for s in 0..c.spv {
+                    let idx = i * c.spv + s
+                    c.singers[idx].rel_breath = 0.22 * c.singers[idx].env
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chr_send_touch(mut c: Choir, note: Option<NoteRef>, axis: TouchAxis, u: f32, over_ms: f32) {
+    let sr = c.sr
+    let nv = c.voices.len()
+    match axis {
+        .Pressure => {
+            if note is .Some(nr) {
+                for i in 0..nv {
+                    if c.voices[i].active && (c.voices[i].held || c.voices[i].sustained) && c.voices[i].note == nr {
+                        c.voices[i].has_press = true
+                        rd_ramp_aim(mut c.voices[i].press, u, over_ms, sr)
+                    }
+                }
+            } else {
+                c.press_active = true
+                rd_ramp_aim(mut c.press, u, over_ms, sr)
+                for i in 0..nv {
+                    if c.voices[i].active && (c.voices[i].held || c.voices[i].sustained) {
+                        c.voices[i].has_press = true
+                        rd_ramp_aim(mut c.voices[i].press, u, over_ms, sr)
+                    }
+                }
+            }
+        }
+        .Bright => {
+            if note is .Some(nr) {
+                for i in 0..nv {
+                    if c.voices[i].active && c.voices[i].note == nr {
+                        c.voices[i].bright_own = true
+                        rd_ramp_aim(mut c.voices[i].bright, u, over_ms, sr)
+                    }
+                }
+            } else {
+                rd_ramp_aim(mut c.bright, u, over_ms, sr)
+                for i in 0..nv { c.voices[i].bright_own = false; rd_ramp_aim(mut c.voices[i].bright, u, over_ms, sr) }
+            }
+        }
+        .Place => {
+            if note is .Some(nr) {
+                for i in 0..nv {
+                    if c.voices[i].active && c.voices[i].note == nr {
+                        c.voices[i].place_own = true
+                        rd_ramp_aim(mut c.voices[i].place, u, over_ms, sr)
+                    }
+                }
+            } else {
+                c.place_active = true
+                rd_ramp_aim(mut c.place, u, over_ms, sr)
+                for i in 0..nv { c.voices[i].place_own = false; rd_ramp_aim(mut c.voices[i].place, u, over_ms, sr) }
+            }
+        }
+        .Speed => {
+            if note is .Some(nr) {
+                for i in 0..nv {
+                    if c.voices[i].active && c.voices[i].note == nr {
+                        c.voices[i].speed_own = true
+                        rd_ramp_aim(mut c.voices[i].speed, u, over_ms, sr)
+                    }
+                }
+            } else {
+                rd_ramp_aim(mut c.speed, u, over_ms, sr)
+                for i in 0..nv { c.voices[i].speed_own = false; rd_ramp_aim(mut c.voices[i].speed, u, over_ms, sr) }
+            }
+        }
+    }
+}
+
+impl Playable for Choir {
+    fn prepare(mut c: Self, spec: StreamSpec) {
+        c.rate = spec.rate
+        c.sr = spec.rate.hz_f32()
+        c.inv_sr = 1.0 / c.sr
+        c.steal_dec = spec.rate.radius(0.005)
+        c.voices.clear()
+        c.singers.clear()
+        let aa_hz = std.num.min(11500.0, 0.40 * c.sr)
+        let air_hz = std.num.min(4800.0, 0.36 * c.sr)
+        for _ in 0..CHR_VOICES {
+            c.voices.push(ChrVoice {})
+            for s in 0..c.spv {
+                let sg = ChrSinger { seat: chd_seat(s, c.spv) }
+                sg.aa_lp.set_lp(spec.rate, aa_hz)
+                sg.air_bp.set(spec.rate, air_hz, 0.85)
+                sg.dc.prepare(spec.rate, 24.0)
+                c.singers.push(sg)
+            }
+        }
+        chr_update_pans(mut c)
+        c.table.prepare(spec.rate)
+        c.post.prepare(spec)
+        c.hall.prepare(spec)
+        c.reset(spec.seed)
+    }
+
+    fn reset(mut c: Self, seed: u64) {
+        if c.touched {
+            c.spec = c.init_spec
+            let n = std.num.min(CHD_PARAMS, c.table.len())
+            for i in 0..n {
+                let nm = c.table.descs_view()[i].to_norm(c.table.descs_view()[i].nominal)
+                c.table.snap_idx(i, nm)
+                c.last_phys[i] = c.table.physical_at(i)
+            }
+            c.table.clear_dirty()
+            chr_update_pans(mut c)
+            c.touched = false; c.pending_sync = false
+        }
+        c.seed = if seed == 0 { 1 } else { seed }
+        c.shared_rng = c.seed ^ 0x9E37_C401u64
+        c.sustain = false
+        c.press_active = false
+        c.place_active = false
+        c.press = RdRamp { val: 0.7, from: 0.7, to: 0.7 }
+        c.bright = RdRamp { val: c.spec.bright, from: c.spec.bright, to: c.spec.bright }
+        c.place = RdRamp { val: c.spec.vowel, from: c.spec.vowel, to: c.spec.vowel }
+        c.speed = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+        c.steal_l = 0.0; c.steal_r = 0.0
+        for i in 0..c.voices.len() { c.voices[i] = ChrVoice {} }
+        for i in 0..c.singers.len() {
+            c.singers[i].env = 0.0; c.singers[i].rel_breath = 0.0
+            for k in 0..5 { c.singers[i].fm[k].reset() }
+            c.singers[i].chest.reset(); c.singers[i].nasal.reset()
+            c.singers[i].overtone.reset(); c.singers[i].aa_lp.reset()
+            c.singers[i].air_bp.reset(); c.singers[i].dc.reset()
+        }
+        c.post.reset(c.seed)
+        c.hall.reset(c.seed ^ 0x5A5Au64)
+    }
+
+    fn send(mut c: Self, g: Gesture, frame: u64) {
+        match g {
+            .NoteOn { note, vel } => {
+                if c.touched && c.pending_sync { chr_sync_params(mut c) }
+                chr_note_on(mut c, note, vel.raw(), frame)
+            }
+            .NoteOff { note, .. } => chr_note_off(mut c, note)
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    if c.sustain && !down {
+                        for i in 0..c.voices.len() {
+                            if c.voices[i].sustained { c.voices[i].sustained = false }
+                        }
+                    }
+                    c.sustain = down
+                }
+            }
+            .Touch { note, axis, to, over_ms } => {
+                chr_send_touch(mut c, note, axis, clamp_f32(to.raw(), 0.0, 1.0), over_ms)
+            }
+            .Bend { note, semitones, over_ms } => {
+                let st = clamp_f32(if std.f32.is_finite(semitones) { semitones } else { 0.0 }, -12.0, 12.0)
+                for i in 0..c.voices.len() {
+                    if !c.voices[i].active { continue }
+                    let hit = match note {
+                        .Some(nr) => c.voices[i].note == nr
+                        .None => true
+                    }
+                    if hit { rd_ramp_aim(mut c.voices[i].bend, st, over_ms, c.sr) }
+                }
+            }
+            .SetParam { id, to } => {
+                if c.table.aim(id, to) { c.touched = true; c.pending_sync = true }
+            }
+            .RampParam { id, to, over_ms } => {
+                if c.table.aim_over(id, to, over_ms) { c.touched = true; c.pending_sync = true }
+            }
+            .AllNotesOff => {
+                c.sustain = false; c.press_active = false
+                for i in 0..c.voices.len() { c.voices[i].held = false; c.voices[i].sustained = false }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut c: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        let nv = c.voices.len()
+        if ctx.lo == 0 {
+            if c.touched {
+                let ch = c.table.step_quantum()
+                if ch || c.pending_sync { chr_sync_params(mut c) }
+            }
+            if !(c.steal_l.abs() > CHR_DENORM) { c.steal_l = 0.0 }
+            if !(c.steal_r.abs() > CHR_DENORM) { c.steal_r = 0.0 }
+            for vi in 0..nv {
+                if !c.voices[vi].active { continue }
+                chr_update_voice_filters(mut c, vi)
+                for s in 0..c.spv {
+                    let idx = vi * c.spv + s
+                    for k in 0..5 { c.singers[idx].fm[k].flush() }
+                    c.singers[idx].chest.flush(); c.singers[idx].nasal.flush()
+                    c.singers[idx].overtone.flush(); c.singers[idx].aa_lp.flush()
+                    c.singers[idx].air_bp.flush(); c.singers[idx].dc.flush()
+                }
+            }
+        }
+
+        let atk_s = std.num.max(0.012, c.spec.attack_ms * 0.001)
+        let rel_s = std.num.max(0.040, c.spec.release_ms * 0.001)
+        let atk_a = 1.0 - fast_exp(-c.inv_sr / (atk_s * 0.42))
+        let rel_dec = fast_exp(-c.inv_sr / (rel_s * 0.34))
+        let rb_dec = fast_exp(-c.inv_sr / 0.085)
+        let is_whisp = c.spec.kind is .Whisper
+        let is_throat = c.spec.kind is .ThroatSinger
+        let is_breath_h = c.spec.attack_kind is .BreathH
+        let sub_amt: f32 = if is_throat { 0.28 } else if c.spec.kind is .Bass { 0.06 } else { 0.0 }
+        let chest_w: f32 = if c.spec.kind is .Bass || c.spec.kind is .Cathedral { 0.42 } else if is_throat { 0.48 } else if is_whisp { 0.05 } else { 0.24 }
+        let det_mul = c.spec.detune
+        let vib_mul_spec = c.spec.vibrato
+        let breath_spec = c.spec.breath
+        let inv_sr = c.inv_sr
+        let sr2 = c.sr * 2.0
+        let max_hz = std.num.min(2400.0, 0.38 * c.sr)
+
+        for i in ctx.lo..hi {
+            let _ = rd_ramp_step(mut c.press)
+            let _ = rd_ramp_step(mut c.bright)
+            let _ = rd_ramp_step(mut c.place)
+            let _ = rd_ramp_step(mut c.speed)
+            let shared_wn = rng_bipolar(mut c.shared_rng)
+            let sum_l = c.steal_l
+            let sum_r = c.steal_r
+            c.steal_l *= c.steal_dec
+            c.steal_r *= c.steal_dec
+
+            for vi in 0..nv {
+                if !c.voices[vi].active { continue }
+                let pv = rd_ramp_step(mut c.voices[vi].press)
+                let _ = rd_ramp_step(mut c.voices[vi].bright)
+                let _ = rd_ramp_step(mut c.voices[vi].place)
+                let spv_u = rd_ramp_step(mut c.voices[vi].speed)
+                let bend_st = rd_ramp_step(mut c.voices[vi].bend)
+                if is_throat { c.voices[vi].ot_ph = wrap01(c.voices[vi].ot_ph + 0.28 * inv_sr) }
+                let gate = c.voices[vi].held || c.voices[vi].sustained
+                let dyn_u = if c.voices[vi].has_press { pv } else { c.voices[vi].vel }
+                // Expressive ~14 dB dynamic curve from pp (0.22) to ff (0.92).
+                let dyn_g = 0.08 + 0.92 * dyn_u * dyn_u
+                let v_hz = c.voices[vi].base_hz * fast_exp2(bend_st / 12.0)
+                let vib_scale = vib_mul_spec * (spv_u * 2.0)
+                let vl: f32 = 0.0; let vr: f32 = 0.0
+                let any_live = false
+
+                for s in 0..c.spv {
+                    let idx = vi * c.spv + s
+                    if c.singers[idx].delay_rem > 0 {
+                        c.singers[idx].delay_rem -= 1
+                        if gate { any_live = true }
+                        continue
+                    }
+                    let env = c.singers[idx].env
+                    let n_env = if gate { env + atk_a * (1.0 - env) } else { env * rel_dec }
+                    c.singers[idx].env = n_env
+                    let rb = c.singers[idx].rel_breath * rb_dec
+                    c.singers[idx].rel_breath = rb
+                    if n_env < 1.0e-5 && rb < 1.0e-5 && !gate { continue }
+                    any_live = true
+
+                    let age = c.singers[idx].age_s + inv_sr
+                    c.singers[idx].age_s = age
+                    let seat = c.singers[idx].seat
+                    let wn = 0.72 * rng_bipolar(mut c.singers[idx].rng) + (if is_whisp { 0.38 * shared_wn } else { 0.0 })
+
+                    let exc: f32 = if is_whisp {
+                        wn * 1.18
+                    } else {
+                        c.singers[idx].vib_ph = wrap01(c.singers[idx].vib_ph + seat.vib_hz * inv_sr)
+                        c.singers[idx].drift_ph = wrap01(c.singers[idx].drift_ph + seat.drift_hz * inv_sr)
+                        c.singers[idx].drift_ph2 = wrap01(c.singers[idx].drift_ph2 + seat.drift_hz * 0.41 * inv_sr)
+                        let v_on = clamp_f32((age - seat.vib_delay_s) / 0.28, 0.0, 1.0)
+                        let vc = seat.vib_cents * vib_scale * v_on * fast_sin01(c.singers[idx].vib_ph)
+                        let dc = seat.drift_cents * (0.65 * fast_sin01(c.singers[idx].drift_ph) + 0.35 * fast_sin01(c.singers[idx].drift_ph2))
+                        let sc = c.singers[idx].scoop_c
+                        c.singers[idx].scoop_c = sc * c.singers[idx].scoop_dec
+                        let cents = seat.detune_c * det_mul + vc + dc + sc
+                        let inst_hz = clamp_f32(v_hz * fast_exp2(cents / 1200.0) * (1.0 + c.singers[idx].jit), 18.0, max_hz)
+                        let hdt = 0.5 * inst_hz * inv_sr
+                        let acc: f32 = 0.0
+                        for _ in 0..2 {
+                            let ph = c.singers[idx].phase + hdt
+                            if ph >= 1.0 {
+                                c.singers[idx].phase = ph - std.f32.floor(ph)
+                                c.singers[idx].cycle_odd = c.singers[idx].cycle_odd ^ 1u32
+                                c.singers[idx].jit = 0.4 * c.singers[idx].jit + 0.0018 * rng_bipolar(mut c.singers[idx].rng)
+                                c.singers[idx].shim = 1.0 + 0.018 * rng_bipolar(mut c.singers[idx].rng)
+                                c.singers[idx].lf = vgl_setup_lf(c.singers[idx].cur_tense, inst_hz, sr2)
+                            } else {
+                                c.singers[idx].phase = ph
+                            }
+                            c.singers[idx].half_phase = wrap01(c.singers[idx].half_phase + 0.5 * hdt)
+                            let cg = if c.singers[idx].cycle_odd == 1u32 { 1.0 - 0.36 * sub_amt } else { 1.0 }
+                            acc += vgl_eval_lf(c.singers[idx].lf, c.singers[idx].phase) * cg
+                        }
+                        let voiced = c.singers[idx].aa_lp.step_lp(0.5 * acc) * c.singers[idx].shim
+                        let sub_s = if sub_amt > 0.02 { 0.14 * sub_amt * fast_sin01(c.singers[idx].half_phase) } else { 0.0 }
+                        let open_m = if c.singers[idx].phase < c.singers[idx].lf.te { 0.85 } else { 0.25 }
+                        let h_puff = if is_breath_h && age < 0.055 { (1.0 - age / 0.055) * 0.28 } else { 0.0 }
+                        let br_g = clamp_f32(breath_spec + seat.breath_off, 0.0, 1.0) * 0.32 + h_puff
+                        voiced + sub_s + wn * open_m * br_g
+                    }
+
+                    let y_fm: f32 = 0.0
+                    for k in 0..5 {
+                        y_fm += c.singers[idx].fm[k].step_bp(exc) * c.singers[idx].fm_g[k]
+                    }
+                    let y_ch = c.singers[idx].chest.step_bp(exc) * (chest_w / 1.1)
+                    let y_ns = if c.singers[idx].nasal_g > 1.0e-4 { c.singers[idx].nasal.step_bp(exc) * c.singers[idx].nasal_g } else { 0.0 }
+                    let y_ot = if is_throat { c.singers[idx].overtone.step_bp(exc) * c.singers[idx].overtone_g } else { 0.0 }
+                    let air_g = if is_whisp { 0.048 * n_env } else { 0.045 * breath_spec * n_env + 0.08 * rb }
+                    let y_air = c.singers[idx].air_bp.step_bp(wn) * (air_g / 0.85)
+                    let y = c.singers[idx].dc.step((y_fm + y_ch + y_ns + y_ot) * n_env + y_air) * dyn_g * 0.62
+                    vl += y * c.singers[idx].pan_l
+                    vr += y * c.singers[idx].pan_r
+                }
+                c.voices[vi].last_l = vl
+                c.voices[vi].last_r = vr
+                if !any_live { c.voices[vi].active = false }
+                sum_l += vl; sum_r += vr
+            }
+            out.l[i] = sum_l
+            out.r[i] = sum_r
+        }
+
+        let quiet = StereoBlock {}
+        c.post.process(ctx, quiet, mut out)
+        if !c.spec.dry && c.spec.hall_mix > 1.0e-4 {
+            let wet = StereoBlock {}
+            for i in ctx.lo..hi { wet.l[i] = out.l[i]; wet.r[i] = out.r[i] }
+            c.hall.process(ctx, quiet, mut wet)
+            let hm = c.spec.hall_mix
+            for i in ctx.lo..hi {
+                out.l[i] = out.l[i] + hm * wet.l[i]
+                out.r[i] = out.r[i] + hm * wet.r[i]
+            }
+        }
+        let gain = db_to_lin(c.spec.gain_db)
+        for i in ctx.lo..hi {
+            let lo_s = out.l[i] * gain
+            let ro_s = out.r[i] * gain
+            out.l[i] = if std.f32.is_finite(lo_s) { tanh7(lo_s * 0.85) * 1.05 } else { 0.0 }
+            out.r[i] = if std.f32.is_finite(ro_s) { tanh7(ro_s * 0.85) * 1.05 } else { 0.0 }
+        }
+    }
+
+    fn latency(c: Self) -> u32 { c.post.latency() }
+    fn tail_s(c: Self) -> f32 {
+        let rel = 0.001 * clamp_f32(c.spec.release_ms, 50.0, 900.0) * 2.6
+        let stag = 0.001 * clamp_f32(c.spec.stagger_ms, 0.0, 45.0)
+        (if c.spec.dry { 0.0 } else { c.hall.tail_s() }) + rel + stag + 0.08
+    }
+}
