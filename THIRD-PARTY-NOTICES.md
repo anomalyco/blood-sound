@@ -278,6 +278,15 @@ synthesized output).
 | [Freesound 232410](https://freesound.org/s/232410/) ("Mongolian Welcoming Song") | RTB45 | `morin_khuur` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 
+### 1.6 Parametric Singing-Voice and Throat-Singing Tables
+
+Only compact parametric rows (576 bytes/row, base64-encoded) are stored; no sampled audio or raw PCM is retained.
+
+| Table / Instrument | Generated File | Source & Modifications | License |
+| --- | --- | --- | --- |
+| Singing-voice parametric banks (`VocBank.{Soprano,Alto,Tenor,Bass,SoloF,SoloM}`) | `pkg/sounds/synth/data/voc_{soprano,alto,tenor,bass,solo_f,solo_m}.blood` | [VocalSet: A Singing Voice Dataset](https://zenodo.org/records/1442513) v1.2 (`VocalSet11.zip`, DOI: `10.5281/zenodo.1442513`), Julia Wilkins, Prem Seetharaman, Alison Wahl, and Bryan Pardo (2018), 15 `train`-split singers (`f1-f6, f8, m1-m3, m5, m8-m11`), resampled from 44.1 kHz to 48 kHz, high-pass filtered (50-75 Hz), and reduced to 576-byte parametric spectral-envelope, source-residual, aperiodicity, noise-band, phase, trajectory, and formant-anchor rows (2,688 rows total; no audio retained). The `/m/` humming vowel applies a smooth 128-bin nasal-transfer delta fitted from 6 CC0 1.0 humming recordings (Freesound IDs `439504` by drotzruhn, `816688` by Pennywind, `368817` by mahakush, `727700` by owstu, `251706` by henriquedesa, `183565` by PSsoundproject; band-limited to 8 kHz) onto each singer's own `/u/` envelope | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (VocalSet); [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (`/m/` delta) |
+| Throat-singing, unvoiced, breath, and CV bank (`VocBank.Throat`) | `pkg/sounds/synth/data/voc_throat.blood` | [Overtone focusing in biphonic Tuvan throat singing](https://zenodo.org/records/4966580) (`SoundboothRecordings.zip`, DOI: `10.5061/dryad.cvdncjt14`), Christopher Bergevin et al. (2020, *eLife* 9:e50476), `train`-split singers `T1`, `T2` (Sygyt/Khoomei, 96 rows), and `T4` (Kargyraa, 32 rows), channel 0 resampled to 48 kHz and reduced to parametric rows; 26 breath rows from [VocalSet v1.2](https://zenodo.org/records/1442513) `train`-split `inhaled` takes (Wilkins et al. 2018); 26 unvoiced and 12 CV parametric rows derived from 4 CC0 1.0 unvoiced-voice recordings (Freesound IDs `790475` by GreasyPlastic, `254014` by annB, `369913` by germanio, `850703` by IENBA; band-limited to 11 kHz). No audio retained | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (Bergevin 2020, unvoiced); [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (VocalSet breath) |
+
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
 All four IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
