@@ -4,7 +4,7 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
-Targets Blood `0.0.29`. Expands the catalog to 90 instruments across 11 families (80 in `Piece` and
+Targets Blood `0.0.29`. Expands the catalog to 91 instruments across 11 families (81 in `Piece` and
 10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
 notes.
 
@@ -28,6 +28,10 @@ notes.
 - **Bagpipe:** `bagpipe` (`Bagpipe`), a bagpipe in G with a chanter and two drones on one bag. The
   sound never stops while the bag is full, velocity does nothing, and grace notes separate repeated
   notes. Fitted from the CC0 FreePats bagpipe recordings.
+- **Handpan:** `handpan`, a steel handpan in D minor fitted from CC0 1.0 FreePats recordings (A3 to D5,
+  parametric partial tables only). The other tone fields ring along at their own pitch whichever key
+  is struck, `Pressure` lays the hand on the field, and the keys between the fields are built from
+  their neighbors.
 - **Studio-grade pianos, keys, organs, guitars, bass, and amps (#11):** additive engines alongside
   the existing `0.1.0` catalog defaults: `StudioFeltUpright`, `StudioModalGrand`,
   `StudioWaveguideGrand`, `FeltGrand`, opt-in `FastJazzGrand`, `TinePiano`, `ReedPiano`,
