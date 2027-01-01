@@ -142,6 +142,20 @@ In `examples/`, `sounds_examples.runner.render_example` does the bounce, WAV and
 `Score` in one call. [bgrep_groove.blood](https://github.com/anomalyco/blood-sound/blob/main/examples/scores/bgrep_groove.blood) shows a
 complete cue, and [dsl_demo.blood](https://github.com/anomalyco/blood-sound/blob/main/examples/scores/dsl_demo.blood) shows a complete `Piece`.
 
+## Write a drum roll
+
+`roll` plays a closed roll, two hands pressing the sticks so the snare wires never stop, and swells it
+from one velocity to another. It ends right before the next beat, so a stroke there closes it:
+
+```blood
+let drums = sounds.DrumPartBuilder.new("drums", sounds.DrumKitSpec { style: .Orchestral })
+drums.roll(clock, sounds.RollCue { bar: 3, beat: 2.0, beats: 2.0, vel_start: 0.25, vel_end: 0.90 })
+drums.hit(clock, 4, 0.0, .Snare, 1.0)
+```
+
+Outside a `Piece`, `push_closed_roll` does the same in seconds. `push_drum_roll` writes evenly spaced
+strokes, for rolls and drags slow enough to count.
+
 ## Render a MIDI file or JSON cue sheet
 
 For existing Standard MIDI Files (Type 0/1, 128-program GM mapping plus channel overrides) or
@@ -151,3 +165,7 @@ frame-synced JSON cue lists, run the offline CLI directly without writing a Bloo
 ./scripts/sounds render-midi song.mid target/song.wav --map 0=jazz_grand,1=upright_bass --beat-map target/beats.json --fps 60
 ./scripts/sounds render-cues cues.json target/cues.wav --stems target/stems --sync-out target/sync.json --fps 60
 ```
+
+On the drum channel, hold note 25 (the General MIDI 2 "Snare Roll") for a closed roll as long as the
+note. It starts at the note's velocity. Aftertouch leads it evenly to a new strength, so one
+aftertouch event at the end of the note makes a swell.
