@@ -20,8 +20,8 @@ result and draw it as a PNG without playing it.
 
 ## What's inside
 
-- **Instruments.** 123 catalog entries in 11 families (7 pianos, 36 strings, 26 synths with 16
-  playable in `Piece` and 10 `Score` synths, 10 horns, 10 voices, 11 mallets, 9 woodwinds, 6 keys
+- **Instruments.** 124 catalog entries in 11 families (7 pianos, 36 strings, 26 synths with 16
+  playable in `Piece` and 10 `Score` synths, 10 horns, 10 voices, 12 mallets, 9 woodwinds, 6 keys
   and organs, and 8 hybrids, plates and found objects), defaulting to promoted studio engines
   (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 2 standalone guitar-family engines
   (`single_coil_twang`, `banjo`) via `guitar_family_entries()`, and 41 drum pieces in 10 styles.
@@ -64,7 +64,7 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 123 instruments and 10 kits
+./scripts/sounds instruments                                     # 124 instruments and 10 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
 ./scripts/sounds drums --list                                    # 41 pieces, 10 styles
 ./scripts/sounds sfx --list                                      # 143 procedural SFX presets

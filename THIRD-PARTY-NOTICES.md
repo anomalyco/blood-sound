@@ -76,6 +76,7 @@ redistributed in this repository.
 | Acoustic mandolin | `pkg/sounds/synth/data/struck_mandolin.blood` | [ferrosintesis mandolin-src](https://github.com/0x4D44/ferrosintesis/blob/3a928e5af71259a9aaa672280f3867e039bb15c3/crates/ferrosintesis-samples-mandolin/PROVENANCE.md) (owner-recorded; path-local `LICENSE-CC0` at commit `3a928e5`) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Vibraphone | `pkg/sounds/synth/data/struck_vibraphone.blood` | [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | Unrestricted |
 | Marimba (17 anchors) | `pkg/sounds/synth/data/struck_marimba.blood` | [University of Iowa MIS - Marimba (2012)](https://theremin.music.uiowa.edu/MIS-Pitches-2012/MISMarimba2012.html) (Lawrence Fritts, anechoic stereo yarn, rubber, and cord mallets) | Unrestricted |
+| Steel drum (`steel_drum`) | `pkg/sounds/synth/data/struck_steel_drum.blood` | [jSteelDrum 2](https://github.com/sfzinstruments/jlearman.SteelDrum/tree/dc15a36ad69a43b0d240fcbd0cc78fbc61b2b47e) at commit `dc15a36`, Jeff Learman: a C tenor pan hand-made in Trinidad, recorded in 2021. All 24 notes from C4 to B5, one `train` take per strength (256 of 367 takes are `train`, split by take). Resampled to 48 kHz. The library is normalized, so every take was set to one loudness and then to 26 dB over the velocity range before the fit | [Unlicense](https://github.com/sfzinstruments/jlearman.SteelDrum/blob/dc15a36ad69a43b0d240fcbd0cc78fbc61b2b47e/LICENSE) (public domain) |
 | Celesta | `pkg/sounds/synth/data/struck_celesta.blood` | [Neil Bickford, *A Sampled Celesta* (2020)](https://gitlab.com/Nbickford/a-sampled-celesta) (via [copyist-celesta](https://github.com/Digital-Defiance/copyist-celesta) whole-tone subset) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Glockenspiel, xylophone, hand chimes | `pkg/sounds/synth/data/struck_{glockenspiel,xylophone,hand_chimes}.blood` | [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL) (Versilian Studios and VCSL contributors) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Tubular bells, timpani | `pkg/sounds/synth/data/struck_{tubular_bells,timpani}.blood` | [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL); [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE) (Versilian Studios) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
@@ -182,6 +183,47 @@ raw audio, PCM, samples, or residual fragments are retained or redistributed in 
 | Vocal synthesis and choirs | `pkg/sounds/synth/vocal/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Guitar, specialty acoustic, and world plucked strings | `pkg/sounds/synth/guitar/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Polyphonic, FM, wavetable, west-coast, and analog drum synths | `pkg/sounds/synth/poly/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| World winds, mallets, and percussion | `pkg/sounds/synth/world/*.blood` | Freesound CC0 1.0 and VCSL CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| World and orchestral pack B (keys, strings, percussion, winds) | `pkg/sounds/synth/orch/*.blood` | Freesound CC0 1.0, VCSL CC0 1.0 (cajon), and University of Iowa MIS 2012 (unrestricted, Bb bass clarinet) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
+
+### 1.5 Offline Parametric Tuning References (Freesound CC BY 3.0 / 4.0)
+
+In addition to the CC0 1.0 references above, the Freesound recordings below were used strictly
+offline for parametric tuning and acoustic evaluation of the listed procedural engines (zero raw
+audio, PCM, samples, or residual fragments are retained or redistributed in this repository;
+modifications consist solely of deriving scalar physical-model parameters and evaluating
+synthesized output).
+
+| Source (Freesound) | Author | Engine / File Scope | License |
+| --- | --- | --- | --- |
+| [Freesound 84870](https://freesound.org/people/Draconihype/sounds/84870/) | Draconihype | `shakuhachi` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 61498](https://freesound.org/people/UncleSigmund/sounds/61498/) | UncleSigmund | `shakuhachi` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 380473](https://freesound.org/people/arakedikian/sounds/380473/) | arakedikian | `duduk` (`pkg/sounds/synth/world/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 184267](https://freesound.org/people/juskiddink/sounds/184267/) | juskiddink | `duduk` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 390588](https://freesound.org/people/CarlosCarty/sounds/390588/) | CarlosCarty | `pan_flute` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 674290](https://freesound.org/people/kevp888/sounds/674290/) | kevp888 | `steelpan` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 125997](https://freesound.org/people/xserra/sounds/125997/) | xserra | `tabla` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 475189](https://freesound.org/people/kevp888/sounds/475189/) | kevp888 | `taiko` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 112248](https://freesound.org/people/jobro/sounds/112248/) | jobro | `taiko` (`pkg/sounds/synth/world/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 136314](https://freesound.org/people/Zagorius_mpc/sounds/136314/) | Zagorius_mpc | `tangent_clav` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342918](https://freesound.org/people/iternetcone/sounds/342918/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342920](https://freesound.org/people/iternetcone/sounds/342920/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342914](https://freesound.org/people/iternetcone/sounds/342914/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342923](https://freesound.org/people/iternetcone/sounds/342923/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342922](https://freesound.org/people/iternetcone/sounds/342922/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 125654](https://freesound.org/people/xserra/sounds/125654/) | xserra | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 365190](https://freesound.org/people/fallbackcrush/sounds/365190/) | fallbackcrush | `hurdy_gurdy` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 352575](https://freesound.org/people/dobroide/sounds/352575/) | dobroide | `hurdy_gurdy` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 151312](https://freesound.org/people/rap2h/sounds/151312/) | rap2h | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 198860](https://freesound.org/people/bone666138/sounds/198860/) | bone666138 | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 426853](https://freesound.org/people/Maria_Mannone/sounds/426853/) | Maria_Mannone | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 40816](https://freesound.org/people/kirkoid/sounds/40816/) | kirkoid | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 120967](https://freesound.org/people/Thirsk/sounds/120967/) | Thirsk | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 121022](https://freesound.org/people/Thirsk/sounds/121022/) | Thirsk | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 4668](https://freesound.org/people/tomcat9uk/sounds/4668/) | tomcat9uk | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 677959](https://freesound.org/people/Qleq/sounds/677959/) | Qleq | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 789189](https://freesound.org/people/LiyahMackenzie/sounds/789189/) | LiyahMackenzie | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 

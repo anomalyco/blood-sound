@@ -1,0 +1,419 @@
+/// Real-time zero-allocation low-latency STFT room-reverb and tail suppressor
+/// (`LiveDeVerb`, `LiveDeVerbSpec`). Uses packed-stereo 75%-overlap square-root-Hann
+/// overlap-add with `FftPlan` (`N = 512` at 44.1/48 kHz, `1024` at 96 kHz, constant
+/// latency `N` frames), per-bin fast-direct vs slow-decaying tail envelope tracking,
+/// and across-bin plus temporal gain smoothing (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RDV_OLA_SCALE: f32 = 0.5
+priv const RDV_EPS: f32 = 1.0e-18
+priv const RDV_HEADROOM: f32 = 0.80
+
+/// Configuration for [[LiveDeVerb]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeVerbSpec {
+    /// Maximum reverb-tail attenuation in dB (`0..=24`).
+    pub reduction_db: f32 = 12.0
+    /// Late-reverb envelope decay time in ms (`80..=1200`).
+    pub tail_ms: f32 = 320.0
+    /// Lower edge of the active suppression band in Hz (`20..=4000`).
+    pub lo_hz: f32 = 80.0
+    /// Upper edge of the active suppression band in Hz (`500..=20000`).
+    pub hi_hz: f32 = 14000.0
+    /// Across-bin and temporal gain smoothing in `0..=1`.
+    pub smoothing: f32 = 0.5
+    /// Dry/wet blend in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the removed reverb residual (scaled by `mix`).
+    pub delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Dialogue and vocal room-tightening preset.
+pub fn LiveDeVerbSpec.vocal() -> LiveDeVerbSpec {
+    LiveDeVerbSpec {
+        reduction_db: 12.0, tail_ms: 280.0, lo_hz: 120.0, hi_hz: 10000.0,
+        smoothing: 0.55, mix: 1.0,
+    }
+}
+
+/// Gentle ambience-trimming preset.
+pub fn LiveDeVerbSpec.subtle() -> LiveDeVerbSpec {
+    LiveDeVerbSpec {
+        reduction_db: 6.0, tail_ms: 240.0, lo_hz: 100.0, hi_hz: 12000.0,
+        smoothing: 0.65, mix: 1.0,
+    }
+}
+
+/// Strong tail-reduction preset for lively rooms and drum overheads.
+pub fn LiveDeVerbSpec.tight() -> LiveDeVerbSpec {
+    LiveDeVerbSpec {
+        reduction_db: 18.0, tail_ms: 420.0, lo_hz: 80.0, hi_hz: 16000.0,
+        smoothing: 0.45, mix: 1.0,
+    }
+}
+
+/// Low-latency STFT room-reverb and tail suppressor (`Module` + `Effect`).
+pub struct LiveDeVerb {
+    priv spec: LiveDeVerbSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv mag_raw: Vec<f32>
+    priv mag_sm: Vec<f32>
+    priv env_fast: Vec<f32>
+    priv env_slow: Vec<f32>
+    priv gain_raw: Vec<f32>
+    priv gain_tmp: Vec<f32>
+    priv gain_prev: Vec<f32>
+    priv band_w: Vec<f32>
+    priv dry: DryLine
+    priv min_gain: f32
+    priv exp_pow: f32
+    priv freq_w: f32
+    priv a_fast_att: f32
+    priv a_fast_rel: f32
+    priv a_slow_att: f32
+    priv a_slow_rel: f32
+    priv a_g_open: f32
+    priv a_g_close: f32
+    priv mix: f32
+    priv last_gr_db: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdv_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 2048 } else if hz >= 72000u32 { 1024 } else { 512 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdv_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdv_recalc(mut e: LiveDeVerb) {
+    let red = peq_san_f32(e.spec.reduction_db, 12.0, 0.0, 24.0)
+    e.min_gain = if red <= 0.0 { 1.0 } else { db_to_lin(-red) }
+    e.exp_pow = 1.6 + 1.4 * (red / 24.0)
+    let tail_ms = peq_san_f32(e.spec.tail_ms, 320.0, 80.0, 1200.0)
+    let sm = peq_san_f32(e.spec.smoothing, 0.5, 0.0, 1.0)
+    e.freq_w = 0.08 + 0.18 * sm
+    let hop = if e.hop == 0 { 128 } else { e.hop }
+    e.a_fast_att = e.rate.smooth_alpha(1.5, hop)
+    e.a_fast_rel = e.rate.smooth_alpha(14.0, hop)
+    e.a_slow_att = e.rate.smooth_alpha(6.0, hop)
+    e.a_slow_rel = e.rate.smooth_alpha(tail_ms, hop)
+    e.a_g_open = e.rate.smooth_alpha(2.0, hop)
+    e.a_g_close = e.rate.smooth_alpha(10.0 + 45.0 * sm, hop)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+
+    let bins = e.band_w.len()
+    if bins > 0 && e.n > 0 {
+        let nyq = e.rate.hz_f32() * 0.5
+        let lo = peq_san_f32(e.spec.lo_hz, 80.0, 20.0, std.f32.min(4000.0, nyq))
+        let hi_raw = peq_san_f32(e.spec.hi_hz, 14000.0, 500.0, std.f32.min(20000.0, nyq))
+        let hi = if hi_raw < lo + 50.0 { lo + 50.0 } else { hi_raw }
+        let bin_hz = e.rate.hz_f32() / e.n.to_f32()
+        let lo_span = std.f32.max(bin_hz * 1.5, lo * 0.25)
+        let hi_span = std.f32.max(bin_hz * 1.5, hi * 0.15)
+        for k in 0..bins {
+            let f = k.to_f32() * bin_hz
+            let wl = clamp_f32((f - (lo - lo_span)) / lo_span, 0.0, 1.0)
+            let wh = clamp_f32(((hi + hi_span) - f) / hi_span, 0.0, 1.0)
+            e.band_w[k] = if k == 0 { 0.0 } else { wl * wh }
+        }
+    }
+}
+
+/// Creates a new [[LiveDeVerb]] instance; call `prepare` before processing.
+pub fn LiveDeVerb.new(spec: LiveDeVerbSpec) -> LiveDeVerb {
+    let rate = SampleRate.studio()
+    let n = rdv_fft_len(rate)
+    let e = LiveDeVerb {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        mag_raw: [], mag_sm: [], env_fast: [], env_slow: [],
+        gain_raw: [], gain_tmp: [], gain_prev: [], band_w: [],
+        dry: DryLine.new(),
+        min_gain: 0.25, exp_pow: 2.3, freq_w: 0.17,
+        a_fast_att: 1.0, a_fast_rel: 0.2, a_slow_att: 0.4, a_slow_rel: 0.01,
+        a_g_open: 0.8, a_g_close: 0.1, mix: 1.0, last_gr_db: 0.0, ready: false,
+    }
+    rdv_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeVerb.set_spec(mut e: LiveDeVerb, spec: LiveDeVerbSpec) {
+    e.spec = spec
+    rdv_recalc(mut e)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdv_smooth_bins(src: [f32], mut dst: Vec<f32>, bins: u64, w: f32) {
+    let c = 1.0 - 2.0 * w
+    dst[0] = src[0]
+    let last = bins - 1
+    dst[last] = src[last]
+    for k in 1..last {
+        dst[k] = w * (src[k - 1] + src[k + 1]) + c * src[k]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdv_process_frame(mut e: LiveDeVerb) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let bins = e.bins
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    // Unpack stereo bin magnitudes from packed complex spectrum Z = L + i*R.
+    let r0 = e.re[0]
+    let i0 = e.im[0]
+    e.mag_raw[0] = std.f32.sqrt(0.5 * (r0 * r0 + i0 * i0) + RDV_EPS)
+    let rh = e.re[half]
+    let ih = e.im[half]
+    e.mag_raw[half] = std.f32.sqrt(0.5 * (rh * rh + ih * ih) + RDV_EPS)
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm)
+        let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk)
+        let xri = 0.5 * (rm - rk)
+        let p = 0.5 * (xlr * xlr + xli * xli + xrr * xrr + xri * xri)
+        e.mag_raw[k] = std.f32.sqrt(p + RDV_EPS)
+    }
+
+    // Smooth magnitudes across neighboring bins to suppress random bin-variance dips.
+    rdv_smooth_bins(e.mag_raw.view_of(), mut e.gain_tmp, bins, 0.25)
+    rdv_smooth_bins(e.gain_tmp.view_of(), mut e.mag_sm, bins, 0.25)
+
+    let min_g = e.min_gain
+    let ep = e.exp_pow
+    let afa = e.a_fast_att
+    let afr = e.a_fast_rel
+    let asa = e.a_slow_att
+    let asr = e.a_slow_rel
+    for k in 0..bins {
+        let mg = e.mag_sm[k]
+        let ef = e.env_fast[k]
+        let nf = if mg > ef { ef + afa * (mg - ef) } else { ef + afr * (mg - ef) }
+        let es = e.env_slow[k]
+        let ns = if nf > es { es + asa * (nf - es) } else { es + asr * (nf - es) }
+        e.env_fast[k] = denorm_guard(nf)
+        e.env_slow[k] = denorm_guard(ns)
+
+        let thr = ns * RDV_HEADROOM
+        let g = if min_g >= 0.9999 || thr <= 1.0e-9 || nf >= thr {
+            1.0
+        } else {
+            let ratio = clamp_f32(nf / thr, 1.0e-4, 1.0)
+            let shaped = std.f32.pow(ratio, ep)
+            clamp_f32(shaped, min_g, 1.0)
+        }
+        let bw = e.band_w[k]
+        e.gain_raw[k] = 1.0 - bw * (1.0 - g)
+    }
+
+    // Two-pass across-bin smoothing plus asymmetric temporal smoothing.
+    let fw = e.freq_w
+    rdv_smooth_bins(e.gain_raw.view_of(), mut e.gain_tmp, bins, fw)
+    rdv_smooth_bins(e.gain_tmp.view_of(), mut e.gain_raw, bins, fw)
+
+    let ago = e.a_g_open
+    let agc = e.a_g_close
+    let w_sum: f64 = 0.0
+    let wg_sum: f64 = 0.0
+    for k in 0..bins {
+        let tgt = e.gain_raw[k]
+        let prev = e.gain_prev[k]
+        let g = if tgt > prev { prev + ago * (tgt - prev) } else { prev + agc * (tgt - prev) }
+        let gc = clamp_f32(g, min_g, 1.0)
+        e.gain_prev[k] = gc
+        let pw = (e.mag_raw[k] * e.mag_raw[k]).to_f64()
+        w_sum += pw
+        wg_sum += pw * gc.to_f64()
+    }
+    if w_sum > 1.0e-12 {
+        let avg_g = clamp_f64(wg_sum / w_sum, 1.0e-4, 1.0)
+        e.last_gr_db = if avg_g < 0.999 { -lin_to_db(avg_g) } else { 0.0 }
+    } else {
+        e.last_gr_db = 0.0
+    }
+
+    // Real even-symmetric gain multiplies packed Z = L + i*R directly.
+    let g0 = e.gain_prev[0]
+    e.re[0] *= g0; e.im[0] *= g0
+    let gh = e.gain_prev[half]
+    e.re[half] *= gh; e.im[half] *= gh
+    for k in 1..half {
+        let gk = e.gain_prev[k]
+        let mk = n - k
+        e.re[k] *= gk; e.im[k] *= gk
+        e.re[mk] *= gk; e.im[mk] *= gk
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * RDV_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+impl Module for LiveDeVerb {
+    fn prepare(mut e: LiveDeVerb, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = rdv_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n
+        e.mask = n - 1
+        e.hop = n >> 2
+        e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.mag_raw = Vec.filled(bins, 0.0)
+        e.mag_sm = Vec.filled(bins, 0.0)
+        e.env_fast = Vec.filled(bins, 0.0)
+        e.env_slow = Vec.filled(bins, 0.0)
+        e.gain_raw = Vec.filled(bins, 1.0)
+        e.gain_tmp = Vec.filled(bins, 1.0)
+        e.gain_prev = Vec.filled(bins, 1.0)
+        e.band_w = Vec.filled(bins, 1.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        rdv_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeVerb, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.last_gr_db = 0.0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.mag_raw { v = 0.0 }
+        for v in mut e.mag_sm { v = 0.0 }
+        for v in mut e.env_fast { v = 0.0 }
+        for v in mut e.env_slow { v = 0.0 }
+        for v in mut e.gain_raw { v = 1.0 }
+        for v in mut e.gain_tmp { v = 1.0 }
+        for v in mut e.gain_prev { v = 1.0 }
+        e.dry.reset()
+    }
+
+    fn describe(e: LiveDeVerb, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "reduction_db", label: "Reduction", lo: 0.0, hi: 24.0, nominal: e.spec.reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "tail_ms", label: "Tail", lo: 80.0, hi: 1200.0, nominal: e.spec.tail_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "lo_hz", label: "Low Freq", lo: 20.0, hi: 4000.0, nominal: e.spec.lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "hi_hz", label: "High Freq", lo: 500.0, hi: 20000.0, nominal: e.spec.hi_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "smoothing", label: "Smoothing", lo: 0.0, hi: 1.0, nominal: e.spec.smoothing, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeVerb, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = e.spec
+        s.reduction_db = v[0]; s.tail_ms = v[1]; s.lo_hz = v[2]; s.hi_hz = v[3]
+        s.smoothing = v[4]; s.mix = v[5]
+        s.delta = v[6] >= 0.5; s.bypass = v[7] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeVerb {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeVerb, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        let delta = e.spec.delta
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = xl
+            e.in_r[p] = xr
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                rdv_process_frame(mut e)
+            }
+            if pass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                if e.last_gr_db > 0.0 {
+                    m.record(i, e.last_gr_db * mix)
+                }
+                if delta {
+                    io.l[i] = rdv_flush((dl - wl) * mix)
+                    io.r[i] = rdv_flush((dr - wr) * mix)
+                } else if mix >= 1.0 {
+                    io.l[i] = rdv_flush(wl)
+                    io.r[i] = rdv_flush(wr)
+                } else {
+                    io.l[i] = rdv_flush(dl * dry_g + wl * mix)
+                    io.r[i] = rdv_flush(dr * dry_g + wr * mix)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveDeVerb) -> u32 { e.n.to_u32() }
+    fn tail_s(e: LiveDeVerb) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}

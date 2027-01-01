@@ -40,7 +40,7 @@
 
 #define NUM_WORKERS 4
 #define MAX_BLK 1024
-#define MAX_PLUGINS 64
+#define MAX_PLUGINS 128
 #define MAX_EV 32
 #define MAX_STATE 1024
 
@@ -480,7 +480,7 @@ static int run_cycle(const char *path, Worker workers[NUM_WORKERS], bool full, b
             }
 
             /* Warm 1 block on main thread, then 32 blocks hopping across 4 worker threads (at 48k; 8 at 44.1/96k). */
-            int nblocks = (ri == 1) ? 32 : 8;
+            int nblocks = (ri == 1) ? 32 : 16;
             float peak = 0.0f;
             for (int b = 0; b < nblocks; ++b) {
                 uint32_t sz = sizes[b % 7];
@@ -563,28 +563,41 @@ static int run_cycle(const char *path, Worker workers[NUM_WORKERS], bool full, b
                 if (!is_inst) {
                     uint32_t lat = le->get(p1);
                     p1->reset(p1);
-                    uint32_t bsz = lat + 64u;
-                    if (bsz <= MAX_BLK) {
-                        float *ip[2] = { in_l, in_r }, *op[2] = { out_l, out_r };
+                    uint32_t total = lat + 64u;
+                    uint32_t done = 0u;
+                    while (done < total) {
+                        uint32_t chunk = total - done;
+                        if (chunk > MAX_BLK) chunk = MAX_BLK;
+                        for (uint32_t s = 0; s < chunk; ++s) {
+                            uint32_t g = done + s;
+                            ip_l[s] = (g < 64u) ? in_l[g] : 0.0f;
+                            ip_r[s] = (g < 64u) ? in_r[g] : 0.0f;
+                        }
+                        float *ip[2] = { ip_l, ip_r }, *op[2] = { out_l, out_r };
                         clap_audio_buffer_t ib = { ip, NULL, 2, 0, 0 }, ob = { op, NULL, 2, 0, 0 };
                         EvList evs = { .count = 0 };
-                        ev_add_param(&evs, 0, 0u, 1.0); /* Bypass = On */
+                        if (done == 0u) ev_add_param(&evs, 0, 0u, 1.0); /* Bypass = On */
                         clap_input_events_t ie = { &evs, ev_size, ev_get };
                         clap_output_events_t oe = { NULL, ev_out_push };
                         clap_process_t pr;
                         memset(&pr, 0, sizeof(pr));
-                        pr.frames_count = bsz;
+                        pr.frames_count = chunk;
                         pr.audio_inputs = &ib; pr.audio_inputs_count = 1;
                         pr.audio_outputs = &ob; pr.audio_outputs_count = 1;
                         pr.in_events = &ie; pr.out_events = &oe;
                         if (p1->process(p1, &pr) == CLAP_PROCESS_ERROR) return 1;
-                        for (uint32_t s = 0; s < 64u; ++s) {
-                            if (out_l[lat + s] != in_l[s] || out_r[lat + s] != in_r[s]) {
-                                fprintf(stderr, "rt_selftest: bypass mismatch on %s (lat=%u, s=%u: %g vs %g)\n",
-                                        d->id, lat, s, (double)out_l[lat + s], (double)in_l[s]);
-                                return 1;
+                        for (uint32_t s = 0; s < chunk; ++s) {
+                            uint32_t g = done + s;
+                            if (g >= lat && g < lat + 64u) {
+                                uint32_t k = g - lat;
+                                if (out_l[s] != in_l[k] || out_r[s] != in_r[k]) {
+                                    fprintf(stderr, "rt_selftest: bypass mismatch on %s (lat=%u, s=%u: %g vs %g)\n",
+                                            d->id, lat, k, (double)out_l[s], (double)in_l[k]);
+                                    return 1;
+                                }
                             }
                         }
+                        done += chunk;
                     }
                 }
 

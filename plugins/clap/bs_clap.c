@@ -169,7 +169,7 @@ enum {
     BS_EV_FLAG_FLOAT = 1u,
     BS_EV_FLAG_SEMITONES = 2u,
 
-    BS_MAX_PLUGINS = 64,
+    BS_MAX_PLUGINS = 128,
     BS_MAX_PARAMS = 48,
     BS_MAX_FEATURES = 10,
     BS_MAX_EVENTS = 512,
@@ -689,7 +689,8 @@ static bool CLAP_ABI ext_params_text_to_value(const clap_plugin_t *plugin, clap_
     }
 
     /* Pan display format: "C", "L50", "R50". */
-    if (pm->min_val == -1.0 && pm->max_val == 1.0 && bs_strcasecmp_ascii(pm->name, "Pan") == 0) {
+    if (pm->min_val == -1.0 && pm->max_val == 1.0 &&
+        (bs_strcasecmp_ascii(pm->name, "Pan") == 0 || strstr(pm->name, " Pan") != NULL)) {
         if (bs_strcasecmp_ascii(trimmed, "C") == 0) {
             *out_value = 0.0;
             return true;

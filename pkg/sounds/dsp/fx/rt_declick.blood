@@ -1,0 +1,360 @@
+/// Real-time zero-allocation streaming mouth-click, wet-saliva, and short
+/// broadband-pop repair (`LiveDeClick`, `LiveDeClickSpec`). Targets 0.3-5 ms
+/// mid/high-frequency clicks using a phase-coherent LR4 split at `lo_hz`, a
+/// 3-band high-frequency outlier-resistant running-envelope detector, constant
+/// ~8 ms lookahead (`353 / 384 / 768` samples at `44.1 / 48 / 96 kHz`) with
+/// burst-width validation so sustained consonants are preserved, and smooth
+/// cubic-Hermite band-limited attenuation (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RCK_LOOKAHEAD_MS: f32 = 8.0
+priv const RCK_PRE_MS: f32 = 0.7
+priv const RCK_BW_Q: f32 = 0.70710678
+priv const RCK_FLOOR: f32 = 1.5e-4
+
+/// Configuration for [[LiveDeClick]] (20 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeClickSpec {
+    /// Click-detection sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.65
+    /// Maximum click burst width in ms (`0.5..=5.0`); longer events are left intact.
+    pub max_width_ms: f32 = 3.0
+    /// Lower edge of the repaired high-frequency band in Hz (`800..=4000`).
+    pub lo_hz: f32 = 1600.0
+    /// Attenuation strength in `0..=1`.
+    pub strength: f32 = 0.9
+    /// When true, outputs only the removed click residual.
+    pub delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced preset for wet mouth clicks and lip smacks in speech.
+pub fn LiveDeClickSpec.mouth_click() -> LiveDeClickSpec {
+    LiveDeClickSpec { sensitivity: 0.7, max_width_ms: 3.0, lo_hz: 1600.0, strength: 0.92 }
+}
+
+/// Transparent light preset preserving bright vocal transients.
+pub fn LiveDeClickSpec.gentle() -> LiveDeClickSpec {
+    LiveDeClickSpec { sensitivity: 0.45, max_width_ms: 2.0, lo_hz: 2200.0, strength: 0.72 }
+}
+
+/// Stronger repair preset for pronounced clicks and short pops.
+pub fn LiveDeClickSpec.strong_repair() -> LiveDeClickSpec {
+    LiveDeClickSpec { sensitivity: 0.88, max_width_ms: 4.5, lo_hz: 1100.0, strength: 0.98 }
+}
+
+/// Close-mic narration and dialogue preset.
+pub fn LiveDeClickSpec.dialog() -> LiveDeClickSpec {
+    LiveDeClickSpec { sensitivity: 0.65, max_width_ms: 3.2, lo_hz: 1500.0, strength: 0.88 }
+}
+
+/// Real-time streaming mouth-click and short-pop suppressor (`Module` + `Effect`).
+pub struct LiveDeClick {
+    priv spec: LiveDeClickSpec
+    priv rate: SampleRate
+    priv lat: u64
+    priv pre: u64
+    priv hold_len: u64
+    priv max_w: u64
+    priv dry: DryLine
+    priv xo_l: MbcLr4
+    priv xo_r: MbcLr4
+    priv dl_lo_l: RateDelay
+    priv dl_lo_r: RateDelay
+    priv dl_hi_l: RateDelay
+    priv dl_hi_r: RateDelay
+    priv bp0: RateBiquad
+    priv bp1: RateBiquad
+    priv bp2: RateBiquad
+    priv env_fast: [f32; 3]
+    priv env_base: [f32; 3]
+    priv sev_ring: Vec<f32>
+    priv ring_mask: u64
+    priv wpos: u64
+    priv run_len: u64
+    priv hold_cnt: u64
+    priv hold_val: f32
+    priv sm_u: f32
+    priv a_f_att: f32
+    priv a_f_rel: f32
+    priv a_b_att: f32
+    priv a_b_rel: f32
+    priv a_sm_att: f32
+    priv a_sm_rel: f32
+    priv thr: f32
+    priv strength: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rck_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rck_recalc(mut e: LiveDeClick) {
+    let nyq = e.rate.hz_f32() * 0.44
+    let lo_hz = peq_san_f32(e.spec.lo_hz, 1600.0, 800.0, std.f32.min(4000.0, nyq * 0.6))
+    mbc_lr4_set(mut e.xo_l, e.rate, lo_hz)
+    mbc_lr4_set(mut e.xo_r, e.rate, lo_hz)
+
+    let f0 = clamp_f32(lo_hz * 1.45, 900.0, nyq * 0.7)
+    let f1 = clamp_f32(lo_hz * 3.0, f0 * 1.3, nyq * 0.85)
+    let f2 = clamp_f32(lo_hz * 5.2, f1 * 1.2, nyq * 0.95)
+    e.bp0.set_coeffs(RateBiquad.bandpass(e.rate, f0, 0.85))
+    e.bp1.set_coeffs(RateBiquad.bandpass(e.rate, f1, 0.85))
+    e.bp2.set_coeffs(RateBiquad.highpass(e.rate, f2, RCK_BW_Q))
+
+    let sens = peq_san_f32(e.spec.sensitivity, 0.65, 0.0, 1.0)
+    e.thr = 8.0 - 5.4 * sens
+    e.strength = peq_san_f32(e.spec.strength, 0.9, 0.0, 1.0)
+
+    let mw_ms = peq_san_f32(e.spec.max_width_ms, 3.0, 0.5, 5.0)
+    // Add 0.8 ms margin for the fast-envelope release tail; stay strictly inside lookahead.
+    let raw_w = e.rate.frames_ms(mw_ms + 0.8)
+    let lim = if e.lat > e.pre + 8 { e.lat - e.pre - 8 } else { 1 }
+    e.max_w = std.num.max(4, std.num.min(raw_w, lim))
+
+    e.a_f_att = e.rate.smooth_alpha(0.06, 1)
+    e.a_f_rel = e.rate.smooth_alpha(0.30, 1)
+    e.a_b_att = e.rate.smooth_alpha(28.0, 1)
+    e.a_b_rel = e.rate.smooth_alpha(45.0, 1)
+    e.a_sm_att = e.rate.smooth_alpha(0.22, 1)
+    e.a_sm_rel = e.rate.smooth_alpha(0.45, 1)
+}
+
+/// Creates a new [[LiveDeClick]] instance; call `prepare` before processing.
+pub fn LiveDeClick.new(spec: LiveDeClickSpec) -> LiveDeClick {
+    let rate = SampleRate.studio()
+    let lat = rate.frames_ms(RCK_LOOKAHEAD_MS)
+    let pre = rate.frames_ms(RCK_PRE_MS)
+    let e = LiveDeClick {
+        spec, rate, lat, pre,
+        hold_len: pre + rate.frames_ms(0.5),
+        max_w: rate.frames_ms(3.8),
+        dry: DryLine.new(),
+        xo_l: mbc_lr4_new(),
+        xo_r: mbc_lr4_new(),
+        dl_lo_l: RateDelay.new(),
+        dl_lo_r: RateDelay.new(),
+        dl_hi_l: RateDelay.new(),
+        dl_hi_r: RateDelay.new(),
+        bp0: RateBiquad.identity(),
+        bp1: RateBiquad.identity(),
+        bp2: RateBiquad.identity(),
+        env_fast: [0.0; 3],
+        env_base: [0.0; 3],
+        sev_ring: [],
+        ring_mask: 0,
+        wpos: 0,
+        run_len: 0,
+        hold_cnt: 0,
+        hold_val: 0.0,
+        sm_u: 0.0,
+        a_f_att: 0.3, a_f_rel: 0.06,
+        a_b_att: 0.001, a_b_rel: 0.0005,
+        a_sm_att: 0.1, a_sm_rel: 0.05,
+        thr: 4.5, strength: 0.9,
+        ready: false,
+    }
+    rck_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeClick.set_spec(mut e: LiveDeClick, spec: LiveDeClickSpec) {
+    e.spec = spec
+    rck_recalc(mut e)
+}
+
+impl Module for LiveDeClick {
+    fn prepare(mut e: LiveDeClick, spec: StreamSpec) {
+        e.rate = spec.rate
+        let lat = std.num.max(16, spec.rate.frames_ms(RCK_LOOKAHEAD_MS))
+        let pre = std.num.min(lat / 4, std.num.max(2, spec.rate.frames_ms(RCK_PRE_MS)))
+        e.lat = lat
+        e.pre = pre
+        e.hold_len = pre + std.num.max(2, spec.rate.frames_ms(0.5))
+        e.dry.prepare(lat.to_u32())
+        e.dl_lo_l.prepare_samples(lat)
+        e.dl_lo_r.prepare_samples(lat)
+        e.dl_hi_l.prepare_samples(lat)
+        e.dl_hi_r.prepare_samples(lat)
+        let cap: u64 = 32
+        while cap < lat + 16 { cap = cap << 1 }
+        e.sev_ring = Vec.filled(cap, 0.0)
+        e.ring_mask = cap - 1
+        e.ready = true
+        rck_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeClick, _seed: u64) {
+        e.dry.reset()
+        mbc_lr4_reset(mut e.xo_l)
+        mbc_lr4_reset(mut e.xo_r)
+        e.dl_lo_l.reset(); e.dl_lo_r.reset()
+        e.dl_hi_l.reset(); e.dl_hi_r.reset()
+        e.bp0.reset(); e.bp1.reset(); e.bp2.reset()
+        e.env_fast = [0.0; 3]
+        e.env_base = [0.0; 3]
+        for v in mut e.sev_ring { v = 0.0 }
+        e.wpos = 0
+        e.run_len = 0
+        e.hold_cnt = 0
+        e.hold_val = 0.0
+        e.sm_u = 0.0
+    }
+
+    fn describe(e: LiveDeClick, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: e.spec.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "max_width_ms", label: "Max Width", lo: 0.5, hi: 5.0, nominal: e.spec.max_width_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "lo_hz", label: "Low Freq", lo: 800.0, hi: 4000.0, nominal: e.spec.lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "strength", label: "Strength", lo: 0.0, hi: 1.0, nominal: e.spec.strength, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeClick, v: [f32]) {
+        if v.len() < 6 { return }
+        let s = e.spec
+        s.sensitivity = v[0]; s.max_width_ms = v[1]
+        s.lo_hz = v[2]; s.strength = v[3]
+        s.delta = v[4] >= 0.5; s.bypass = v[5] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeClick {
+    @overflow(wrap)
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeClick, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let lat = e.lat
+        let pre = e.pre
+        let mask = e.ring_mask
+        let max_w = e.max_w
+        let thr = e.thr
+        let strength = e.strength
+        let bypass = e.spec.bypass
+        let delta = e.spec.delta
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+
+            let (lol, hil) = mbc_lr4_step(mut e.xo_l, xl.to_f64())
+            let (lor, hir) = mbc_lr4_step(mut e.xo_r, xr.to_f64())
+            let hil_f = hil.to_f32()
+            let hir_f = hir.to_f32()
+            e.dl_lo_l.write(lol.to_f32())
+            e.dl_lo_r.write(lor.to_f32())
+            e.dl_hi_l.write(hil_f)
+            e.dl_hi_r.write(hir_f)
+
+            let hm = 0.5 * (hil_f + hir_f)
+            let bmag: [f32; 3] = [
+                e.bp0.step(hm).abs(),
+                e.bp1.step(hm).abs(),
+                e.bp2.step(hm).abs(),
+            ]
+            let peak_sev: f32 = 0.0
+            let sustained = e.run_len > max_w
+            for b in 0..3 {
+                let x = bmag[b]
+                let af = if x > e.env_fast[b] { e.a_f_att } else { e.a_f_rel }
+                let ef = e.env_fast[b] + af * (x - e.env_fast[b])
+                e.env_fast[b] = denorm_guard(ef)
+
+                let base = e.env_base[b]
+                let ratio = ef / (base + RCK_FLOOR)
+                let is_out = ratio > thr && ef > RCK_FLOOR * 4.0
+                if is_out {
+                    let sv = clamp_f32((ratio - thr) / std.f32.max(thr * 0.6, 1.0), 0.0, 1.0)
+                    if sv > peak_sev { peak_sev = sv }
+                }
+                // Freeze baseline during candidate short clicks so spikes cannot lift it.
+                if !is_out || sustained {
+                    let ab = if ef > base { e.a_b_att } else { e.a_b_rel }
+                    e.env_base[b] = denorm_guard(base + ab * (ef - base))
+                }
+            }
+
+            let wp = e.wpos
+            if peak_sev > 0.0 {
+                e.run_len += 1
+                if e.run_len <= max_w {
+                    e.sev_ring[wp] = peak_sev
+                } else {
+                    if e.run_len == max_w + 1 {
+                        // Event exceeded max_width_ms: cancel queued attenuation inside lookahead.
+                        for k in 1..(max_w + 1) {
+                            e.sev_ring[(wp - k) & mask] = 0.0
+                        }
+                    }
+                    e.sev_ring[wp] = 0.0
+                }
+            } else {
+                e.run_len = 0
+                e.sev_ring[wp] = 0.0
+            }
+
+            let r_idx = (wp - (lat - pre)) & mask
+            let det = e.sev_ring[r_idx]
+            e.wpos = (wp + 1) & mask
+
+            if det >= e.hold_val && det > 0.0 {
+                e.hold_val = det
+                e.hold_cnt = e.hold_len
+            } else if e.hold_cnt > 0 {
+                e.hold_cnt -= 1
+                if e.hold_cnt == 0 { e.hold_val = det }
+            } else {
+                e.hold_val = det
+            }
+
+            let tgt = e.hold_val
+            let asm = if tgt > e.sm_u { e.a_sm_att } else { e.a_sm_rel }
+            let u = clamp_f32(e.sm_u + asm * (tgt - e.sm_u), 0.0, 1.0)
+            e.sm_u = if u < 1.0e-7 { 0.0 } else { u }
+            // Cubic-Hermite smoothstep bridge envelope.
+            let shape = e.sm_u * e.sm_u * (3.0 - 2.0 * e.sm_u)
+            let att = strength * shape
+            let hi_g = 1.0 - att
+
+            let o_lol = e.dl_lo_l.read_int(lat)
+            let o_lor = e.dl_lo_r.read_int(lat)
+            let o_hil = e.dl_hi_l.read_int(lat)
+            let o_hir = e.dl_hi_r.read_int(lat)
+
+            if bypass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else if delta {
+                io.l[i] = rck_flush(o_hil * att)
+                io.r[i] = rck_flush(o_hir * att)
+            } else {
+                io.l[i] = rck_flush(o_lol + o_hil * hi_g)
+                io.r[i] = rck_flush(o_lor + o_hir * hi_g)
+            }
+            if !bypass && att > 0.01 {
+                let g_cl = clamp_f64(hi_g.to_f64(), 1.0e-3, 1.0)
+                m.record(i, -lin_to_db(g_cl))
+            }
+        }
+        if hi == QUANTUM {
+            mbc_lr4_flush(mut e.xo_l)
+            mbc_lr4_flush(mut e.xo_r)
+            e.bp0.flush(); e.bp1.flush(); e.bp2.flush()
+        }
+    }
+
+    fn latency(e: LiveDeClick) -> u32 { e.lat.to_u32() }
+    fn tail_s(e: LiveDeClick) -> f32 { (e.lat.to_f64() / e.rate.hz()).to_f32() + 0.005 }
+}
