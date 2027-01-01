@@ -1,0 +1,354 @@
+/// Shared SIMD stiff-string modal-quad helpers and voice allocation/excitation for
+/// [[StudioElectricGuitar]] (also reused by [[SpecialtyAcoustic]] and [[WorldPluck]]).
+namespace sounds
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gel_set_quad_rot(mut q: GelQuad, f0: f32, inv_sr: f32, pm: f32, det: f32) {
+    let cra: [f32; 4] = [0.0; 4]
+    let cia: [f32; 4] = [0.0; 4]
+    for k in 0..4 {
+        let rt = q.ratio[k]
+        if rt <= 0.0 { continue }
+        let cyc = f0 * rt * det * inv_sr
+        if cyc >= 0.455 { continue }
+        let r = q.open_r[k] + pm * (q.mute_r[k] - q.open_r[k])
+        let w = (TAU_F32 * cyc).to_f64()
+        cra[k] = r * std.f64.cos(w).to_f32()
+        cia[k] = r * std.f64.sin(w).to_f32()
+    }
+    q.cr = std.simd.f32x4.from_array(cra)
+    q.ci = std.simd.f32x4.from_array(cia)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gel_refresh_voice(mut v: GelVoice, rate: SampleRate, inv_sr: f32, dbl_n: u64, force: bool) {
+    let pm = clamp_f32(v.palm.val, 0.0, 1.0)
+    // Authentic slight upward pitch-sharpness under palm mute (zero when open).
+    let pm_cents = pm * (3.0 + 13.0 * v.sharp_env)
+    let st = v.bend.val + pm_cents * 0.01
+    let ratio = fast_exp2(st / 12.0)
+    let br = clamp_f32(v.bright.val + 0.06 * std.num.max(0.0, v.bend.val), 0.0, 1.0)
+    if !force && (ratio - v.last_ratio).abs() < 1.0e-5 && (pm - v.last_palm).abs() < 1.0e-4 && (br - v.last_bright).abs() < 1.0e-3 {
+        return
+    }
+    v.last_ratio = ratio
+    v.last_palm = pm
+    v.last_bright = br
+    let f0 = v.base_hz * ratio
+    let pm_curve = pm * (0.45 + 0.55 * pm)
+    for qi in 0..GEL_QUADS {
+        gel_set_quad_rot(mut v.main_q[qi], f0, inv_sr, pm_curve, 1.0)
+    }
+    for qi in 0..GEL_POL_QUADS {
+        gel_set_quad_rot(mut v.pol_q[qi], f0, inv_sr, pm_curve, 1.00075)
+    }
+    for qi in 0..dbl_n {
+        gel_set_quad_rot(mut v.dbl_q[qi], f0, inv_sr, pm_curve, v.dbl_det)
+    }
+    // Dynamic brightness and palm-mute lowpass damping (tension-coupled on upward bends).
+    let ceil_hz = (0.45 * rate.hz()).to_f32()
+    let open_fc = 2600.0 + 13500.0 * br * br
+    let pm_fc = open_fc * (1.0 - 0.90 * pm_curve)
+    v.tilt_lp.set_lp(rate, clamp_f32(pm_fc, 220.0, ceil_hz))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gel_trigger_squeak(mut g: StudioElectricGuitar, key: u8, amp: f32) {
+    if g.spec.noise_level < 0.01 || key >= 58u8 { return }
+    let f = 2050.0 + 1650.0 * rng_u01(mut g.rng)
+    let ceil_hz = (0.42 * g.rate.hz()).to_f32()
+    g.sq_svf.set(g.rate, clamp_f32(f, 800.0, ceil_hz), 14.0)
+    let dur_s = 0.028 + 0.032 * rng_u01(mut g.rng)
+    g.sq_dec = fast_exp(-g.inv_sr / dur_s)
+    g.sq_env = clamp_f32(amp * g.spec.noise_level * 0.055, 0.0, 0.06)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gel_pick_voice(g: StudioElectricGuitar, note: NoteRef) -> u64 {
+    for i in 0..g.voices.len() {
+        if g.voices[i].active && g.voices[i].note == note { return i }
+    }
+    for i in 0..g.voices.len() {
+        if !g.voices[i].active { return i }
+    }
+    let best: u64 = 0
+    let old: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0..g.voices.len() {
+        if !g.voices[i].held && !g.voices[i].sustained { return i }
+        if g.voices[i].started < old { old = g.voices[i].started; best = i }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gel_find_legato_voice(g: StudioElectricGuitar, key: u8) -> Option<u64> {
+    let best: u64 = 0
+    let best_d: i32 = 999
+    let found = false
+    for i in 0..g.voices.len() {
+        if g.voices[i].active && g.voices[i].held && !g.voices[i].dead {
+            let d = (g.voices[i].note.key.to_i32() - key.to_i32()).abs()
+            if d > 0 && d <= 7 && d < best_d {
+                best_d = d; best = i; found = true
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gel_start_voice(mut g: StudioElectricGuitar, note: NoteRef, vel: f32, frame: u64, artic: GuitarArtic) {
+    let hz = (midi_to_hz(note.key.to_f32()).to_f64() * g.pitch).to_f32()
+    if !std.f32.is_finite(hz) || hz < 24.0 || g.voices.is_empty() { return }
+
+    // Hammer-on / pull-off / legato slide: smoothly retune an existing nearby held voice.
+    let is_slur = artic is .HammerOn || artic is .PullOff || (g.spec.legato && artic is .Normal)
+    if is_slur {
+        if gel_find_legato_voice(g, note.key) is .Some(li) {
+            let boost: f32 = if artic is .HammerOn { 0.88 } else { 0.78 }
+            let bv = std.simd.f32x4.splat(boost)
+            for qi in 0..GEL_QUADS {
+                g.voices[li].main_q[qi].re = g.voices[li].main_q[qi].re * bv
+                g.voices[li].main_q[qi].im = g.voices[li].main_q[qi].im * bv
+            }
+            g.voices[li].note = note
+            g.voices[li].base_hz = hz
+            g.voices[li].started = frame
+            g.voices[li].rel_env = 1.0
+            g.fb_hz = hz
+            gel_refresh_voice(mut g.voices[li], g.rate, g.inv_sr, if g.spec.double_track { GEL_DBL_QUADS } else { 0 }, true)
+            return
+        }
+    }
+
+    // Occasional subtle wound-string squeak on fret shifts.
+    if g.has_last_key && (note.key.to_i32() - g.last_key.to_i32()).abs() >= 3 && !(artic is .DeadNote) {
+        if rng_u01(mut g.rng) < 0.35 {
+            gel_trigger_squeak(mut g, note.key, 0.55 * vel)
+        }
+    }
+    g.last_key = note.key
+    g.has_last_key = true
+    g.fb_hz = hz
+
+    let vi = gel_pick_voice(g, note)
+    if g.voices[vi].active {
+        g.steal_l += g.voices[vi].last_l
+        g.steal_r += g.voices[vi].last_r
+    }
+
+    let sd = hash_event_seed(g.seed ^ 0x6E17_A401u64, vi.to_u32(), note.key.to_u32() ^ (frame & 0xFFFFu64).to_u32())
+    let vrng = sd
+    let is_up = g.upstroke
+    g.upstroke = !g.upstroke
+
+    let strings = g.prof.tuning.strings()
+    let si = strings.pick_string(note.key)
+    let open_k = strings.open[si]
+    let fret = std.num.max(0, note.key.to_i32() - open_k.to_i32())
+    let fret_ratio = clamp_f32(fast_exp2(fret.to_f32() / 12.0), 1.0, 2.5)
+
+    let place_u = clamp_f32(g.g_place.val, 0.0, 1.0)
+    // Pick position: 0 = warm neck (0.28 L), 1 = biting bridge (0.075 L), subtle up/down shift.
+    let x_pick = clamp_f32(0.28 - 0.205 * place_u + (if is_up { -0.012 } else { 0.010 }) + rng_bipolar(mut vrng) * 0.008, 0.05, 0.36)
+    let hard = clamp_f32(g.spec.pick_hardness + (vel - 0.5) * 0.35 + (if is_up { 0.06 } else { 0.0 }), 0.08, 1.0)
+    let is_dead = artic is .DeadNote
+    let is_pinch = artic is .PinchHarmonic || g.g_speed.val > 0.75
+    let harm_div: u32 = match artic {
+        .Harmonic12 => 2u32
+        .Harmonic7 => 3u32
+        .Harmonic5 => 4u32
+        _ => 1u32
+    }
+    let pinch_n: u32 = if g.g_speed.val > 0.90 { 5u32 } else if g.g_speed.val > 0.82 { 4u32 } else { 3u32 }
+
+    // Realistic stiffness B and pitch-scaled T60 sustain.
+    let b_stiff = g.prof.stiff_b * clamp_f32(160.0 / hz, 0.55, 1.35)
+    let t60_base = if is_dead {
+        0.028
+    } else {
+        clamp_f32(g.spec.sustain_s * clamp_f32(std.f32.sqrt(180.0 / hz), 0.45, 1.35), 0.6, 10.0)
+    }
+    let tilt = g.prof.tilt_exp + (1.0 - hard) * 0.34 + (1.0 - vel) * 0.28
+    let dyn_amp = (0.16 + 0.84 * vel * vel) * (if is_dead { 0.38 } else { 1.0 })
+    let nyq_hz = 0.45 * g.sr
+    let ln_t60: f32 = 6.907755
+
+    let zero_v = std.simd.f32x4.splat(0.0)
+    let norm_sum: f32 = 0.0
+    let amps: [f32; 32] = [0.0; 32]
+    for idx in 0..32 {
+        let n = (idx + 1).to_u32()
+        let nf = n.to_f32()
+        let rt = nf * std.f32.sqrt(1.0 + b_stiff * nf * nf)
+        let fn_hz = hz * rt
+        if fn_hz >= nyq_hz { continue }
+        let pick_g = std.f32.sin(PI_F32 * nf * x_pick)
+        let pk_g = pickup_harmonic_gain(g.pk_spec, n, fret_ratio)
+        // Keep a tiny floor on the fundamental so extreme bridge+pick nodes still feel grounded.
+        let comb = if n == 1u32 {
+            let s = if pk_g < 0.0 { -1.0 } else { 1.0 }
+            s * std.num.max(pk_g.abs(), 0.34) * std.num.max(pick_g.abs(), 0.42)
+        } else {
+            pk_g * pick_g
+        }
+        let slope = 1.0 / std.f32.pow(nf, tilt)
+        let art_w: f32 = if harm_div > 1u32 {
+            if n % harm_div == 0u32 { 1.35 } else { 0.03 }
+        } else if is_pinch {
+            if n == pinch_n { 3.4 } else if n == pinch_n * 2u32 { 1.6 } else if n == 1u32 { 0.28 } else { 0.45 }
+        } else if is_dead {
+            if n <= 4u32 { 0.7 } else { 0.15 }
+        } else {
+            1.0
+        }
+        let a = comb * slope * art_w * (1.0 + 0.06 * rng_bipolar(mut vrng))
+        amps[idx] = a
+        norm_sum += a * a
+    }
+    let scale = if norm_sum > 1.0e-8 { 0.42 * dyn_amp / std.f32.sqrt(norm_sum) } else { 0.0 }
+
+    for qi in 0..GEL_QUADS {
+        let ima: [f32; 4] = [0.0; 4]
+        let rta: [f32; 4] = [0.0; 4]
+        let ora: [f32; 4] = [0.0; 4]
+        let mra: [f32; 4] = [0.0; 4]
+        for k in 0..4 {
+            let idx = qi * 4 + k
+            let nf = (idx + 1).to_f32()
+            let rt = nf * std.f32.sqrt(1.0 + b_stiff * nf * nf)
+            if hz * rt >= nyq_hz { continue }
+            let t_open = t60_base / (1.0 + g.prof.hf_damp * nf * nf * 0.65)
+            let t_mute = if is_dead { 0.018 / (1.0 + 0.25 * nf) } else { 0.20 / (1.0 + 0.42 * nf * nf * 0.35) }
+            rta[k] = rt
+            ora[k] = fast_exp(-ln_t60 * g.inv_sr / std.num.max(t_open, 0.012))
+            mra[k] = fast_exp(-ln_t60 * g.inv_sr / std.num.max(t_mute, 0.006))
+            ima[k] = amps[idx] * scale
+        }
+        g.voices[vi].main_q[qi] = GelQuad {
+            re: zero_v, im: std.simd.f32x4.from_array(ima),
+            cr: zero_v, ci: zero_v, ratio: rta, open_r: ora, mute_r: mra,
+        }
+    }
+
+    // Cross-polarization (first 8 partials, slightly longer decay for two-stage bloom).
+    for qi in 0..GEL_POL_QUADS {
+        let ima: [f32; 4] = [0.0; 4]
+        let rta: [f32; 4] = [0.0; 4]
+        let ora: [f32; 4] = [0.0; 4]
+        let mra: [f32; 4] = [0.0; 4]
+        for k in 0..4 {
+            let idx = qi * 4 + k
+            let nf = (idx + 1).to_f32()
+            let rt = g.voices[vi].main_q[qi].ratio[k]
+            if rt <= 0.0 { continue }
+            let t_open = (t60_base * 1.28) / (1.0 + g.prof.hf_damp * nf * nf * 0.55)
+            let t_mute = 0.16 / (1.0 + 0.35 * nf * nf * 0.35)
+            rta[k] = rt
+            ora[k] = fast_exp(-ln_t60 * g.inv_sr / std.num.max(t_open, 0.012))
+            mra[k] = fast_exp(-ln_t60 * g.inv_sr / std.num.max(t_mute, 0.006))
+            ima[k] = amps[idx] * scale * 0.24
+        }
+        g.voices[vi].pol_q[qi] = GelQuad {
+            re: zero_v, im: std.simd.f32x4.from_array(ima),
+            cr: zero_v, ci: zero_v, ratio: rta, open_r: ora, mute_r: mra,
+        }
+    }
+
+    // Independent mono-safe double-track twin (slight detune + 7-14 ms stagger + pick jitter).
+    if g.spec.double_track {
+        let det_c = 4.2 + 2.4 * rng_u01(mut vrng)
+        let sgn: f32 = if (vi % 2) == 0 { 1.0 } else { -1.0 }
+        g.voices[vi].dbl_det = fast_exp2(sgn * det_c / 1200.0)
+        let wait_ms = 7.0 + 7.0 * rng_u01(mut vrng)
+        g.voices[vi].dbl_wait = (wait_ms * 0.001 * g.sr).to_u32()
+        g.voices[vi].dbl_atk = 0.0
+        for qi in 0..GEL_DBL_QUADS {
+            let ima: [f32; 4] = [0.0; 4]
+            for k in 0..4 {
+                let idx = qi * 4 + k
+                ima[k] = amps[idx] * scale * (0.94 + 0.12 * rng_bipolar(mut vrng))
+            }
+            let rta = g.voices[vi].main_q[qi].ratio
+            let ora = g.voices[vi].main_q[qi].open_r
+            let mra = g.voices[vi].main_q[qi].mute_r
+            g.voices[vi].dbl_q[qi] = GelQuad {
+                re: zero_v, im: std.simd.f32x4.from_array(ima),
+                cr: zero_v, ci: zero_v, ratio: rta, open_r: ora, mute_r: mra,
+            }
+        }
+    } else {
+        g.voices[vi].dbl_wait = 0u32
+    }
+
+    // Pick-scrape / dead-note chuck transient.
+    let no_pick = artic is .HammerOn || artic is .PullOff || artic is .Slide
+    let sc_hz = clamp_f32(g.prof.scrape_hz * (0.75 + 0.55 * hard) * (if is_up { 1.12 } else { 0.96 }), 500.0, 0.42 * g.sr)
+    g.voices[vi].scrape_svf.set(g.rate, sc_hz, if is_dead { 1.8 } else { 2.4 })
+    g.voices[vi].scrape_svf.reset()
+    let sc_dur = if is_dead { 0.016 } else { 0.0045 + 0.003 * (1.0 - hard) }
+    g.voices[vi].scrape_dec = fast_exp(-g.inv_sr / sc_dur)
+    g.voices[vi].scrape_env = if no_pick {
+        0.0
+    } else if is_dead {
+        0.55 * vel
+    } else {
+        g.prof.scrape_gain * hard * vel * (if harm_div > 1u32 { 0.35 } else { 1.0 })
+    }
+
+    g.voices[vi].active = true
+    g.voices[vi].held = true
+    g.voices[vi].sustained = false
+    g.voices[vi].dead = is_dead
+    g.voices[vi].note = note
+    g.voices[vi].base_hz = hz
+    g.voices[vi].vel = vel
+    g.voices[vi].started = frame
+    g.voices[vi].age_s = 0.0
+    g.voices[vi].atk_env = 0.0
+    g.voices[vi].rel_env = 1.0
+    g.voices[vi].sharp_env = if is_dead { 0.0 } else { 1.0 }
+    g.voices[vi].last_l = 0.0
+    g.voices[vi].last_r = 0.0
+    g.voices[vi].rng = vrng
+    g.voices[vi].palm = g.g_palm
+    if artic is .PalmMute && g.voices[vi].palm.val < 0.78 {
+        rd_ramp_set(mut g.voices[vi].palm, 0.82)
+    } else if is_dead {
+        rd_ramp_set(mut g.voices[vi].palm, 1.0)
+    }
+    g.voices[vi].bright = g.g_bright
+    g.voices[vi].place = g.g_place
+    g.voices[vi].speed = g.g_speed
+    g.voices[vi].bend = RdRamp {}
+    g.voices[vi].pinch_on = is_pinch
+    g.voices[vi].tilt_lp.reset()
+    gel_refresh_voice(mut g.voices[vi], g.rate, g.inv_sr, if g.spec.double_track { GEL_DBL_QUADS } else { 0 }, true)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gel_step_quad(mut q: GelQuad) -> simd<f32, 4> {
+    let nr = q.re * q.cr - q.im * q.ci
+    let ni = q.re * q.ci + q.im * q.cr
+    q.re = nr
+    q.im = ni
+    nr
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gel_flush_quad(mut q: GelQuad) {
+    let e = std.simd.f32x4.reduce_add(q.re * q.re + q.im * q.im)
+    if !std.f32.is_finite(e) || e < 1.0e-18 {
+        let z = std.simd.f32x4.splat(0.0)
+        q.re = z; q.im = z
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gel_note_match(v: GelVoice, target: Option<NoteRef>) -> bool {
+    match target { .Some(nr) => v.note == nr, .None => true }
+}

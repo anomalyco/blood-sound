@@ -1,0 +1,419 @@
+/// Physical magnetic and piezo guitar pickup model (`PickupKind`, `PickupSelector`, `GuitarPickupSpec`,
+/// `PickupModel`): standing-wave position and dual-coil aperture comb filtering, parallel
+/// two-pickup phase-comb notches, passive RLC resonant coil loading (scaled by volume, tone, and
+/// cable capacitance), and subtle `1 / (d - y)^2` nonlinear magnetic-flux even-harmonic bloom.
+namespace sounds
+
+priv const GPK_DENORM: f32 = 1.0e-18
+priv const GPK_DC_HZ: f32 = 18.0
+priv const GPK_MAX_DELAY_S: f64 = 0.015
+priv const GPK_NECK_POS: f32 = 0.245
+priv const GPK_MID_POS: f32 = 0.148
+priv const GPK_BRIDGE_POS: f32 = 0.068
+priv const GPK_PIEZO_POS: f32 = 0.022
+
+/// Physical coil construction and nominal unloaded-to-loaded voicing.
+@derive(Copy, Eq, Show)
+pub enum PickupKind {
+    /// Narrow-aperture single coil: crisp 3.2-4.2 kHz high-Q resonant bell.
+    SingleCoil
+    /// Wider, hotter single coil: gritty 2.4-2.9 kHz midrange punch.
+    WideSingle
+    /// Dual-coil warm humbucker: 2.0-2.5 kHz fat peak with upper-harmonic coil cancellation.
+    HumbuckerWarm
+    /// Dual-coil high-output humbucker: 1.8-2.2 kHz focused drive and stronger flux bloom.
+    HumbuckerHot
+    /// Bridge-saddle piezo transducer: crisp, wide, near-linear acoustic response.
+    Piezo
+    /// Extra-narrow bright bridge single coil: snappy ~4.5 kHz twang.
+    BrightBridge
+}
+
+/// 5-way plus neck-bridge parallel pickup selector.
+@derive(Copy, Eq, Show)
+pub enum PickupSelector {
+    Neck
+    NeckMiddle
+    Middle
+    MiddleBridge
+    Bridge
+    NeckBridge
+}
+
+/// Declarative configuration for [[PickupModel]] (`Copy`, <= 64 bytes).
+@derive(Copy, Eq, Show)
+pub struct GuitarPickupSpec {
+    /// Primary coil kind (used for neck and middle positions).
+    pub kind: PickupKind = .SingleCoil
+    /// Bridge-position coil kind (allows matched or mixed bridge/neck sets).
+    pub bridge_kind: PickupKind = .SingleCoil
+    /// Active selector switch position.
+    pub selector: PickupSelector = .Neck
+    /// Passive volume pot in `[0, 1]` (audio taper plus gentle treble-load shift).
+    pub volume: f32 = 1.0
+    /// Passive tone pot in `[0, 1]` (rolls resonant peak downward when lowered).
+    pub tone: f32 = 0.85
+    /// Instrument cable capacitance in picofarads (`50..1500`).
+    pub cable_pf: f32 = 320.0
+    /// Normalized string-to-pole spacing in `[0, 1]` (smaller = closer, stronger even-harmonic bloom).
+    pub pole_gap: f32 = 0.50
+    /// Linear output trim (`0..4`).
+    pub output_gain: f32 = 1.0
+}
+
+@derive(Copy)
+priv struct GpkCoilProfile {
+    f_res_hz: f32
+    q_res: f32
+    c_coil_pf: f32
+    d_coil: f32
+    aperture: f32
+    flux_k: f32
+    level: f32
+    is_piezo: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gpk_clamp(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { clamp_f32(x, lo, hi) } else { fallback }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gpk_profile(kind: PickupKind) -> GpkCoilProfile {
+    match kind {
+        .SingleCoil => GpkCoilProfile {
+            f_res_hz: 3650.0, q_res: 2.35, c_coil_pf: 140.0,
+            d_coil: 0.0, aperture: 0.011, flux_k: 0.24, level: 0.96, is_piezo: false,
+        }
+        .WideSingle => GpkCoilProfile {
+            f_res_hz: 2680.0, q_res: 1.90, c_coil_pf: 185.0,
+            d_coil: 0.0, aperture: 0.019, flux_k: 0.30, level: 1.12, is_piezo: false,
+        }
+        .HumbuckerWarm => GpkCoilProfile {
+            f_res_hz: 2280.0, q_res: 1.55, c_coil_pf: 210.0,
+            d_coil: 0.028, aperture: 0.016, flux_k: 0.28, level: 1.18, is_piezo: false,
+        }
+        .HumbuckerHot => GpkCoilProfile {
+            f_res_hz: 1980.0, q_res: 1.78, c_coil_pf: 240.0,
+            d_coil: 0.030, aperture: 0.018, flux_k: 0.36, level: 1.32, is_piezo: false,
+        }
+        .Piezo => GpkCoilProfile {
+            f_res_hz: 9600.0, q_res: 0.78, c_coil_pf: 900.0,
+            d_coil: 0.0, aperture: 0.004, flux_k: 0.03, level: 1.00, is_piezo: true,
+        }
+        .BrightBridge => GpkCoilProfile {
+            f_res_hz: 4500.0, q_res: 2.65, c_coil_pf: 120.0,
+            d_coil: 0.0, aperture: 0.009, flux_k: 0.26, level: 1.04, is_piezo: false,
+        }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gpk_sinc(x: f32) -> f32 {
+    let px = PI_F32 * x
+    if px.abs() < 1.0e-5 { 1.0 } else { std.f32.sin(px) / px }
+}
+
+/// Standing-wave harmonic gain for one single or dual-coil pickup at fractional bridge distance
+/// `x_p` (`0..0.5`), coil-center spacing `d_coil`, and magnetic aperture width `aperture`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn pickup_coil_gain(x_p: f32, d_coil: f32, aperture: f32, n: u32) -> f32 {
+    if n == 0u32 { return 0.0 }
+    let nf = n.to_f32()
+    let pos = clamp_f32(x_p, 0.01, 0.49)
+    let node = std.f32.sin(PI_F32 * nf * pos)
+    let dual = if d_coil > 1.0e-4 {
+        std.f32.cos(PI_F32 * nf * 0.5 * d_coil)
+    } else {
+        1.0
+    }
+    let ap = gpk_sinc(nf * clamp_f32(aperture, 0.0, 0.08))
+    node * dual * ap
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gpk_selector_slots(spec: GuitarPickupSpec) -> (f32, PickupKind, bool, f32, PickupKind) {
+    let nk = spec.kind
+    let bk = spec.bridge_kind
+    let np = if nk is .Piezo { GPK_PIEZO_POS } else { GPK_NECK_POS }
+    let mp = if nk is .Piezo { GPK_PIEZO_POS } else { GPK_MID_POS }
+    let bp = if bk is .Piezo { GPK_PIEZO_POS } else { GPK_BRIDGE_POS }
+    match spec.selector {
+        .Neck => (np, nk, false, 0.0, nk)
+        .NeckMiddle => (np, nk, true, mp, nk)
+        .Middle => (mp, nk, false, 0.0, nk)
+        .MiddleBridge => (mp, nk, true, bp, bk)
+        .Bridge => (bp, bk, false, 0.0, bk)
+        .NeckBridge => (np, nk, true, bp, bk)
+    }
+}
+
+/// Evaluates the signed standing-wave harmonic transfer for partial `n` (1-based) and speaking-length
+/// `fret_ratio` (`1.0` = open string, `2.0` = 12th fret), including dual-coil cancellation and
+/// parallel two-pickup phase-comb notches.
+@budget(max_heap_allocs: 0)
+pub fn pickup_harmonic_gain(spec: GuitarPickupSpec, n: u32, fret_ratio: f32) -> f32 {
+    let fr = gpk_clamp(fret_ratio, 0.75, 3.0, 1.0)
+    let (p1, k1, has2, p2, k2) = gpk_selector_slots(spec)
+    let c1 = gpk_profile(k1)
+    let g1 = pickup_coil_gain(clamp_f32(p1 * fr, 0.015, 0.48), c1.d_coil * fr, c1.aperture * fr, n)
+    if !has2 {
+        return g1
+    }
+    let c2 = gpk_profile(k2)
+    let g2 = pickup_coil_gain(clamp_f32(p2 * fr, 0.015, 0.48), c2.d_coil * fr, c2.aperture * fr, n)
+    // Parallel two-pickup sum: creates authentic hollow phase-comb notches ("quack").
+    0.58 * (g1 + g2)
+}
+
+/// Rate-aware magnetic/piezo pickup processor combining time-domain position/aperture comb
+/// filtering, `1 / (d - y)^2` magnetic-flux saturation, and passive RLC resonant coil loading.
+pub struct PickupModel {
+    priv spec: GuitarPickupSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv f0_hz: f32 = 164.81
+    priv f_res: f32 = 3650.0
+    priv q_res: f32 = 2.35
+    priv flux_k: f32 = 0.24
+    priv gain_lin: f32 = 1.0
+    priv has_second: bool = false
+    priv is_piezo: bool = false
+    priv pos1: f32 = GPK_NECK_POS
+    priv pos2: f32 = GPK_MID_POS
+    priv d1: f32 = 0.0
+    priv d2: f32 = 0.0
+    priv tau1: f32 = 12.0
+    priv tau2: f32 = 8.0
+    priv taud1: f32 = 0.0
+    priv taud2: f32 = 0.0
+    priv line: RateDelay = RateDelay.new()
+    priv rlc: RateBiquad = RateBiquad.identity()
+    priv tone_lp: RatePole = RatePole.new()
+    priv dc: RateDc = RateDc.new()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gpk_update_delays(mut p: PickupModel) {
+    let sr = p.rate.hz_f32()
+    let f0 = gpk_clamp(p.f0_hz, 38.0, 2200.0, 164.81)
+    let period = sr / f0
+    let max_d = std.num.max(2.0, (p.line.cap().to_f32()) - 4.0)
+    // Standing-wave reflection delay tau = x_p / f0 gives |1 - e^{-j w tau}| = 2 |sin(pi f x_p / f0)|.
+    p.tau1 = clamp_f32(period * p.pos1, 0.5, max_d)
+    p.tau2 = clamp_f32(period * p.pos2, 0.5, max_d)
+    p.taud1 = if p.d1 > 1.0e-4 { clamp_f32(period * p.d1 * 0.5, 0.25, max_d * 0.5) } else { 0.0 }
+    p.taud2 = if p.d2 > 1.0e-4 { clamp_f32(period * p.d2 * 0.5, 0.25, max_d * 0.5) } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gpk_recalc(mut p: PickupModel) {
+    let (p1, k1, has2, p2, k2) = gpk_selector_slots(p.spec)
+    let c1 = gpk_profile(k1)
+    let c2 = gpk_profile(k2)
+    p.pos1 = p1
+    p.pos2 = p2
+    p.has_second = has2
+    p.d1 = c1.d_coil
+    p.d2 = c2.d_coil
+    p.is_piezo = c1.is_piezo && (!has2 || c2.is_piezo)
+
+    let vol = gpk_clamp(p.spec.volume, 0.0, 1.0, 1.0)
+    let tone = gpk_clamp(p.spec.tone, 0.0, 1.0, 0.85)
+    let cable = gpk_clamp(p.spec.cable_pf, 50.0, 1500.0, 320.0)
+    let gap = gpk_clamp(p.spec.pole_gap, 0.0, 1.0, 0.50)
+    let out_g = gpk_clamp(p.spec.output_gain, 0.0, 4.0, 1.0)
+
+    let base_f = if has2 { 0.5 * (c1.f_res_hz + c2.f_res_hz) * 1.22 } else { c1.f_res_hz }
+    let base_q = if has2 { 0.5 * (c1.q_res + c2.q_res) * 0.92 } else { c1.q_res }
+    let c_coil = if has2 { 0.5 * (c1.c_coil_pf + c2.c_coil_pf) } else { c1.c_coil_pf }
+
+    // Reference cable load is 320 pF; extra capacitance lowers f_res as 1 / sqrt(C_total).
+    let cap_ratio = (c_coil + 320.0) / (c_coil + cable)
+    let cap_scale = if p.is_piezo { 1.0 } else { clamp_f32(std.f32.sqrt(cap_ratio), 0.58, 1.32) }
+
+    // Rolling volume down slightly increases series resistance, damping Q and nudging f_res down.
+    let vol_load = 0.86 + 0.14 * vol
+    // Rolling tone down shifts the RLC peak smoothly toward a warm 650-900 Hz corner.
+    let tone_curve = tone * tone
+    let f_loaded = if p.is_piezo {
+        base_f * (0.35 + 0.65 * tone)
+    } else {
+        let f_hi = base_f * cap_scale * vol_load
+        let f_lo = 620.0 + 180.0 * (base_f / 4500.0)
+        f_lo + (f_hi - f_lo) * (0.18 * tone + 0.82 * tone_curve)
+    }
+    let q_loaded = if p.is_piezo {
+        base_q
+    } else {
+        // Mid-tone slightly damps the peak; full-up restores the crisp resonant bell.
+        let mid_dip = 0.58 + 0.42 * (2.0 * (tone - 0.35)).abs()
+        clamp_f32(base_q * clamp_f32(mid_dip, 0.58, 1.08) * (0.78 + 0.22 * vol), 0.62, 3.8)
+    }
+
+    let ceil_hz = (0.45 * p.rate.hz()).to_f32()
+    p.f_res = clamp_f32(f_loaded, 280.0, ceil_hz)
+    p.q_res = q_loaded
+    p.rlc.set_coeffs(RateBiquad.lowpass(p.rate, p.f_res, p.q_res))
+
+    let soft_lp = clamp_f32(p.f_res * (2.2 + 1.8 * tone), 600.0, ceil_hz)
+    p.tone_lp.set_lp(p.rate, soft_lp)
+
+    let base_flux = if has2 { 0.5 * (c1.flux_k + c2.flux_k) * 0.9 } else { c1.flux_k }
+    // Closer pole pieces (smaller pole_gap) amplify the 1/(d - y)^2 asymmetry.
+    p.flux_k = base_flux * (1.45 - 0.95 * gap)
+
+    let base_lvl = if has2 { 0.5 * (c1.level + c2.level) * 0.95 } else { c1.level }
+    let vol_taper = vol * (0.25 + 0.75 * vol)
+    p.gain_lin = base_lvl * vol_taper * out_g
+    gpk_update_delays(mut p)
+}
+
+/// Creates a [[PickupModel]] from `spec`.
+pub fn PickupModel.new(spec: GuitarPickupSpec) -> PickupModel {
+    let p = PickupModel { spec }
+    p.dc.prepare(p.rate, GPK_DC_HZ)
+    gpk_recalc(mut p)
+    p
+}
+
+/// Updates the pickup configuration without reallocating.
+@budget(max_heap_allocs: 0)
+pub fn PickupModel.set_spec(mut p: PickupModel, spec: GuitarPickupSpec) {
+    p.spec = spec
+    gpk_recalc(mut p)
+}
+
+/// Tunes the time-domain position comb filter to string fundamental `hz`.
+@budget(max_heap_allocs: 0)
+pub fn PickupModel.tune(mut p: PickupModel, hz: f32) {
+    if std.f32.is_finite(hz) && hz > 20.0 {
+        p.f0_hz = hz
+        gpk_update_delays(mut p)
+    }
+}
+
+/// Returns the effective loaded RLC resonant frequency in Hz.
+pub fn PickupModel.resonant_hz(p: PickupModel) -> f32 { p.f_res }
+
+/// Returns the effective loaded RLC resonant Q factor.
+pub fn PickupModel.resonant_q(p: PickupModel) -> f32 { p.q_res }
+
+/// Flushes subnormal filter states (call once per quantum at `ctx.hi == QUANTUM`).
+@budget(max_heap_allocs: 0)
+pub fn PickupModel.flush(mut p: PickupModel) {
+    p.rlc.flush()
+    p.tone_lp.flush()
+    p.dc.flush()
+}
+
+/// Applies nonlinear `1 / (d - y)^2` magnetic-flux saturation, RLC resonant coil loading, and DC
+/// blocking to a signal whose per-partial position comb was already evaluated via
+/// [[pickup_harmonic_gain]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn PickupModel.step_loaded(mut p: PickupModel, x_in: f32) -> f32 {
+    let x = if std.f32.is_finite(x_in) { clamp_f32(x_in, -4.0, 4.0) } else { 0.0 }
+    let sat = if p.is_piezo || p.flux_k < 1.0e-4 {
+        x
+    } else {
+        // Inverse-square magnetic-flux gradient 1 / (1 - u)^2 adds warm even-harmonic bloom on
+        // hard picking while staying transparent and linear at soft dynamics.
+        let u = clamp_f32(x * p.flux_k, -0.38, 0.38)
+        let inv = 1.0 / (1.0 - u)
+        let raw = x * (0.65 + 0.35 * inv * inv)
+        tanh7(raw * 0.65) * 1.5384615
+    }
+    let y = p.tone_lp.step_lp(p.rlc.step(sat + GPK_DENORM))
+    p.dc.step(y) * p.gain_lin
+}
+
+/// Processes one sample through the full time-domain position/dual-coil/parallel comb filter,
+/// nonlinear magnetic-flux saturation, and passive RLC resonant coil loading.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn PickupModel.step(mut p: PickupModel, x_in: f32) -> f32 {
+    let x = if std.f32.is_finite(x_in) { clamp_f32(x_in, -4.0, 4.0) } else { 0.0 }
+    if p.line.cap() < 8 {
+        return p.step_loaded(x)
+    }
+    p.line.write(x)
+    let c1_raw = 0.5 * (x - p.line.read_lin(p.tau1))
+    let c1 = if p.taud1 > 0.0 {
+        let d_tap = 0.5 * (p.line.read_lin(p.taud1) - p.line.read_lin(p.tau1 + p.taud1))
+        0.5 * (c1_raw + d_tap)
+    } else {
+        c1_raw
+    }
+    let combed = if p.has_second {
+        let c2_raw = 0.5 * (x - p.line.read_lin(p.tau2))
+        let c2 = if p.taud2 > 0.0 {
+            let d_tap = 0.5 * (p.line.read_lin(p.taud2) - p.line.read_lin(p.tau2 + p.taud2))
+            0.5 * (c2_raw + d_tap)
+        } else {
+            c2_raw
+        }
+        0.58 * (c1 + c2)
+    } else {
+        c1
+    }
+    p.step_loaded(combed)
+}
+
+impl Module for PickupModel {
+    fn prepare(mut p: Self, spec: StreamSpec) {
+        p.rate = spec.rate
+        p.line.prepare(spec.rate, GPK_MAX_DELAY_S)
+        p.dc.prepare(spec.rate, GPK_DC_HZ)
+        gpk_recalc(mut p)
+        p.reset(spec.seed)
+    }
+
+    fn reset(mut p: Self, _seed: u64) {
+        p.line.reset()
+        p.rlc.reset()
+        p.tone_lp.reset()
+        p.dc.reset()
+    }
+
+    fn describe(p: Self, mut rows: Vec<ParamDesc>) {
+        let s = p.spec
+        let kv = match s.kind {
+            .SingleCoil => 0.0, .WideSingle => 1.0, .HumbuckerWarm => 2.0,
+            .HumbuckerHot => 3.0, .Piezo => 4.0, .BrightBridge => 5.0,
+        }
+        let sv = match s.selector {
+            .Neck => 0.0, .NeckMiddle => 1.0, .Middle => 2.0,
+            .MiddleBridge => 3.0, .Bridge => 4.0, .NeckBridge => 5.0,
+        }
+        rows.push(ParamDesc { key: "kind", label: "Pickup Kind", lo: 0.0, hi: 5.0, nominal: kv, scale: .Choice, role: .Macro, choices: "SingleCoil|WideSingle|HumbuckerWarm|HumbuckerHot|Piezo|BrightBridge" })
+        rows.push(ParamDesc { key: "selector", label: "Selector", lo: 0.0, hi: 5.0, nominal: sv, scale: .Choice, role: .Macro, choices: "Neck|NeckMiddle|Middle|MiddleBridge|Bridge|NeckBridge" })
+        rows.push(ParamDesc { key: "volume", label: "Volume", lo: 0.0, hi: 1.0, nominal: s.volume, role: .Mix })
+        rows.push(ParamDesc { key: "tone", label: "Tone", lo: 0.0, hi: 1.0, nominal: s.tone, role: .Macro })
+        rows.push(ParamDesc { key: "cable_pf", label: "Cable Cap", lo: 50.0, hi: 1500.0, nominal: s.cable_pf, scale: .Log })
+        rows.push(ParamDesc { key: "pole_gap", label: "Pole Gap", lo: 0.0, hi: 1.0, nominal: s.pole_gap })
+    }
+
+    fn configure(mut p: Self, v: [f32]) {
+        if v.len() < 6 { return }
+        let ki = std.f32.round(gpk_clamp(v[0], 0.0, 5.0, 0.0)).to_u32()
+        p.spec.kind = match ki {
+            0u32 => .SingleCoil, 1u32 => .WideSingle, 2u32 => .HumbuckerWarm,
+            3u32 => .HumbuckerHot, 4u32 => .Piezo, _ => .BrightBridge,
+        }
+        let si = std.f32.round(gpk_clamp(v[1], 0.0, 5.0, 0.0)).to_u32()
+        p.spec.selector = match si {
+            0u32 => .Neck, 1u32 => .NeckMiddle, 2u32 => .Middle,
+            3u32 => .MiddleBridge, 4u32 => .Bridge, _ => .NeckBridge,
+        }
+        p.spec.volume = gpk_clamp(v[2], 0.0, 1.0, 1.0)
+        p.spec.tone = gpk_clamp(v[3], 0.0, 1.0, 0.85)
+        p.spec.cable_pf = gpk_clamp(v[4], 50.0, 1500.0, 320.0)
+        p.spec.pole_gap = gpk_clamp(v[5], 0.0, 1.0, 0.50)
+        gpk_recalc(mut p)
+    }
+}
