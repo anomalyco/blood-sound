@@ -2,10 +2,10 @@
 
 ## Foley
 
-There are 13 cue-triggered `FoleyModel` engines that render an `SfxTimeline` (the three 48 kHz
-keyboard, tactile and whoosh engines below, plus 10 rate-aware SFX/body engines) alongside the
-continuous rate-aware `FireFoley` and `RainThunderFoley` engines. See [sfx-pack.md](sfx-pack.md) for
-all 12 rate-aware engines, the 143-preset `sfx_catalog`, and `./scripts/sounds sfx`.
+The three 48 kHz keyboard, tactile and whoosh `FoleyModel` engines below render an `SfxTimeline`,
+alongside 25 rate-aware procedural SFX and foley engines (212 wired presets, plus 18 tactile and
+10 whoosh). See [sfx-pack.md](sfx-pack.md) for the 240-preset `sfx_catalog` across 27 categories and
+`./scripts/sounds sfx`.
 
 | Engine | Makes | How to schedule it |
 | --- | --- | --- |
@@ -78,6 +78,8 @@ start pan, end pan and tag. `WhooshPreset.<Name>.to_u16()` gives the preset numb
 ## Voice repair
 
 ```sh
+./scripts/sounds voice-clean in.wav --diagnose --json
+./scripts/sounds voice-clean in.wav target/clean.wav --auto --json
 ./scripts/sounds voice-clean in.wav target/clean.wav --preset narrator --json
 ./scripts/sounds voice-clean in.wav target/clean.wav --preset room_rescue --removed target/removed
 ```
@@ -87,9 +89,13 @@ start pan, end pan and tag. `WhooshPreset.<Name>.to_u16()` gives the preset numb
 strong. Other stages (hum, plosive, noise and reverb removal, plus the rumble filter, compressor,
 narrator tone and soft sibilance pass) do not write separate `--removed` files, so compare the
 cleaned file directly against the original to check them. Other flags are `--dehum <hz>`, `--deplosive <0-10>`, `--dereverb <db>`, `--lufs <n>` and
-`--single-channel`. Optional pre-repair flags (all off by default so existing runs stay bit-identical)
-are `--declip`, `--decrackle`, `--dewind`, `--phase-rotate`, `--deharsh` and `--rider`; they run in
-that order before the main preset chain and also do not write `--removed` files.
+`--single-channel`. Pass `--diagnose` (with or without an output path) to measure clipping, hum, buzz, whine, mouth
+clicks, plosives, sibilance, wind rumble and stereo skew and print a recommended preset and flags
+without writing audio, or `--auto` to apply the diagnosis directly. Optional repair flags (all off
+by default so existing runs stay bit-identical) are `--declip`, `--decrackle`, `--dewind`,
+`--derustle`, `--debuzz`, `--dewhine`, `--mouth-declick`, `--spectral-deess`, `--azimuth`,
+`--phase-rotate`, `--deharsh` and `--rider`. Combining `--removed <dir>` with `--mouth-declick`
+also writes `mouth_clicks.wav`.
 
 | Preset | Use for |
 | --- | --- |
@@ -101,6 +107,9 @@ that order before the main preset chain and also do not write `--removed` files.
 | `singing_clean` | Singing |
 | `room_rescue` | A roomy or noisy recording |
 | `percussive` | Beatboxing and mouth percussion |
+| `close_mic_dry` | Intimate dry narration with phase and rumble trim, mouth de-click, plosive control and tail-safe de-ess |
+| `podcast_broadcast` | Even spoken voice with mouth de-click, gentle denoise, tail-safe de-ess, compression and level riding |
+| `field_rescue` | Outdoor and lavalier rescue with wind, rustle, buzz, whine, noise and gentle reverb cleanup |
 | `deep_natural` | Heavy mouth-click and trailing-sibilance repair (`VoiceRepairPreset.DeepNatural`; `--removed` writes `clicks.wav`, `ess.wav` and a silent `breaths.wav`) |
 
 Input must be between 0.25 and 900 seconds, at 16 to 192 kHz, and louder than about -60 LUFS. Shorter,
