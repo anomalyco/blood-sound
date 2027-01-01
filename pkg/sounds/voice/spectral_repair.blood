@@ -1,0 +1,684 @@
+/// Spectral audio & voice repair: adaptive wind/rumble remover (`DewindSpec`, `DewindReport`,
+/// `dewind_mono`, `dewind`), learned-profile Ephraim-Malah spectral gate (`NoiseProfile`,
+/// `learn_noise_profile`, `SpectralGateSpec`, `spectral_gate`), and reference-aligned bleed
+/// remover (`DebleedSpec`, `DebleedReport`, `debleed`).
+/// (`namespace sounds`, `caps: []`, `priv` prefixes `vwd_`, `vsg_`).
+namespace sounds
+
+priv const VWD_POW_FLOOR: f64 = 1.0e-20
+priv const VSG_POW_FLOOR: f64 = 1.0e-20
+priv const VSG_MIN_DB: f32 = -120.0
+
+// ── Dewind (low-frequency non-harmonic wind rumble & handling rustle) ────────
+
+/// Settings for `dewind_mono` and `dewind` (32 bytes, `Copy`).
+/// `strength <= 0.0` or `max_cut_db <= 0.0` is a bit-identical bypass.
+@derive(Copy, Eq, Show)
+pub struct DewindSpec {
+    pub strength: f32 = 0.85
+    pub min_hz: f32 = 20.0
+    pub max_hz: f32 = 350.0
+    pub max_cut_db: f32 = 24.0
+    /// Low-band RMS threshold (dBFS) above which wind detection activates.
+    pub threshold_db: f32 = -38.0
+    /// How strongly periodic voiced fundamentals (`85..350 Hz`) are shielded (`0..=1`).
+    pub preserve_voice: f32 = 0.90
+    pub attack_ms: f32 = 8.0
+    pub release_ms: f32 = 90.0
+}
+
+/// Summary diagnostics returned by `dewind_mono` and `dewind` (16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DewindReport {
+    pub max_cut_db: f32 = 0.0
+    pub mean_cut_db: f32 = 0.0
+    pub active_frames: u32 = 0u32
+    pub total_frames: u32 = 0u32
+}
+
+/// Computes per-frame normalized autocorrelation voicing score in `85..320 Hz` on a decimated
+/// `80..900 Hz` bandpass copy so male `f0` stays intact when wind is absent.
+priv fn vwd_voicing_frames(x: [f32], sr: SampleRate, nf: u64, hop: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(nf, 0.0)
+    let sr_hz = sr.hz()
+    if x.len() < 128 || sr_hz < 4000.0 { return out }
+    let bp = filtfilt_bp(x, sr, 85.0, clamp_f32(900.0, 200.0, (0.4 * sr_hz).to_f32()), 2u32)
+    let dec = std.num.max(1u64, std.f64.floor(sr_hz / 4000.0).to_u64())
+    let d_sr = sr_hz / dec.to_f64()
+    let dn = (bp.len() + dec - 1) / dec
+    let dx: Vec<f32> = Vec.filled(dn, 0.0)
+    for i in 0..dn { dx[i] = bp[i * dec] }
+    let lag_min = std.num.max(2u64, std.f64.floor(d_sr / 320.0).to_u64())
+    let lag_max = std.num.max(lag_min + 2, std.f64.ceil(d_sr / 85.0).to_u64())
+    let wlen = std.num.max(lag_max * 2, std.f64.round(0.032 * d_sr).to_u64())
+    if dn <= wlen + lag_max { return out }
+    for f in 0..nf {
+        let center = (f * hop) / dec
+        let s0 = if center > wlen / 2 { center - wlen / 2 } else { 0 }
+        let s0c = if s0 + wlen + lag_max < dn { s0 } else { dn - wlen - lag_max - 1 }
+        out[f] = vx_voicing_nacf(dx.view_of(), s0c, wlen, lag_min, lag_max)
+    }
+    out
+}
+
+/// Computes per-frame inter-channel low-band incoherence (`0` = coherent, `1` = uncorrelated wind).
+priv fn vwd_stereo_incoh(gl: StftGrid, gr: StftGrid, k0: u64, k1: u64) -> Vec<f32> {
+    let nf = gl.frames
+    let bins = gl.bins
+    let out: Vec<f32> = Vec.filled(nf, 0.0)
+    if k1 <= k0 || gr.frames != nf || gr.bins != bins { return out }
+    for f in 0..nf {
+        let row = f * bins
+        let sll: f64 = 0.0; let srr: f64 = 0.0; let cr: f64 = 0.0; let ci: f64 = 0.0
+        for k in k0..=k1 {
+            let lr = gl.re[row + k].to_f64(); let li = gl.im[row + k].to_f64()
+            let rr = gr.re[row + k].to_f64(); let ri = gr.im[row + k].to_f64()
+            sll += lr * lr + li * li
+            srr += rr * rr + ri * ri
+            cr += lr * rr + li * ri
+            ci += li * rr - lr * ri
+        }
+        let den = sll * srr
+        if den > 1.0e-24 {
+            let coh = clamp_f64((cr * cr + ci * ci) / den, 0.0, 1.0)
+            out[f] = (1.0 - coh).to_f32()
+        }
+    }
+    gaussian_1d(out.view_of(), 1.5)
+}
+
+priv fn vwd_apply_grid(
+    mut g: StftGrid, voicing: [f32], incoh: [f32],
+    sr_hz: f64, n_fft: u64, hop: u64, spec: DewindSpec, mut rep: DewindReport,
+) -> Vec<f32> {
+    let nf = g.frames; let bins = g.bins
+    let bin_hz = sr_hz / n_fft.to_f64()
+    let hop_ms = 1000.0 * hop.to_f64() / sr_hz
+    let nyq = (0.45 * sr_hz).to_f32()
+    let lo_hz = clamp_f32(vf_fin(spec.min_hz, 20.0), 10.0, 120.0)
+    let hi_hz = clamp_f32(vf_fin(spec.max_hz, 350.0), lo_hz + 40.0, std.num.min(800.0, nyq))
+    let k_lo = std.num.max(1u64, std.f64.floor(lo_hz.to_f64() / bin_hz).to_u64())
+    let k_sub = std.num.min(bins - 1, std.num.max(k_lo + 1, std.f64.ceil(95.0 / bin_hz).to_u64()))
+    let k_hi = std.num.min(bins - 1, std.f64.ceil(hi_hz.to_f64() / bin_hz).to_u64())
+    let k_m0 = std.num.min(bins - 1, std.f64.floor(400.0 / bin_hz).to_u64())
+    let k_m1 = std.num.min(bins - 1, std.f64.ceil(2500.0 / bin_hz).to_u64())
+    if k_hi <= k_lo { return stft_inverse(g) }
+
+    // Approximate Hann-window STFT power-to-RMS-squared normalization.
+    let norm = 2.0 / (0.375 * n_fft.to_f64() * n_fft.to_f64())
+    let strength = clamp_f32(vf_fin(spec.strength, 0.85), 0.0, 1.0)
+    let max_c = clamp_f32(vf_fin(spec.max_cut_db, 24.0), 0.0, 48.0)
+    let th_db = clamp_f32(vf_fin(spec.threshold_db, -38.0), -72.0, -6.0)
+    let pv = clamp_f32(vf_fin(spec.preserve_voice, 0.90), 0.0, 1.0)
+    let att = 1.0 - std.f64.exp(-hop_ms / clamp_f64(vf_fin(spec.attack_ms, 8.0).to_f64(), 1.0, 200.0))
+    let rel = 1.0 - std.f64.exp(-hop_ms / clamp_f64(vf_fin(spec.release_ms, 90.0).to_f64(), 5.0, 1000.0))
+    let span = k_hi + 1
+    let cur_cut: Vec<f32> = Vec.filled(span, 0.0)
+    let sum_cut: f64 = 0.0
+    let has_incoh = incoh.len() == nf
+
+    for f in 0..nf {
+        let row = f * bins
+        let e_sub: f64 = 0.0; let e_low: f64 = 0.0; let e_mid: f64 = 0.0
+        for k in 0..=k_sub {
+            let r = g.re[row + k].to_f64(); let m = g.im[row + k].to_f64()
+            e_sub += r * r + m * m
+        }
+        for k in k_lo..=k_hi {
+            let r = g.re[row + k].to_f64(); let m = g.im[row + k].to_f64()
+            e_low += r * r + m * m
+        }
+        for k in k_m0..=k_m1 {
+            let r = g.re[row + k].to_f64(); let m = g.im[row + k].to_f64()
+            e_mid += r * r + m * m
+        }
+        let sub_db = arxv_pow_db(e_sub * norm)
+        let low_db = arxv_pow_db(e_low * norm)
+        let mid_db = arxv_pow_db(e_mid * norm)
+
+        let v_score = if f < voicing.len() { voicing[f] } else { 0.0 }
+        let voiced = smooth_gate(v_score, 0.42, 0.72)
+        let inc = if has_incoh { incoh[f] } else { 0.0 }
+        let inc_boost = smooth_gate(inc, 0.30, 0.75)
+
+        // Sub-bass (< 95 Hz) rumble is below normal speech f0; trigger on level + sub/mid tilt.
+        let sub_lvl = smooth_gate(sub_db, th_db - 4.0, th_db + 10.0)
+        let sub_tilt = smooth_gate(sub_db - mid_db, -10.0, 6.0)
+        let sub_prob = clamp_f32(sub_lvl * std.num.max(sub_tilt, 0.65 * inc_boost), 0.0, 1.0)
+
+        // Upper-low (95..max_hz) wind/rustle requires non-harmonicity or stereo incoherence.
+        let low_lvl = smooth_gate(low_db, th_db, th_db + 12.0)
+        let low_tilt = smooth_gate(low_db - mid_db, -2.0, 12.0)
+        let non_harm = clamp_f32(1.0 - pv * voiced + 0.45 * inc_boost, 0.0, 1.0)
+        let low_prob = clamp_f32(low_lvl * std.num.max(low_tilt, 0.7 * inc_boost) * non_harm, 0.0, 1.0)
+
+        let frame_mx: f32 = 0.0
+        for k in 0..=k_hi {
+            let hz = (k.to_f64() * bin_hz).to_f32()
+            let w_sub = 1.0 - smooth_gate(hz, 72.0, 118.0)
+            let w_up = 1.0 - smooth_gate(hz, hi_hz * 0.55, hi_hz)
+            // Keep voiced fundamentals (85..180 Hz) protected when wind is only in the sub band.
+            let voice_guard = if hz >= 80.0 { 1.0 - pv * voiced * smooth_gate(hz, 78.0, 112.0) } else { 1.0 }
+            let p_k = std.num.max(sub_prob * w_sub * voice_guard, low_prob * w_up)
+            // Slightly deeper cut at the very lowest frequencies where wind energy peaks.
+            let tilt_w = 0.65 + 0.35 * (1.0 - smooth_gate(hz, 60.0, hi_hz))
+            let want = max_c * strength * p_k * tilt_w
+            let prev = cur_cut[k].to_f64()
+            let a = if want > cur_cut[k] { att } else { rel }
+            let nxt = (prev + a * (want.to_f64() - prev)).to_f32()
+            cur_cut[k] = nxt
+            if nxt > frame_mx { frame_mx = nxt }
+        }
+        if frame_mx > 0.1 {
+            rep.active_frames += 1u32
+            sum_cut += frame_mx.to_f64()
+        }
+        if frame_mx > rep.max_cut_db { rep.max_cut_db = frame_mx }
+        if frame_mx > 1.0e-4 {
+            arxv_apply_cut_row(mut g.re, mut g.im, row, cur_cut.view_of(), 0, k_hi, max_c)
+        }
+    }
+    rep.total_frames += nf.to_u32()
+    if rep.active_frames > 0u32 {
+        rep.mean_cut_db = (sum_cut / rep.active_frames.to_f64()).to_f32()
+    }
+    stft_inverse(g)
+}
+
+/// Attenuates transient low-frequency wind rumble and handling rustle on mono `x`.
+pub fn dewind_mono(x: [f32], sr: SampleRate, spec: DewindSpec) -> (Vec<f32>, DewindReport) {
+    let rep = DewindReport {}
+    if x.len() < 128 || spec.strength <= 0.0 || spec.max_cut_db <= 0.0 {
+        return (vs_copy_f32(x), rep)
+    }
+    let sr_hz = sr.hz()
+    let n_fft = fft_next_pow2((0.032 * sr_hz).to_u64())
+    let hop = n_fft / 4
+    let clean = sanitize_mono(x)
+    let out = vx_run_segmented_state(clean.len(), sr_hz, mut rep, { a, b, mut r =>
+        let seg = clean[a..b]
+        let g = stft_forward(seg, n_fft, hop)
+        let v = vwd_voicing_frames(seg, sr, g.frames, hop)
+        let empty: Vec<f32> = []
+        vwd_apply_grid(mut g, v.view_of(), empty.view_of(), sr_hz, n_fft, hop, spec, mut r)
+    })
+    (out, rep)
+}
+
+/// Attenuates low-frequency wind rumble on a mono or stereo `AudioBuffer`, using
+/// inter-channel low-band coherence drop on stereo inputs to catch uncorrelated gusts.
+pub fn dewind(buf: AudioBuffer, spec: DewindSpec) -> (AudioBuffer, DewindReport) {
+    let sr = voice_rate(buf)
+    let sr_u = buf.sample_rate
+    if buf.frames() == 0 { return (AudioBuffer.silent(sr_u, 0), DewindReport {}) }
+    if buf_is_mono(buf) {
+        let (y, r) = dewind_mono(channel_from_buf(buf, 0).view_of(), sr, spec)
+        return (buf_from_mono(sr_u, y.view_of()), r)
+    }
+    if spec.strength <= 0.0 || spec.max_cut_db <= 0.0 || buf.frames() < 128 {
+        return (buf.clone(), DewindReport {})
+    }
+    let sr_hz = sr.hz()
+    let n_fft = fft_next_pow2((0.032 * sr_hz).to_u64())
+    let hop = n_fft / 4
+    let bin_hz = sr_hz / n_fft.to_f64()
+    let l = sanitize_mono(channel_from_buf(buf, 0).view_of())
+    let r = sanitize_mono(channel_from_buf(buf, 1).view_of())
+    let gl = stft_forward(l.view_of(), n_fft, hop)
+    let gr = stft_forward(r.view_of(), n_fft, hop)
+    let k0 = std.num.max(1u64, std.f64.floor(20.0 / bin_hz).to_u64())
+    let k1 = std.num.min(gl.bins - 1, std.f64.ceil(clamp_f32(spec.max_hz, 60.0, 800.0).to_f64() / bin_hz).to_u64())
+    let incoh = vwd_stereo_incoh(gl, gr, k0, k1)
+    let mid = mono_from_buf(buf)
+    let v = vwd_voicing_frames(mid.view_of(), sr, gl.frames, hop)
+    let rl = DewindReport {}; let rr = DewindReport {}
+    let yl = vwd_apply_grid(mut gl, v.view_of(), incoh.view_of(), sr_hz, n_fft, hop, spec, mut rl)
+    let yr = vwd_apply_grid(mut gr, v.view_of(), incoh.view_of(), sr_hz, n_fft, hop, spec, mut rr)
+    let rep = DewindReport {
+        max_cut_db: std.num.max(rl.max_cut_db, rr.max_cut_db),
+        mean_cut_db: 0.5 * (rl.mean_cut_db + rr.mean_cut_db),
+        active_frames: std.num.max(rl.active_frames, rr.active_frames),
+        total_frames: rl.total_frames,
+    }
+    (buf_from_lr(sr_u, yl.view_of(), yr.view_of()), rep)
+}
+
+// ── Learned-profile spectral gate (decision-directed Ephraim-Malah LSA) ─────
+
+/// Per-bin STFT power mean and variance captured by `learn_noise_profile`.
+pub struct NoiseProfile {
+    pub sample_rate: u32 = 48000u32
+    pub n_fft: u32 = 1024u32
+    pub frames: u32 = 0u32
+    pub mean_pow: Vec<f32> = []
+    pub var_pow: Vec<f32> = []
+}
+
+/// Settings for `spectral_gate` (36 bytes, `Copy`). `range_db <= 0.0` or `mix <= 0.0` bypasses.
+@derive(Copy, Eq, Show)
+pub struct SpectralGateSpec {
+    /// Margin in dB above the learned noise floor (or absolute dBFS when profile is empty).
+    pub threshold_db: f32 = 6.0
+    /// Soft-knee downward expansion ratio (`1.0..=12.0`).
+    pub ratio: f32 = 3.0
+    pub knee_db: f32 = 6.0
+    /// Maximum attenuation floor in dB (`0..=48`).
+    pub range_db: f32 = 18.0
+    /// Decision-directed a priori SNR smoothing (`0.5..=0.99`).
+    pub dd_alpha: f32 = 0.94
+    /// Fractional-octave log-gain smoothing width to prevent musical-noise twinkles.
+    pub smooth_oct: f32 = 0.18
+    pub attack_ms: f32 = 4.0
+    pub release_ms: f32 = 65.0
+    pub mix: f32 = 1.0
+}
+
+/// Captures per-bin mean and variance STFT noise power from `buf` over `[start_s, end_s]`.
+pub fn learn_noise_profile(buf: AudioBuffer, start_s: f64, end_s: f64) -> NoiseProfile {
+    let sr = voice_rate(buf)
+    let sr_hz = sr.hz()
+    let n_fft = fft_next_pow2((0.021 * sr_hz).to_u64())
+    let hop = n_fft / 4
+    let bins = n_fft / 2 + 1
+    let n = buf.frames()
+    let s0 = if start_s > 0.0 { std.num.min(n, std.f64.floor(start_s * sr_hz).to_u64()) } else { 0 }
+    let s1 = if end_s > start_s { std.num.min(n, std.f64.ceil(end_s * sr_hz).to_u64()) } else { n }
+    if s1 <= s0 + 16 {
+        return NoiseProfile {
+            sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32(), frames: 0u32,
+            mean_pow: Vec.filled(bins, 0.0), var_pow: Vec.filled(bins, 0.0),
+        }
+    }
+    let mono = sanitize_mono(mono_from_buf(buf).view_of())
+    let g = stft_forward(mono[s0..s1], n_fft, hop)
+    let nf = g.frames
+    let m1: Vec<f64> = Vec.filled(bins, 0.0)
+    let m2: Vec<f64> = Vec.filled(bins, 0.0)
+    // Welford online mean + variance per bin.
+    for f in 0..nf {
+        let row = f * bins
+        let inv = 1.0 / (f + 1).to_f64()
+        for k in 0..bins {
+            let r = g.re[row + k].to_f64(); let im = g.im[row + k].to_f64()
+            let p = r * r + im * im
+            let d = p - m1[k]
+            m1[k] += d * inv
+            m2[k] += d * (p - m1[k])
+        }
+    }
+    let mean_p: Vec<f32> = Vec.filled(bins, 0.0)
+    let var_p: Vec<f32> = Vec.filled(bins, 0.0)
+    let denom = if nf > 1 { (nf - 1).to_f64() } else { 1.0 }
+    for k in 0..bins {
+        mean_p[k] = std.num.max(0.0, m1[k]).to_f32()
+        var_p[k] = std.num.max(0.0, m2[k] / denom).to_f32()
+    }
+    NoiseProfile {
+        sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32(), frames: nf.to_u32(),
+        mean_pow: mean_p, var_pow: var_p,
+    }
+}
+
+priv fn vsg_resample_floor(profile: NoiseProfile, sr_hz: f64, n_fft: u64, bins: u64, th_db: f32) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(bins, VSG_POW_FLOOR)
+    let scale = std.f64.pow(10.0, th_db.to_f64() / 10.0)
+    if profile.frames == 0u32 || profile.mean_pow.len() < 2 {
+        // Fallback flat floor from absolute dBFS threshold (scaled to STFT bin power).
+        let abs_p = std.f64.pow(10.0, clamp_f32(th_db, -96.0, -6.0).to_f64() / 10.0)
+            * (0.375 * n_fft.to_f64() * n_fft.to_f64()) / bins.to_f64()
+        for k in 0..bins { out[k] = std.num.max(VSG_POW_FLOOR, abs_p) }
+        return out
+    }
+    let p_bins = profile.mean_pow.len()
+    let p_sr = if profile.sample_rate > 0u32 { profile.sample_rate.to_f64() } else { sr_hz }
+    let p_fft = if profile.n_fft > 0u32 { profile.n_fft.to_f64() } else { n_fft.to_f64() }
+    let fft_ratio = (n_fft.to_f64() / p_fft) * (n_fft.to_f64() / p_fft)
+    for k in 0..bins {
+        let hz = k.to_f64() * sr_hz / n_fft.to_f64()
+        let pos = clamp_f64(hz * p_fft / p_sr, 0.0, (p_bins - 1).to_f64())
+        let i0 = std.f64.floor(pos).to_u64()
+        let i1 = std.num.min(p_bins - 1, i0 + 1)
+        let fr = pos - i0.to_f64()
+        let mp = profile.mean_pow[i0].to_f64() * (1.0 - fr) + profile.mean_pow[i1].to_f64() * fr
+        let vp = if profile.var_pow.len() == p_bins {
+            profile.var_pow[i0].to_f64() * (1.0 - fr) + profile.var_pow[i1].to_f64() * fr
+        } else { 0.0 }
+        let base = (mp + 0.5 * std.f64.sqrt(std.num.max(0.0, vp))) * fft_ratio * scale
+        out[k] = std.num.max(VSG_POW_FLOOR, base)
+    }
+    out
+}
+
+priv fn vsg_gate_seg(seg: [f32], sr_hz: f64, n_fft: u64, hop: u64, n_pow: [f64], spec: SpectralGateSpec) -> Vec<f32> {
+    let g = stft_forward(seg, n_fft, hop)
+    let nf = g.frames; let bins = g.bins
+    if nf == 0 || bins != n_pow.len() { return vs_copy_f32(seg) }
+    let hop_ms = 1000.0 * hop.to_f64() / sr_hz
+    let alpha = clamp_f64(vf_fin(spec.dd_alpha, 0.94).to_f64(), 0.5, 0.99)
+    let ratio = clamp_f32(vf_fin(spec.ratio, 3.0), 1.0, 12.0)
+    let knee = clamp_f32(vf_fin(spec.knee_db, 6.0), 0.2, 18.0)
+    let range_db = clamp_f32(vf_fin(spec.range_db, 18.0), 0.0, 48.0)
+    let floor_db = -range_db
+    let floor_lin = db_to_lin(floor_db).to_f64()
+    let att = 1.0 - std.f64.exp(-hop_ms / clamp_f64(vf_fin(spec.attack_ms, 4.0).to_f64(), 0.5, 200.0))
+    let rel = 1.0 - std.f64.exp(-hop_ms / clamp_f64(vf_fin(spec.release_ms, 65.0).to_f64(), 5.0, 1000.0))
+    let (s_lo, s_hi) = vx_build_smooth_ranges(bins, n_fft, sr_hz, clamp_f32(vf_fin(spec.smooth_oct, 0.18), 0.0, 1.0))
+
+    let prev_snr: Vec<f64> = Vec.filled(bins, 0.0)
+    let raw_db: Vec<f32> = Vec.filled(bins, 0.0)
+    let sm_db: Vec<f32> = Vec.filled(bins, 0.0)
+    let cur_db: Vec<f32> = Vec.filled(bins, floor_db * 0.5)
+    let pref: Vec<f64> = Vec.filled(bins + 1, 0.0)
+    let exp_slope = ratio - 1.0
+
+    for f in 0..nf {
+        let row = f * bins
+        for k in 0..bins {
+            let r = g.re[row + k].to_f64(); let im = g.im[row + k].to_f64()
+            let yp = r * r + im * im
+            let gamma = clamp_f64(yp / n_pow[k], 0.0, 1.0e6)
+            let inst = if gamma > 1.0 { gamma - 1.0 } else { 0.0 }
+            let xi = if f == 0 { inst } else { alpha * prev_snr[k] + (1.0 - alpha) * inst }
+            let xi_c = std.num.max(xi, 1.0e-6)
+            // Ephraim-Malah log-spectral amplitude estimator reusing `vx_exp_int1`.
+            let v = (xi_c * gamma) / (1.0 + xi_c)
+            let g_em = if v > 1.0e-8 {
+                clamp_f64((xi_c / (1.0 + xi_c)) * std.f64.exp(0.5 * vx_exp_int1(v)), floor_lin, 1.0)
+            } else { floor_lin }
+            let em_db = (20.0 * std.f64.log10(std.num.max(g_em, floor_lin))).to_f32()
+            // Soft-knee downward expansion anchored to the smoothed a priori SNR.
+            let snr_db = (10.0 * std.f64.log10(xi_c)).to_f32()
+            let under = arxv_quad_knee(-snr_db, knee * 0.5)
+            let exp_db = clamp_f32(-exp_slope * under * 0.5, floor_db, 0.0)
+            let gd = clamp_f32(0.65 * em_db + 0.35 * exp_db, floor_db, 0.0)
+            raw_db[k] = gd
+            let gl = db_to_lin(gd).to_f64()
+            prev_snr[k] = gl * gl * gamma
+        }
+        vx_smooth_log_gain(raw_db.view_of(), s_lo.view_of(), s_hi.view_of(), mut pref, mut sm_db)
+        for k in 0..bins {
+            let want = sm_db[k]
+            // Fast attack when opening (gain rising toward 0 dB), smooth release when closing.
+            let a = if want > cur_db[k] { att } else { rel }
+            let nxt = (cur_db[k].to_f64() + a * (want - cur_db[k]).to_f64()).to_f32()
+            cur_db[k] = nxt
+            let gl = db_to_lin(nxt)
+            g.re[row + k] = g.re[row + k] * gl
+            g.im[row + k] = g.im[row + k] * gl
+        }
+    }
+    stft_inverse(g)
+}
+
+/// Applies a time-frequency smoothed Ephraim-Malah / soft-knee spectral gate using `profile`.
+pub fn spectral_gate(buf: AudioBuffer, profile: NoiseProfile, spec: SpectralGateSpec) -> AudioBuffer {
+    let n = buf.frames()
+    let mix = clamp_f32(vf_fin(spec.mix, 1.0), 0.0, 1.0)
+    if n == 0 || spec.range_db <= 0.0 || mix <= 0.0 { return buf.clone() }
+    let sr = voice_rate(buf)
+    let sr_hz = sr.hz()
+    let n_fft = if profile.n_fft >= 256u32 && profile.sample_rate == sr.hz_u32() {
+        fft_next_pow2(profile.n_fft.to_u64())
+    } else {
+        fft_next_pow2((0.021 * sr_hz).to_u64())
+    }
+    let hop = n_fft / 4
+    let bins = n_fft / 2 + 1
+    let n_pow = vsg_resample_floor(profile, sr_hz, n_fft, bins, vf_fin(spec.threshold_db, 6.0))
+    if buf_is_mono(buf) {
+        let x = sanitize_mono(channel_from_buf(buf, 0).view_of())
+        let wet = vx_run_segmented(x.len(), sr_hz, { a, b =>
+            vsg_gate_seg(x[a..b], sr_hz, n_fft, hop, n_pow.view_of(), spec)
+        })
+        let out = x
+        vx_mix_inplace(mut out, wet.view_of(), mix)
+        return buf_from_mono(buf.sample_rate, out.view_of())
+    }
+    let xl = sanitize_mono(channel_from_buf(buf, 0).view_of())
+    let xr = sanitize_mono(channel_from_buf(buf, 1).view_of())
+    let wl = vx_run_segmented(xl.len(), sr_hz, { a, b =>
+        vsg_gate_seg(xl[a..b], sr_hz, n_fft, hop, n_pow.view_of(), spec)
+    })
+    let wr = vx_run_segmented(xr.len(), sr_hz, { a, b =>
+        vsg_gate_seg(xr[a..b], sr_hz, n_fft, hop, n_pow.view_of(), spec)
+    })
+    vx_mix_inplace(mut xl, wl.view_of(), mix)
+    vx_mix_inplace(mut xr, wr.view_of(), mix)
+    buf_from_lr(buf.sample_rate, xl.view_of(), xr.view_of())
+}
+
+// ── Debleed (reference-aligned cross-spectral bleed suppression) ────────────
+
+/// Settings for `debleed` (28 bytes, `Copy`). `strength <= 0.0` or `mix <= 0.0` bypasses.
+@derive(Copy, Eq, Show)
+pub struct DebleedSpec {
+    pub strength: f32 = 1.0
+    pub max_cut_db: f32 = 24.0
+    /// Maximum alignment lag searched in either direction (ms).
+    pub max_lag_ms: f32 = 25.0
+    pub smooth_oct: f32 = 0.20
+    pub attack_ms: f32 = 3.0
+    pub release_ms: f32 = 45.0
+    pub mix: f32 = 1.0
+}
+
+/// Summary diagnostics returned by `debleed` (16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DebleedReport {
+    /// Positive means `bleed_ref` arrives later inside `target` (delayed by `lag` samples).
+    pub estimated_lag_samples: i32 = 0i32
+    pub correlation: f32 = 0.0
+    pub mean_leak_db: f32 = -120.0
+    pub max_cut_db: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsg_corr_at(y: [f32], r: [f32], lag: i64, step: u64, limit: u64) -> f64 {
+    let ny = y.len().to_i64()
+    let nr = r.len().to_i64()
+    let lim = std.num.min(limit.to_i64(), ny)
+    let dot: f64 = 0.0; let ey: f64 = 0.0; let er: f64 = 0.0
+    let i: i64 = 0
+    let st = step.to_i64()
+    while i < lim {
+        let j = i - lag
+        if j >= 0 && j < nr {
+            let yv = y[i.to_u64()].to_f64()
+            let rv = r[j.to_u64()].to_f64()
+            dot += yv * rv; ey += yv * yv; er += rv * rv
+        }
+        i += st
+    }
+    let den = std.f64.sqrt(ey * er)
+    if den > 1.0e-18 { dot / den } else { 0.0 }
+}
+
+/// Coarse-to-fine short-lag cross-correlation search returning `(lag_samples, abs_corr)`.
+priv fn vsg_estimate_lag(y: [f32], r: [f32], max_lag: i64, sr_hz: f64) -> (i64, f32) {
+    if max_lag <= 0 || y.len() < 64 || r.len() < 64 { return (0, 0.0) }
+    let limit = std.num.min(y.len(), (6.0 * sr_hz).to_u64())
+    let coarse: i64 = if max_lag > 128 { 4 } else { 1 }
+    let step: u64 = if limit > 48000 { 4 } else { 1 }
+    let best_lag: i64 = 0
+    let best_c: f64 = -1.0
+    let lag = -max_lag
+    while lag <= max_lag {
+        let c = vsg_corr_at(y, r, lag, step, limit).abs()
+        if c > best_c { best_c = c; best_lag = lag }
+        lag += coarse
+    }
+    if coarse > 1 {
+        let lo = std.num.max(-max_lag, best_lag - coarse * 2)
+        let hi = std.num.min(max_lag, best_lag + coarse * 2)
+        let fl = lo
+        while fl <= hi {
+            let c = vsg_corr_at(y, r, fl, 1, limit).abs()
+            if c > best_c { best_c = c; best_lag = fl }
+            fl += 1
+        }
+    }
+    (best_lag, clamp_f32(best_c.to_f32(), 0.0, 1.0))
+}
+
+priv fn vsg_debleed_mono(y: [f32], r_in: [f32], sr: SampleRate, spec: DebleedSpec) -> (Vec<f32>, DebleedReport) {
+    let n = y.len()
+    let rep = DebleedReport {}
+    if n < 128 || r_in.len() < 128 { return (vs_copy_f32(y), rep) }
+    let sr_hz = sr.hz()
+    let max_lag = sr.frames_ms(clamp_f32(vf_fin(spec.max_lag_ms, 25.0), 0.0, 100.0)).to_i64()
+    let (lag, corr) = vsg_estimate_lag(y, r_in, max_lag, sr_hz)
+    rep.estimated_lag_samples = lag.to_i32()
+    rep.correlation = corr
+
+    // Align `bleed_ref` to `target` length using estimated lag.
+    let r_al: Vec<f32> = Vec.filled(n, 0.0)
+    let nr = r_in.len().to_i64()
+    for i in 0..n {
+        let j = i.to_i64() - lag
+        if j >= 0 && j < nr { r_al[i] = r_in[j.to_u64()] }
+    }
+
+    let n_fft = fft_next_pow2((0.021 * sr_hz).to_u64())
+    let hop = n_fft / 4
+    let gy = stft_forward(y, n_fft, hop)
+    let gr = stft_forward(r_al.view_of(), n_fft, hop)
+    let nf = gy.frames; let bins = gy.bins
+    if nf < 2 || gr.frames != nf { return (vs_copy_f32(y), rep) }
+
+    // Weight frames inversely by `|Y|^2 / |R|^2` so loud target-voice bursts do not bias H[k].
+    let syr_re: Vec<f64> = Vec.filled(bins, 0.0)
+    let syr_im: Vec<f64> = Vec.filled(bins, 0.0)
+    let srr: Vec<f64> = Vec.filled(bins, 0.0)
+    let syy: Vec<f64> = Vec.filled(bins, 0.0)
+    for f in 0..nf {
+        let row = f * bins
+        for k in 0..bins {
+            let yr = gy.re[row + k].to_f64(); let yi = gy.im[row + k].to_f64()
+            let rr = gr.re[row + k].to_f64(); let ri = gr.im[row + k].to_f64()
+            let py = yr * yr + yi * yi
+            let pr = rr * rr + ri * ri
+            if pr <= 1.0e-18 { continue }
+            let w = 1.0 / (1.0 + py / (pr + 1.0e-18))
+            syr_re[k] += w * (yr * rr + yi * ri)
+            syr_im[k] += w * (yi * rr - yr * ri)
+            srr[k] += w * pr
+            syy[k] += w * py
+        }
+    }
+    let h_re: Vec<f64> = Vec.filled(bins, 0.0)
+    let h_im: Vec<f64> = Vec.filled(bins, 0.0)
+    let coh: Vec<f64> = Vec.filled(bins, 0.0)
+    let leak_sum: f64 = 0.0; let leak_cnt: u64 = 0
+    for k in 0..bins {
+        if srr[k] > 1.0e-16 && syy[k] > 1.0e-16 {
+            let hr = syr_re[k] / (srr[k] * 1.001 + 1.0e-18)
+            let hi = syr_im[k] / (srr[k] * 1.001 + 1.0e-18)
+            let hm2 = hr * hr + hi * hi
+            let cap = if hm2 > 4.0 { 2.0 / std.f64.sqrt(hm2) } else { 1.0 }
+            h_re[k] = hr * cap; h_im[k] = hi * cap
+            let c2 = (syr_re[k] * syr_re[k] + syr_im[k] * syr_im[k]) / (srr[k] * syy[k] + 1.0e-24)
+            coh[k] = clamp_f64(c2, 0.0, 1.0)
+            if coh[k] > 0.15 { leak_sum += hm2 * cap * cap; leak_cnt += 1 }
+        }
+    }
+    rep.mean_leak_db = if leak_cnt > 0 { arxv_pow_db(leak_sum / leak_cnt.to_f64()) } else { VSG_MIN_DB }
+
+    let strength = clamp_f64(vf_fin(spec.strength, 1.0).to_f64(), 0.0, 1.5)
+    let max_c = clamp_f32(vf_fin(spec.max_cut_db, 24.0), 0.0, 48.0)
+    let floor_lin = db_to_lin(-max_c).to_f64()
+    let hop_ms = 1000.0 * hop.to_f64() / sr_hz
+    let att = 1.0 - std.f64.exp(-hop_ms / clamp_f64(vf_fin(spec.attack_ms, 3.0).to_f64(), 0.5, 100.0))
+    let rel = 1.0 - std.f64.exp(-hop_ms / clamp_f64(vf_fin(spec.release_ms, 45.0).to_f64(), 5.0, 500.0))
+    let (s_lo, s_hi) = vx_build_smooth_ranges(bins, n_fft, sr_hz, clamp_f32(vf_fin(spec.smooth_oct, 0.20), 0.0, 1.0))
+    let raw_db: Vec<f32> = Vec.filled(bins, 0.0)
+    let sm_db: Vec<f32> = Vec.filled(bins, 0.0)
+    let cur_db: Vec<f32> = Vec.filled(bins, 0.0)
+    let pref: Vec<f64> = Vec.filled(bins + 1, 0.0)
+
+    for f in 0..nf {
+        let row = f * bins
+        for k in 0..bins {
+            let yr = gy.re[row + k].to_f64(); let yi = gy.im[row + k].to_f64()
+            let rr = gr.re[row + k].to_f64(); let ri = gr.im[row + k].to_f64()
+            let py = yr * yr + yi * yi
+            let br = h_re[k] * rr - h_im[k] * ri
+            let bi = h_re[k] * ri + h_im[k] * rr
+            let pb = br * br + bi * bi
+            // Coherent subtraction scaled by bin coherence, leaving uncorrelated target voice intact.
+            let cw = smooth_gate(coh[k].to_f32(), 0.25, 0.65).to_f64()
+            let sub_s = std.num.min(strength, 1.0) * cw
+            let nr_ = yr - sub_s * br
+            let ni_ = yi - sub_s * bi
+            let pn = nr_ * nr_ + ni_ * ni_
+            let min_p = py * floor_lin * floor_lin
+            if cw > 0.01 && py > 1.0e-20 {
+                if pn < min_p {
+                    let sc = if pn > 1.0e-24 { std.f64.sqrt(min_p / pn) } else { 0.0 }
+                    gy.re[row + k] = if sc > 0.0 { (nr_ * sc).to_f32() } else { (yr * floor_lin).to_f32() }
+                    gy.im[row + k] = if sc > 0.0 { (ni_ * sc).to_f32() } else { (yi * floor_lin).to_f32() }
+                } else {
+                    gy.re[row + k] = nr_.to_f32()
+                    gy.im[row + k] = ni_.to_f32()
+                }
+            }
+            // Residual Wiener attenuation for diffuse/incoherent or extra-strength bleed.
+            let rem_b = pb * std.num.max(0.0, strength * (1.0 - 0.75 * cw))
+            let py_rem = if cw > 0.01 { std.num.max(pn, min_p) } else { py }
+            let gw = if py_rem > 1.0e-20 && rem_b > 1.0e-20 {
+                let keep = clamp_f64(1.0 - rem_b / (py_rem + 1.0e-20), floor_lin * floor_lin, 1.0)
+                std.f64.sqrt(keep)
+            } else { 1.0 }
+            raw_db[k] = clamp_f32((20.0 * std.f64.log10(std.num.max(gw, floor_lin))).to_f32(), -max_c, 0.0)
+            if py > 1.0e-12 {
+                let p_out = py_rem * gw * gw
+                let cd = clamp_f32((10.0 * std.f64.log10(py / std.num.max(p_out, min_p))).to_f32(), 0.0, max_c)
+                if cd > rep.max_cut_db { rep.max_cut_db = cd }
+            }
+        }
+        vx_smooth_log_gain(raw_db.view_of(), s_lo.view_of(), s_hi.view_of(), mut pref, mut sm_db)
+        for k in 0..bins {
+            let want = sm_db[k]
+            let a = if want < cur_db[k] { att } else { rel }
+            let nxt = (cur_db[k].to_f64() + a * (want - cur_db[k]).to_f64()).to_f32()
+            cur_db[k] = nxt
+            if nxt < -1.0e-3 {
+                let gl = db_to_lin(nxt)
+                gy.re[row + k] = gy.re[row + k] * gl
+                gy.im[row + k] = gy.im[row + k] * gl
+            }
+        }
+    }
+    (stft_inverse(gy), rep)
+}
+
+/// Removes headphone, room, or adjacent-mic bleed from `target` using `bleed_ref`.
+pub fn debleed(target: AudioBuffer, bleed_ref: AudioBuffer, spec: DebleedSpec) -> (AudioBuffer, DebleedReport) {
+    let mix = clamp_f32(vf_fin(spec.mix, 1.0), 0.0, 1.0)
+    if target.frames() == 0 || bleed_ref.frames() == 0 || spec.strength <= 0.0 || mix <= 0.0 {
+        return (target.clone(), DebleedReport {})
+    }
+    let sr = voice_rate(target)
+    let ref_buf = if bleed_ref.sample_rate != target.sample_rate {
+        resample_buffer(bleed_ref, sr)
+    } else { bleed_ref.clone() }
+    let r_mono = sanitize_mono(mono_from_buf(ref_buf).view_of())
+    if buf_is_mono(target) {
+        let y = sanitize_mono(channel_from_buf(target, 0).view_of())
+        let (wet, rep) = vsg_debleed_mono(y.view_of(), r_mono.view_of(), sr, spec)
+        vx_mix_inplace(mut y, wet.view_of(), mix)
+        return (buf_from_mono(target.sample_rate, y.view_of()), rep)
+    }
+    let yl = sanitize_mono(channel_from_buf(target, 0).view_of())
+    let yr = sanitize_mono(channel_from_buf(target, 1).view_of())
+    let (wl, rl) = vsg_debleed_mono(yl.view_of(), r_mono.view_of(), sr, spec)
+    let (wr, rr) = vsg_debleed_mono(yr.view_of(), r_mono.view_of(), sr, spec)
+    vx_mix_inplace(mut yl, wl.view_of(), mix)
+    vx_mix_inplace(mut yr, wr.view_of(), mix)
+    let rep = DebleedReport {
+        estimated_lag_samples: rl.estimated_lag_samples,
+        correlation: std.num.max(rl.correlation, rr.correlation),
+        mean_leak_db: std.num.max(rl.mean_leak_db, rr.mean_leak_db),
+        max_cut_db: std.num.max(rl.max_cut_db, rr.max_cut_db),
+    }
+    (buf_from_lr(target.sample_rate, yl.view_of(), yr.view_of()), rep)
+}
