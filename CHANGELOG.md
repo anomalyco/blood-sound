@@ -62,6 +62,8 @@ notes.
 
 ### Fixed
 
+- **Even slurs and bends on solo strings:** `solo_violin`, `viola`, and `bowed_cello` no longer burst
+  when a slur or pitch bend slides away from a note that sits in a dip of the body.
 - **Clean stdout on automatic workspace load (#10, fixes #8, thanks `@mohak34`):** routed
   `sc_ensure_loaded` output to stderr so first-run `--json` commands keep stdout clean.
 - **Exact exit-code propagation in `sounds_ctl`:** `sc_cmd_studio` and `sc_build_if_needed*` now
