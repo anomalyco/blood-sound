@@ -1,0 +1,368 @@
+/// Oversampled preamp, 4-wide SIMD asymmetric triode, and channel DSP kernels for [[GuitarAmp]].
+/// Keeps exact unfused IEEE-754 evaluation order matching scalar [[tanh7]] and `gam_step_os`.
+namespace sounds
+
+/// C1-continuous transparent soft ceiling: strictly linear for `|x| <= knee`, bounded below `cap`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_soft_ceil(x: f32, knee: f32, cap: f32) -> f32 {
+    let ax = x.abs()
+    if ax <= knee { return x }
+    let d = cap - knee
+    let span = if d > 1.0e-4 { d } else { 1.0e-4 }
+    let y = knee + span * tanh7((ax - knee) / span)
+    if x < 0.0 { -y } else { y }
+}
+
+/// C1-continuous asymmetric triode transfer (`f'(0) == 1` on both sides, no zero-crossing kink).
+/// Positive half-cycles saturate earlier (grid conduction); negative half-cycles round softly.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_triode_curve(u: f32, asym: f32) -> f32 {
+    let sn0 = 1.0 - 0.35 * asym
+    let s = if u >= 0.0 { 1.0 + asym } else if sn0 > 0.45 { sn0 } else { 0.45 }
+    tanh7(u * s) / s
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_triode_fast(x: f32, drive: f32, bias: f32, sp: f32, sn: f32, zero: f32) -> f32 {
+    let u = clamp_f32(x * drive + bias, -10.0, 10.0)
+    let s = if u >= 0.0 { sp } else { sn }
+    tanh7(u * s) / s - zero
+}
+
+/// 4-wide exact unfused `[3/3]` Pade `tanh(x)` matching scalar [[tanh7]] bit-for-bit.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_tanh7_x4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let lo = std.simd.f32x4.splat(-4.97)
+    let hi = std.simd.f32x4.splat(4.97)
+    let xc = std.simd.f32x4.min(std.simd.f32x4.max(x, lo), hi)
+    let x2 = xc * xc
+    let c0 = std.simd.f32x4.splat(135135.0)
+    let num = xc * (c0 + x2 * (std.simd.f32x4.splat(17325.0) + x2 * (std.simd.f32x4.splat(378.0) + x2)))
+    let den = c0 + x2 * (std.simd.f32x4.splat(62370.0) + x2 * (std.simd.f32x4.splat(3150.0) + x2 * std.simd.f32x4.splat(28.0)))
+    num / den
+}
+
+priv struct GamTriode4 {
+    drv: simd<f32, 4>
+    bias: simd<f32, 4>
+    sp: simd<f32, 4>
+    sn: simd<f32, 4>
+    zero: simd<f32, 4>
+    att: simd<f32, 4>
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_triode_x4(x: simd<f32, 4>, p: GamTriode4) -> simd<f32, 4> {
+    let u = std.simd.f32x4.min(std.simd.f32x4.max(x * p.drv + p.bias, std.simd.f32x4.splat(-10.0)), std.simd.f32x4.splat(10.0))
+    let s = std.simd.f32x4.select(u >= std.simd.f32x4.splat(0.0), p.sp, p.sn)
+    (gam_tanh7_x4(u * s) / s - p.zero) * p.att
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_pa_triode_x4(x: simd<f32, 4>, sp: f32, sn: f32, zero: f32) -> simd<f32, 4> {
+    let u = std.simd.f32x4.min(std.simd.f32x4.max(x * std.simd.f32x4.splat(1.0) + std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(-10.0)), std.simd.f32x4.splat(10.0))
+    let s = std.simd.f32x4.select(u >= std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(sp), std.simd.f32x4.splat(sn))
+    gam_tanh7_x4(u * s) / s - std.simd.f32x4.splat(zero)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gam_step_os(mut ch: GamChan, x_in: f32, t: GamTuning) -> f32 {
+    let x = ch.in_hp.step_hp(x_in + GAM_DENORM)
+    let v = (x + t.bright_mix * ch.bright_hp.step_hp(x)) * t.in_gain
+    if t.is_acoustic {
+        let eq = fa_tone_step(mut ch.ts, t.tone, v) * t.pa_drive
+        // Zero-clip headroom with only a far-above-unity safety ceiling.
+        return ch.post_aa.step(gam_soft_ceil(eq, 1.2, 2.8))
+    }
+    let ns0 = t.stages.to_u64()
+    let ns = if ns0 > 4 { 4 } else { ns0 }
+    for i in 0..ns {
+        let s_in = ch.st_hp[i].step_hp(v)
+        let s_out = gam_triode_fast(s_in, t.st_drv[i], t.st_bias[i], t.st_sp[i], t.st_sn[i], t.st_zero[i]) * t.st_att[i]
+        v = ch.st_lp[i].step_lp(s_out)
+    }
+    v = fa_tone_step(mut ch.ts, t.tone, v)
+    // Power-amp B+ supply droop (sag) for touch-sensitive bloom without squashing decay.
+    let ax = v.abs()
+    let sa = if ax > ch.sag_env { t.sag_att } else { t.sag_rel }
+    ch.sag_env = clamp_f32(ch.sag_env + sa * (ax - ch.sag_env), 0.0, 2.5)
+    let rail = 1.0 / (1.0 + t.sag_k * ch.sag_env)
+    let pa_in = v * t.pa_drive / rail
+    let pa_out = rail * gam_triode_fast(pa_in, 1.0, 0.0, t.pa_sp, t.pa_sn, t.pa_zero)
+    ch.post_aa.step(pa_out)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_sag_one(mut sag_env: f32, v: f32, t: GamTuning) -> (f32, f32) {
+    let ax = v.abs()
+    let sa = if ax > sag_env { t.sag_att } else { t.sag_rel }
+    sag_env = clamp_f32(sag_env + sa * (ax - sag_env), 0.0, 2.5)
+    let rail = 1.0 / (1.0 + t.sag_k * sag_env)
+    (v * t.pa_drive / rail, rail)
+}
+
+/// 4x oversampled single-sample path evaluating all 4 sub-samples' triodes in one `f32x4` op.
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gam_run_os4(mut ch: GamChan, x0: f32, x1: f32, x2: f32, x3: f32, t: GamTuning) -> f32 {
+    let h0 = ch.in_hp.step_hp(x0 + GAM_DENORM)
+    let h1 = ch.in_hp.step_hp(x1 + GAM_DENORM)
+    let h2 = ch.in_hp.step_hp(x2 + GAM_DENORM)
+    let h3 = ch.in_hp.step_hp(x3 + GAM_DENORM)
+    let bm = t.bright_mix; let ig = t.in_gain
+    let v0 = (h0 + bm * ch.bright_hp.step_hp(h0)) * ig
+    let v1 = (h1 + bm * ch.bright_hp.step_hp(h1)) * ig
+    let v2 = (h2 + bm * ch.bright_hp.step_hp(h2)) * ig
+    let v3 = (h3 + bm * ch.bright_hp.step_hp(h3)) * ig
+    let ns0 = t.stages.to_u64()
+    let ns = if ns0 > 4 { 4 } else { ns0 }
+    for i in 0..ns {
+        let s0 = ch.st_hp[i].step_hp(v0)
+        let s1 = ch.st_hp[i].step_hp(v1)
+        let s2 = ch.st_hp[i].step_hp(v2)
+        let s3 = ch.st_hp[i].step_hp(v3)
+        let p = GamTriode4 {
+            drv: std.simd.f32x4.splat(t.st_drv[i]),
+            bias: std.simd.f32x4.splat(t.st_bias[i]),
+            sp: std.simd.f32x4.splat(t.st_sp[i]),
+            sn: std.simd.f32x4.splat(t.st_sn[i]),
+            zero: std.simd.f32x4.splat(t.st_zero[i]),
+            att: std.simd.f32x4.splat(t.st_att[i]),
+        }
+        let o = std.simd.f32x4.to_array(gam_triode_x4(std.simd.f32x4.from_array([s0, s1, s2, s3]), p))
+        v0 = ch.st_lp[i].step_lp(o[0])
+        v1 = ch.st_lp[i].step_lp(o[1])
+        v2 = ch.st_lp[i].step_lp(o[2])
+        v3 = ch.st_lp[i].step_lp(o[3])
+    }
+    let e0 = fa_tone_step(mut ch.ts, t.tone, v0)
+    let e1 = fa_tone_step(mut ch.ts, t.tone, v1)
+    let e2 = fa_tone_step(mut ch.ts, t.tone, v2)
+    let e3 = fa_tone_step(mut ch.ts, t.tone, v3)
+    let se = ch.sag_env
+    let (p0, r0) = gam_sag_one(mut se, e0, t)
+    let (p1, r1) = gam_sag_one(mut se, e1, t)
+    let (p2, r2) = gam_sag_one(mut se, e2, t)
+    let (p3, r3) = gam_sag_one(mut se, e3, t)
+    ch.sag_env = se
+    let rv = std.simd.f32x4.from_array([r0, r1, r2, r3])
+    let po = std.simd.f32x4.to_array(rv * gam_pa_triode_x4(std.simd.f32x4.from_array([p0, p1, p2, p3]), t.pa_sp, t.pa_sn, t.pa_zero))
+    let y0 = ch.post_aa.step(po[0])
+    let y1 = ch.post_aa.step(po[1])
+    let y2 = ch.post_aa.step(po[2])
+    let y3 = ch.post_aa.step(po[3])
+    ch.dn1.downsample(ch.dn2.downsample(y0, y1), ch.dn2.downsample(y2, y3))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_run_os(mut ch: GamChan, fac: u64, x: f32, t: GamTuning) -> f32 {
+    if fac <= 1 {
+        return gam_step_os(mut ch, x, t)
+    }
+    if fac == 2 {
+        let (x0, x1) = ch.up1.upsample(x)
+        let y0 = gam_step_os(mut ch, x0, t)
+        let y1 = gam_step_os(mut ch, x1, t)
+        return ch.dn1.downsample(y0, y1)
+    }
+    let (xa, xb) = ch.up1.upsample(x)
+    let (x0, x1) = ch.up2.upsample(xa)
+    let (x2, x3) = ch.up2.upsample(xb)
+    if !t.is_acoustic {
+        return gam_run_os4(mut ch, x0, x1, x2, x3, t)
+    }
+    let y0 = gam_step_os(mut ch, x0, t)
+    let y1 = gam_step_os(mut ch, x1, t)
+    let y2 = gam_step_os(mut ch, x2, t)
+    let y3 = gam_step_os(mut ch, x3, t)
+    ch.dn1.downsample(ch.dn2.downsample(y0, y1), ch.dn2.downsample(y2, y3))
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn gam_post_cab(mut ch: GamChan, drv: f32, t: GamTuning) -> f32 {
+    let post = ch.ot_lp.step(ch.pres.step(ch.depth.step(ch.dc.step(drv))))
+    match t.cab_mode {
+        0u8 => post
+        1u8 => {
+            let y = post
+            for i in 0..6 { y = ch.cab_eq[i].step(y) }
+            if t.rear_mix != 0.0 && ch.rear.cap() >= 8 {
+                ch.rear.write(y)
+                y + t.rear_mix * ch.rear.read_lin(t.rear_samp)
+            } else { y }
+        }
+        2u8 => {
+            let y = if ch.cab_blend.ir_len() > 0 { ch.cab_blend.step(post) * GAM_CAB_4X12_TRIM } else { post }
+            for i in 0..5 { y = ch.cab_eq[i].step(y) }
+            y
+        }
+        _ => {
+            let y = if ch.cab_tight.ir_len() > 0 { ch.cab_tight.step(post) * GAM_CAB_4X12_TRIM } else { post }
+            for i in 0..5 { y = ch.cab_eq[i].step(y) }
+            y
+        }
+    }
+}
+
+/// Steps one channel sample (also called directly by `luthier_electric.blood`).
+@budget(max_heap_allocs: 0)
+priv fn gam_step_chan(mut ch: GamChan, fac: u64, x_raw: f32, t: GamTuning) -> f32 {
+    let x0 = if std.f32.is_finite(x_raw) { clamp_f32(x_raw, -6.0, 6.0) } else { 0.0 }
+    let fb_in = if t.fb_amt > 1.0e-4 {
+        let gate: f32 = if x0.abs() > 0.004 || ch.fb_env > 0.02 { 1.0 } else { 0.0 }
+        let tgt = if x0.abs() > 0.0025 { clamp_f32(x0.abs() * 3.5, 0.0, 1.0) } else { 0.0 }
+        let fa = if tgt > ch.fb_env { t.fb_att } else { t.fb_rel }
+        ch.fb_env = clamp_f32(ch.fb_env + fa * (tgt - ch.fb_env), 0.0, 1.0) * (if gate > 0.0 { 1.0 } else { 0.995 })
+        // Strictly bounded resonant acoustic feedback (never runaway even at feedback_amount = 1.0).
+        tanh7(ch.fb_last * 0.85) * (0.48 * t.fb_amt * ch.fb_env)
+    } else {
+        ch.fb_env = 0.0
+        ch.fb_last = 0.0
+        0.0
+    }
+    let drv = gam_run_os(mut ch, fac, x0 + fb_in, t)
+    let cab = gam_post_cab(mut ch, drv, t)
+    if t.fb_amt > 1.0e-4 {
+        // Cytomic SVF step_bp has peak gain Q (=16); normalize and soft-clip.
+        let bp = ch.fb_svf.step_bp(cab + 0.35 * x0 + GAM_DENORM) * (1.0 / 16.0)
+        ch.fb_last = tanh7(bp * 2.4)
+    }
+    // Transparent linear headroom below 0.85, strictly bounded below 1.85.
+    gam_soft_ceil(cab * t.out_lin, 0.85, 1.85)
+}
+
+/// Block-wise stage-by-stage channel pass for `t.fb_amt <= 1.0e-4 && !t.is_acoustic`.
+/// Bit-identical to calling `gam_step_chan` for each `i in lo..hi`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn gam_run_chan_block(mut ch: GamChan, fac: u64, mut buf: [f32; 64], lo: u64, hi: u64, t: GamTuning) {
+    if lo >= hi || hi > QUANTUM { return }
+    let n = hi - lo
+    if n > QUANTUM { return }
+    ch.fb_env = 0.0; ch.fb_last = 0.0
+    let os: [f32; 256] = [0.0; 256]
+    let rails: [f32; 256] = [0.0; 256]
+    let m0: u64 = if fac <= 1 {
+        for i in 0..n {
+            let xr = buf[lo + i]
+            let x0 = if std.f32.is_finite(xr) { clamp_f32(xr, -6.0, 6.0) } else { 0.0 }
+            os[i] = x0 + 0.0
+        }
+        n
+    } else if fac == 2 {
+        for i in 0..n {
+            let xr = buf[lo + i]
+            let x0 = (if std.f32.is_finite(xr) { clamp_f32(xr, -6.0, 6.0) } else { 0.0 }) + 0.0
+            let (a, b) = ch.up1.upsample(x0)
+            os[2 * i] = a; os[2 * i + 1] = b
+        }
+        n * 2
+    } else {
+        for i in 0..n {
+            let xr = buf[lo + i]
+            let x0 = (if std.f32.is_finite(xr) { clamp_f32(xr, -6.0, 6.0) } else { 0.0 }) + 0.0
+            let (xa, xb) = ch.up1.upsample(x0)
+            let (a0, a1) = ch.up2.upsample(xa)
+            let (a2, a3) = ch.up2.upsample(xb)
+            let o = 4 * i
+            os[o] = a0; os[o + 1] = a1; os[o + 2] = a2; os[o + 3] = a3
+        }
+        n * 4
+    }
+    let m = if m0 > 256 { 256 } else { m0 }
+    let ia = ch.in_hp.a; let iz = ch.in_hp.z
+    let ba = ch.bright_hp.a; let bz = ch.bright_hp.z
+    let bm = t.bright_mix; let ig = t.in_gain
+    for k in 0..m {
+        let xi = os[k] + GAM_DENORM
+        iz = iz + ia * (xi - iz)
+        let x = xi - iz
+        bz = bz + ba * (x - bz)
+        os[k] = (x + bm * (x - bz)) * ig
+    }
+    ch.in_hp.z = iz; ch.bright_hp.z = bz
+
+    let ns0 = t.stages.to_u64()
+    let ns = if ns0 > 4 { 4 } else { ns0 }
+    for s in 0..ns {
+        let ha = ch.st_hp[s].a; let hz = ch.st_hp[s].z
+        for k in 0..m {
+            let v = os[k]
+            hz = hz + ha * (v - hz)
+            os[k] = v - hz
+        }
+        ch.st_hp[s].z = hz
+        let p = GamTriode4 {
+            drv: std.simd.f32x4.splat(t.st_drv[s]),
+            bias: std.simd.f32x4.splat(t.st_bias[s]),
+            sp: std.simd.f32x4.splat(t.st_sp[s]),
+            sn: std.simd.f32x4.splat(t.st_sn[s]),
+            zero: std.simd.f32x4.splat(t.st_zero[s]),
+            att: std.simd.f32x4.splat(t.st_att[s]),
+        }
+        let k: u64 = 0
+        while k + 4 <= m {
+            let xv = std.simd.f32x4.from_array([os[k], os[k + 1], os[k + 2], os[k + 3]])
+            let ov = std.simd.f32x4.to_array(gam_triode_x4(xv, p))
+            os[k] = ov[0]; os[k + 1] = ov[1]; os[k + 2] = ov[2]; os[k + 3] = ov[3]
+            k += 4
+        }
+        while k < m {
+            os[k] = gam_triode_fast(os[k], t.st_drv[s], t.st_bias[s], t.st_sp[s], t.st_sn[s], t.st_zero[s]) * t.st_att[s]
+            k += 1
+        }
+        let la = ch.st_lp[s].a; let lz = ch.st_lp[s].z
+        for j in 0..m {
+            lz = lz + la * (os[j] - lz)
+            os[j] = lz
+        }
+        ch.st_lp[s].z = lz
+    }
+
+    let se = ch.sag_env
+    for k in 0..m {
+        let v = fa_tone_step(mut ch.ts, t.tone, os[k])
+        let (pi, rl) = gam_sag_one(mut se, v, t)
+        os[k] = pi; rails[k] = rl
+    }
+    ch.sag_env = se
+
+    let k: u64 = 0
+    while k + 4 <= m {
+        let pv = std.simd.f32x4.from_array([os[k], os[k + 1], os[k + 2], os[k + 3]])
+        let rv = std.simd.f32x4.from_array([rails[k], rails[k + 1], rails[k + 2], rails[k + 3]])
+        let ov = std.simd.f32x4.to_array(rv * gam_pa_triode_x4(pv, t.pa_sp, t.pa_sn, t.pa_zero))
+        os[k] = ov[0]; os[k + 1] = ov[1]; os[k + 2] = ov[2]; os[k + 3] = ov[3]
+        k += 4
+    }
+    while k < m {
+        os[k] = rails[k] * gam_triode_fast(os[k], 1.0, 0.0, t.pa_sp, t.pa_sn, t.pa_zero)
+        k += 1
+    }
+    for j in 0..m { os[j] = ch.post_aa.step(os[j]) }
+
+    for i in 0..n {
+        let drv = if fac <= 1 {
+            os[i]
+        } else if fac == 2 {
+            ch.dn1.downsample(os[2 * i], os[2 * i + 1])
+        } else {
+            let o = 4 * i
+            ch.dn1.downsample(ch.dn2.downsample(os[o], os[o + 1]), ch.dn2.downsample(os[o + 2], os[o + 3]))
+        }
+        let cab = gam_post_cab(mut ch, drv, t)
+        buf[lo + i] = gam_soft_ceil(cab * t.out_lin, 0.85, 1.85)
+    }
+}

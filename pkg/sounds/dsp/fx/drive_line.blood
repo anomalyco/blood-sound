@@ -49,7 +49,8 @@ priv fn ared_valve(rate: SampleRate, gain: f32, bias: f32, hp: f32, lp: f32, boo
 /// resistance. Solve x + R*k*x^2 = u including the current load, then store
 /// coupling-capacitor charge for the next sample. One positive root, no
 /// iteration. Below conduction the junction presents high impedance.
-@inline
+@inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn ared_stage(mut v: ARED_Valve, signal: f32) -> f32 {
     let c = v.coupling.step_hp(signal)
@@ -62,8 +63,9 @@ priv fn ared_stage(mut v: ARED_Valve, signal: f32) -> f32 {
         let drop = 1.4*x*x
         let err = (x+drop-u).abs()/(1.0+u)
         if !(err <= 0.000002) { v.failures += 1 }
-        v.worst = std.num.max(v.worst,err)
-        target = std.num.min(0.21,0.085*drop)
+        if err > v.worst { v.worst = err }
+        let td = 0.085*drop
+        target = if td < 0.21 { td } else { 0.21 }
         grid = (drive - u) + x
     } else if !std.f32.is_finite(drive) {
         v.failures += 1
@@ -71,6 +73,71 @@ priv fn ared_stage(mut v: ARED_Valve, signal: f32) -> f32 {
     v.shift += (if target > v.shift { v.attack } else { v.release })*(target-v.shift)
     let i = v.zero - ared_current(grid+v.bias)
     v.miller.step_lp(i)
+}
+
+/// Block-wise exact-order `ared_stage` for `n` (multiple of 4) oversampled samples:
+/// separates the stateful coupling/grid-shift pass, a 4-wide `f32x4` stateless
+/// `ared_current` pass (pipelining `sqrt`/`div`), and the Miller 1-pole pass.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ared_stage_block(mut v: ARED_Valve, mut buf: [f32], n: u64) {
+    if n > buf.len() { return }
+    let ca = v.coupling.a; let cz = v.coupling.z
+    let ba = v.bypass.a; let bz = v.bypass.z
+    let boost = v.boost; let gain = v.gain; let ceil = v.ceiling
+    let att = v.attack; let rel = v.release
+    let shift = v.shift; let worst = v.worst; let failures = v.failures
+    for k in 0..n {
+        let sig = buf[k]
+        cz = cz + ca * (sig - cz)
+        let c = sig - cz
+        bz = bz + ba * (c - bz)
+        let bh = c - bz
+        let drive = (c + boost * bh) * gain / (1.0 + 0.25 * shift) - shift
+        let grid = drive
+        let target: f32 = 0.0
+        if drive > ceil {
+            let u = drive - ceil
+            let x = 2.0 * u / (1.0 + std.f32.sqrt(1.0 + 5.6 * u))
+            let drop = 1.4 * x * x
+            let td = 0.085 * drop
+            target = if td < 0.21 { td } else { 0.21 }
+            grid = (drive - u) + x
+            let err = (x + drop - u).abs() / (1.0 + u)
+            if !(err <= 0.000002) { failures += 1 }
+            if err > worst { worst = err }
+        } else if !std.f32.is_finite(drive) {
+            failures += 1
+        }
+        shift += (if target > shift { att } else { rel }) * (target - shift)
+        buf[k] = grid
+    }
+    v.coupling.z = cz; v.bypass.z = bz
+    v.shift = shift; v.worst = worst; v.failures = failures
+
+    let bias_v = std.simd.f32x4.splat(v.bias)
+    let zero_v = std.simd.f32x4.splat(v.zero)
+    let half = std.simd.f32x4.splat(0.5)
+    let one = std.simd.f32x4.splat(1.0)
+    let c058 = std.simd.f32x4.splat(0.058)
+    let c1e6 = std.simd.f32x4.splat(0.000001)
+    let c49 = std.simd.f32x4.splat(0.49)
+    let k: u64 = 0
+    while k + 4 <= n {
+        let gx = std.simd.f32x4.from_array([buf[k], buf[k + 1], buf[k + 2], buf[k + 3]]) + bias_v
+        let a = half * (gx + std.simd.f32x4.sqrt(gx * gx + c058))
+        let iv = a * std.simd.f32x4.sqrt(a + c1e6)
+        let out = std.simd.f32x4.to_array(zero_v - iv / (one + c49 * iv))
+        buf[k] = out[0]; buf[k + 1] = out[1]; buf[k + 2] = out[2]; buf[k + 3] = out[3]
+        k += 4
+    }
+
+    let ma = v.miller.a; let mz = v.miller.z
+    for j in 0..n {
+        mz = mz + ma * (buf[j] - mz)
+        buf[j] = mz
+    }
+    v.miller.z = mz
 }
 
 /// Linear-phase final decimator. The middle coefficient and the odd arm
@@ -100,20 +167,26 @@ priv fn ared_decimator(r: SampleRate) -> ARED_Decimator {
     d
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn ared_decimate(mut d: ARED_Decimator, a: f32, b: f32) -> f32 {
-    let n = d.half*2
-    d.buf[d.wr] = a; d.buf[d.wr+n] = a
-    d.buf[d.wr+1] = b; d.buf[d.wr+n+1] = b
-    let center = d.wr+d.half+1
-    let y = 0.5*d.buf[center]
-    for i in 0..(d.half/2) {
-        let k = 2*i+1
-        y += d.taps[i]*(d.buf[center-k]+d.buf[center+k])
+    let half = d.half
+    if half > 96 { return 0.0 }
+    let n = half * 2
+    let wr = d.wr
+    if wr + 2 > n { return 0.0 }
+    d.buf[wr] = a; d.buf[wr + n] = a
+    d.buf[wr + 1] = b; d.buf[wr + n + 1] = b
+    let center = wr + half + 1
+    let y = 0.5 * d.buf[center]
+    let cnt = half / 2
+    for i in 0..cnt {
+        let k = 2 * i + 1
+        y += d.taps[i] * (d.buf[center - k] + d.buf[center + k])
     }
-    d.wr += 2
-    if d.wr >= n { d.wr = 0 }
+    let nw = wr + 2
+    d.wr = if nw >= n { 0 } else { nw }
     y
 }
 
@@ -127,7 +200,10 @@ pub struct ElectricDrive {
     priv rate: SampleRate = SampleRate.studio()
     priv os: u64 = 1
     priv sec_os: u64 = 1
-    priv v: Vec<ARED_Valve>
+    priv ready: bool = false
+    priv v: [ARED_Valve; 4] = [ARED_Valve {}, ARED_Valve {}, ARED_Valve {}, ARED_Valve {}]
+    priv sat_clean: f32 = 0.0
+    priv sat_par: f32 = 0.0
     priv up1: HalfbandPoly = HalfbandPoly {}
     priv up2: HalfbandPoly = HalfbandPoly {}
     priv up3: HalfbandPoly = HalfbandPoly {}
@@ -161,7 +237,7 @@ pub enum DriveChannel {
 }
 
 pub fn ElectricDrive.new(circuit: DriveCore, gain: f32) -> ElectricDrive {
-    ElectricDrive { circuit, gain: if std.f32.is_finite(gain) { clamp_f32(gain,0.0,1.0) } else { 0.5 }, v: [] }
+    ElectricDrive { circuit, gain: if std.f32.is_finite(gain) { clamp_f32(gain,0.0,1.0) } else { 0.5 } }
 }
 
 /// Construct an `ElectricDrive` pre-configured for one of the four channel voicings.
@@ -224,12 +300,14 @@ pub fn ElectricDrive.prepare(mut e: ElectricDrive, rate: SampleRate) {
     e.down1 = ared_decimator(rate)
     let boost = e.boost
     e.set_boost(boost)
-    e.v.clear()
     // Inter-stage coupling-cap LF phase lead, colder asymmetric V3 bias, and firmer g8 V4 saturation.
-    e.v.push(ared_valve(lifted,2.75+0.95*g,0.85,36.0+18.0*g,9400.0,0.25))
-    e.v.push(ared_valve(lifted,0.46+5.80*g+13.8*g*g,0.76,52.0+52.0*g,9400.0,0.20+0.42*(1.0-g)))
-    e.v.push(ared_valve(lifted,2.45+4.30*g+2.30*g*g,0.32,48.0+16.0*g,6800.0,0.0))
-    e.v.push(ared_valve(lifted,2.25+2.35*g,0.80,38.0,20500.0,0.08))
+    e.v[0] = ared_valve(lifted,2.75+0.95*g,0.85,36.0+18.0*g,9400.0,0.25)
+    e.v[1] = ared_valve(lifted,0.46+5.80*g+13.8*g*g,0.76,52.0+52.0*g,9400.0,0.20+0.42*(1.0-g))
+    e.v[2] = ared_valve(lifted,2.45+4.30*g+2.30*g*g,0.32,48.0+16.0*g,6800.0,0.0)
+    e.v[3] = ared_valve(lifted,2.25+2.35*g,0.80,38.0,20500.0,0.08)
+    e.sat_clean = ared_saturate(0.086)
+    e.sat_par = ared_saturate(0.21)
+    e.ready = true
     e.drive = 9.0+48.0*g+275.0*g*g
     e.input = RateBiquad.highpass(rate,138.0,0.64)
     e.edge = RateBiquad.high_shelf(rate,995.0,0.62,4.2)
@@ -272,10 +350,16 @@ pub fn ElectricDrive.reset(mut e: ElectricDrive) {
     e.dc.reset(); e.low.reset(); e.tone.reset(); e.sheen.reset()
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn ared_saturate(x: f32) -> f32 {
     x/std.f32.sqrt(1.0+x*x)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn ared_saturate4(x: simd<f32, 4>) -> simd<f32, 4> {
+    x / std.simd.f32x4.sqrt(std.simd.f32x4.splat(1.0) + x * x)
 }
 
 @inline
@@ -284,16 +368,15 @@ priv fn ared_os(mut e: ElectricDrive, input: f32) -> f32 {
     let x = ared_push(mut e.pedal,input)
     let z: f32 = 0.0
     if e.circuit == .Loaded {
-        z = x
-        for i in 0..4 {
-            z = ared_stage(mut e.v[i],z)
-            if i == 1 { z = e.plate.step(z) }
-        }
+        z = ared_stage(mut e.v[0], x)
+        z = e.plate.step(ared_stage(mut e.v[1], z))
+        z = ared_stage(mut e.v[2], z)
+        z = ared_stage(mut e.v[3], z)
     } else if e.circuit == .Clean {
         // Light drive around a quiescent operating point, with the same
         // transformer and power stage as the cascaded high-gain channel.
         let u = x*(0.61+0.81*e.gain)
-        z = ared_saturate(u+0.086)-ared_saturate(0.086)
+        z = ared_saturate(u+0.086)-e.sat_clean
     } else {
         // Two parallel Wiener-Hammerstein branches. Separate high-pass
         // feed, knee and post-filter on the second path keep the low
@@ -301,68 +384,187 @@ priv fn ared_os(mut e: ElectricDrive, input: f32) -> f32 {
         let p = e.roll.step_lp(x)
         let h = e.split.step_hp(p)
         let y = ared_saturate((p+0.38*h)*e.drive)
-        let yz = ared_saturate(h*e.drive*0.48+0.21)-ared_saturate(0.21)
+        let yz = ared_saturate(h*e.drive*0.48+0.21)-e.sat_par
         z = 0.75*y+0.31*e.merge.step_hp(yz)
     }
     let line = e.power.step_lp(z)
     if e.sec_os == e.os && e.os < 4 { ared_push_pull(mut e.secondary,line) } else { line }
 }
 
-@inline
+/// Runs `n` (multiple of 4) oversampled preamp samples in place with 4-wide SIMD
+/// nonlinearities (`os >= 4`, so `ared_push_pull` runs at the caller's decimated rate).
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn ared_top(mut e: ElectricDrive, x: f32) -> f32 {
-    if e.os < 16 { return ared_os(mut e,x) }
-    let (a,b) = e.up4.upsample(x)
-    let va = ared_os(mut e,a)
-    let vb = ared_os(mut e,b)
-    e.down4.downsample(va,vb)
+priv fn ared_os_block(mut e: ElectricDrive, mut buf: [f32], mut scr: [f32], n: u64) {
+    if n > buf.len() || n > scr.len() { return }
+    ared_push_block(mut e.pedal, mut buf, mut scr, n)
+    if e.circuit == .Loaded {
+        ared_stage_block(mut e.v[0], mut buf, n)
+        ared_stage_block(mut e.v[1], mut buf, n)
+        for k in 0..n { buf[k] = e.plate.step(buf[k]) }
+        ared_stage_block(mut e.v[2], mut buf, n)
+        ared_stage_block(mut e.v[3], mut buf, n)
+    } else if e.circuit == .Clean {
+        let cg = std.simd.f32x4.splat(0.61 + 0.81 * e.gain)
+        let b = std.simd.f32x4.splat(0.086)
+        let z0 = std.simd.f32x4.splat(e.sat_clean)
+        let k: u64 = 0
+        while k + 4 <= n {
+            let xv = std.simd.f32x4.from_array([buf[k], buf[k + 1], buf[k + 2], buf[k + 3]])
+            let out = std.simd.f32x4.to_array(ared_saturate4(xv * cg + b) - z0)
+            buf[k] = out[0]; buf[k + 1] = out[1]; buf[k + 2] = out[2]; buf[k + 3] = out[3]
+            k += 4
+        }
+    } else {
+        let ra = e.roll.a; let rz = e.roll.z
+        let sa = e.split.a; let sz = e.split.z
+        for k in 0..n {
+            rz = rz + ra * (buf[k] - rz)
+            sz = sz + sa * (rz - sz)
+            buf[k] = rz
+            scr[k] = rz - sz
+        }
+        e.roll.z = rz; e.split.z = sz
+        let c38 = std.simd.f32x4.splat(0.38)
+        let c48 = std.simd.f32x4.splat(0.48)
+        let c21 = std.simd.f32x4.splat(0.21)
+        let dv = std.simd.f32x4.splat(e.drive)
+        let z0 = std.simd.f32x4.splat(e.sat_par)
+        let k: u64 = 0
+        while k + 4 <= n {
+            let pv = std.simd.f32x4.from_array([buf[k], buf[k + 1], buf[k + 2], buf[k + 3]])
+            let hv = std.simd.f32x4.from_array([scr[k], scr[k + 1], scr[k + 2], scr[k + 3]])
+            let yv = std.simd.f32x4.to_array(ared_saturate4((pv + c38 * hv) * dv))
+            let yzv = std.simd.f32x4.to_array(ared_saturate4(hv * dv * c48 + c21) - z0)
+            buf[k] = yv[0]; buf[k + 1] = yv[1]; buf[k + 2] = yv[2]; buf[k + 3] = yv[3]
+            scr[k] = yzv[0]; scr[k + 1] = yzv[1]; scr[k + 2] = yzv[2]; scr[k + 3] = yzv[3]
+            k += 4
+        }
+        let ma = e.merge.a; let mz = e.merge.z
+        for j in 0..n {
+            let yz = scr[j]
+            mz = mz + ma * (yz - mz)
+            buf[j] = 0.75 * buf[j] + 0.31 * (yz - mz)
+        }
+        e.merge.z = mz
+    }
+    let pa = e.power.a; let pz = e.power.z
+    for k in 0..n {
+        pz = pz + pa * (buf[k] - pz)
+        buf[k] = pz
+    }
+    e.power.z = pz
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn ared_pair(mut e: ElectricDrive, x: f32) -> f32 {
-    if e.os < 8 { return ared_os(mut e,x) }
-    let (a,b) = e.up3.upsample(x)
-    let ia = ared_top(mut e,a)
-    let ib = ared_top(mut e,b)
-    let va = if e.sec_os == 8 { ared_push_pull(mut e.secondary,ia) } else { ia }
-    let vb = if e.sec_os == 8 { ared_push_pull(mut e.secondary,ib) } else { ib }
-    e.down3.downsample(va,vb)
+priv fn ared_step_os16(mut e: ElectricDrive, y: f32) -> f32 {
+    let b: [f32; 16] = [0.0; 16]
+    let s: [f32; 16] = [0.0; 16]
+    let (a0, a1) = e.up1.upsample(y)
+    let (q0, q1) = e.up2.upsample(a0)
+    let (q2, q3) = e.up2.upsample(a1)
+    let (p0, p1) = e.up3.upsample(q0); let (p2, p3) = e.up3.upsample(q1)
+    let (p4, p5) = e.up3.upsample(q2); let (p6, p7) = e.up3.upsample(q3)
+    let (t0, t1) = e.up4.upsample(p0); b[0] = t0; b[1] = t1
+    let (t2, t3) = e.up4.upsample(p1); b[2] = t2; b[3] = t3
+    let (t4, t5) = e.up4.upsample(p2); b[4] = t4; b[5] = t5
+    let (t6, t7) = e.up4.upsample(p3); b[6] = t6; b[7] = t7
+    let (t8, t9) = e.up4.upsample(p4); b[8] = t8; b[9] = t9
+    let (ta, tb) = e.up4.upsample(p5); b[10] = ta; b[11] = tb
+    let (tc, td) = e.up4.upsample(p6); b[12] = tc; b[13] = td
+    let (te, tf) = e.up4.upsample(p7); b[14] = te; b[15] = tf
+    ared_os_block(mut e, mut b, mut s, 16)
+    let d8: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        let v = e.down4.downsample(b[2 * i], b[2 * i + 1])
+        d8[i] = if e.sec_os == 8 { ared_push_pull(mut e.secondary, v) } else { v }
+    }
+    let d4: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let v = e.down3.downsample(d8[2 * i], d8[2 * i + 1])
+        d4[i] = if e.sec_os == 4 { ared_push_pull(mut e.secondary, v) } else { v }
+    }
+    let ia = e.down2.downsample(d4[0], d4[1])
+    let ib = e.down2.downsample(d4[2], d4[3])
+    let va = if e.sec_os == 2 { ared_push_pull(mut e.secondary, ia) } else { ia }
+    let vb = if e.sec_os == 2 { ared_push_pull(mut e.secondary, ib) } else { ib }
+    ared_decimate(mut e.down1, va, vb)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
-priv fn ared_quad(mut e: ElectricDrive, x: f32) -> f32 {
-    if e.os < 4 { return ared_os(mut e,x) }
-    let (a,b) = e.up2.upsample(x)
-    let ia = ared_pair(mut e,a)
-    let ib = ared_pair(mut e,b)
-    let va = if e.sec_os == 4 { ared_push_pull(mut e.secondary,ia) } else { ia }
-    let vb = if e.sec_os == 4 { ared_push_pull(mut e.secondary,ib) } else { ib }
-    e.down2.downsample(va,vb)
+priv fn ared_step_os8(mut e: ElectricDrive, y: f32) -> f32 {
+    let b: [f32; 8] = [0.0; 8]
+    let s: [f32; 8] = [0.0; 8]
+    let (a0, a1) = e.up1.upsample(y)
+    let (q0, q1) = e.up2.upsample(a0); let (q2, q3) = e.up2.upsample(a1)
+    let (p0, p1) = e.up3.upsample(q0); b[0] = p0; b[1] = p1
+    let (p2, p3) = e.up3.upsample(q1); b[2] = p2; b[3] = p3
+    let (p4, p5) = e.up3.upsample(q2); b[4] = p4; b[5] = p5
+    let (p6, p7) = e.up3.upsample(q3); b[6] = p6; b[7] = p7
+    ared_os_block(mut e, mut b, mut s, 8)
+    if e.sec_os == 8 { for i in 0..8 { b[i] = ared_push_pull(mut e.secondary, b[i]) } }
+    let d4: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let v = e.down3.downsample(b[2 * i], b[2 * i + 1])
+        d4[i] = if e.sec_os == 4 { ared_push_pull(mut e.secondary, v) } else { v }
+    }
+    let ia = e.down2.downsample(d4[0], d4[1])
+    let ib = e.down2.downsample(d4[2], d4[3])
+    let va = if e.sec_os == 2 { ared_push_pull(mut e.secondary, ia) } else { ia }
+    let vb = if e.sec_os == 2 { ared_push_pull(mut e.secondary, ib) } else { ib }
+    ared_decimate(mut e.down1, va, vb)
+}
+
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn ared_step_os4(mut e: ElectricDrive, y: f32) -> f32 {
+    let b: [f32; 4] = [0.0; 4]
+    let s: [f32; 4] = [0.0; 4]
+    let (a0, a1) = e.up1.upsample(y)
+    let (q0, q1) = e.up2.upsample(a0); b[0] = q0; b[1] = q1
+    let (q2, q3) = e.up2.upsample(a1); b[2] = q2; b[3] = q3
+    ared_os_block(mut e, mut b, mut s, 4)
+    if e.sec_os == 4 { for i in 0..4 { b[i] = ared_push_pull(mut e.secondary, b[i]) } }
+    let ia = e.down2.downsample(b[0], b[1])
+    let ib = e.down2.downsample(b[2], b[3])
+    let va = if e.sec_os == 2 { ared_push_pull(mut e.secondary, ia) } else { ia }
+    let vb = if e.sec_os == 2 { ared_push_pull(mut e.secondary, ib) } else { ib }
+    ared_decimate(mut e.down1, va, vb)
 }
 
 @budget(max_heap_allocs: 0)
 pub fn ElectricDrive.step(mut e: ElectricDrive, sample: f32) -> f32 {
-    if e.v.len() != 4 { return 0.0 }
+    if !e.ready { return 0.0 }
     let x = if std.f32.is_finite(sample) { clamp_f32(sample,-8.0,8.0) } else { 0.0 }
     let y = e.edge.step(e.input.step(x+1.0e-18))
-    let line = if e.os == 1 { ared_os(mut e,y) } else {
-        let (a,b) = e.up1.upsample(y)
-        let ia = ared_quad(mut e,a)
-        let ib = ared_quad(mut e,b)
-        let va = if e.sec_os == 2 && e.os >= 4 { ared_push_pull(mut e.secondary,ia) } else { ia }
-        let vb = if e.sec_os == 2 && e.os >= 4 { ared_push_pull(mut e.secondary,ib) } else { ib }
-        ared_decimate(mut e.down1,va,vb)
+    let line = if e.os == 16 {
+        ared_step_os16(mut e, y)
+    } else if e.os == 8 {
+        ared_step_os8(mut e, y)
+    } else if e.os == 4 {
+        ared_step_os4(mut e, y)
+    } else if e.os == 1 {
+        ared_os(mut e, y)
+    } else {
+        let (a, b) = e.up1.upsample(y)
+        let ia = ared_os(mut e, a)
+        let ib = ared_os(mut e, b)
+        ared_decimate(mut e.down1, ia, ib)
     }
     let line = if e.sec_os == 1 && e.os > 1 { ared_push_pull(mut e.secondary,line) } else { line }
     e.output*e.sheen.step(e.tone.step(e.low.step(e.dc.step(line))))
 }
 
 pub fn ElectricDrive.solver(e: ElectricDrive) -> (u64,f32) {
+    if !e.ready { return (0, 0.0) }
     let count: u64 = 0
     let worst: f32 = 0.0
-    for i in 0..e.v.len() {
+    for i in 0..4 {
         count += e.v[i].failures
         worst = std.num.max(worst,e.v[i].worst)
     }
@@ -385,6 +587,7 @@ priv struct ARED_Pedal {
     dc: RatePole = RatePole.new()
     drive: f32 = 0.0
     blend: f32 = 0.0
+    zero: f32 = 0.0
 }
 
 priv fn ared_unit(x: f32) -> f32 {
@@ -400,14 +603,15 @@ pub fn ElectricDrive.set_boost(mut e: ElectricDrive, boost: PickBoost) {
     e.pedal.dc.set_lp(r,58.0)
     e.pedal.drive = 2.6+6.8*ared_unit(boost.drive)
     e.pedal.blend = ared_unit(boost.blend)
+    e.pedal.zero = ared_saturate(0.16)
 }
 
-@inline
+@inline(always)
 @budget(max_heap_allocs: 0)
 priv fn ared_push(mut p: ARED_Pedal, input: f32) -> f32 {
     if p.blend == 0.0 { return input }
     let v = p.high.step_hp(input)
-    let clipped = ared_saturate(v*p.drive+0.16)-ared_saturate(0.16)
+    let clipped = ared_saturate(v*p.drive+0.16)-p.zero
     let wet = p.voice.step_lp(p.dc.step_hp(0.22*input+0.70*clipped))
     input + p.blend*(wet-input)
 }
