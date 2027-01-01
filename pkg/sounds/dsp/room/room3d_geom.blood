@@ -1,0 +1,385 @@
+/// 3D acoustic room simulator (`Room3d`, `Room3dSpec`, `StageSource`, `StageMic`, `Vec3`):
+/// exact fractional-delay direct path (ITD), 1/d distance law, source directivity & HF beaming,
+/// first-order mic polar patterns, per-pair proximity & air absorption, Allen & Berkley (1979)
+/// 1st-4th order image-source 3-band early reflections with scattering jitter, true mic bleed,
+/// single shared 32-line `Room3dFdn`, optional `EchoChamber`, optional external stereo IR via
+/// `StereoConvolver`, and stereo or 1959 3-track L/C/R summing (`caps: []`).
+///
+/// Room coordinates (meters): `x` in `[-w/2, +w/2]` (left to right), `y` in `[-d/2, +d/2]`
+/// (front/audience to back/stage), `z` in `[0, h]` (floor to ceiling).
+namespace sounds
+
+priv const R3_MAX_TAPS: u64 = 40
+priv const R3_MAX_ER_S: f64 = 0.130
+priv const R3_MAX_DLY_CAP_S: f64 = 0.700
+priv const R3_MAX_RENDER_S: f64 = 60.0
+priv const R3_MAX_FRAMES: u64 = 0x0FFF_FFFFu64
+priv const R3_MIN_DIST_M: f64 = 0.08
+priv const R3_INV_SQRT2: f32 = 0.70710678
+
+/// 3D point or direction vector in meters (12 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct Vec3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+@inline pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+@inline pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+@inline pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn Vec3.len(a: Vec3) -> f32 {
+    let s = a.x.to_f64() * a.x.to_f64() + a.y.to_f64() * a.y.to_f64() + a.z.to_f64() * a.z.to_f64()
+    if std.f64.is_finite(s) && s > 0.0 { std.f64.sqrt(s).to_f32() } else { 0.0 }
+}
+
+pub fn Vec3.norm(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 1.0e-6 { a.scale(1.0 / l) } else { Vec3 { x: 0.0, y: -1.0, z: 0.0 } }
+}
+
+pub fn Vec3.dist(a: Vec3, b: Vec3) -> f32 { a.sub(b).len() }
+
+/// 3-band Sabine surface absorption coefficients in `[0.01, 0.99]` (12 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SurfaceAbs { pub low: f32 = 0.14, pub mid: f32 = 0.20, pub high: f32 = 0.32 }
+
+/// Named room preset tag.
+@derive(Copy, Eq, Show)
+pub enum Room3dPreset { Studio30th, VanguardClub, DryBooth, Custom }
+
+/// 3-track / stereo console bus assignment for a [[StageMic]].
+@derive(Copy, Eq, Show)
+pub enum BusTrack { Stereo, Left, Center, Right }
+
+/// 3D acoustic room specification (non-`Copy`, > 64 bytes; use `.clone()`).
+@derive(Show)
+pub struct Room3dSpec {
+    pub preset: Room3dPreset = .Custom
+    pub width_m: f32 = 29.0, pub depth_m: f32 = 17.5, pub height_m: f32 = 14.5,
+    pub floor: SurfaceAbs = SurfaceAbs { low: 0.12, mid: 0.10, high: 0.14 }
+    pub ceiling: SurfaceAbs = SurfaceAbs { low: 0.16, mid: 0.22, high: 0.34 }
+    pub wall_left: SurfaceAbs = SurfaceAbs { low: 0.14, mid: 0.20, high: 0.32 }
+    pub wall_right: SurfaceAbs = SurfaceAbs { low: 0.15, mid: 0.22, high: 0.34 }
+    pub wall_front: SurfaceAbs = SurfaceAbs { low: 0.18, mid: 0.24, high: 0.36 }
+    pub wall_back: SurfaceAbs = SurfaceAbs { low: 0.16, mid: 0.23, high: 0.35 }
+    pub t60_low_s: f32 = 1.55, pub t60_mid_s: f32 = 1.35, pub t60_high_s: f32 = 0.72,
+    pub diffusion: f32 = 0.88, pub air_absorption: f32 = 1.0, pub speed_of_sound: f32 = 343.0,
+    pub er_order: u32 = 3u32, pub er_jitter_m: f32 = 0.15, pub er_gain: f32 = 0.65,
+    pub late_gain: f32 = 0.38, pub late_predelay_ms: f32 = 16.0, pub scatter: f32 = 0.28,
+    pub fdn_size: f32 = 1.12, pub chamber: Option<ChamberSpec> = .None, pub seed: u64 = 1959,
+    pub chamber_post_mic: bool = false, pub tight_hf_beam: bool = false,
+    /// Opt-in large-ensemble fixes (all default to legacy behavior for bit-identical existing charts).
+    pub strict_bleed: bool = false, pub clamp_pad: bool = false, pub decouple_pad_amb: bool = false,
+    pub norm_room_pickup: bool = false, pub safe_ext_ir_z: bool = false,
+    pub max_causal_predelay_ms: f32 = 0.0, pub fdn_hp_hz: f32 = 52.0,
+}
+
+
+/// Columbia 30th Street Studio (1959)-inspired converted-church room + live echo chamber.
+pub fn Room3dSpec.studio_30th() -> Room3dSpec {
+    Room3dSpec {
+        preset: .Studio30th, width_m: 29.0, depth_m: 17.5, height_m: 14.5,
+        floor: SurfaceAbs { low: 0.14, mid: 0.11, high: 0.16 }, ceiling: SurfaceAbs { low: 0.18, mid: 0.24, high: 0.38 },
+        wall_left: SurfaceAbs { low: 0.15, mid: 0.22, high: 0.35 }, wall_right: SurfaceAbs { low: 0.17, mid: 0.25, high: 0.39 },
+        wall_front: SurfaceAbs { low: 0.20, mid: 0.28, high: 0.42 }, wall_back: SurfaceAbs { low: 0.18, mid: 0.24, high: 0.36 },
+        t60_low_s: 1.55, t60_mid_s: 1.35, t60_high_s: 0.72, diffusion: 0.90, air_absorption: 1.0, speed_of_sound: 343.0,
+        er_order: 3u32, er_jitter_m: 0.16, er_gain: 0.55, late_gain: 1.15, late_predelay_ms: 16.0, scatter: 0.36, fdn_size: 1.12,
+        chamber: .Some(ChamberSpec.columbia_30th()), seed: 1959,
+    }
+}
+
+/// Village Vanguard (1961)-inspired intimate low-ceiling wood basement club (no echo chamber).
+pub fn Room3dSpec.vanguard_club() -> Room3dSpec {
+    Room3dSpec {
+        preset: .VanguardClub, width_m: 11.5, depth_m: 7.8, height_m: 2.95,
+        floor: SurfaceAbs { low: 0.22, mid: 0.34, high: 0.48 }, ceiling: SurfaceAbs { low: 0.20, mid: 0.26, high: 0.38 },
+        wall_left: SurfaceAbs { low: 0.24, mid: 0.28, high: 0.42 }, wall_right: SurfaceAbs { low: 0.26, mid: 0.32, high: 0.46 },
+        wall_front: SurfaceAbs { low: 0.32, mid: 0.48, high: 0.62 }, wall_back: SurfaceAbs { low: 0.22, mid: 0.26, high: 0.38 },
+        t60_low_s: 0.58, t60_mid_s: 0.46, t60_high_s: 0.26, diffusion: 0.86, air_absorption: 1.0, speed_of_sound: 343.0,
+        er_order: 3u32, er_jitter_m: 0.22, er_gain: 0.48, late_gain: 0.78, late_predelay_ms: 4.0, scatter: 0.46, fdn_size: 0.52,
+        chamber: .None, seed: 1961,
+    }
+}
+
+/// Heavily damped dry isolation booth.
+pub fn Room3dSpec.dry_booth() -> Room3dSpec {
+    let damp = SurfaceAbs { low: 0.72, mid: 0.86, high: 0.92 }
+    Room3dSpec {
+        preset: .DryBooth, width_m: 4.0, depth_m: 3.5, height_m: 2.6,
+        floor: damp, ceiling: damp, wall_left: damp, wall_right: damp, wall_front: damp, wall_back: damp,
+        t60_low_s: 0.12, t60_mid_s: 0.10, t60_high_s: 0.08, diffusion: 0.75, air_absorption: 1.0, speed_of_sound: 343.0,
+        er_order: 1u32, er_jitter_m: 0.06, er_gain: 0.06, late_gain: 0.02, late_predelay_ms: 4.0, scatter: 0.10, fdn_size: 0.30,
+        chamber: .None, seed: 101,
+    }
+}
+
+/// One mono acoustic radiator placed inside [[Room3d]].
+pub struct StageSource {
+    pub name: str = ""
+    pub pos: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.4 }
+    pub aim: Vec3 = Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    /// Forward radiation factor (`0.0` = omni, `1.0` = cardioid-like).
+    pub directivity: f32 = 0.25
+    /// Extra off-axis HF narrowing (`0.0` = none, `0.8` = tight trumpet/Harmon beam).
+    pub hf_beam: f32 = 0.35
+    pub gain_db: f32 = 0.0, pub chamber_send: f32 = 0.0, pub chamber_pan: Option<f32> = .None, pub late_send: f32 = 1.0,
+    /// Dedicated close-mic index (`-1` if none); other non-room mics attenuate via `bleed_scale`.
+    pub close_mic: i32 = -1
+    /// Partner close-mic index of a stereo pair; suppresses direct/ER/scatter self-bleed combing.
+    pub pair_mic: Option<u64> = .None
+}
+
+/// One microphone placed inside [[Room3d]].
+pub struct StageMic {
+    pub name: str = ""
+    pub pos: Vec3 = Vec3 { x: 0.0, y: -1.0, z: 1.4 }
+    pub aim: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub model: MicModel = .TubeCondenser, pub pattern: PolarPattern = .Cardioid,
+    /// Pre-saturation preamp input pad/trim in dB (use for close-mic `1/d` compensation).
+    pub pad_db: f32 = 0.0
+    /// Post-preamp output fader gain in dB.
+    pub gain_db: f32 = 0.0
+    pub pan: f32 = 0.0
+    /// Bleed multiplier applied to sources whose `close_mic` points to a different mic.
+    pub bleed_scale: f32 = 0.35
+    /// Shared late diffuse-field pickup weight (`0.15..0.30` close, `1.0` room mic).
+    pub room_pickup: f32 = 0.25
+    /// When true, receives un-scaled physical `1/d` from every source (ambient/room mic).
+    pub is_room: bool = false
+    pub track: BusTrack = .Stereo, pub drive: f32 = 1.0, pub chamber_send: f32 = 0.0,
+}
+
+@derive(Copy)
+priv struct R3Tap { delay: u64 = 0, g_lo: f32 = 0.0, g_mid: f32 = 0.0, g_hi: f32 = 0.0 }
+
+priv struct R3Pair {
+    dir_delay: f64, dir_gain: f32, has_prox: bool, has_air: bool,
+    dir_lag: bool = false, dir_i: u64 = 0,
+    dir_c0: f32 = 0.0, dir_c1: f32 = 0.0, dir_c2: f32 = 0.0, dir_c3: f32 = 0.0,
+    prox: RateBiquad, air_lp: RatePole,
+    // By LTI linearity, 3-band ER taps sum into (lo, mid, hi) and share one split per pair.
+    er_lp_lo: RatePole, er_lp_mid: RatePole, er_lp_hi: RatePole,
+    tap_count: u64, taps: [R3Tap; 40],
+    tap_dly: [u64; 40] = [0; 40],
+    tap_g: [simd<f32, 4>; 40] = [std.simd.f32x4.splat(0.0); 40],
+    scat_dly: u64, scat_gain: f32,
+}
+
+priv struct R3SrcRt { dly: RateDelay, gain: f32, late_dly: u64, ch_dly: u64, late_w: [f32; 4], ch_l: f32, ch_r: f32 }
+
+priv struct R3MicRt {
+    pre: MicPreamp, pan_l: f32, pan_r: f32, room_pickup: f32,
+    room_l_w: f32, room_r_w: f32, room_tap_w: f32, ext_l_w: f32, ext_r_w: f32,
+    diff_dly: RateDelay, diff_dly_samp: u64, max_dir_samp: u64, scat: RscMicScatter, track: BusTrack,
+    ch_l: f32, ch_r: f32, is_room: bool,
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn r3_clean(x: f32) -> f32 {
+    if std.f32.is_finite(x) { clamp_f32(x, -32.0, 32.0) } else { 0.0 }
+}
+
+priv fn r3_clamp_pos(p: Vec3, w: f64, d: f64, h: f64) -> (f64, f64, f64) {
+    let m = 0.12
+    (clamp_f64(p.x.to_f64() + 0.5 * w, m, w - m), clamp_f64(p.y.to_f64() + 0.5 * d, m, d - m), clamp_f64(p.z.to_f64(), m, h - m))
+}
+
+/// Actual distance (meters, floored at `0.08 m`) between `a` and `b` after wall clamping to `s`.
+pub fn Room3dSpec.clamped_dist(s: Room3dSpec, a: Vec3, b: Vec3) -> f32 {
+    let w = clamp_f64(s.width_m.to_f64(), 2.0, 120.0); let d = clamp_f64(s.depth_m.to_f64(), 2.0, 120.0); let h = clamp_f64(s.height_m.to_f64(), 2.0, 60.0)
+    let (ax, ay, az) = r3_clamp_pos(a, w, d, h); let (bx, by, bz) = r3_clamp_pos(b, w, d, h)
+    let dx = bx - ax; let dy = by - ay; let dz = bz - az
+    std.f64.max(R3_MIN_DIST_M, std.f64.sqrt(dx * dx + dy * dy + dz * dz)).to_f32()
+}
+
+priv fn r3_refl(a: SurfaceAbs) -> (f64, f64, f64) {
+    let rl = std.f64.sqrt(1.0 - clamp_f64(a.low.to_f64(), 0.01, 0.99))
+    let rm = std.f64.sqrt(1.0 - clamp_f64(a.mid.to_f64(), 0.01, 0.99))
+    let rh = std.f64.sqrt(1.0 - clamp_f64(a.high.to_f64(), 0.01, 0.99))
+    (rl, rm, rh)
+}
+
+/// Allen & Berkley (1979) 1D image coordinate and `(bounces_lo, bounces_hi, is_odd)`.
+priv fn r3_image_axis(s: f64, n: i32, len: f64) -> (f64, u32, u32, bool) {
+    let an: u32 = if n < 0 { (-n).to_u32() } else { n.to_u32() }
+    let odd = (an & 1u32) != 0u32
+    let nf = n.to_f64()
+    let coord = if odd { (nf + 1.0) * len - s } else { nf * len + s }
+    let (b_lo, b_hi) = if n >= 0 { (an / 2u32, (an + 1u32) / 2u32) } else { ((an + 1u32) / 2u32, an / 2u32) }
+    (coord, b_lo, b_hi, odd)
+}
+
+priv fn r3_pow_u(base: f64, exp: u32) -> f64 {
+    let acc: f64 = 1.0
+    for _ in 0..exp.to_u64() { acc *= base }
+    acc
+}
+
+priv fn r3_src_gain(dir: f32, cos_s: f64) -> f64 {
+    let d = clamp_f64(dir.to_f64(), 0.0, 1.0)
+    (1.0 - 0.5 * d) + 0.5 * d * clamp_f64(cos_s, -1.0, 1.0)
+}
+
+priv fn r3_acos(c: f64) -> f64 {
+    let cc = clamp_f64(c, -1.0, 1.0)
+    std.f64.atan2(std.f64.sqrt(std.f64.max(0.0, 1.0 - cc * cc)), cc)
+}
+
+/// Keeps a jittered image coordinate strictly on the reflected side of its wall.
+@inline
+priv fn r3_clamp_img(v: f64, n: i32, len: f64) -> f64 {
+    if n > 0 { std.f64.max(v, len + 0.05) } else if n < 0 { std.f64.min(v, -0.05) } else { clamp_f64(v, 0.05, len - 0.05) }
+}
+
+priv fn r3_safe_frames(rate: SampleRate, secs: f64, max_s: f64) -> u64 {
+    if !std.f64.is_finite(secs) || !(secs > 0.0) { return 0 }
+    std.num.min(rate.frames(clamp_f64(secs, 0.0, max_s)), R3_MAX_FRAMES)
+}
+
+priv fn r3_build_pair(spec: Room3dSpec, rate: SampleRate, src: StageSource, mic: StageMic, s_idx: u64, m_idx: u64, max_dly_s: f64, amb_att: f64) -> R3Pair {
+    let w = clamp_f64(spec.width_m.to_f64(), 2.0, 120.0); let d = clamp_f64(spec.depth_m.to_f64(), 2.0, 120.0); let h = clamp_f64(spec.height_m.to_f64(), 2.0, 60.0)
+    let c = clamp_f64(if std.f32.is_finite(spec.speed_of_sound) { spec.speed_of_sound.to_f64() } else { 343.0 }, 300.0, 380.0)
+    let sr = rate.hz()
+    let air = clamp_f64(if std.f32.is_finite(spec.air_absorption) { spec.air_absorption.to_f64() } else { 1.0 }, 0.0, 3.0)
+
+    let (sx, sy, sz) = r3_clamp_pos(src.pos, w, d, h)
+    let (mx, my, mz) = r3_clamp_pos(mic.pos, w, d, h)
+    let sa = src.aim.norm(); let ma = mic.aim.norm()
+
+    let dx = mx - sx; let dy = my - sy; let dz = mz - sz
+    let raw_dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let dist = if raw_dist < R3_MIN_DIST_M { R3_MIN_DIST_M } else { raw_dist }
+    let inv_d = if raw_dist > 1.0e-6 { 1.0 / raw_dist } else { 0.0 }
+    let ux = if raw_dist > 1.0e-6 { dx * inv_d } else { sa.x.to_f64() }
+    let uy = if raw_dist > 1.0e-6 { dy * inv_d } else { sa.y.to_f64() }
+    let uz = if raw_dist > 1.0e-6 { dz * inv_d } else { sa.z.to_f64() }
+
+    let cos_src = ux * sa.x.to_f64() + uy * sa.y.to_f64() + uz * sa.z.to_f64()
+    let cos_mic = -(ux * ma.x.to_f64() + uy * ma.y.to_f64() + uz * ma.z.to_f64())
+    let is_bleed = !mic.is_room && src.close_mic >= 0 && src.close_mic.to_u64() != m_idx
+    let is_pair = !mic.is_room && (match src.pair_mic { .Some(pm) => pm == m_idx, .None => false })
+    let bleed = if is_pair { 0.0 } else if is_bleed { clamp_f64(mic.bleed_scale.to_f64(), 0.0, 1.0) } else { 1.0 }
+    let dir_att = if is_bleed && amb_att < 1.0 { amb_att } else { 1.0 }
+    let sg = r3_src_gain(src.directivity, cos_src)
+    let mg = mic.pattern.gain(cos_mic.to_f32()).to_f64()
+    let dir_gain = ((sg * mg * bleed * dir_att) / dist).to_f32()
+    let dir_delay = clamp_f64((dist / c) * sr, 0.0, (max_dly_s - 0.002) * sr)
+
+    // Per-pair proximity effect (only meaningful when close to a directional mic).
+    let prox_db = mic_proximity_db(mic.pattern, mic.model, dist.to_f32())
+    let has_prox = prox_db > 0.02
+    let prox = if has_prox {
+        RateBiquad.low_shelf(rate, match mic.model { .VintageRibbon => 235.0, .FigureEightRibbon => 220.0, _ => 205.0 }, 0.65, prox_db)
+    } else { RateBiquad.identity() }
+
+    // Combined ISO 9613-1-inspired air absorption + source HF beaming + mic off-axis softening.
+    let fc_air = 22000.0 / (1.0 + air * 0.065 * std.f64.max(0.0, dist - 0.5))
+    let beam = clamp_f64(src.hf_beam.to_f64(), 0.0, 1.0)
+    let off_s = 0.5 * (1.0 - clamp_f64(cos_src, -1.0, 1.0))
+    let fc_src = if spec.tight_hf_beam { 22000.0 / (1.0 + 5.2 * beam * std.f64.sqrt(off_s)) } else { 22000.0 / (1.0 + 3.4 * beam * off_s) }
+    let fc_mic = mic_off_axis_hz(mic.pattern, r3_acos(cos_mic).to_f32()).to_f64()
+    let fc_comb = clamp_f64(std.f64.min(fc_air, std.f64.min(fc_src, fc_mic)), 1800.0, 22000.0)
+    let has_air = fc_comb < 19500.0
+    let air_lp = RatePole.new()
+    air_lp.set_lp(rate, fc_comb.to_f32())
+
+    // Image-source early reflections (1..=er_order).
+    let order = if spec.er_order > 4u32 { 4i32 } else { spec.er_order.to_i32() }
+    let jit_m = clamp_f64(spec.er_jitter_m.to_f64(), 0.0, 0.5)
+    let er_bw = if is_pair { 0.0 } else if is_bleed { if spec.strict_bleed { bleed } else { 0.45 + 0.55 * bleed } } else { 1.0 }
+    let er_g = clamp_f64(spec.er_gain.to_f64(), 0.0, 2.0) * er_bw * amb_att
+    let scat = clamp_f64(spec.scatter.to_f64(), 0.0, 1.0)
+    let (rl_l, rl_m, rl_h) = r3_refl(spec.wall_left); let (rr_l, rr_m, rr_h) = r3_refl(spec.wall_right)
+    let (rf_l, rf_m, rf_h) = r3_refl(spec.wall_front); let (rb_l, rb_m, rb_h) = r3_refl(spec.wall_back)
+    let (rd_l, rd_m, rd_h) = r3_refl(spec.floor); let (ru_l, ru_m, ru_h) = r3_refl(spec.ceiling)
+
+    let rng = hash_event_seed(spec.seed, (s_idx + 1).to_u32(), (m_idx + 1).to_u32())
+    let cands: Vec<R3Tap> = []
+    let max_er_samp = rate.frames(R3_MAX_ER_S)
+    let min_er_samp = (dir_delay + 2.0).to_u64()
+    if order > 0 && er_g > 1.0e-5 {
+        let nx = -order
+        while nx <= order {
+            let ax = if nx < 0 { -nx } else { nx }
+            let ny = -(order - ax)
+            while ny <= order - ax {
+                let ay = if ny < 0 { -ny } else { ny }
+                let rem = order - ax - ay
+                let nz = -rem
+                while nz <= rem {
+                    let az = if nz < 0 { -nz } else { nz }
+                    let ord = ax + ay + az
+                    if ord >= 1 {
+                        let (ix0, bl, br, ox) = r3_image_axis(sx, nx, w)
+                        let (iy0, bf, bb, oy) = r3_image_axis(sy, ny, d)
+                        let (iz0, bd, bu, oz) = r3_image_axis(sz, nz, h)
+                        let js = jit_m * std.f64.sqrt(ord.to_f64())
+                        let ix = r3_clamp_img(ix0 + rng_bipolar(mut rng).to_f64() * js, nx, w)
+                        let iy = r3_clamp_img(iy0 + rng_bipolar(mut rng).to_f64() * js, ny, d)
+                        let iz = r3_clamp_img(iz0 + rng_bipolar(mut rng).to_f64() * js, nz, h)
+                        let rdx = mx - ix; let rdy = my - iy; let rdz = mz - iz
+                        let di = std.f64.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+                        let ds = (di / c * sr + 0.5).to_u64()
+                        if di > dist + 0.08 && ds > min_er_samp && ds < max_er_samp {
+                            let inv = 1.0 / di
+                            let rx = rdx * inv; let ry = rdy * inv; let rz = rdz * inv
+                            // Flip reflected axes to evaluate departure angle from the real source.
+                            let lvx = if ox { -rx } else { rx }; let lvy = if oy { -ry } else { ry }; let lvz = if oz { -rz } else { rz }
+                            let cs = lvx * sa.x.to_f64() + lvy * sa.y.to_f64() + lvz * sa.z.to_f64()
+                            let cm = -(rx * ma.x.to_f64() + ry * ma.y.to_f64() + rz * ma.z.to_f64())
+                            let r_lo = r3_pow_u(rl_l, bl) * r3_pow_u(rr_l, br) * r3_pow_u(rf_l, bf) * r3_pow_u(rb_l, bb) * r3_pow_u(rd_l, bd) * r3_pow_u(ru_l, bu)
+                            let r_md = r3_pow_u(rl_m, bl) * r3_pow_u(rr_m, br) * r3_pow_u(rf_m, bf) * r3_pow_u(rb_m, bb) * r3_pow_u(rd_m, bd) * r3_pow_u(ru_m, bu)
+                            let r_hi = r3_pow_u(rl_h, bl) * r3_pow_u(rr_h, br) * r3_pow_u(rf_h, bf) * r3_pow_u(rb_h, bb) * r3_pow_u(rd_h, bd) * r3_pow_u(ru_h, bu)
+                            let air_m = std.f64.exp(-0.0022 * air * di); let air_h = std.f64.exp(-0.0115 * air * di)
+                            let hf_b = 1.0 - 0.55 * beam * 0.5 * (1.0 - clamp_f64(cs, -1.0, 1.0))
+                            let base = (r3_src_gain(src.directivity, cs) * mic.pattern.gain(cm.to_f32()).to_f64() * er_g) / di
+                            let spec_keep = if ord >= 2 { std.f64.sqrt(1.0 - 0.72 * scat) } else { std.f64.sqrt(1.0 - 0.32 * scat) }
+                            let gl = (base * r_lo * spec_keep).to_f32(); let gm = (base * r_md * air_m * spec_keep).to_f32(); let gh = (base * r_hi * air_h * hf_b * spec_keep).to_f32()
+                            if gm.abs() > 1.0e-5 {
+                                cands.push(R3Tap { delay: ds, g_lo: gl, g_mid: gm, g_hi: gh })
+                                // Subtle velvet scatter companion on 2nd+ order reflections.
+                                if ord >= 2 && scat > 0.05 {
+                                    let off_ms = 0.45 + 1.9 * rng_u01(mut rng).to_f64()
+                                    let ds2 = ds + rate.frames_ms(off_ms.to_f32())
+                                    if ds2 < max_er_samp {
+                                        let sgn: f32 = if rng_u01(mut rng) < 0.5 { -1.0 } else { 1.0 }
+                                        let sc = (0.48 * scat).to_f32() * sgn
+                                        cands.push(R3Tap { delay: ds2, g_lo: gl * sc * 0.7, g_mid: gm * sc, g_hi: gh * sc * 0.85 })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    nz += 1
+                }
+                ny += 1
+            }
+            nx += 1
+        }
+    }
+
+    // Keep the strongest R3_MAX_TAPS by |g_mid| (partial selection sort, tiny N <= ~200).
+    let taps: [R3Tap; 40] = [R3Tap {}; 40]
+    let keep = if cands.len() < R3_MAX_TAPS { cands.len() } else { R3_MAX_TAPS }
+    for i in 0..keep {
+        let best = i
+        let bv = cands[i].g_mid.abs()
+        for j in (i + 1)..cands.len() {
+            let v = cands[j].g_mid.abs()
+            if v > bv { bv = v; best = j }
+        }
+        if best != i { let tmp = cands[i]; cands[i] = cands[best]; cands[best] = tmp }
+        taps[i] = cands[i]
+    }
+
+    let er_lp_lo = RatePole.new(); er_lp_lo.set_lp(rate, 300.0)
+    let er_lp_mid = RatePole.new(); er_lp_mid.set_lp(rate, 300.0)
+    let er_lp_hi = RatePole.new(); er_lp_hi.set_lp(rate, 3400.0)
+    let (scat_dly, sg_raw) = rsc_pair_send(spec, rate, mic, dist, dir_delay, max_dly_s, is_bleed, bleed, s_idx, m_idx)
+    let sg_bw = if is_pair { 0.0 } else if is_bleed && spec.strict_bleed { sg_raw * (bleed / (0.45 + 0.55 * bleed)).to_f32() } else { sg_raw }
+    let scat_gain = if amb_att < 1.0 { sg_bw * amb_att.to_f32() } else { sg_bw }
+    R3Pair {
+        dir_delay, dir_gain, has_prox, has_air, prox, air_lp,
+        er_lp_lo, er_lp_mid, er_lp_hi, tap_count: keep, taps, scat_dly, scat_gain,
+    }
+}
