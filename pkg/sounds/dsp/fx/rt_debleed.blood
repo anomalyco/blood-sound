@@ -1,0 +1,470 @@
+/// Real-time zero-allocation 6-band frequency-selective mic-bleed and
+/// headphone-spill suppressor (`LiveDeBleed`, `LiveDeBleedSpec`). Uses a
+/// phase-coherent 6-band `f64` LR4 balanced binary-tree crossover
+/// (`160 / 450 / 1250 / 3200 / 8000 Hz`, exact allpass-compensated unity sum),
+/// `hf_guard` extra suppression above `3.2 kHz` to strip cymbal/hi-hat wash
+/// while letting loud transient hits pass intact, `attack_ms` / `hold_ms` /
+/// `release_ms`, `lookahead_ms` (`0..=5 ms`, exact constant `latency()`),
+/// self-keyed or external bleed-reference sidechain via [[KeySource]],
+/// phase-exact `listen_diff`, and `DryLine`-aligned `mix`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RBL_BANDS: u64 = 6
+priv const RBL_IN_CLAMP: f32 = 16.0
+priv const RBL_MAX_LA_MS: f32 = 5.0
+priv const RBL_XOVER_HZ: [f32; 5] = [160.0, 450.0, 1250.0, 3200.0, 8000.0]
+priv const RBL_DB_PER_LOG2: f32 = 6.0205999
+priv const RBL_LN10_OVER_20: f32 = 0.11512925
+
+/// Configuration for [[LiveDeBleed]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeBleedSpec {
+    /// Per-band gate/expander threshold in dBFS (`-60..=0`).
+    pub threshold_db: f32 = -28.0
+    /// Maximum bleed attenuation per band in dB (`0..=36`).
+    pub reduction_db: f32 = 18.0
+    /// Extra threshold lift and reduction above 3.2 kHz in `0..=1`.
+    pub hf_guard: f32 = 0.6
+    /// Gate opening attack time in ms (`0.1..=30`).
+    pub attack_ms: f32 = 1.0
+    /// Hold time before closing in ms (`0..=300`).
+    pub hold_ms: f32 = 25.0
+    /// Gate closing release time in ms (`10..=1000`).
+    pub release_ms: f32 = 90.0
+    /// Detector lookahead in ms (`0..=5`; applies on `prepare`).
+    pub lookahead_ms: f32 = 2.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// `Internal` self-keyed or `External` bleed-source sidechain.
+    pub key: KeySource = .Internal
+    /// When true, outputs only the removed bleed (`dry_xo - wet_xo`).
+    pub listen_diff: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Strips cymbal and hi-hat wash from a close snare mic.
+pub fn LiveDeBleedSpec.snare_cymbal_strip() -> LiveDeBleedSpec {
+    LiveDeBleedSpec {
+        threshold_db: -24.0, reduction_db: 18.0, hf_guard: 0.75,
+        attack_ms: 0.5, hold_ms: 20.0, release_ms: 75.0, lookahead_ms: 2.0, mix: 1.0,
+    }
+}
+
+/// Tightens tom mics between hits while preserving warm shell resonance.
+pub fn LiveDeBleedSpec.tom_bleed_tight() -> LiveDeBleedSpec {
+    LiveDeBleedSpec {
+        threshold_db: -26.0, reduction_db: 22.0, hf_guard: 0.85,
+        attack_ms: 0.8, hold_ms: 45.0, release_ms: 160.0, lookahead_ms: 2.0, mix: 1.0,
+    }
+}
+
+/// Reduces quiet headphone click and backing-track spill on vocal mics.
+pub fn LiveDeBleedSpec.vocal_headphone_spill() -> LiveDeBleedSpec {
+    LiveDeBleedSpec {
+        threshold_db: -38.0, reduction_db: 14.0, hf_guard: 0.65,
+        attack_ms: 1.5, hold_ms: 35.0, release_ms: 110.0, lookahead_ms: 2.5, mix: 1.0,
+    }
+}
+
+/// Subtle, transparent multiband spill cleanup for live acoustic ensembles.
+pub fn LiveDeBleedSpec.gentle_room_clean() -> LiveDeBleedSpec {
+    LiveDeBleedSpec {
+        threshold_db: -34.0, reduction_db: 9.0, hf_guard: 0.35,
+        attack_ms: 2.0, hold_ms: 30.0, release_ms: 130.0, lookahead_ms: 1.5, mix: 1.0,
+    }
+}
+
+/// Exact `f64` 2nd-order Butterworth allpass matching an LR4 `lp + hp` sum (32 bytes, `Copy`).
+@derive(Copy)
+priv struct RblAp2 { a1: f64 = 0.0, a2: f64 = 0.0, z1: f64 = 0.0, z2: f64 = 0.0 }
+
+@budget(max_heap_allocs: 0)
+priv fn rbl_ap2_set(mut ap: RblAp2, rate: SampleRate, hz: f32) {
+    let sr = rate.hz()
+    let fc = clamp_f64(hz.to_f64(), 10.0, 0.45 * sr)
+    let (sn, cs) = std.f64.sin_cos(std.f64.TAU * fc / sr)
+    let alpha = sn * 0.7071067811865475
+    let inv = 1.0 / (1.0 + alpha)
+    ap.a1 = -2.0 * cs * inv
+    ap.a2 = (1.0 - alpha) * inv
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rbl_ap2_step(mut ap: RblAp2, x: f64) -> f64 {
+    let y = ap.a2 * x + ap.z1
+    ap.z1 = ap.a1 * (x - y) + ap.z2
+    ap.z2 = x - ap.a2 * y
+    y
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rbl_ap2_flush(mut ap: RblAp2) {
+    if !std.f64.is_finite(ap.z1) || ap.z1.abs() < 1.0e-18 { ap.z1 = 0.0 }
+    if !std.f64.is_finite(ap.z2) || ap.z2.abs() < 1.0e-18 { ap.z2 = 0.0 }
+}
+
+/// Phase-coherent 6-band LR4 audio crossover tree.
+priv struct RblXover6 {
+    x0: MbcLr4, x1: MbcLr4, x2: MbcLr4, x3: MbcLr4, x4: MbcLr4
+    ap_lo3: RblAp2, ap_lo4: RblAp2, ap_b2: RblAp2
+    ap_hi0: RblAp2, ap_hi1: RblAp2, ap_b3: RblAp2
+}
+
+priv fn rbl_xo_new() -> RblXover6 {
+    RblXover6 {
+        x0: mbc_lr4_new(), x1: mbc_lr4_new(), x2: mbc_lr4_new(),
+        x3: mbc_lr4_new(), x4: mbc_lr4_new(),
+        ap_lo3: RblAp2 {}, ap_lo4: RblAp2 {}, ap_b2: RblAp2 {},
+        ap_hi0: RblAp2 {}, ap_hi1: RblAp2 {}, ap_b3: RblAp2 {},
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbl_xo_set(mut x: RblXover6, rate: SampleRate) {
+    let nyq = (rate.hz() * 0.44).to_f32()
+    let f0 = std.f32.min(RBL_XOVER_HZ[0], nyq * 0.2)
+    let f1 = std.f32.min(RBL_XOVER_HZ[1], nyq * 0.35)
+    let f2 = std.f32.min(RBL_XOVER_HZ[2], nyq * 0.55)
+    let f3 = std.f32.min(RBL_XOVER_HZ[3], nyq * 0.75)
+    let f4 = std.f32.min(RBL_XOVER_HZ[4], nyq * 0.95)
+    mbc_lr4_set(mut x.x0, rate, f0); mbc_lr4_set(mut x.x1, rate, f1)
+    mbc_lr4_set(mut x.x2, rate, f2); mbc_lr4_set(mut x.x3, rate, f3)
+    mbc_lr4_set(mut x.x4, rate, f4)
+    rbl_ap2_set(mut x.ap_lo3, rate, f3); rbl_ap2_set(mut x.ap_lo4, rate, f4)
+    rbl_ap2_set(mut x.ap_b2, rate, f0)
+    rbl_ap2_set(mut x.ap_hi0, rate, f0); rbl_ap2_set(mut x.ap_hi1, rate, f1)
+    rbl_ap2_set(mut x.ap_b3, rate, f4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbl_xo_reset(mut x: RblXover6) {
+    mbc_lr4_reset(mut x.x0); mbc_lr4_reset(mut x.x1); mbc_lr4_reset(mut x.x2)
+    mbc_lr4_reset(mut x.x3); mbc_lr4_reset(mut x.x4)
+    x.ap_lo3.z1 = 0.0; x.ap_lo3.z2 = 0.0; x.ap_lo4.z1 = 0.0; x.ap_lo4.z2 = 0.0
+    x.ap_b2.z1 = 0.0; x.ap_b2.z2 = 0.0
+    x.ap_hi0.z1 = 0.0; x.ap_hi0.z2 = 0.0; x.ap_hi1.z1 = 0.0; x.ap_hi1.z2 = 0.0
+    x.ap_b3.z1 = 0.0; x.ap_b3.z2 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbl_xo_flush(mut x: RblXover6) {
+    mbc_lr4_flush(mut x.x0); mbc_lr4_flush(mut x.x1); mbc_lr4_flush(mut x.x2)
+    mbc_lr4_flush(mut x.x3); mbc_lr4_flush(mut x.x4)
+    rbl_ap2_flush(mut x.ap_lo3); rbl_ap2_flush(mut x.ap_lo4); rbl_ap2_flush(mut x.ap_b2)
+    rbl_ap2_flush(mut x.ap_hi0); rbl_ap2_flush(mut x.ap_hi1); rbl_ap2_flush(mut x.ap_b3)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rbl_xo_step(mut x: RblXover6, s: f64) -> [f32; 6] {
+    let (lo, hi) = mbc_lr4_step(mut x.x2, s)
+    let lo_c = rbl_ap2_step(mut x.ap_lo4, rbl_ap2_step(mut x.ap_lo3, lo))
+    let (lo01, b2r) = mbc_lr4_step(mut x.x1, lo_c)
+    let (b0, b1) = mbc_lr4_step(mut x.x0, lo01)
+    let b2 = rbl_ap2_step(mut x.ap_b2, b2r)
+
+    let hi_c = rbl_ap2_step(mut x.ap_hi1, rbl_ap2_step(mut x.ap_hi0, hi))
+    let (b3r, hi45) = mbc_lr4_step(mut x.x3, hi_c)
+    let b3 = rbl_ap2_step(mut x.ap_b3, b3r)
+    let (b4, b5) = mbc_lr4_step(mut x.x4, hi45)
+    [b0.to_f32(), b1.to_f32(), b2.to_f32(), b3.to_f32(), b4.to_f32(), b5.to_f32()]
+}
+
+/// Lightweight 6-band mono detector splitter (no allpass compensation needed).
+priv struct RblDet6 { x0: MbcLr4, x1: MbcLr4, x2: MbcLr4, x3: MbcLr4, x4: MbcLr4 }
+
+priv fn rbl_det_new() -> RblDet6 {
+    RblDet6 {
+        x0: mbc_lr4_new(), x1: mbc_lr4_new(), x2: mbc_lr4_new(),
+        x3: mbc_lr4_new(), x4: mbc_lr4_new(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbl_det_set(mut d: RblDet6, rate: SampleRate) {
+    let nyq = (rate.hz() * 0.44).to_f32()
+    mbc_lr4_set(mut d.x0, rate, std.f32.min(RBL_XOVER_HZ[0], nyq * 0.2))
+    mbc_lr4_set(mut d.x1, rate, std.f32.min(RBL_XOVER_HZ[1], nyq * 0.35))
+    mbc_lr4_set(mut d.x2, rate, std.f32.min(RBL_XOVER_HZ[2], nyq * 0.55))
+    mbc_lr4_set(mut d.x3, rate, std.f32.min(RBL_XOVER_HZ[3], nyq * 0.75))
+    mbc_lr4_set(mut d.x4, rate, std.f32.min(RBL_XOVER_HZ[4], nyq * 0.95))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbl_det_reset(mut d: RblDet6) {
+    mbc_lr4_reset(mut d.x0); mbc_lr4_reset(mut d.x1); mbc_lr4_reset(mut d.x2)
+    mbc_lr4_reset(mut d.x3); mbc_lr4_reset(mut d.x4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbl_det_flush(mut d: RblDet6) {
+    mbc_lr4_flush(mut d.x0); mbc_lr4_flush(mut d.x1); mbc_lr4_flush(mut d.x2)
+    mbc_lr4_flush(mut d.x3); mbc_lr4_flush(mut d.x4)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rbl_det_step(mut d: RblDet6, s: f64) -> [f32; 6] {
+    let (lo, hi) = mbc_lr4_step(mut d.x2, s)
+    let (lo01, b2) = mbc_lr4_step(mut d.x1, lo)
+    let (b0, b1) = mbc_lr4_step(mut d.x0, lo01)
+    let (b3, hi45) = mbc_lr4_step(mut d.x3, hi)
+    let (b4, b5) = mbc_lr4_step(mut d.x4, hi45)
+    [b0.to_f32(), b1.to_f32(), b2.to_f32(), b3.to_f32(), b4.to_f32(), b5.to_f32()]
+}
+
+/// 6-band real-time mic-bleed suppressor (`Module` + `Effect`).
+pub struct LiveDeBleed {
+    priv spec: LiveDeBleedSpec
+    priv rate: SampleRate
+    priv xo_l: RblXover6
+    priv xo_r: RblXover6
+    priv det_in: RblDet6
+    priv det_key: RblDet6
+    priv dry: DryLine
+    priv env_in: [f32; 6]
+    priv env_key: [f32; 6]
+    priv gain_db: [f32; 6]
+    priv hold_cnt: [u32; 6]
+    priv thr_db: [f32; 6]
+    priv red_db: [f32; 6]
+    priv env_att: f32
+    priv env_rel: f32
+    priv g_att: f32
+    priv g_rel: f32
+    priv hold_samp: u32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbl_recalc(mut e: LiveDeBleed) {
+    let sp = e.spec
+    let r = e.rate
+    let thr = peq_san_f32(sp.threshold_db, -28.0, -60.0, 0.0)
+    let red = peq_san_f32(sp.reduction_db, 18.0, 0.0, 36.0)
+    let hfg = peq_san_f32(sp.hf_guard, 0.6, 0.0, 1.0)
+    for b in 0..4 {
+        e.thr_db[b] = thr
+        e.red_db[b] = red
+    }
+    e.thr_db[4] = std.f32.min(0.0, thr + 10.0 * hfg)
+    e.red_db[4] = std.f32.min(36.0, red + 12.0 * hfg)
+    e.thr_db[5] = std.f32.min(0.0, thr + 14.0 * hfg)
+    e.red_db[5] = std.f32.min(36.0, red + 16.0 * hfg)
+
+    let atk = peq_san_f32(sp.attack_ms, 1.0, 0.1, 30.0)
+    let hld = peq_san_f32(sp.hold_ms, 25.0, 0.0, 300.0)
+    let rel = peq_san_f32(sp.release_ms, 90.0, 10.0, 1000.0)
+    e.env_att = r.smooth_alpha(0.35, 1)
+    e.env_rel = r.smooth_alpha(18.0, 1)
+    e.g_att = r.smooth_alpha(atk, 1)
+    e.g_rel = r.smooth_alpha(rel, 1)
+    e.hold_samp = r.frames_ms(hld).to_u32()
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1)
+}
+
+/// Creates a new [[LiveDeBleed]]; call `prepare` before `process`.
+pub fn LiveDeBleed.new(spec: LiveDeBleedSpec) -> LiveDeBleed {
+    let rate = SampleRate.studio()
+    let e = LiveDeBleed {
+        spec, rate,
+        xo_l: rbl_xo_new(), xo_r: rbl_xo_new(),
+        det_in: rbl_det_new(), det_key: rbl_det_new(),
+        dry: DryLine.new(),
+        env_in: [0.0; 6], env_key: [0.0; 6],
+        gain_db: [0.0; 6], hold_cnt: [0u32; 6],
+        thr_db: [-28.0; 6], red_db: [18.0; 6],
+        env_att: 0.05, env_rel: 0.001, g_att: 0.02, g_rel: 0.0002,
+        hold_samp: 1200u32,
+        mix_tgt: 1.0, mix_cur: 1.0, sm_a: 0.002,
+    }
+    rbl_xo_set(mut e.xo_l, rate); rbl_xo_set(mut e.xo_r, rate)
+    rbl_det_set(mut e.det_in, rate); rbl_det_set(mut e.det_key, rate)
+    rbl_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates live parameters without allocating; `lookahead_ms` applies on `prepare`.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeBleed.set_spec(mut e: LiveDeBleed, spec: LiveDeBleedSpec) {
+    e.spec = spec
+    rbl_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeBleedSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeBleed.spec(e: LiveDeBleed) -> LiveDeBleedSpec {
+    e.spec
+}
+
+impl Module for LiveDeBleed {
+    fn prepare(mut e: LiveDeBleed, spec: StreamSpec) {
+        e.rate = spec.rate
+        let la_ms = peq_san_f32(e.spec.lookahead_ms, 2.0, 0.0, RBL_MAX_LA_MS)
+        e.dry.prepare(spec.rate.frames_ms(la_ms).to_u32())
+        rbl_xo_set(mut e.xo_l, spec.rate); rbl_xo_set(mut e.xo_r, spec.rate)
+        rbl_det_set(mut e.det_in, spec.rate); rbl_det_set(mut e.det_key, spec.rate)
+        rbl_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeBleed, _seed: u64) {
+        rbl_xo_reset(mut e.xo_l); rbl_xo_reset(mut e.xo_r)
+        rbl_det_reset(mut e.det_in); rbl_det_reset(mut e.det_key)
+        e.dry.reset()
+        e.env_in = [0.0; 6]
+        e.env_key = [0.0; 6]
+        let ext = e.spec.key is .External
+        for b in 0..RBL_BANDS {
+            e.gain_db[b] = if ext { 0.0 } else { -e.red_db[b] }
+            e.hold_cnt[b] = 0u32
+        }
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: LiveDeBleed, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -60.0, hi: 0.0, nominal: s.threshold_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "reduction_db", label: "Reduction", lo: 0.0, hi: 36.0, nominal: s.reduction_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "hf_guard", label: "HF Guard", lo: 0.0, hi: 1.0, nominal: s.hf_guard, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.1, hi: 30.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "hold_ms", label: "Hold", lo: 0.0, hi: 300.0, nominal: s.hold_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 1000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "lookahead_ms", label: "Lookahead", lo: 0.0, hi: RBL_MAX_LA_MS, nominal: s.lookahead_ms, unit: .Ms, role: .Mix, apply: .Rebuild })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "key", label: "Key", lo: 0.0, hi: 1.0, nominal: if s.key is .External { 1.0 } else { 0.0 }, scale: .Choice, choices: "Internal|External", role: .Mix })
+        rows.push(ParamDesc { key: "listen_diff", label: "Listen Diff", lo: 0.0, hi: 1.0, nominal: if s.listen_diff { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeBleed, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.threshold_db = v[0]; s.reduction_db = v[1]; s.hf_guard = v[2]
+        s.attack_ms = v[3]; s.hold_ms = v[4]; s.release_ms = v[5]
+        s.lookahead_ms = v[6]; s.mix = v[7]
+        s.key = if v[8] >= 0.5 { .External } else { .Internal }
+        s.listen_diff = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeBleed {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeBleed, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            rbl_xo_flush(mut e.xo_l); rbl_xo_flush(mut e.xo_r)
+            rbl_det_flush(mut e.det_in); rbl_det_flush(mut e.det_key)
+            for b in 0..RBL_BANDS {
+                e.env_in[b] = cl_flush_f32(e.env_in[b])
+                e.env_key[b] = cl_flush_f32(e.env_key[b])
+                e.gain_db[b] = cl_flush_f32(e.gain_db[b])
+            }
+        }
+
+        let ext = e.spec.key is .External
+        let diff_mode = e.spec.listen_diff
+        let ea = e.env_att; let er = e.env_rel
+        let ga = e.g_att; let gr = e.g_rel
+        let hs = e.hold_samp
+        let mtgt = e.mix_tgt; let sa = e.sm_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let cl = clamp_f32(xl, -RBL_IN_CLAMP, RBL_IN_CLAMP)
+            let cr = clamp_f32(xr, -RBL_IN_CLAMP, RBL_IN_CLAMP)
+            let dcl = clamp_f32(dl, -RBL_IN_CLAMP, RBL_IN_CLAMP)
+            let dcr = clamp_f32(dr, -RBL_IN_CLAMP, RBL_IN_CLAMP)
+
+            let db_in = rbl_det_step(mut e.det_in, (0.5 * (cl + cr)).to_f64())
+            let db_key: [f32; 6] = if ext {
+                let kl = if std.f32.is_finite(key.l[i]) { clamp_f32(key.l[i], -RBL_IN_CLAMP, RBL_IN_CLAMP) } else { 0.0 }
+                let kr = if std.f32.is_finite(key.r[i]) { clamp_f32(key.r[i], -RBL_IN_CLAMP, RBL_IN_CLAMP) } else { 0.0 }
+                rbl_det_step(mut e.det_key, (0.5 * (kl + kr)).to_f64())
+            } else {
+                [0.0; 6]
+            }
+
+            let bl = rbl_xo_step(mut e.xo_l, dcl.to_f64())
+            let br = rbl_xo_step(mut e.xo_r, dcr.to_f64())
+
+            let wl: f32 = 0.0; let wr: f32 = 0.0
+            let max_gr: f32 = 0.0
+            for b in 0..RBL_BANDS {
+                let ai = db_in[b].abs()
+                e.env_in[b] = e.env_in[b] + (if ai > e.env_in[b] { ea } else { er }) * (ai - e.env_in[b])
+                let in_db = if e.env_in[b] <= 1.0e-6 { -120.0 } else { RBL_DB_PER_LOG2 * fast_log2(e.env_in[b]) }
+                let red = e.red_db[b]
+                let thr = e.thr_db[b]
+
+                let tgt_db = if ext {
+                    let ak = db_key[b].abs()
+                    e.env_key[b] = e.env_key[b] + (if ak > e.env_key[b] { ea } else { er }) * (ak - e.env_key[b])
+                    let k_db = if e.env_key[b] <= 1.0e-6 { -120.0 } else { RBL_DB_PER_LOG2 * fast_log2(e.env_key[b]) }
+                    let k_on = clamp_f32((k_db - thr) / 6.0, 0.0, 1.0)
+                    // Attenuate when external bleed reference dominates the target mic band.
+                    let dom = clamp_f32((k_db - in_db + 3.0) / 9.0, 0.0, 1.0)
+                    -red * k_on * dom
+                } else {
+                    // Soft 6 dB knee downward gate/expander.
+                    let open = clamp_f32((in_db - (thr - 6.0)) / 6.0, 0.0, 1.0)
+                    -red * (1.0 - open)
+                }
+
+                let cur = e.gain_db[b]
+                let nxt = if tgt_db > cur {
+                    e.hold_cnt[b] = hs
+                    cur + ga * (tgt_db - cur)
+                } else if !ext && e.hold_cnt[b] > 0u32 {
+                    e.hold_cnt[b] -= 1u32
+                    cur
+                } else {
+                    let rate_a = if ext { ga } else { gr }
+                    cur + rate_a * (tgt_db - cur)
+                }
+                e.gain_db[b] = nxt
+                if -nxt > max_gr { max_gr = -nxt }
+                let g = if nxt > -1.0e-4 { 1.0 } else { fast_exp(nxt * RBL_LN10_OVER_20) }
+                let w = if diff_mode { 1.0 - g } else { g }
+                wl = wl + bl[b] * w
+                wr = wr + br[b] * w
+            }
+            if max_gr > 0.01 { m.record(i, max_gr) }
+
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveDeBleed) -> u32 { e.dry.latency() }
+    fn tail_s(e: LiveDeBleed) -> f32 { (e.dry.latency().to_f64() / e.rate.hz()).to_f32() + 0.03 }
+}

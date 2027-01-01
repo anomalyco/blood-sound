@@ -1,0 +1,313 @@
+/// Real-time zero-allocation psychoacoustic missing-fundamental bass enhancer
+/// (`BassEnhancer`, `BassEnhancerSpec`). Splits stereo audio with a
+/// phase-coherent `f64` LR4 crossover (`MbcLr4`) at `freq_hz`, drives an
+/// envelope-preserving Chebyshev upper-harmonic generator (`2f/3f/4f/5f`,
+/// zero sub-octave generation) with `even_odd` balance and `harm_lp_hz`
+/// smoothing, optionally trims or boosts the tight-highpassed original low
+/// band (`orig_bass`, `tight_hp_hz`), and leaves frequencies above the
+/// crossover untouched (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const BEN_IN_CLAMP: f32 = 16.0
+priv const BEN_ENV_EPS: f32 = 1.0e-6
+priv const BEN_GATE_KNEE: f32 = 1.0e-5
+priv const BEN_HARM_SCALE: f32 = 0.85
+
+/// Configuration for [[BassEnhancer]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BassEnhancerSpec {
+    /// LR4 low/high crossover frequency in Hz (`45..=180`).
+    pub freq_hz: f32 = 95.0
+    /// Upper-harmonic blend amount in `0..=1`.
+    pub intensity: f32 = 0.6
+    /// Even (`2f/4f`) vs odd (`3f/5f`) harmonic balance in `-1..=1`.
+    pub even_odd: f32 = 0.0
+    /// Lowpass cutoff on the generated harmonics in Hz (`200..=900`).
+    pub harm_lp_hz: f32 = 420.0
+    /// Envelope follower release time in ms (`10..=400`).
+    pub decay_ms: f32 = 60.0
+    /// Original low-band level in `0..=1.2` (`0` trims sub, `1` keeps unity).
+    pub orig_bass: f32 = 0.85
+    /// Tightening highpass cutoff on the original low band in Hz (`20..=90`).
+    pub tight_hp_hz: f32 = 30.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs the dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Small-speaker translation preset emphasizing audible upper harmonics.
+pub fn BassEnhancerSpec.laptop_lift() -> BassEnhancerSpec {
+    BassEnhancerSpec {
+        freq_hz: 110.0, intensity: 0.78, even_odd: -0.15, harm_lp_hz: 520.0,
+        decay_ms: 55.0, orig_bass: 0.55, tight_hp_hz: 45.0, mix: 1.0,
+    }
+}
+
+/// Warm, punchy low-end enhancement keeping the original fundamental intact.
+pub fn BassEnhancerSpec.warm_sub_punch() -> BassEnhancerSpec {
+    BassEnhancerSpec {
+        freq_hz: 85.0, intensity: 0.55, even_odd: -0.45, harm_lp_hz: 360.0,
+        decay_ms: 75.0, orig_bass: 1.0, tight_hp_hz: 26.0, mix: 1.0,
+    }
+}
+
+/// Focused harmonic presence for earbuds and compact monitors.
+pub fn BassEnhancerSpec.tight_earbud() -> BassEnhancerSpec {
+    BassEnhancerSpec {
+        freq_hz: 125.0, intensity: 0.70, even_odd: 0.25, harm_lp_hz: 620.0,
+        decay_ms: 40.0, orig_bass: 0.40, tight_hp_hz: 55.0, mix: 1.0,
+    }
+}
+
+/// Gentle mix-bus weight with smooth decay and minimal sub trim.
+pub fn BassEnhancerSpec.subtle_master_weight() -> BassEnhancerSpec {
+    BassEnhancerSpec {
+        freq_hz: 75.0, intensity: 0.30, even_odd: -0.25, harm_lp_hz: 320.0,
+        decay_ms: 110.0, orig_bass: 0.95, tight_hp_hz: 24.0, mix: 1.0,
+    }
+}
+
+/// Psychoacoustic upper-harmonic bass enhancer (`Module` + `Effect`).
+pub struct BassEnhancer {
+    priv spec: BassEnhancerSpec
+    priv rate: SampleRate
+    priv xo_l: MbcLr4
+    priv xo_r: MbcLr4
+    priv lo_hp_l: RateBiquad
+    priv lo_hp_r: RateBiquad
+    priv h_hp: RateBiquad
+    priv h_lp1: RateBiquad
+    priv h_lp2: RateBiquad
+    priv h_dc: RateDc
+    priv env: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv w_even: f32
+    priv w_odd: f32
+    priv int_tgt: f32
+    priv int_cur: f32
+    priv orig_tgt: f32
+    priv orig_cur: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ben_recalc(mut e: BassEnhancer) {
+    let sp = e.spec
+    let r = e.rate
+    let nyq = (r.hz() * 0.45).to_f32()
+    let fc = peq_san_f32(sp.freq_hz, 95.0, 45.0, std.f32.min(180.0, nyq * 0.25))
+    let hlp = peq_san_f32(sp.harm_lp_hz, 420.0, 200.0, std.f32.min(900.0, nyq * 0.5))
+    let thp = peq_san_f32(sp.tight_hp_hz, 30.0, 20.0, 90.0)
+    let dec = peq_san_f32(sp.decay_ms, 60.0, 10.0, 400.0)
+    let eo = peq_san_f32(sp.even_odd, 0.0, -1.0, 1.0)
+
+    mbc_lr4_set(mut e.xo_l, r, fc)
+    mbc_lr4_set(mut e.xo_r, r, fc)
+    let hp_c = RateBiquad.highpass(r, thp, 0.70710678)
+    e.lo_hp_l.set_coeffs(hp_c)
+    e.lo_hp_r.set_coeffs(hp_c)
+
+    let h_hp_hz = std.f32.max(thp, fc * 0.75)
+    e.h_hp.set_coeffs(RateBiquad.highpass(r, h_hp_hz, 0.70710678))
+    let lp_c = RateBiquad.lowpass(r, hlp, 0.70710678)
+    e.h_lp1.set_coeffs(lp_c)
+    e.h_lp2.set_coeffs(lp_c)
+    e.h_dc.prepare(r, 22.0)
+
+    e.att_a = r.smooth_alpha(0.6, 1)
+    e.rel_a = r.smooth_alpha(std.f32.max(dec, 25.0), 1)
+    // Constant-power-like balance across even (2f/4f) and odd (3f/5f) partials.
+    let ph = (eo + 1.0) * 0.125
+    e.w_even = fast_sin01(0.25 - ph)
+    e.w_odd = fast_sin01(ph)
+    e.int_tgt = peq_san_f32(sp.intensity, 0.6, 0.0, 1.0) * BEN_HARM_SCALE
+    e.orig_tgt = peq_san_f32(sp.orig_bass, 0.85, 0.0, 1.2)
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ben_chebyshev(u: f32, w_even: f32, w_odd: f32) -> f32 {
+    let u2 = u * u
+    let t2 = 2.0 * u2 - 1.0
+    let t3 = u * (4.0 * u2 - 3.0)
+    let t4 = 8.0 * u2 * (u2 - 1.0) + 1.0
+    let t5 = u * (u2 * (16.0 * u2 - 20.0) + 5.0)
+    let ev = 0.72 * t2 + 0.28 * t4
+    let od = 0.70 * t3 + 0.30 * t5
+    w_even * ev + w_odd * od
+}
+
+/// Creates a new [[BassEnhancer]]; call `prepare` before `process`.
+pub fn BassEnhancer.new(spec: BassEnhancerSpec) -> BassEnhancer {
+    let e = BassEnhancer {
+        spec,
+        rate: SampleRate.studio(),
+        xo_l: mbc_lr4_new(),
+        xo_r: mbc_lr4_new(),
+        lo_hp_l: RateBiquad.identity(),
+        lo_hp_r: RateBiquad.identity(),
+        h_hp: RateBiquad.identity(),
+        h_lp1: RateBiquad.identity(),
+        h_lp2: RateBiquad.identity(),
+        h_dc: RateDc.new(),
+        env: 0.0,
+        att_a: 0.03,
+        rel_a: 0.0003,
+        w_even: 0.707,
+        w_odd: 0.707,
+        int_tgt: 0.5,
+        int_cur: 0.5,
+        orig_tgt: 0.85,
+        orig_cur: 0.85,
+        mix_tgt: 1.0,
+        mix_cur: 1.0,
+        sm_a: 0.002,
+    }
+    ben_recalc(mut e)
+    e.int_cur = e.int_tgt
+    e.orig_cur = e.orig_tgt
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn BassEnhancer.set_spec(mut e: BassEnhancer, spec: BassEnhancerSpec) {
+    e.spec = spec
+    ben_recalc(mut e)
+}
+
+/// Returns the current [[BassEnhancerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn BassEnhancer.spec(e: BassEnhancer) -> BassEnhancerSpec {
+    e.spec
+}
+
+impl Module for BassEnhancer {
+    fn prepare(mut e: BassEnhancer, spec: StreamSpec) {
+        e.rate = spec.rate
+        ben_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: BassEnhancer, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_l)
+        mbc_lr4_reset(mut e.xo_r)
+        e.lo_hp_l.reset()
+        e.lo_hp_r.reset()
+        e.h_hp.reset()
+        e.h_lp1.reset()
+        e.h_lp2.reset()
+        e.h_dc.reset()
+        e.env = 0.0
+        e.int_cur = e.int_tgt
+        e.orig_cur = e.orig_tgt
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: BassEnhancer, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "freq_hz", label: "Crossover", lo: 45.0, hi: 180.0, nominal: s.freq_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "intensity", label: "Intensity", lo: 0.0, hi: 1.0, nominal: s.intensity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "even_odd", label: "Even/Odd", lo: -1.0, hi: 1.0, nominal: s.even_odd, role: .Mix })
+        rows.push(ParamDesc { key: "harm_lp_hz", label: "Harm LP", lo: 200.0, hi: 900.0, nominal: s.harm_lp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "decay_ms", label: "Decay", lo: 10.0, hi: 400.0, nominal: s.decay_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "orig_bass", label: "Orig Bass", lo: 0.0, hi: 1.2, nominal: s.orig_bass, role: .Mix })
+        rows.push(ParamDesc { key: "tight_hp_hz", label: "Tight HP", lo: 20.0, hi: 90.0, nominal: s.tight_hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: BassEnhancer, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.freq_hz = v[0]; s.intensity = v[1]; s.even_odd = v[2]
+        s.harm_lp_hz = v[3]; s.decay_ms = v[4]; s.orig_bass = v[5]
+        s.tight_hp_hz = v[6]; s.mix = v[7]; s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for BassEnhancer {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: BassEnhancer, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            mbc_lr4_flush(mut e.xo_l)
+            mbc_lr4_flush(mut e.xo_r)
+            e.lo_hp_l.flush(); e.lo_hp_r.flush()
+            e.h_hp.flush(); e.h_lp1.flush(); e.h_lp2.flush()
+            e.h_dc.flush()
+            e.env = cl_flush_f32(e.env)
+        }
+
+        let sa = e.sm_a
+        let att = e.att_a
+        let rel = e.rel_a
+        let we = e.w_even
+        let wo = e.w_odd
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let cl = clamp_f32(xl, -BEN_IN_CLAMP, BEN_IN_CLAMP)
+            let cr = clamp_f32(xr, -BEN_IN_CLAMP, BEN_IN_CLAMP)
+
+            e.int_cur = e.int_cur + sa * (e.int_tgt - e.int_cur)
+            e.orig_cur = e.orig_cur + sa * (e.orig_tgt - e.orig_cur)
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+
+            let (ll64, hl64) = mbc_lr4_step(mut e.xo_l, cl.to_f64())
+            let (lr64, hr64) = mbc_lr4_step(mut e.xo_r, cr.to_f64())
+            let ll = e.lo_hp_l.step(ll64.to_f32())
+            let lr = e.lo_hp_r.step(lr64.to_f32())
+            let lm = 0.5 * (ll + lr)
+
+            let ax = lm.abs()
+            let ea = if ax > e.env { att } else { rel }
+            e.env = e.env + ea * (ax - e.env)
+
+            let raw_h: f32 = if e.env > 1.0e-12 {
+                let u = clamp_f32(lm / (e.env + BEN_ENV_EPS), -1.0, 1.0)
+                let gate = e.env / (e.env + BEN_GATE_KNEE)
+                ben_chebyshev(u, we, wo) * e.env * gate
+            } else {
+                0.0
+            }
+            let h = e.h_dc.step(e.h_lp2.step(e.h_lp1.step(e.h_hp.step(raw_h))))
+            let hs = h * e.int_cur
+            let wl = hl64.to_f32() + ll * e.orig_cur + hs
+            let wr = hr64.to_f32() + lr * e.orig_cur + hs
+
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: BassEnhancer) -> u32 { 0u32 }
+    fn tail_s(_e: BassEnhancer) -> f32 { 0.04 }
+}
