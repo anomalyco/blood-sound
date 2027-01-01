@@ -69,10 +69,10 @@ final class SelfTest {
                 }
             }
         }
-        check(bs_piano_model_count() == 6 && bs_piano_knob_count() == 16, "engine reports 6 pianos and 16 knobs")
+        check(bs_piano_model_count() == 7 && bs_piano_knob_count() == 16, "engine reports 7 pianos and 16 knobs")
         check(names(k_models, Int32(MODEL_COUNT)) == instruments.map(\.key) && names(k_presets, Int32(PRESET_COUNT)) == presets.map(\.key) &&
               names(k_rooms, Int32(ROOM_COUNT)) == rooms.map(\.key) && names(k_knobs, Int32(KNOB_COUNT)) == knobSpecs.map(\.key),
-              "6 pianos, 9 presets, 6 rooms, 16 knobs match the host's tables by name and order")
+              "7 pianos, 9 presets, 6 rooms, 16 knobs match the host's tables by name and order")
         var trip: Float = 0
         for s in knobSpecs + [gainSpec] {
             for i in 0...40 {
@@ -161,7 +161,7 @@ final class SelfTest {
         check(abs(Piano.latency(Int(p.snap.buffer_frames), Double(p.snap.sample_rate)) - 5.333) < 0.01, "128 frames at 48 kHz reads as 5.3 ms")
 
         // Every piano, swapped while running.
-        for m in [1, 2, 3, 4, 5, 0] {
+        for m in [1, 2, 3, 4, 5, 6, 0] {
             let swaps = p.snap.swaps
             p.choose(model: m)
             let swapped = wait(p) { p.snap.swaps != swaps }

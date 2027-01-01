@@ -8,6 +8,7 @@
 const char *const k_models[MODEL_COUNT] = {
     "jazz_grand", "felt_upright", "modal_grand",
     "waveguide_grand", "rhodes_mk1", "wurlitzer_200",
+    "close_grand",
 };
 
 const char *const k_presets[PRESET_COUNT] = {

@@ -15,6 +15,7 @@ let instruments = [
     Instrument(key: "waveguide_grand", name: "Waveguide", line: "Traveling waves"),
     Instrument(key: "rhodes_mk1", name: "Rhodes Mk I", line: "Struck tines, 1977", electric: true),
     Instrument(key: "wurlitzer_200", name: "Wurlitzer 200", line: "Steel reeds, 1970s", electric: true),
+    Instrument(key: "close_grand", name: "Close Grand", line: "7-foot, above strings"),
 ]
 
 let rooms: [(key: String, name: String)] = [

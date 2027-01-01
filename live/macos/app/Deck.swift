@@ -1,4 +1,4 @@
-// Deck.swift: the whole faceplate, laid out on six equal columns that the pianos, knobs, and pedals share.
+// Deck.swift: the whole faceplate; pianos share an even row, while hero knobs and pedals share six columns.
 import AppKit
 
 final class Deck: Panel {
@@ -103,8 +103,10 @@ final class Deck: Panel {
         keysTop = knobsBottom + 76
 
         layoutStrip(w)
+        let pianoColumn = (w - 2 * m) / CGFloat(cells.count)
+        func pianoCol(_ i: Int) -> CGFloat { (m + CGFloat(i) * pianoColumn).rounded() }
         for (i, c) in cells.enumerated() {
-            c.frame = NSRect(x: col(i), y: Self.pianosTop + 1, width: col(i + 1) - col(i), height: Self.choosersTop - Self.pianosTop - 1)
+            c.frame = NSRect(x: pianoCol(i), y: Self.pianosTop + 1, width: pianoCol(i + 1) - pianoCol(i), height: Self.choosersTop - Self.pianosTop - 1)
         }
 
         let chooserY = Self.choosersTop + 11, chooserH: CGFloat = 28

@@ -29,7 +29,7 @@ void print_usage(void) {
     printf(
         "usage: blood-piano [options]\n"
         "  --list                  list CoreMIDI sources and CoreAudio outputs (silent)\n"
-        "  --piano <name>          jazz_grand|felt_upright|modal_grand|waveguide_grand|rhodes_mk1|wurlitzer_200\n"
+        "  --piano <name>          jazz_grand|felt_upright|modal_grand|waveguide_grand|rhodes_mk1|wurlitzer_200|close_grand\n"
         "  --preset <name>         nominal|jazz_club|concert|felt_intimate|felt_midnight|giant_20ft|suitcase|jazz_rhodes|wurli_vibrato\n"
         "  --room <name>           dry|builtin|maida_vale|st_margarets|guildhall|heslington (default: builtin)\n"
         "  --room-mix <0..1>       override room wet mix\n"

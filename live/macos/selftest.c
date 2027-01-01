@@ -19,7 +19,7 @@ _Static_assert(offsetof(sounds_live_Event, data2) == 6, "Event.data2");
 _Static_assert(offsetof(sounds_live_Event, flags) == 7, "Event.flags");
 _Static_assert(offsetof(sounds_live_Event, value) == 8, "Event.value");
 
-_Static_assert(MODEL_COUNT == 6, "MODEL_COUNT");
+_Static_assert(MODEL_COUNT == 7, "MODEL_COUNT");
 _Static_assert(PRESET_COUNT == 9, "PRESET_COUNT");
 _Static_assert(ROOM_COUNT == 6, "ROOM_COUNT");
 _Static_assert(KNOB_COUNT == 16, "KNOB_COUNT");
@@ -196,10 +196,10 @@ static bool test_cli_parser(void) {
         while (ac < 4 && bad[i][ac]) ++ac;
         if (parse_args(ac, bad[i], &c, NULL)) return false;
     }
-    char *good[] = { "bp", "--gain", "-3.5", "--room-mix", "0.25", "--buffer", "64",
+    char *good[] = { "bp", "--piano", "close_grand", "--gain", "-3.5", "--room-mix", "0.25", "--buffer", "64",
                      "--vel-curve", "1.25", "--knob", "piano.felt=0.4", "--channel", "2", "--selftest" };
     if (!parse_args((int)(sizeof(good) / sizeof(good[0])), good, &c, NULL)) return false;
-    return fabsf(c.gain_db - (-3.5f)) < 1e-6f && c.buffer_frames == 64 && c.channel == 2 &&
+    return c.model == 6u && fabsf(c.gain_db - (-3.5f)) < 1e-6f && c.buffer_frames == 64 && c.channel == 2 &&
            c.knob_set[1] && fabsf(c.knob_val[1] - 0.4f) < 1e-6f && c.do_selftest;
 }
 
@@ -677,7 +677,7 @@ int cmd_selftest(void) {
         if (!hok) ++fails;
     }
 
-    // 1. All 6 pianos on a pre-registered pthread.
+    // 1. All 7 pianos on a pre-registered pthread.
     sounds_live_Event note_on = mk_ev(0, EV_NOTE_ON, 60, 96, 0.0f);
     for (uint32_t m = 0; m < MODEL_COUNT; ++m) {
         uint64_t h = bs_piano_create(m, 48000, 128, 1, 1, -1.0f, 42);
