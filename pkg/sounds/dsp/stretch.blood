@@ -1,0 +1,286 @@
+/// Rate-aware offline time-stretching and pitch-shifting: stereo-linked WSOLA, phase-locked STFT
+/// phase vocoder with transient reset, transient/tonal hybrid blend, and cepstral
+/// formant-preserving pitch shift (`namespace sounds`, `caps: []`).
+namespace sounds
+
+/// Algorithm used by [[time_stretch]] and [[pitch_shift]].
+@derive(Copy, Eq, Show)
+pub enum StretchMode {
+    /// Stereo-linked waveform-similarity overlap-add (crisp for drums, speech, and solo lines).
+    Wsola
+    /// STFT phase vocoder with identity phase-locking, transient reset, and stereo phase lock.
+    PhaseVocoder
+    /// Crossfades toward WSOLA on sharp transients and phase vocoder on sustained material.
+    Hybrid
+}
+
+/// Parameters for [[time_stretch]], [[time_stretch_wsola]], and [[time_stretch_pv]].
+@derive(Copy, Eq, Show)
+pub struct StretchSpec {
+    pub mode: StretchMode = .PhaseVocoder
+    /// WSOLA grain window length in milliseconds (clamped to `10..=120`).
+    pub window_ms: f32 = 42.0
+    /// WSOLA lag-search half-width in milliseconds (clamped to `1..=40`).
+    pub search_ms: f32 = 12.0
+    /// Phase-vocoder FFT length (`0` picks a rate-aware size: 1024/2048/4096).
+    pub fft_size: u32 = 0u32
+    /// Enables Laroche-Dolson (1999) identity phase-locking around spectral peaks.
+    pub phase_lock: bool = true
+    /// Enables spectral-flux transient detection and phase reset.
+    pub transient_reset: bool = true
+    /// Spectral-flux ratio above running average that triggers a transient phase reset.
+    pub transient_thresh: f32 = 2.2
+}
+
+/// Parameters for [[pitch_shift]] and [[pitch_shift_pv]].
+@derive(Copy, Eq, Show)
+pub struct PitchShiftSpec {
+    /// Pitch shift in semitones (clamped to `[-24.0, +24.0]`).
+    pub semitones: f32 = 0.0
+    /// Additional formant-envelope shift in semitones when `preserve_formants` is true
+    /// (or whenever nonzero; clamped to `[-24.0, +24.0]`).
+    pub formant_shift_st: f32 = 0.0
+    /// Keeps the original spectral envelope (formants) in place via cepstral liftering.
+    pub preserve_formants: bool = false
+    /// Underlying time-stretch algorithm used before resampling.
+    pub mode: StretchMode = .PhaseVocoder
+    /// Cepstral lifter quefrency cutoff in samples (`0` picks `round(sr / 550)`).
+    pub lifter_order: u32 = 0u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tst_sample_at(sv: [f32], in_i: i64, idx: i64, ch: u64) -> f64 {
+    if idx < 0i64 || idx >= in_i { return 0.0 }
+    let v = sv[idx.to_u64() * 2 + ch]
+    if std.f32.is_finite(v) { v.to_f64() } else { 0.0 }
+}
+
+/// Stereo-linked normalized cross-correlation search for the best analysis offset near `a_nom`.
+@budget(max_heap_allocs: 0)
+priv fn tst_wsola_best_lag(
+    sv: [f32],
+    in_n: u64,
+    nat_pos: i64,
+    a_nom: i64,
+    cmp_len: u64,
+    search: i64,
+) -> i64 {
+    let in_i = in_n.to_i64()
+    // Decimate correlation stride on large windows for speed while keeping full-sample lag search.
+    let stride: u64 = if cmp_len > 512 { 2 } else { 1 }
+    let e_ref: f64 = 0.0
+    let k: u64 = 0
+    while k < cmp_len {
+        let ki = k.to_i64()
+        let rl = tst_sample_at(sv, in_i, nat_pos + ki, 0)
+        let rr = tst_sample_at(sv, in_i, nat_pos + ki, 1)
+        e_ref = e_ref + rl * rl + rr * rr
+        k += stride
+    }
+    if e_ref < 1.0e-10 { return a_nom }
+
+    let best_pos = a_nom
+    let best_score: f64 = -2.0
+    let d = -search
+    while d <= search {
+        let cand = a_nom + d
+        let dot: f64 = 0.0
+        let e_c: f64 = 0.0
+        let j: u64 = 0
+        while j < cmp_len {
+            let ji = j.to_i64()
+            let rl = tst_sample_at(sv, in_i, nat_pos + ji, 0)
+            let rr = tst_sample_at(sv, in_i, nat_pos + ji, 1)
+            let cl = tst_sample_at(sv, in_i, cand + ji, 0)
+            let cr = tst_sample_at(sv, in_i, cand + ji, 1)
+            dot = dot + rl * cl + rr * cr
+            e_c = e_c + cl * cl + cr * cr
+            j += stride
+        }
+        let denom = std.f64.sqrt(e_ref * e_c) + 1.0e-12
+        let score = dot / denom
+        if score > best_score {
+            best_score = score
+            best_pos = cand
+        }
+        d += 1i64
+    }
+    best_pos
+}
+
+/// Time-stretches `buf` by duration `ratio` (`0.25..=4.0`) using stereo-linked WSOLA.
+/// `ratio > 1.0` lengthens the audio; `ratio < 1.0` shortens it without changing pitch.
+pub fn time_stretch_wsola(
+    buf: AudioBuffer,
+    ratio: f64,
+    spec: StretchSpec = StretchSpec { mode: .Wsola },
+) -> AudioBuffer {
+    let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    let in_n = buf.frames()
+    if in_n == 0 { return AudioBuffer.silent(sr, 0) }
+    let r = if std.f64.is_finite(ratio) { clamp_f64(ratio, TST_MIN_RATIO, TST_MAX_RATIO) } else { 1.0 }
+    if (r - 1.0).abs() < 1.0e-6 { return tst_clone_buf(buf) }
+    let out_n = std.f64.floor(in_n.to_f64() * r + 0.5).to_u64()
+    if out_n == 0 { return AudioBuffer.silent(sr, 0) }
+    if in_n < 16 {
+        return tst_resample_sinc(buf, out_n, in_n.to_f64() / out_n.to_f64())
+    }
+
+    let win_ms = if std.f32.is_finite(spec.window_ms) { clamp_f32(spec.window_ms, 10.0, 120.0) } else { 42.0 }
+    let srch_ms = if std.f32.is_finite(spec.search_ms) { clamp_f32(spec.search_ms, 1.0, 40.0) } else { 12.0 }
+    let raw_w = std.f64.floor(win_ms.to_f64() * 0.001 * sr.to_f64() + 0.5).to_u64()
+    let clamped_w = if raw_w < 64 { 64 } else if raw_w > 8192 { 8192 } else { raw_w }
+    let win_len = (clamped_w / 2) * 2
+    let hs = win_len / 2
+    let raw_s = std.f64.floor(srch_ms.to_f64() * 0.001 * sr.to_f64() + 0.5).to_u64()
+    let search = (if raw_s < 4 { 4 } else if raw_s > 2048 { 2048 } else { raw_s }).to_i64()
+
+    let win: Vec<f64> = Vec.filled(win_len, 0.0)
+    let inv_w = std.f64.TAU / win_len.to_f64()
+    for i in 0..win_len {
+        win[i] = 0.5 - 0.5 * std.f64.cos(i.to_f64() * inv_w)
+    }
+
+    let out_l: Vec<f64> = Vec.filled(out_n, 0.0)
+    let out_r: Vec<f64> = Vec.filled(out_n, 0.0)
+    let norm: Vec<f64> = Vec.filled(out_n, 0.0)
+    let sv = buf.samples.view_of()
+    let in_i = in_n.to_i64()
+    let out_i = out_n.to_i64()
+    let hs_i = hs.to_i64()
+
+    let prev_a: i64 = -hs_i
+    let fi: u64 = 0
+    while fi * hs < out_n + hs {
+        let s_start = (fi * hs).to_i64() - hs_i
+        let a_nom = std.f64.floor((s_start.to_f64()) / r + 0.5).to_i64()
+        let a_pos = if fi == 0 {
+            a_nom
+        } else {
+            tst_wsola_best_lag(sv, in_n, prev_a + hs_i, a_nom, hs, search)
+        }
+        prev_a = a_pos
+
+        for i in 0..win_len {
+            let dst = s_start + i.to_i64()
+            if dst >= 0i64 && dst < out_i {
+                let du = dst.to_u64()
+                let w = win[i]
+                let src_idx = a_pos + i.to_i64()
+                out_l[du] = out_l[du] + tst_sample_at(sv, in_i, src_idx, 0) * w
+                out_r[du] = out_r[du] + tst_sample_at(sv, in_i, src_idx, 1) * w
+                norm[du] = norm[du] + w
+            }
+        }
+        fi += 1
+    }
+
+    let out = AudioBuffer.silent(sr, out_n)
+    for i in 0..out_n {
+        let nm = norm[i]
+        if nm > 1.0e-6 {
+            let vl = (out_l[i] / nm).to_f32()
+            let vr = (out_r[i] / nm).to_f32()
+            out.samples[i * 2] = if std.f32.is_finite(vl) { vl } else { 0.0 }
+            out.samples[i * 2 + 1] = if std.f32.is_finite(vr) { vr } else { 0.0 }
+        }
+    }
+    tst_edge_fade(mut out, 32)
+    out
+}
+
+/// Time-stretches `buf` by duration `ratio` (`0.25..=4.0`) using the phase-locked STFT phase vocoder.
+pub fn time_stretch_pv(
+    buf: AudioBuffer,
+    ratio: f64,
+    spec: StretchSpec = StretchSpec {},
+) -> AudioBuffer {
+    tst_run_pv(buf, ratio, spec)
+}
+
+priv fn tst_run_hybrid(buf: AudioBuffer, ratio: f64, spec: StretchSpec) -> AudioBuffer {
+    let pv = tst_run_pv(buf, ratio, spec)
+    let ws = time_stretch_wsola(buf, ratio, spec)
+    let n = pv.frames()
+    if n == 0 || ws.frames() != n { return pv }
+    let sr = pv.sample_rate
+    let rate = SampleRate.from_hz(sr) ?? SampleRate.studio()
+    let fast_a = rate.smooth_alpha(2.0, 1).to_f64()
+    let slow_a = rate.smooth_alpha(40.0, 1).to_f64()
+    let rel_a = rate.smooth_alpha(18.0, 1).to_f64()
+
+    let out = AudioBuffer.silent(sr, n)
+    let fast_e: f64 = 0.0
+    let slow_e: f64 = 0.0
+    let mix_ws: f64 = 0.0
+    for i in 0..n {
+        let wl = ws.samples[i * 2].to_f64()
+        let wr = ws.samples[i * 2 + 1].to_f64()
+        let e = std.f64.sqrt(0.5 * (wl * wl + wr * wr))
+        fast_e = fast_e + fast_a * (e - fast_e)
+        slow_e = slow_e + slow_a * (e - slow_e)
+        let tgt = if fast_e > 1.8 * slow_e + 1.0e-4 { 1.0 } else { 0.0 }
+        let a = if tgt > mix_ws { fast_a } else { rel_a }
+        mix_ws = mix_ws + a * (tgt - mix_ws)
+        let mp = 1.0 - mix_ws
+        let pl = pv.samples[i * 2].to_f64()
+        let pr = pv.samples[i * 2 + 1].to_f64()
+        out.samples[i * 2] = (pl * mp + wl * mix_ws).to_f32()
+        out.samples[i * 2 + 1] = (pr * mp + wr * mix_ws).to_f32()
+    }
+    out
+}
+
+/// Unified time-stretch dispatching on `spec.mode` (`Wsola`, `PhaseVocoder`, or `Hybrid`).
+/// Duration `ratio` is clamped to `[0.25, 4.0]`; `ratio == 1.0` returns a clean copy.
+pub fn time_stretch(
+    buf: AudioBuffer,
+    ratio: f64,
+    spec: StretchSpec = StretchSpec {},
+) -> AudioBuffer {
+    match spec.mode {
+        .Wsola => time_stretch_wsola(buf, ratio, spec)
+        .PhaseVocoder => tst_run_pv(buf, ratio, spec)
+        .Hybrid => tst_run_hybrid(buf, ratio, spec)
+    }
+}
+
+priv fn tst_pitch_shift_with_mode(buf: AudioBuffer, spec: PitchShiftSpec, mode: StretchMode) -> AudioBuffer {
+    let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    let in_n = buf.frames()
+    if in_n == 0 { return AudioBuffer.silent(sr, 0) }
+    let st = if std.f32.is_finite(spec.semitones) { clamp_f32(spec.semitones, -TST_MAX_ST, TST_MAX_ST) } else { 0.0 }
+    let fst = if std.f32.is_finite(spec.formant_shift_st) { clamp_f32(spec.formant_shift_st, -TST_MAX_ST, TST_MAX_ST) } else { 0.0 }
+    let need_pitch = st.abs() >= 1.0e-4
+    let need_formant = (spec.preserve_formants && need_pitch) || fst.abs() >= 1.0e-4
+    if !need_pitch && !need_formant { return tst_clone_buf(buf) }
+
+    let shifted = if need_pitch {
+        let factor = std.f64.pow(2.0, st.to_f64() / 12.0)
+        let sspec = StretchSpec { mode }
+        let stretched = time_stretch(buf, factor, sspec)
+        let res = tst_resample_sinc(stretched, in_n, factor)
+        tst_edge_fade(mut res, 32)
+        res
+    } else {
+        tst_clone_buf(buf)
+    }
+    if need_formant {
+        tst_transfer_formants(buf, shifted, fst, spec.lifter_order)
+    } else {
+        shifted
+    }
+}
+
+/// Pitch-shifts `buf` using the STFT phase vocoder (ignoring `spec.mode`), optionally preserving
+/// or shifting formants via cepstral liftering. Preserves exact frame count.
+pub fn pitch_shift_pv(buf: AudioBuffer, spec: PitchShiftSpec) -> AudioBuffer {
+    tst_pitch_shift_with_mode(buf, spec, .PhaseVocoder)
+}
+
+/// Unified pitch-shift dispatching on `spec.mode`, optionally preserving or shifting formants via
+/// cepstral liftering. Preserves exact frame count; `semitones` is clamped to `[-24.0, +24.0]`.
+pub fn pitch_shift(buf: AudioBuffer, spec: PitchShiftSpec) -> AudioBuffer {
+    tst_pitch_shift_with_mode(buf, spec, spec.mode)
+}

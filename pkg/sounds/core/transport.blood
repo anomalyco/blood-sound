@@ -1,0 +1,620 @@
+/// Analytical tempo map (`TempoMap`) with step and linear BPM ramps, variable time signatures,
+/// 0-based bar/beat/tick conversion, swing warping, and a zero-allocation `Transport` with
+/// sample-accurate loop-wrap splitting (`namespace sounds`, `caps: []`).
+///
+/// Note: `TimeSignature` is named distinctly from `score/clock.blood`'s `TimeSig` because `core`
+/// sits below `score` in the workspace DAG and both share `namespace sounds`.
+namespace sounds
+
+priv const TRP_MIN_BPM: f64 = 1.0
+priv const TRP_MAX_BPM: f64 = 999.0
+priv const TRP_BEAT_EPS: f64 = 1.0e-12
+priv const TRP_RAMP_EPS: f64 = 1.0e-9
+
+/// Musical time signature (`num / denom`, e.g. `4/4`, `3/4`, `7/8`).
+@derive(Copy, Eq, Show)
+pub struct TimeSignature {
+    pub num: u8 = 4u8
+    pub denom: u8 = 4u8
+}
+
+/// True when `num >= 1` and `denom` is a power of two in `1..=64`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TimeSignature.is_valid(ts: TimeSignature) -> bool {
+    ts.num >= 1u8 && ts.denom >= 1u8 && ts.denom <= 64u8 && (ts.denom & (ts.denom - 1u8)) == 0u8
+}
+
+/// Length of one bar in quarter-note beats (e.g. `4/4 -> 4.0`, `7/8 -> 3.5`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TimeSignature.quarter_beats(ts: TimeSignature) -> f64 {
+    let n = if ts.num == 0u8 { 4.0 } else { ts.num.to_f64() }
+    let d = if ts.denom == 0u8 { 4.0 } else { ts.denom.to_f64() }
+    n * 4.0 / d
+}
+
+/// Length of one denominator beat in quarter-note beats (e.g. `4/4 -> 1.0`, `7/8 -> 0.5`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TimeSignature.beat_unit_quarters(ts: TimeSignature) -> f64 {
+    let d = if ts.denom == 0u8 { 4.0 } else { ts.denom.to_f64() }
+    4.0 / d
+}
+
+/// Interpolation shape from a [[TempoPoint]] to the next [[TempoPoint]].
+@derive(Copy, Eq, Show)
+pub enum TempoRamp {
+    /// Hold this point's BPM flat until the next tempo point.
+    Step
+    /// Ramp BPM linearly in beat space toward the next tempo point (exact `ln` integral).
+    Linear
+}
+
+/// One tempo event at cumulative quarter-note `beat` (`>= 0.0`).
+@derive(Copy, Eq, Show)
+pub struct TempoPoint {
+    pub beat: f64
+    pub bpm: f64
+    pub ramp: TempoRamp = .Step
+}
+
+/// One time-signature change taking effect at 0-based `bar`.
+@derive(Copy, Eq, Show)
+pub struct TimeSigPoint {
+    pub bar: u32
+    pub sig: TimeSignature
+}
+
+/// 0-based musical position: `bar`, `beat` (in active denominator units), and `tick` within `beat`
+/// (where one quarter note equals `ppqn` ticks).
+@derive(Copy, Eq, Show)
+pub struct BarBeatTick {
+    pub bar: u32 = 0u32
+    pub beat: u32 = 0u32
+    pub tick: u32 = 0u32
+}
+
+/// Pre-integrated tempo and meter map supporting exact closed-form `beat <-> seconds` queries.
+pub struct TempoMap {
+    priv tempos: Vec<TempoPoint>
+    priv tempo_secs: Vec<f64>
+    priv sigs: Vec<TimeSigPoint>
+    priv sig_beats: Vec<f64>
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn trp_clean_bpm(bpm: f64) -> f64 {
+    if !std.f64.is_finite(bpm) || !(bpm > 0.0) { 120.0 } else { clamp_f64(bpm, TRP_MIN_BPM, TRP_MAX_BPM) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn trp_clean_sig(sig: TimeSignature) -> TimeSignature {
+    if sig.is_valid() { sig } else { TimeSignature { num: 4u8, denom: 4u8 } }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn trp_clean_nonneg(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || !(x > 0.0) { 0.0 } else { x }
+}
+
+/// Exact elapsed seconds over `db = b - b0` inside segment `[b0, b1]` starting at `r0` toward `r1`.
+@budget(max_heap_allocs: 0)
+priv fn trp_seg_seconds(r0: f64, r1: f64, span: f64, ramp: TempoRamp, db: f64) -> f64 {
+    if !(db > 0.0) { return 0.0 }
+    if ramp == .Step || !(span > 0.0) || (r1 - r0).abs() <= TRP_RAMP_EPS * r0 {
+        let rm = if ramp == .Linear && span > 0.0 { 0.5 * (r0 + r1) } else { r0 }
+        return 60.0 * db / rm
+    }
+    let k = (r1 - r0) / span
+    let rb = r0 + k * db
+    let ratio = rb / r0
+    let x = ratio - 1.0
+    if x.abs() < 1.0e-7 {
+        // ln(1 + x) = x * (1 - x/2 + x^2/3 - x^3/4) avoids catastrophic cancellation.
+        let ln1p = x * (1.0 - x * (0.5 - x * (1.0 / 3.0 - 0.25 * x)))
+        return (60.0 / k) * ln1p
+    }
+    (60.0 / k) * std.f64.ln(ratio)
+}
+
+/// Exact elapsed beats over `dt = t - t0` inside segment `[b0, b1]` starting at `r0` toward `r1`.
+@budget(max_heap_allocs: 0)
+priv fn trp_seg_beats(r0: f64, r1: f64, span: f64, ramp: TempoRamp, dt: f64) -> f64 {
+    if !(dt > 0.0) { return 0.0 }
+    if ramp == .Step || !(span > 0.0) || (r1 - r0).abs() <= TRP_RAMP_EPS * r0 {
+        let rm = if ramp == .Linear && span > 0.0 { 0.5 * (r0 + r1) } else { r0 }
+        return dt * rm / 60.0
+    }
+    let k = (r1 - r0) / span
+    let x = k * dt / 60.0
+    if x.abs() < 1.0e-7 {
+        // exp(x) - 1 = x * (1 + x/2 + x^2/6 + x^3/24) preserves full precision near flat ramps.
+        let expm1 = x * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x / 24.0)))
+        return r0 * expm1 / k
+    }
+    r0 * (std.f64.exp(x) - 1.0) / k
+}
+
+priv fn trp_rebuild_tempos(mut m: TempoMap) {
+    let n = m.tempos.len()
+    m.tempo_secs.clear()
+    if n == 0 { return }
+    let acc: f64 = 0.0
+    m.tempo_secs.push(0.0)
+    for i in 1..n {
+        let prev = m.tempos[i - 1]
+        let cur = m.tempos[i]
+        let span = cur.beat - prev.beat
+        acc = acc + trp_seg_seconds(prev.bpm, cur.bpm, span, prev.ramp, span)
+        m.tempo_secs.push(acc)
+    }
+}
+
+priv fn trp_rebuild_sigs(mut m: TempoMap) {
+    let n = m.sigs.len()
+    m.sig_beats.clear()
+    if n == 0 { return }
+    let acc: f64 = 0.0
+    m.sig_beats.push(0.0)
+    for i in 1..n {
+        let prev = m.sigs[i - 1]
+        let cur = m.sigs[i]
+        let bars = (cur.bar - prev.bar).to_f64()
+        acc = acc + bars * prev.sig.quarter_beats()
+        m.sig_beats.push(acc)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trp_find_tempo_by_beat(m: TempoMap, beat: f64) -> u64 {
+    let n = m.tempos.len()
+    if n <= 1 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if m.tempos[mid].beat <= beat { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trp_find_tempo_by_sec(m: TempoMap, sec: f64) -> u64 {
+    let n = m.tempo_secs.len()
+    if n <= 1 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if m.tempo_secs[mid] <= sec { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trp_find_sig_by_beat(m: TempoMap, beat: f64) -> u64 {
+    let n = m.sig_beats.len()
+    if n <= 1 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if m.sig_beats[mid] <= beat + TRP_BEAT_EPS { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trp_find_sig_by_bar(m: TempoMap, bar: u32) -> u64 {
+    let n = m.sigs.len()
+    if n <= 1 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if m.sigs[mid].bar <= bar { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// Builds a constant-tempo, single-meter [[TempoMap]] (`bpm` clamped to `1..=999`).
+pub fn TempoMap.constant(bpm: f64, sig: TimeSignature) -> TempoMap {
+    let b = trp_clean_bpm(bpm)
+    let s = trp_clean_sig(sig)
+    TempoMap {
+        tempos: [TempoPoint { beat: 0.0, bpm: b, ramp: .Step }]
+        tempo_secs: [0.0]
+        sigs: [TimeSigPoint { bar: 0u32, sig: s }]
+        sig_beats: [0.0]
+    }
+}
+
+/// Inserts or replaces a tempo point at quarter-note `beat` (`bpm` clamped to `1..=999`).
+/// Non-finite `beat` is ignored; negative `beat` clamps to `0.0`.
+pub fn TempoMap.add_tempo(mut m: TempoMap, beat: f64, bpm: f64, ramp: TempoRamp = .Step) {
+    if !std.f64.is_finite(beat) { return }
+    let b = if beat < 0.0 { 0.0 } else { beat }
+    let pt = TempoPoint { beat: b, bpm: trp_clean_bpm(bpm), ramp }
+    let n = m.tempos.len()
+    for i in 0..n {
+        if (m.tempos[i].beat - b).abs() < TRP_BEAT_EPS {
+            m.tempos[i] = TempoPoint { beat: m.tempos[i].beat, bpm: pt.bpm, ramp: pt.ramp }
+            trp_rebuild_tempos(mut m)
+            return
+        }
+    }
+    m.tempos.push(pt)
+    let i = m.tempos.len() - 1
+    while i > 0 && m.tempos[i].beat < m.tempos[i - 1].beat {
+        let prev = m.tempos[i - 1]
+        m.tempos[i - 1] = m.tempos[i]
+        m.tempos[i] = prev
+        i -= 1
+    }
+    trp_rebuild_tempos(mut m)
+}
+
+/// Inserts or replaces a time-signature change at 0-based `bar` (invalid signatures fall back to `4/4`).
+pub fn TempoMap.add_time_sig(mut m: TempoMap, bar: u32, sig: TimeSignature) {
+    let pt = TimeSigPoint { bar, sig: trp_clean_sig(sig) }
+    let n = m.sigs.len()
+    for i in 0..n {
+        if m.sigs[i].bar == bar {
+            m.sigs[i] = pt
+            trp_rebuild_sigs(mut m)
+            return
+        }
+    }
+    m.sigs.push(pt)
+    let i = m.sigs.len() - 1
+    while i > 0 && m.sigs[i].bar < m.sigs[i - 1].bar {
+        let prev = m.sigs[i - 1]
+        m.sigs[i - 1] = m.sigs[i]
+        m.sigs[i] = prev
+        i -= 1
+    }
+    trp_rebuild_sigs(mut m)
+}
+
+/// Read-only view of sorted tempo points.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.tempo_points(m: TempoMap) -> [TempoPoint] {
+    m.tempos.view_of()
+}
+
+/// Read-only view of sorted time-signature points.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.time_sig_points(m: TempoMap) -> [TimeSigPoint] {
+    m.sigs.view_of()
+}
+
+/// Converts cumulative quarter-note `beat` to exact elapsed seconds (closed-form for linear ramps).
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.beat_to_seconds(m: TempoMap, beat: f64) -> f64 {
+    let b = trp_clean_nonneg(beat)
+    let n = m.tempos.len()
+    if n == 0 { return b * 0.5 }
+    let i = trp_find_tempo_by_beat(m, b)
+    let p0 = m.tempos[i]
+    let t0 = m.tempo_secs[i]
+    let db = b - p0.beat
+    if i + 1 < n {
+        let p1 = m.tempos[i + 1]
+        t0 + trp_seg_seconds(p0.bpm, p1.bpm, p1.beat - p0.beat, p0.ramp, db)
+    } else {
+        t0 + 60.0 * db / p0.bpm
+    }
+}
+
+/// Converts elapsed `seconds` to exact cumulative quarter-note beat (closed-form inverse).
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.seconds_to_beat(m: TempoMap, seconds: f64) -> f64 {
+    let s = trp_clean_nonneg(seconds)
+    let n = m.tempos.len()
+    if n == 0 { return s * 2.0 }
+    let i = trp_find_tempo_by_sec(m, s)
+    let p0 = m.tempos[i]
+    let dt = s - m.tempo_secs[i]
+    if i + 1 < n {
+        let p1 = m.tempos[i + 1]
+        let db = trp_seg_beats(p0.bpm, p1.bpm, p1.beat - p0.beat, p0.ramp, dt)
+        let out = p0.beat + db
+        if out > p1.beat { p1.beat } else { out }
+    } else {
+        p0.beat + dt * p0.bpm / 60.0
+    }
+}
+
+/// Instantaneous BPM at cumulative quarter-note `beat`.
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.bpm_at_beat(m: TempoMap, beat: f64) -> f64 {
+    let b = trp_clean_nonneg(beat)
+    let n = m.tempos.len()
+    if n == 0 { return 120.0 }
+    let i = trp_find_tempo_by_beat(m, b)
+    let p0 = m.tempos[i]
+    if p0.ramp == .Linear && i + 1 < n {
+        let p1 = m.tempos[i + 1]
+        let span = p1.beat - p0.beat
+        if span > 0.0 {
+            let u = clamp_f64((b - p0.beat) / span, 0.0, 1.0)
+            return p0.bpm + (p1.bpm - p0.bpm) * u
+        }
+    }
+    p0.bpm
+}
+
+/// Instantaneous BPM at elapsed `seconds`.
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.bpm_at_seconds(m: TempoMap, seconds: f64) -> f64 {
+    m.bpm_at_beat(m.seconds_to_beat(seconds))
+}
+
+/// Active [[TimeSignature]] at cumulative quarter-note `beat`.
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.sig_at_beat(m: TempoMap, beat: f64) -> TimeSignature {
+    if m.sigs.is_empty() { return TimeSignature {} }
+    let i = trp_find_sig_by_beat(m, trp_clean_nonneg(beat))
+    m.sigs[i].sig
+}
+
+/// Cumulative quarter-note beat at the downbeat of 0-based `bar`.
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.bar_to_beat(m: TempoMap, bar: u32) -> f64 {
+    if m.sigs.is_empty() { return bar.to_f64() * 4.0 }
+    let i = trp_find_sig_by_bar(m, bar)
+    let sp = m.sigs[i]
+    m.sig_beats[i] + (bar - sp.bar).to_f64() * sp.sig.quarter_beats()
+}
+
+/// Converts cumulative quarter-note `beat` into a 0-based [[BarBeatTick]] at `ppqn` ticks per quarter.
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.beat_to_bbt(m: TempoMap, beat: f64, ppqn: u16) -> BarBeatTick {
+    let b = trp_clean_nonneg(beat)
+    let tpq = if ppqn == 0u16 { 480.0 } else { ppqn.to_f64() }
+    let i = trp_find_sig_by_beat(m, b)
+    let sp = if m.sigs.is_empty() { TimeSigPoint { bar: 0u32, sig: TimeSignature {} } } else { m.sigs[i] }
+    let base_beat = if m.sig_beats.is_empty() { 0.0 } else { m.sig_beats[i] }
+    let rel = if b > base_beat { b - base_beat } else { 0.0 }
+    let bar_q = sp.sig.quarter_beats()
+    let unit_q = sp.sig.beat_unit_quarters()
+    let ticks_per_beat = unit_q * tpq
+    let ticks_per_bar = bar_q * tpq
+    let total_ticks = std.f64.floor(rel * tpq + 0.5)
+    let tpb_u = if ticks_per_bar >= 1.0 { ticks_per_bar } else { 1.0 }
+    let tpu_u = if ticks_per_beat >= 1.0 { ticks_per_beat } else { 1.0 }
+    let d_bars = std.f64.floor(total_ticks / tpb_u)
+    let rem_bar = total_ticks - d_bars * tpb_u
+    let d_beats = std.f64.floor(rem_bar / tpu_u)
+    let rem_tick = rem_bar - d_beats * tpu_u
+    let bar_u64 = sp.bar.to_u64() + (if d_bars > 0.0 { d_bars.to_u64() } else { 0 })
+    let bar_out = if bar_u64 > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { bar_u64.to_u32() }
+    let beat_out = if d_beats > 0.0 { d_beats.to_u32() } else { 0u32 }
+    let tick_out = if rem_tick > 0.0 { (rem_tick + 0.5).to_u32() } else { 0u32 }
+    BarBeatTick { bar: bar_out, beat: beat_out, tick: tick_out }
+}
+
+/// Converts a 0-based [[BarBeatTick]] at `ppqn` ticks per quarter into cumulative quarter-note beats.
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.bbt_to_beat(m: TempoMap, bbt: BarBeatTick, ppqn: u16) -> f64 {
+    let tpq = if ppqn == 0u16 { 480.0 } else { ppqn.to_f64() }
+    let i = trp_find_sig_by_bar(m, bbt.bar)
+    let sp = if m.sigs.is_empty() { TimeSigPoint { bar: 0u32, sig: TimeSignature {} } } else { m.sigs[i] }
+    let base_beat = if m.sig_beats.is_empty() { 0.0 } else { m.sig_beats[i] }
+    let bar_start = base_beat + (bbt.bar - sp.bar).to_f64() * sp.sig.quarter_beats()
+    bar_start + bbt.beat.to_f64() * sp.sig.beat_unit_quarters() + bbt.tick.to_f64() / tpq
+}
+
+/// Converts cumulative quarter-note `beat` to the nearest sample frame at `rate`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.beat_to_frame(m: TempoMap, beat: f64, rate: SampleRate) -> u64 {
+    rate.frames(m.beat_to_seconds(beat))
+}
+
+/// Converts sample `frame` at `rate` to cumulative quarter-note beat.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TempoMap.frame_to_beat(m: TempoMap, frame: u64, rate: SampleRate) -> f64 {
+    m.seconds_to_beat(frame.to_f64() * rate.dt())
+}
+
+/// Warps `beat` with continuous piecewise-linear swing across pairs of `grid_beats` subdivisions.
+/// `swing` is the first-step share of each two-step pair (`0.5` = straight, `2/3` = triplet swing),
+/// clamped to `[0.1, 0.9]`. Non-positive `grid_beats` or non-finite inputs return `beat` unchanged.
+@budget(max_heap_allocs: 0)
+pub fn apply_swing(beat: f64, grid_beats: f64, swing: f64) -> f64 {
+    if !std.f64.is_finite(beat) || !std.f64.is_finite(grid_beats) || !(grid_beats > 0.0) {
+        return beat
+    }
+    if !std.f64.is_finite(swing) { return beat }
+    let sw = clamp_f64(swing, 0.1, 0.9)
+    if (sw - 0.5).abs() < 1.0e-12 { return beat }
+    let pair = grid_beats * 2.0
+    let idx = std.f64.floor(beat / pair)
+    let u = (beat - idx * pair) / pair
+    let warped = if u < 0.5 {
+        u * 2.0 * sw
+    } else {
+        sw + (u - 0.5) * 2.0 * (1.0 - sw)
+    }
+    (idx + warped) * pair
+}
+
+/// Playback state of a [[Transport]].
+@derive(Copy, Eq, Show)
+pub enum TransportState {
+    Stopped
+    Playing
+    Recording
+}
+
+/// Sample-accurate playhead span returned by [[Transport.advance]], split into at most two
+/// contiguous sub-slices `(pos_a, len_a)` and `(pos_b, len_b)` when crossing a loop boundary.
+@derive(Copy, Eq, Show)
+pub struct TransportSlice {
+    pub state: TransportState = .Stopped
+    pub pos_a: u64 = 0
+    pub len_a: u64 = 0
+    pub pos_b: u64 = 0
+    pub len_b: u64 = 0
+    pub wrapped: bool = false
+}
+
+/// Real-time-safe DAW transport cursor backed by a [[TempoMap]] and optional sample-accurate loop.
+pub struct Transport {
+    priv rate: SampleRate
+    priv map: TempoMap
+    priv state: TransportState
+    priv frame: u64
+    priv loop_start: u64
+    priv loop_end: u64
+    priv loop_on: bool
+}
+
+/// Creates a stopped [[Transport]] at frame `0` using `rate` and `map`.
+pub fn Transport.new(rate: SampleRate, move map: TempoMap) -> Transport {
+    Transport {
+        rate
+        map: move map
+        state: .Stopped
+        frame: 0
+        loop_start: 0
+        loop_end: 0
+        loop_on: false
+    }
+}
+
+/// Starts playback from the current frame.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.play(mut t: Transport) { t.state = .Playing }
+
+/// Enters recording playback from the current frame.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.record(mut t: Transport) { t.state = .Recording }
+
+/// Stops playback, keeping the current frame position.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.stop(mut t: Transport) { t.state = .Stopped }
+
+/// Current [[TransportState]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.state(t: Transport) -> TransportState { t.state }
+
+/// Transport sample rate.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.rate(t: Transport) -> SampleRate { t.rate }
+
+/// Replaces the transport's [[TempoMap]] (call outside the real-time audio thread).
+pub fn Transport.set_tempo_map(mut t: Transport, move map: TempoMap) {
+    t.map = move map
+}
+
+/// Moves the playhead to sample `frame`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.seek_frame(mut t: Transport, frame: u64) { t.frame = frame }
+
+/// Moves the playhead to the nearest sample frame for quarter-note `beat`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.seek_beat(mut t: Transport, beat: f64) {
+    t.frame = t.map.beat_to_frame(beat, t.rate)
+}
+
+/// Configures the loop region `[start_frame, end_frame)`. Looping is active only when `enabled`
+/// and `end_frame > start_frame`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.set_loop(mut t: Transport, start_frame: u64, end_frame: u64, enabled: bool) {
+    t.loop_start = start_frame
+    t.loop_end = end_frame
+    t.loop_on = enabled && end_frame > start_frame
+}
+
+/// True when a valid loop region is currently enabled.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.loop_enabled(t: Transport) -> bool { t.loop_on }
+
+/// Returns the configured `(start_frame, end_frame)` loop bounds.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.loop_range(t: Transport) -> (u64, u64) { (t.loop_start, t.loop_end) }
+
+/// Advances the playhead by `frames` when playing or recording, returning up to two sub-slices
+/// whose lengths sum to `frames` (or `0` while stopped). Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn Transport.advance(mut t: Transport, frames: u64) -> TransportSlice {
+    let st = t.state
+    if st == .Stopped || frames == 0 {
+        return TransportSlice { state: st, pos_a: t.frame, len_a: 0, pos_b: 0, len_b: 0, wrapped: false }
+    }
+    let start = t.frame
+    if t.loop_on && t.loop_end > t.loop_start && start >= t.loop_start && start < t.loop_end {
+        let to_end = t.loop_end - start
+        if frames > to_end {
+            let rem = frames - to_end
+            let loop_len = t.loop_end - t.loop_start
+            t.frame = t.loop_start + (rem % loop_len)
+            return TransportSlice {
+                state: st
+                pos_a: start
+                len_a: to_end
+                pos_b: t.loop_start
+                len_b: rem
+                wrapped: true
+            }
+        }
+        if frames == to_end {
+            t.frame = t.loop_start
+            return TransportSlice {
+                state: st
+                pos_a: start
+                len_a: frames
+                pos_b: 0
+                len_b: 0
+                wrapped: true
+            }
+        }
+    }
+    let next = if std.u64.MAX - start < frames { std.u64.MAX } else { start + frames }
+    t.frame = next
+    TransportSlice { state: st, pos_a: start, len_a: frames, pos_b: 0, len_b: 0, wrapped: false }
+}
+
+/// Current playhead position in sample frames.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.position_frame(t: Transport) -> u64 { t.frame }
+
+/// Current playhead position in seconds.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.position_seconds(t: Transport) -> f64 { t.frame.to_f64() * t.rate.dt() }
+
+/// Current playhead position in cumulative quarter-note beats.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.position_beat(t: Transport) -> f64 { t.map.frame_to_beat(t.frame, t.rate) }
+
+/// Instantaneous BPM at the current playhead position.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.current_bpm(t: Transport) -> f64 { t.map.bpm_at_seconds(t.position_seconds()) }
+
+/// Active [[TimeSignature]] at the current playhead position.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Transport.current_sig(t: Transport) -> TimeSignature { t.map.sig_at_beat(t.position_beat()) }

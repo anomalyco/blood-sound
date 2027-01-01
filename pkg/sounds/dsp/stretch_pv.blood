@@ -1,0 +1,556 @@
+/// Phase-vocoder STFT engine (Laroche-Dolson 1999 identity phase-locking, spectral-flux transient
+/// phase reset, stereo inter-channel phase locking), windowed-sinc resampler, and cepstral
+/// true-envelope formant transfer backing [[time_stretch_pv]] and [[pitch_shift_pv]].
+namespace sounds
+
+priv const TST_MIN_RATIO: f64 = 0.25
+priv const TST_MAX_RATIO: f64 = 4.0
+priv const TST_MAX_ST: f32 = 24.0
+priv const TST_SINC_RADIUS: i64 = 8i64
+priv const TST_ENV_FLOOR: f64 = 1.0e-5
+priv const TST_ENV_ITERS: u64 = 3
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tst_wrap_pi(x: f64) -> f64 {
+    x - std.f64.TAU * std.f64.floor((x + std.f64.PI) / std.f64.TAU)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tst_auto_fft_size(sr: u32, requested: u32) -> u64 {
+    if requested > 0u32 {
+        let clamped = if requested < 256u32 { 256 } else if requested > 8192u32 { 8192 } else { requested.to_u64() }
+        return fft_next_pow2(clamped)
+    }
+    if sr <= 24000u32 { 1024 } else if sr <= 50000u32 { 2048 } else { 4096 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tst_read_interp(samples: [f32], frames: u64, pos: f64, ch: u64) -> f32 {
+    if frames == 0 || pos < -1.0 || pos >= frames.to_f64() { return 0.0 }
+    let i0f = std.f64.floor(pos)
+    let frac = (pos - i0f).to_f32()
+    let i0 = i0f.to_i64()
+    let i1 = i0 + 1i64
+    let fn_i = frames.to_i64()
+    let s0 = if i0 >= 0i64 && i0 < fn_i { samples[i0.to_u64() * 2 + ch] } else { 0.0 }
+    let s1 = if i1 >= 0i64 && i1 < fn_i { samples[i1.to_u64() * 2 + ch] } else { 0.0 }
+    let v = s0 + (s1 - s0) * frac
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+/// Applies a tiny cosine-like linear fade at both edges to eliminate boundary clicks.
+priv fn tst_edge_fade(mut buf: AudioBuffer, max_fade: u64) {
+    let n = buf.frames()
+    if n < 4 || max_fade == 0 { return }
+    let f = if n / 8 < max_fade { n / 8 } else { max_fade }
+    if f == 0 { return }
+    let inv = 1.0 / f.to_f32()
+    for i in 0..f {
+        let g = i.to_f32() * inv
+        buf.samples[i * 2] = buf.samples[i * 2] * g
+        buf.samples[i * 2 + 1] = buf.samples[i * 2 + 1] * g
+        let j = n - 1 - i
+        buf.samples[j * 2] = buf.samples[j * 2] * g
+        buf.samples[j * 2 + 1] = buf.samples[j * 2 + 1] * g
+    }
+}
+
+/// Clones `buf` with sanitized sample rate.
+priv fn tst_clone_buf(buf: AudioBuffer) -> AudioBuffer {
+    let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    let out = AudioBuffer.silent(sr, buf.frames())
+    let n = out.samples.len()
+    for i in 0..n {
+        let v = buf.samples[i]
+        out.samples[i] = if std.f32.is_finite(v) { v } else { 0.0 }
+    }
+    out
+}
+
+/// 16-tap Blackman-windowed sinc resampler from `src` to `out_frames` stepping by `step`
+/// source frames per output frame (anti-aliased when `step > 1.0`).
+priv fn tst_resample_sinc(src: AudioBuffer, out_frames: u64, step: f64) -> AudioBuffer {
+    let sr = if src.sample_rate == 0u32 { SR } else { src.sample_rate }
+    let in_n = src.frames()
+    let out = AudioBuffer.silent(sr, out_frames)
+    if in_n == 0 || out_frames == 0 || !(step > 0.0) { return out }
+    let fc = if step > 1.0 { 1.0 / step } else { 1.0 }
+    let rad = TST_SINC_RADIUS
+    let rad_f = (rad + 1i64).to_f64()
+    let sv = src.samples.view_of()
+    let in_i = in_n.to_i64()
+
+    for oi in 0..out_frames {
+        let pos = oi.to_f64() * step
+        let center = std.f64.floor(pos).to_i64()
+        let acc_l: f64 = 0.0
+        let acc_r: f64 = 0.0
+        let wsum: f64 = 0.0
+        let k = -rad + 1i64
+        while k <= rad {
+            let idx = center + k
+            let d = pos - idx.to_f64()
+            let u = d / rad_f
+            if u.abs() < 1.0 {
+                let x = d * fc
+                let sinc = if x.abs() < 1.0e-9 {
+                    1.0
+                } else {
+                    let px = std.f64.PI * x
+                    std.f64.sin(px) / px
+                }
+                // Blackman window over [-rad_f, +rad_f].
+                let w = 0.42 + 0.5 * std.f64.cos(std.f64.PI * u) + 0.08 * std.f64.cos(std.f64.TAU * u)
+                let wt = sinc * fc * w
+                if idx >= 0i64 && idx < in_i {
+                    let off = idx.to_u64() * 2
+                    acc_l = acc_l + sv[off].to_f64() * wt
+                    acc_r = acc_r + sv[off + 1].to_f64() * wt
+                }
+                wsum = wsum + wt
+            }
+            k += 1i64
+        }
+        if wsum.abs() > 1.0e-9 {
+            out.samples[oi * 2] = (acc_l / wsum).to_f32()
+            out.samples[oi * 2 + 1] = (acc_r / wsum).to_f32()
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tst_find_peaks(mag: [f64], bins: u64, mut peaks: Vec<u64>) -> u64 {
+    let count: u64 = 0
+    if bins < 5 { return 0 }
+    for k in 2..(bins - 2) {
+        let m = mag[k]
+        if m > 1.0e-9 && m >= mag[k - 1] && m >= mag[k + 1] && m > mag[k - 2] && m > mag[k + 2] {
+            peaks[count] = k
+            count += 1
+        }
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tst_propagate_phases(
+    bins: u64,
+    n: u64,
+    ha: f64,
+    hs: f64,
+    phase_lock: bool,
+    mag_m: [f64],
+    ref_phi: [f64],
+    prev_phi: [f64],
+    mut syn_phi: Vec<f64>,
+    mut peaks: Vec<u64>,
+) {
+    let omega_step = std.f64.TAU / n.to_f64()
+    if !phase_lock {
+        for k in 0..bins {
+            let omega = omega_step * k.to_f64()
+            let dphi = tst_wrap_pi(ref_phi[k] - prev_phi[k] - omega * ha)
+            syn_phi[k] = tst_wrap_pi(syn_phi[k] + (omega + dphi / ha) * hs)
+        }
+        return
+    }
+    let np = tst_find_peaks(mag_m, bins, mut peaks)
+    if np == 0 {
+        for k in 0..bins {
+            let omega = omega_step * k.to_f64()
+            let dphi = tst_wrap_pi(ref_phi[k] - prev_phi[k] - omega * ha)
+            syn_phi[k] = tst_wrap_pi(syn_phi[k] + (omega + dphi / ha) * hs)
+        }
+        return
+    }
+    // Laroche-Dolson (1999) identity phase-locking across each peak's region of influence.
+    for pi in 0..np {
+        let p = peaks[pi]
+        let omega = omega_step * p.to_f64()
+        let dphi = tst_wrap_pi(ref_phi[p] - prev_phi[p] - omega * ha)
+        let sp = tst_wrap_pi(syn_phi[p] + (omega + dphi / ha) * hs)
+        let rot = sp - ref_phi[p]
+        let lo = if pi == 0 { 0 } else { (peaks[pi - 1] + p) / 2 + 1 }
+        let hi = if pi + 1 == np { bins - 1 } else { (p + peaks[pi + 1]) / 2 }
+        for k in lo..=hi {
+            syn_phi[k] = tst_wrap_pi(ref_phi[k] + rot)
+        }
+    }
+}
+
+/// Core STFT phase-vocoder time stretch (duration multiplied by `ratio` in `[0.25, 4.0]`).
+priv fn tst_run_pv(buf: AudioBuffer, ratio: f64, spec: StretchSpec) -> AudioBuffer {
+    let sr = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    let in_n = buf.frames()
+    if in_n == 0 { return AudioBuffer.silent(sr, 0) }
+    let r = if std.f64.is_finite(ratio) { clamp_f64(ratio, TST_MIN_RATIO, TST_MAX_RATIO) } else { 1.0 }
+    if (r - 1.0).abs() < 1.0e-6 { return tst_clone_buf(buf) }
+    let out_n = std.f64.floor(in_n.to_f64() * r + 0.5).to_u64()
+    if out_n == 0 { return AudioBuffer.silent(sr, 0) }
+    if in_n < 16 {
+        return tst_resample_sinc(buf, out_n, in_n.to_f64() / out_n.to_f64())
+    }
+
+    let n = tst_auto_fft_size(sr, spec.fft_size)
+    let half = n / 2
+    let bins = half + 1
+    let hs_u = if r < 0.65 { n / 8 } else { n / 4 }
+    let hs = hs_u.to_f64()
+    let ha = hs / r
+    let plan = FftPlan.new(n)
+
+    let re_l: Vec<f32> = Vec.filled(n, 0.0)
+    let im_l: Vec<f32> = Vec.filled(n, 0.0)
+    let re_r: Vec<f32> = Vec.filled(n, 0.0)
+    let im_r: Vec<f32> = Vec.filled(n, 0.0)
+
+    let mag_l: Vec<f64> = Vec.filled(bins, 0.0)
+    let mag_r: Vec<f64> = Vec.filled(bins, 0.0)
+    let mag_m: Vec<f64> = Vec.filled(bins, 0.0)
+    let prev_mag: Vec<f64> = Vec.filled(bins, 0.0)
+    let ref_phi: Vec<f64> = Vec.filled(bins, 0.0)
+    let ipd: Vec<f64> = Vec.filled(bins, 0.0)
+    let prev_phi: Vec<f64> = Vec.filled(bins, 0.0)
+    let syn_phi: Vec<f64> = Vec.filled(bins, 0.0)
+    let peaks: Vec<u64> = Vec.filled(bins, 0)
+
+    let out_l: Vec<f64> = Vec.filled(out_n, 0.0)
+    let out_r: Vec<f64> = Vec.filled(out_n, 0.0)
+    let norm: Vec<f64> = Vec.filled(out_n, 0.0)
+
+    let sv = buf.samples.view_of()
+    let half_i = half.to_i64()
+    let out_i = out_n.to_i64()
+    let t_thresh = if std.f32.is_finite(spec.transient_thresh) && spec.transient_thresh > 1.0 {
+        spec.transient_thresh.to_f64()
+    } else {
+        2.2
+    }
+    let flux_avg: f64 = 0.0
+    let cooldown: u64 = 0
+    let fi: u64 = 0
+
+    while fi * hs_u < out_n + half {
+        let a_center = fi.to_f64() * ha
+        let s_center = (fi * hs_u).to_i64()
+
+        for i in 0..n {
+            let ap = a_center + (i.to_i64() - half_i).to_f64()
+            let w = plan.win[i]
+            re_l[i] = tst_read_interp(sv, in_n, ap, 0) * w
+            im_l[i] = 0.0
+            re_r[i] = tst_read_interp(sv, in_n, ap, 1) * w
+            im_r[i] = 0.0
+        }
+        plan.exec(mut re_l, mut im_l)
+        plan.exec(mut re_r, mut im_r)
+
+        let flux: f64 = 0.0
+        for k in 0..bins {
+            let rl = re_l[k].to_f64()
+            let il = im_l[k].to_f64()
+            let rr = re_r[k].to_f64()
+            let ir = im_r[k].to_f64()
+            let ml = std.f64.sqrt(rl * rl + il * il)
+            let mr = std.f64.sqrt(rr * rr + ir * ir)
+            let mm = std.f64.sqrt(ml * ml + mr * mr)
+            mag_l[k] = ml
+            mag_r[k] = mr
+            mag_m[k] = mm
+            if mm > prev_mag[k] { flux = flux + (mm - prev_mag[k]) }
+            let pl = std.f64.atan2(il, rl)
+            let pr = std.f64.atan2(ir, rr)
+            // Use L as phase reference when active, falling back to R for R-only material.
+            if ml >= 1.0e-7 {
+                ref_phi[k] = pl
+                ipd[k] = pr - pl
+            } else {
+                ref_phi[k] = pr
+                ipd[k] = 0.0
+            }
+        }
+
+        let is_transient = if fi == 0 {
+            true
+        } else if spec.transient_reset && cooldown == 0 && fi > 1 && flux > 1.0e-3 && flux > t_thresh * (flux_avg + 1.0e-6) {
+            true
+        } else {
+            false
+        }
+        if cooldown > 0 { cooldown -= 1 }
+        if is_transient {
+            for k in 0..bins { syn_phi[k] = ref_phi[k] }
+            if fi > 0 { cooldown = 3 }
+        } else {
+            tst_propagate_phases(
+                bins, n, ha, hs, spec.phase_lock,
+                mag_m.view_of(), ref_phi.view_of(), prev_phi.view_of(),
+                mut syn_phi, mut peaks,
+            )
+        }
+        flux_avg = if fi == 0 { flux } else { flux_avg * 0.85 + flux * 0.15 }
+
+        for k in 0..bins {
+            prev_phi[k] = ref_phi[k]
+            prev_mag[k] = mag_m[k]
+            let sl_phi = syn_phi[k]
+            let sr_phi = sl_phi + ipd[k]
+            let (snl, csl) = std.f64.sin_cos(sl_phi)
+            let (snr, csr) = std.f64.sin_cos(sr_phi)
+            let l_re = (mag_l[k] * csl).to_f32()
+            let l_im = (mag_l[k] * snl).to_f32()
+            let r_re = (mag_r[k] * csr).to_f32()
+            let r_im = (mag_r[k] * snr).to_f32()
+            re_l[k] = l_re
+            im_l[k] = if k == 0 || k == half { 0.0 } else { l_im }
+            re_r[k] = r_re
+            im_r[k] = if k == 0 || k == half { 0.0 } else { r_im }
+            if k > 0 && k < half {
+                re_l[n - k] = l_re
+                im_l[n - k] = -l_im
+                re_r[n - k] = r_re
+                im_r[n - k] = -r_im
+            }
+        }
+
+        plan.exec_inv(mut re_l, mut im_l)
+        plan.exec_inv(mut re_r, mut im_r)
+
+        for i in 0..n {
+            let dst = s_center + i.to_i64() - half_i
+            if dst >= 0i64 && dst < out_i {
+                let du = dst.to_u64()
+                let w = plan.win[i].to_f64()
+                out_l[du] = out_l[du] + re_l[i].to_f64() * w
+                out_r[du] = out_r[du] + re_r[i].to_f64() * w
+                norm[du] = norm[du] + w * w
+            }
+        }
+        fi += 1
+    }
+
+    let out = AudioBuffer.silent(sr, out_n)
+    for i in 0..out_n {
+        let nm = norm[i]
+        if nm > 1.0e-6 {
+            let vl = (out_l[i] / nm).to_f32()
+            let vr = (out_r[i] / nm).to_f32()
+            out.samples[i * 2] = if std.f32.is_finite(vl) { vl } else { 0.0 }
+            out.samples[i * 2 + 1] = if std.f32.is_finite(vr) { vr } else { 0.0 }
+        }
+    }
+    tst_edge_fade(mut out, 32)
+    out
+}
+
+/// Computes a smooth log-magnitude spectral envelope via iterated cepstral liftering (true envelope).
+@budget(max_heap_allocs: 0)
+priv fn tst_cepstral_env(
+    plan: FftPlan,
+    mag: [f64],
+    q_cut: u64,
+    mut base_log: Vec<f64>,
+    mut cep_re: Vec<f32>,
+    mut cep_im: Vec<f32>,
+    mut env_out: Vec<f64>,
+) {
+    let n = plan.n
+    let half = n / 2
+    let q_flat = (q_cut * 3) / 4
+    let taper_span = if q_cut > q_flat { (q_cut - q_flat).to_f64() } else { 1.0 }
+
+    for k in 0..=half {
+        let v = std.f64.ln(if mag[k] > TST_ENV_FLOOR { mag[k] } else { TST_ENV_FLOOR })
+        base_log[k] = v
+        env_out[k] = v
+    }
+
+    for _ in 0..TST_ENV_ITERS {
+        for k in 0..=half {
+            let v = if base_log[k] > env_out[k] { base_log[k] } else { env_out[k] }
+            let vf = v.to_f32()
+            cep_re[k] = vf
+            cep_im[k] = 0.0
+            if k > 0 && k < half {
+                cep_re[n - k] = vf
+                cep_im[n - k] = 0.0
+            }
+        }
+        plan.exec_inv(mut cep_re, mut cep_im)
+        for q in 1..half {
+            let w = if q <= q_flat {
+                1.0
+            } else if q < q_cut {
+                (0.5 * (1.0 + std.f64.cos(std.f64.PI * (q - q_flat).to_f64() / taper_span))).to_f32()
+            } else {
+                0.0
+            }
+            cep_re[q] = cep_re[q] * w
+            cep_re[n - q] = cep_re[n - q] * w
+            cep_im[q] = 0.0
+            cep_im[n - q] = 0.0
+        }
+        cep_im[0] = 0.0
+        cep_re[half] = 0.0
+        cep_im[half] = 0.0
+        plan.exec(mut cep_re, mut cep_im)
+        for k in 0..=half {
+            env_out[k] = cep_re[k].to_f64()
+        }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tst_sample_env(env: [f64], pos: f64) -> f64 {
+    let last = env.len() - 1
+    if pos <= 0.0 { return env[0] }
+    if pos >= last.to_f64() { return env[last] }
+    let i0 = std.f64.floor(pos).to_u64()
+    let i1 = if i0 + 1 <= last { i0 + 1 } else { last }
+    let f = pos - i0.to_f64()
+    env[i0] + (env[i1] - env[i0]) * f
+}
+
+/// Transfers the smooth spectral envelope of `orig` (optionally shifted by `formant_shift_st`)
+/// onto `shifted` via 75%-overlap STFT cepstral liftering.
+priv fn tst_transfer_formants(
+    orig: AudioBuffer,
+    shifted: AudioBuffer,
+    formant_shift_st: f32,
+    lifter_order: u32,
+) -> AudioBuffer {
+    let sr = if orig.sample_rate == 0u32 { SR } else { orig.sample_rate }
+    let in_n = shifted.frames()
+    if in_n < 16 || orig.frames() < 16 { return tst_clone_buf(shifted) }
+
+    let n = tst_auto_fft_size(sr, 0u32)
+    let half = n / 2
+    let bins = half + 1
+    let hop = n / 4
+    let plan = FftPlan.new(n)
+    let auto_q = std.f64.floor(sr.to_f64() / 550.0 + 0.5).to_u64()
+    let raw_q = if lifter_order > 0u32 { lifter_order.to_u64() } else { auto_q }
+    let max_q = if n / 8 < 12 { 12 } else { n / 8 }
+    let q_cut = if raw_q < 12 { 12 } else if raw_q > max_q { max_q } else { raw_q }
+    let f_st = if std.f32.is_finite(formant_shift_st) { clamp_f32(formant_shift_st, -TST_MAX_ST, TST_MAX_ST) } else { 0.0 }
+    let f_factor = std.f64.pow(2.0, f_st.to_f64() / 12.0)
+
+    let o_re: Vec<f32> = Vec.filled(n, 0.0)
+    let o_im: Vec<f32> = Vec.filled(n, 0.0)
+    let s_re_l: Vec<f32> = Vec.filled(n, 0.0)
+    let s_im_l: Vec<f32> = Vec.filled(n, 0.0)
+    let s_re_r: Vec<f32> = Vec.filled(n, 0.0)
+    let s_im_r: Vec<f32> = Vec.filled(n, 0.0)
+    let mag_o: Vec<f64> = Vec.filled(bins, 0.0)
+    let mag_s: Vec<f64> = Vec.filled(bins, 0.0)
+    let base_log: Vec<f64> = Vec.filled(bins, 0.0)
+    let cep_re: Vec<f32> = Vec.filled(n, 0.0)
+    let cep_im: Vec<f32> = Vec.filled(n, 0.0)
+    let env_o: Vec<f64> = Vec.filled(bins, 0.0)
+    let env_s: Vec<f64> = Vec.filled(bins, 0.0)
+
+    let out_l: Vec<f64> = Vec.filled(in_n, 0.0)
+    let out_r: Vec<f64> = Vec.filled(in_n, 0.0)
+    let norm: Vec<f64> = Vec.filled(in_n, 0.0)
+
+    let ov = orig.samples.view_of()
+    let on = orig.frames()
+    let sv = shifted.samples.view_of()
+    let half_i = half.to_i64()
+    let in_i = in_n.to_i64()
+    let fi: u64 = 0
+
+    while fi * hop < in_n + half {
+        let center = (fi * hop).to_i64()
+        let e_before: f64 = 0.0
+        for i in 0..n {
+            let p = (center + i.to_i64() - half_i).to_f64()
+            let w = plan.win[i]
+            let ol = tst_read_interp(ov, on, p, 0)
+            let or_ = tst_read_interp(ov, on, p, 1)
+            o_re[i] = 0.5 * (ol + or_) * w
+            o_im[i] = 0.0
+            let sl = tst_read_interp(sv, in_n, p, 0) * w
+            let sr_ = tst_read_interp(sv, in_n, p, 1) * w
+            s_re_l[i] = sl; s_im_l[i] = 0.0
+            s_re_r[i] = sr_; s_im_r[i] = 0.0
+            e_before = e_before + sl.to_f64() * sl.to_f64() + sr_.to_f64() * sr_.to_f64()
+        }
+        if e_before > 1.0e-12 {
+            plan.exec(mut o_re, mut o_im)
+            plan.exec(mut s_re_l, mut s_im_l)
+            plan.exec(mut s_re_r, mut s_im_r)
+            for k in 0..bins {
+                let ro = o_re[k].to_f64(); let io = o_im[k].to_f64()
+                mag_o[k] = std.f64.sqrt(ro * ro + io * io)
+                let rl = s_re_l[k].to_f64(); let il = s_im_l[k].to_f64()
+                let rr = s_re_r[k].to_f64(); let ir = s_im_r[k].to_f64()
+                mag_s[k] = std.f64.sqrt(0.5 * (rl * rl + il * il + rr * rr + ir * ir))
+            }
+            tst_cepstral_env(plan, mag_o.view_of(), q_cut, mut base_log, mut cep_re, mut cep_im, mut env_o)
+            tst_cepstral_env(plan, mag_s.view_of(), q_cut, mut base_log, mut cep_re, mut cep_im, mut env_s)
+
+            for k in 0..bins {
+                let tgt = tst_sample_env(env_o.view_of(), k.to_f64() / f_factor)
+                let diff = clamp_f64(tgt - env_s[k], -4.0, 2.8)
+                let g = std.f64.exp(diff).to_f32()
+                s_re_l[k] = s_re_l[k] * g
+                s_im_l[k] = s_im_l[k] * g
+                s_re_r[k] = s_re_r[k] * g
+                s_im_r[k] = s_im_r[k] * g
+                if k > 0 && k < half {
+                    s_re_l[n - k] = s_re_l[k]
+                    s_im_l[n - k] = -s_im_l[k]
+                    s_re_r[n - k] = s_re_r[k]
+                    s_im_r[n - k] = -s_im_r[k]
+                }
+            }
+            plan.exec_inv(mut s_re_l, mut s_im_l)
+            plan.exec_inv(mut s_re_r, mut s_im_r)
+
+            let e_after: f64 = 0.0
+            for i in 0..n {
+                let al = s_re_l[i].to_f64(); let ar = s_re_r[i].to_f64()
+                e_after = e_after + al * al + ar * ar
+            }
+            let scale = if e_after > 1.0e-12 { clamp_f64(std.f64.sqrt(e_before / e_after), 0.1, 4.0) } else { 1.0 }
+            for i in 0..n {
+                let dst = center + i.to_i64() - half_i
+                if dst >= 0i64 && dst < in_i {
+                    let du = dst.to_u64()
+                    let w = plan.win[i].to_f64()
+                    out_l[du] = out_l[du] + s_re_l[i].to_f64() * scale * w
+                    out_r[du] = out_r[du] + s_re_r[i].to_f64() * scale * w
+                    norm[du] = norm[du] + w * w
+                }
+            }
+        } else {
+            for i in 0..n {
+                let dst = center + i.to_i64() - half_i
+                if dst >= 0i64 && dst < in_i {
+                    let w = plan.win[i].to_f64()
+                    norm[dst.to_u64()] = norm[dst.to_u64()] + w * w
+                }
+            }
+        }
+        fi += 1
+    }
+
+    let out = AudioBuffer.silent(sr, in_n)
+    for i in 0..in_n {
+        let nm = norm[i]
+        if nm > 1.0e-6 {
+            let vl = (out_l[i] / nm).to_f32()
+            let vr = (out_r[i] / nm).to_f32()
+            out.samples[i * 2] = if std.f32.is_finite(vl) { vl } else { 0.0 }
+            out.samples[i * 2 + 1] = if std.f32.is_finite(vr) { vr } else { 0.0 }
+        }
+    }
+    tst_edge_fade(mut out, 32)
+    out
+}
