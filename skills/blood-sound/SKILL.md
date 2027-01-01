@@ -16,7 +16,7 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 209 instruments (and 16 drum kits), and
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 210 instruments (and 16 drum kits), and
    `./scripts/sounds sfx --list --json` lists the 240 procedural SFX presets.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
@@ -51,7 +51,7 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 199 of the 209 catalog IDs, including all 49 playable `Synths` entries (poly, modern,
+`Piece` accepts 200 of the 210 catalog IDs, including all 49 playable `Synths` entries (poly, modern,
 experimental and `theremin`, such as `warm_poly_pad`, `fm_tine_keys`, `tape_strings`, `gran_cloud_pad` and `analog_drum_kit`). The other 10
 `Synths` entries (`analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`, `braam`, `modal_wood`,
 `modal_metal`, `modal_glass` and `swell`) are `Score` synths; `catalog_render` rejects them with an
