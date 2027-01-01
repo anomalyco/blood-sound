@@ -1,0 +1,710 @@
+/// Shared research acoustic-piano core (`ArkpPianoCore`, AR9, `phys` layer) and shared
+/// 16-band stereo 5-pole STN residual bank (`ArkpNoise16`, reused by [[FastJazzGrand]]).
+/// Adds 4-zone [[Soundboard2D]] radiation, un-gated [[JazzAction]] double-thump/pedal life,
+/// 16-band dual-decay stereo STN hammer/felt/string-air, intimate wool-felt soft-touch air
+/// (above 4 kHz without harshness), low cabinet/keybed thump, C6+ treble regulation, optional
+/// undamped duplex shimmer, clip-free soft-knee headroom, sub-block bit-identity, and immediate
+/// zero-alloc per-key tuning (`set_key_tuning_cents`). Fixed 48 kHz core; wrap with
+/// `Resampled.from_studio(LegacyKeyed.with_knobs(...))` for 44.1/96 kHz.
+namespace sounds
+
+priv const ARKP_PN_VOICES: u64 = 32
+
+// Relative 16-band (PB_EDGES: 55..20500 Hz) parametric STN shape in dB (0 = reference).
+// Upright: warm low cabinet/keybed air + woody mid + delicate wool-felt/air upper octave.
+priv const ARKP_STN_UP_DB: [f32; 16] = [
+    -2.0, -3.5, -6.0, -8.5, -10.5, -12.5, -14.5, -16.5,
+    -18.5, -20.5, -22.5, -24.5, -26.0, -27.5, -29.0, -31.0,
+]
+// Concert grand: focused hammer-felt transient + smooth open-lid string-air shimmer.
+priv const ARKP_STN_GP_DB: [f32; 16] = [
+    -6.0, -6.5, -7.5, -9.0, -10.5, -12.0, -13.5, -15.0,
+    -16.5, -18.0, -19.5, -21.0, -23.0, -25.5, -28.5, -32.0,
+]
+// Fast hammer/cloth contact T60 (s) across the 16 bands.
+priv const ARKP_STN_FAST_S: [f32; 16] = [
+    0.110, 0.095, 0.080, 0.068, 0.056, 0.048, 0.040, 0.034,
+    0.030, 0.026, 0.024, 0.022, 0.020, 0.018, 0.016, 0.015,
+]
+// Delicate wool-felt / hammer-cloth brush shape (dB) when `felt > 0` (peaks softly at 4-11 kHz).
+priv const ARKP_FELT_CLOTH_DB: [f32; 16] = [
+    -26.0, -24.0, -22.0, -20.0, -17.0, -14.0, -11.5, -9.5,
+    -7.5, -5.0, -2.5, -1.5, -2.0, -4.5, -8.5, -14.0,
+]
+
+/// Shared 16-band stereo 5-pole (cascaded 4-pole SVF + 1-pole LP) STN noise bank driven by
+/// per-sample summed band power across all active voices (reuses `PnNoiseConfig`).
+priv struct ArkpNoise16 {
+    priv ic1l: [simd<f32, 4>; 4]
+    priv ic2l: [simd<f32, 4>; 4]
+    priv ic1r: [simd<f32, 4>; 4]
+    priv ic2r: [simd<f32, 4>; 4]
+    priv jc1l: [simd<f32, 4>; 4]
+    priv jc2l: [simd<f32, 4>; 4]
+    priv jc1r: [simd<f32, 4>; 4]
+    priv jc2r: [simd<f32, 4>; 4]
+    priv lpl: [simd<f32, 4>; 4]
+    priv lpr: [simd<f32, 4>; 4]
+    priv rng: u64 = 1
+}
+
+priv fn arkp_n16_new(seed: u64) -> ArkpNoise16 {
+    let z = std.simd.f32x4.splat(0.0)
+    ArkpNoise16 {
+        ic1l: [z; 4], ic2l: [z; 4], ic1r: [z; 4], ic2r: [z; 4],
+        jc1l: [z; 4], jc2l: [z; 4], jc1r: [z; 4], jc2r: [z; 4],
+        lpl: [z; 4], lpr: [z; 4], rng: seed | 1,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_n16_reset(mut nb: ArkpNoise16, seed: u64) {
+    let z = std.simd.f32x4.splat(0.0)
+    for q in 0..4 {
+        nb.ic1l[q] = z; nb.ic2l[q] = z; nb.ic1r[q] = z; nb.ic2r[q] = z
+        nb.jc1l[q] = z; nb.jc2l[q] = z; nb.jc1r[q] = z; nb.jc2r[q] = z
+        nb.lpl[q] = z; nb.lpr[q] = z
+    }
+    nb.rng = seed | 1
+}
+
+@derive(Eq, Show)
+pub struct PianoVoicingSpec {
+    pub is_upright: bool = false
+    pub is_waveguide: bool = false
+    /// Base voicing gain in dB (calibrated with headroom below 0 dBFS).
+    pub gain_db: f32 = -3.0
+    /// Parallel 4-zone `Soundboard2D` blend (`0..0.65`).
+    pub board_mix: f32 = 0.22
+    /// `Soundboard2D` high-pass corner in Hz.
+    pub board_hp_hz: f32 = 36.0
+    /// `Soundboard2D` warmth trim in dB.
+    pub board_warm_db: f32 = 2.0
+    /// 16-band stereo STN hammer/felt/string-air level in dB (`-120` = off).
+    pub stn_db: f32 = -38.0
+    /// Extra STN trim on upper bands (`4.2..20.5 kHz`) in dB.
+    pub stn_hf_db: f32 = 0.0
+    /// Extra STN trim on `11.4..20.5 kHz` air bands in dB.
+    pub stn_top_db: f32 = 0.0
+    /// Extra STN trim on low bands (`55..230 Hz`) in dB.
+    pub stn_lo_db: f32 = 0.0
+    /// Slow decaying string/body-air STN tail relative to fast burst, in dB.
+    pub stn_slow_db: f32 = -18.0
+    /// Slow STN tail T60 in seconds (`0.08..2.5`).
+    pub stn_slow_s: f32 = 0.75
+    /// STN velocity span in dB from `vel = 0` to `vel = 1`.
+    pub stn_vel_db: f32 = 16.0
+    /// Delicate wool-felt / hammer-cloth brush level (dB) when `felt > 0` (`-120` = off).
+    pub felt_air_db: f32 = -42.0
+    /// Softens extreme `felt` upper-partial brickwall while keeping a warm, felted tone (dB).
+    pub felt_sheen_db: f32 = 5.0
+    /// Effective `felt` damping scale (`0.5..1.0`) applied to string partials.
+    pub felt_scale: f32 = 0.84
+    /// `JazzAction` mechanical strike/release/pedal trim in dB.
+    pub action_db: f32 = -2.0
+    /// Low wooden keybed/cabinet strike thump (`50..135 Hz`) in dB (`-120` = off).
+    pub thump_db: f32 = -42.0
+    /// Smooth C6+ (`MIDI 76..98`) treble regulation lift in dB.
+    pub treble_lift_db: f32 = 0.0
+    /// Extra C6+ regulation lift at soft touch (`vel < 0.55`) in dB.
+    pub treble_soft_db: f32 = 0.0
+    /// Undamped upper-register duplex shimmer in dB (`-40` = off).
+    pub duplex_db: f32 = -40.0
+    /// Modal stereo width and low-band width trims.
+    pub width: f32 = 1.0
+    pub width_low: f32 = 0.85
+    /// Post-soundboard M/S side multiplier (`0.5..1.8`).
+    pub side_boost: f32 = 1.0
+    /// Soft-touch spectral tilt offset (dB/oct above 700 Hz).
+    pub tilt_soft: f32 = 0.0
+    /// Global modal tilt (dB/oct above 700 Hz) and air shelf (dB).
+    pub tilt_db: f32 = 0.0
+    pub air_db: f32 = 0.0
+    /// Output voicing EQ: 105 Hz low shelf, 1.4 kHz peak, 5.5 kHz high shelf (dB).
+    pub low_db: f32 = 0.0
+    pub mid_db: f32 = 0.0
+    pub high_db: f32 = 0.0
+    /// STN mode: `0` = legacy uniform parametric, `1` = `train`-fitted per-register short-tail.
+    pub stn_mode: u8 = 0u8
+    /// Fast STN burst T60 multiplier (`0.35..2.0`).
+    pub stn_fast_scale: f32 = 1.0
+    /// Direct vs soundboard-filtered STN blend (`0..1` direct, `stn_board_send` into Soundboard2D).
+    pub stn_direct: f32 = 1.0
+    pub stn_board_send: f32 = 0.28
+    /// Hard-touch spectral tilt offset (dB/oct above 700 Hz).
+    pub tilt_hard: f32 = 0.0
+    /// Hammer-hardness shift along the touch axis (`-0.3..0.3`, loudness-neutral).
+    pub hammer: f32 = 0.0
+    /// Modal low-body shelf (260 Hz, dB) and measured knock-mode trim (dB).
+    pub body_db: f32 = 0.0
+    pub knock_db: f32 = 0.0
+    /// String decay-rate offset in octaves (negative = longer sustain, `-1..1`).
+    pub decay_oct: f32 = 0.0
+    /// Onset ramp-time offset in octaves (`-2..2`).
+    pub rise_oct: f32 = 0.0
+    /// Unison detune scale (`0..4.5`, nominal `1.0`).
+    pub detune: f32 = 1.0
+    /// Sympathetic undamped-string bloom (dB) with pedal down (`open`) and up (`shut`).
+    pub halo_open_db: f32 = -9.0
+    pub halo_shut_db: f32 = -22.0
+    /// Presence peak EQ at 2.8 kHz (dB) and sub-bass high-pass corner (Hz, `12..75`).
+    pub pres_db: f32 = 0.0
+    pub sub_hp_hz: f32 = 12.0
+    /// Mono-safe (pure M/S side-only) short wooden lid/case early-reflection mix (`0..0.9`).
+    pub case_er_mix: f32 = 0.0
+    pub case_er_scale: f32 = 0.85
+    pub case_er_lp_hz: f32 = 4200.0
+    /// Extra damper-pedal lift/thump and wooden keybed intimacy trim (dB).
+    pub pedal_db: f32 = 0.0
+    /// Optional subtle note-gated stereo acoustic air floor in dB (`-120` = off).
+    pub room_air_db: f32 = -120.0
+    /// Initial `PhysKnobs` preset: `0` = nominal, `1` = `felt_intimate`, `2` = felted concert grand.
+    pub init_knobs: u8 = 0u8
+    /// Optional mid-peak and high-shelf voicing EQ corners in Hz (defaults preserve v5).
+    pub mid_hz: f32 = 1400.0
+    pub high_hz: f32 = 5500.0
+    /// Optional gentle 12 dB/oct wool-felt / closed-lid top low-pass in Hz (`0` = off).
+    pub lp_hz: f32 = 0.0
+    /// Optional built-in room base T60 override in seconds (`0` = default book base).
+    pub room_t60_s: f32 = 0.0
+    /// Velocity-dependent wool-felt compression (`0` = off; harder strikes compress felt and bloom).
+    pub felt_vel_open: f32 = 0.0
+    /// Optional per-register decay tilt (octaves from bass to treble around C4; `0` = off).
+    pub decay_reg: f32 = 0.0
+    /// When true, forces `room_mix = 0.0`.
+    pub dry: bool = false
+}
+
+/// Per-voice auxiliary state: exact integer damper-settle counter, bridge weights, 16-band
+/// dual-decay STN envelopes (fed into the single shared `ArkpNoise16`), and 1-quad duplex shimmer.
+priv struct ArkpPianoAux {
+    priv bw: [f32; 4] = [0.0; 4]
+    priv settle: u64 = 0
+    priv n_ef: [simd<f32, 4>; 4]
+    priv n_df: [simd<f32, 4>; 4]
+    priv n_es: [simd<f32, 4>; 4]
+    priv n_ds: [simd<f32, 4>; 4]
+    priv n_atk_inv: f32 = 0.03125
+    priv n_width: f32 = 1.0
+    priv n_mask: u8 = 0
+    priv n_on: bool = false
+    priv dup_on: bool = false
+    priv dup_x: simd<f32, 4>
+    priv dup_y: simd<f32, 4>
+    priv dup_c: simd<f32, 4>
+    priv dup_s: simd<f32, 4>
+    priv dup_l: simd<f32, 4>
+    priv dup_r: simd<f32, 4>
+    priv wg_pow_acc: f32 = 0.0
+}
+
+priv fn arkp_aux_new() -> ArkpPianoAux {
+    let z = std.simd.f32x4.splat(0.0)
+    ArkpPianoAux {
+        n_ef: [z; 4], n_df: [z; 4], n_es: [z; 4], n_ds: [z; 4],
+        dup_x: z, dup_y: z, dup_c: z, dup_s: z, dup_l: z, dup_r: z,
+    }
+}
+
+priv struct ArkpPianoCore {
+    priv spec: PianoVoicingSpec
+    priv book: PianoBook
+    priv laws: Vec<WgLaw>
+    priv strings: Vec<WgKey>
+    priv voices: Vec<PvVoice>
+    priv aux: Vec<ArkpPianoAux>
+    priv ncfg: PnNoiseConfig
+    priv nbank: ArkpNoise16
+    priv board: Soundboard2D
+    priv bank: SympatheticBank
+    priv room: HouseholderFdnReverb
+    priv action: JazzAction
+    // 4-mode low wooden keybed/cabinet resonance (48, 66, 91, 124 Hz) excited on every strike.
+    priv cab_x: simd<f32, 4>
+    priv cab_y: simd<f32, 4>
+    priv cab_c: simd<f32, 4>
+    priv cab_s: simd<f32, 4>
+    priv cab_l: simd<f32, 4>
+    priv cab_r: simd<f32, 4>
+    priv cab_on: bool = false
+    priv eq_l: [RateBiquad; 4] = [RateBiquad.identity(); 4]
+    priv eq_r: [RateBiquad; 4] = [RateBiquad.identity(); 4]
+    priv lp_l: RateBiquad = RateBiquad.identity()
+    priv lp_r: RateBiquad = RateBiquad.identity()
+    priv use_lp: bool = false
+    priv case_er: ArkpCaseEr
+    priv dc_l: DcBlocker
+    priv dc_r: DcBlocker
+    priv knobs: PhysKnobs
+    priv base: [f32; 26]
+    priv trim: [f32; 26]
+    priv color: PvColor
+    priv even: [[f32; 3]; 88]
+    priv keys: [u8; 88]
+    priv key_cents: [f32; 128] = [0.0; 128]
+    priv tail: PgTail
+    priv sustain: f32 = 0.0
+    priv una_corda: f32 = 0.0
+    priv pedal_latch: f32 = 0.0
+    priv drop_heat: f32 = 0.0
+    priv board_mix: f32 = 0.2
+    priv room_used: bool = false
+    priv ratio: f64 = 1.0
+    priv seed: u64 = PG_SEED_DEFAULT
+    priv strikes: u64 = 0
+    priv frame: u64 = 0
+}
+
+priv fn arkp_board_cfg(s: PianoVoicingSpec, k: PhysKnobs) -> SoundboardConfig {
+    let c = if s.is_upright { SoundboardConfig.upright() } else { SoundboardConfig.grand() }
+    let wide = clamp_f32(k.stereo_width, 0.0, 1.5)
+    c.lid = clamp_f32(k.lid, 0.0, 1.0)
+    c.body = 0.35 + 0.55 * clamp_f32(k.body, 0.0, 1.0)
+    c.mic_width = clamp_f32((if s.is_upright { 1.05 } else { 1.0 }) * wide, 0.0, 1.45)
+    c.hp_hz = clamp_f32(s.board_hp_hz, 22.0, 90.0)
+    c.warmth_db = clamp_f32(s.board_warm_db, -4.0, 6.0)
+    c
+}
+
+priv fn arkp_piano_new(move book: PianoBook, base: [f32; 26], spec: PianoVoicingSpec) -> ArkpPianoCore {
+    let strung = spec.is_waveguide
+    let voices: Vec<PvVoice> = Vec.with_capacity(ARKP_PN_VOICES)
+    let aux: Vec<ArkpPianoAux> = Vec.with_capacity(ARKP_PN_VOICES)
+    for _ in 0..ARKP_PN_VOICES { voices.push(pv_new(strung)); aux.push(arkp_aux_new()) }
+    let laws: Vec<WgLaw> = if strung { wg_laws(WG_LOOPS_CONCERT, book) } else { [] }
+    let strings: Vec<WgKey> = Vec.with_capacity(if strung { 88 } else { 0 })
+    if strung { for _ in 0..88 { strings.push(WgKey {}) } }
+    let knobs = if spec.init_knobs == 1u8 {
+        PhysKnobs.felt_intimate()
+    } else if spec.init_knobs == 2u8 {
+        arkp_felt_grand_knobs()
+    } else {
+        PhysKnobs.nominal()
+    }
+    if spec.dry { knobs.room_mix = 0.0 }
+    let b = base
+    b[0] = spec.gain_db
+    b[1] = spec.tilt_db
+    b[2] = spec.tilt_soft
+    b[3] = spec.tilt_hard
+    b[4] = spec.air_db
+    b[5] = spec.body_db
+    b[6] = spec.knock_db
+    b[9] = spec.decay_oct
+    b[10] = spec.rise_oct
+    b[11] = spec.detune
+    b[12] = spec.width
+    b[17] = spec.halo_open_db
+    b[18] = spec.halo_shut_db
+    b[19] = spec.action_db
+    b[20] = spec.width_low
+    if spec.room_t60_s > 0.1 { b[22] = clamp_f32(spec.room_t60_s, 0.3, 3.2) }
+    b[25] = spec.hammer
+    let z = std.simd.f32x4.splat(0.0)
+    let chz: [f64; 4] = if spec.is_upright { [49.0, 67.0, 92.0, 126.0] } else { [54.0, 74.0, 102.0, 142.0] }
+    let ct60: [f64; 4] = if spec.is_upright { [0.12, 0.10, 0.08, 0.065] } else { [0.11, 0.09, 0.075, 0.06] }
+    let cc: [f32; 4] = [0.0; 4]; let cs: [f32; 4] = [0.0; 4]
+    for j in 0..4 {
+        let r = std.f64.exp(-6.9077553 / (ct60[j] * SR_F64))
+        let w = std.f64.TAU * chz[j] / SR_F64
+        cc[j] = (r * std.f64.cos(w)).to_f32(); cs[j] = (r * std.f64.sin(w)).to_f32()
+    }
+    let core = ArkpPianoCore {
+        spec: spec.clone(), book: move book, laws, strings, voices, aux,
+        ncfg: pn_noise_config(), nbank: arkp_n16_new(PG_SEED_DEFAULT ^ 0xA9F1_0001u64),
+        board: Soundboard2D.new(arkp_board_cfg(spec, knobs)),
+        bank: SympatheticBank.new(),
+        room: HouseholderFdnReverb.new(if spec.is_upright { 0.72 } else { 1.1 }, 9.0, 0.55),
+        action: pa2_new(),
+        cab_x: z, cab_y: z,
+        cab_c: std.simd.f32x4.from_array(cc), cab_s: std.simd.f32x4.from_array(cs),
+        cab_l: std.simd.f32x4.from_array([0.85, 1.15, 0.72, 1.18]),
+        cab_r: std.simd.f32x4.from_array([1.15, 0.85, 1.22, 0.76]),
+        case_er: arkp_case_er_new(spec.case_er_scale, spec.case_er_lp_hz),
+        dc_l: DcBlocker.new(clamp_f32(spec.sub_hp_hz, 8.0, 90.0)),
+        dc_r: DcBlocker.new(clamp_f32(spec.sub_hp_hz, 8.0, 90.0)),
+        knobs, base: b, trim: b, color: PvColor {}, even: [[0.0; 3]; 88], keys: [0; 88],
+        tail: PgTail {}, board_mix: spec.board_mix,
+    }
+    arkp_piano_configure(mut core)
+    core
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_key_ratio(p: ArkpPianoCore, midi: u8) -> f64 {
+    let base = pg_key_pitch(p.ratio, p.knobs.age_wear, midi)
+    let c = p.key_cents[midi.to_u64()]
+    if c == 0.0 { base } else { base * std.f64.pow(2.0, c.to_f64() / 1200.0) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_sync_symp_hz(mut p: ArkpPianoCore) {
+    let hz: [f64; 88] = [0.0; 88]
+    for i in 0..88 {
+        let m = (21 + i).to_u8()
+        hz[i] = p.book.key_hz(m) * arkp_key_ratio(p, m)
+    }
+    p.bank.set_frequencies(hz)
+}
+
+priv fn arkp_piano_configure(mut p: ArkpPianoCore) {
+    let k = p.knobs.clamped()
+    if p.spec.dry { k.room_mix = 0.0 }
+    p.knobs = k
+    p.ratio = pg_tuning_ratio(k.tuning_hz)
+    let (color, oct) = pg_color_from(k, p.trim, 1.2, 9.0)
+    // Preserve warm felted character while keeping delicate woody upper-partial sheen alive.
+    let raw_felt = color.felt
+    if raw_felt > 0.001 {
+        color.felt = clamp_f32(raw_felt * clamp_f32(p.spec.felt_scale, 0.4, 1.0), 0.0, 1.0)
+        color.air_db += raw_felt * clamp_f32(p.spec.felt_sheen_db, 0.0, 14.0)
+    }
+    p.color = color
+    p.board_mix = clamp_f32(p.spec.board_mix * (0.45 + 1.1 * k.body), 0.0, 0.65)
+    p.board.set_config(arkp_board_cfg(p.spec, k))
+    let rate = SampleRate.studio()
+    let lo_q = RateBiquad.low_shelf(rate, 105.0, 0.7, clamp_f32(p.spec.low_db, -12.0, 14.0))
+    let md_q = RateBiquad.peak(rate, clamp_f32(p.spec.mid_hz, 180.0, 4000.0), 0.7, clamp_f32(p.spec.mid_db, -12.0, 12.0))
+    let pr_q = RateBiquad.peak(rate, 2800.0, 0.85, clamp_f32(p.spec.pres_db, -12.0, 12.0))
+    let hi_q = RateBiquad.high_shelf(rate, clamp_f32(p.spec.high_hz, 1200.0, 14000.0), 0.7, clamp_f32(p.spec.high_db, -12.0, 12.0))
+    p.eq_l = [lo_q, md_q, pr_q, hi_q]; p.eq_r = [lo_q, md_q, pr_q, hi_q]
+    if p.spec.lp_hz > 100.0 {
+        let lpq = RateBiquad.lowpass(rate, clamp_f32(p.spec.lp_hz, 1500.0, 20000.0), 0.65)
+        p.lp_l = lpq; p.lp_r = lpq; p.use_lp = true
+    } else {
+        p.lp_l = RateBiquad.identity(); p.lp_r = RateBiquad.identity(); p.use_lp = false
+    }
+    arkp_case_er_cfg(mut p.case_er, p.spec.case_er_scale, p.spec.case_er_lp_hz)
+    let level: [[f32; 3]; 88] = [[0.0; 3]; 88]
+    for i in 0..88 { level[i] = pv_loudness(p.book, (21 + i).to_u8(), p.color) }
+    p.even = pg_regulate_curve(level)
+    for i in 0..p.strings.len() {
+        let m = (21 + i).to_u8()
+        wg_design(mut p.strings[i], p.laws, p.book, m, p.color, arkp_key_ratio(p, m))
+    }
+    arkp_sync_symp_hz(mut p)
+    p.bank.set_undamped_from(PG_UNDAMPED_FROM)
+    p.bank.set_sustain(1.0 - pg_contact(p.sustain))
+    pg_configure_room(mut p.room, k, p.trim, oct, 18.0, 0.92)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_piano_set_key_tuning(mut p: ArkpPianoCore, midi: u8, cents: f32) {
+    if midi >= 128u8 { return }
+    let v = if std.f32.is_finite(cents) { clamp_f32(cents, -1200.0, 1200.0) } else { 0.0 }
+    p.key_cents[midi.to_u64()] = v
+    if midi >= PG_FIRST_MIDI && midi <= PG_LAST_MIDI {
+        if p.strings.len() == 88 {
+            let i = midi.to_u64() - 21
+            wg_design(mut p.strings[i], p.laws, p.book, midi, p.color, arkp_key_ratio(p, midi))
+        }
+        arkp_sync_symp_hz(mut p)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_piano_reset(mut p: ArkpPianoCore, seed: u64) {
+    p.seed = pg_seed(seed)
+    for i in 0..ARKP_PN_VOICES {
+        pv_clear(mut p.voices[i])
+        p.aux[i] = arkp_aux_new()
+    }
+    arkp_n16_reset(mut p.nbank, p.seed ^ 0xA9F1_0001u64)
+    p.board.reset()
+    p.bank.reset()
+    pa2_reset(mut p.action, p.seed ^ PG_ACTION_SALT)
+    let z = std.simd.f32x4.splat(0.0)
+    p.cab_x = z; p.cab_y = z; p.cab_on = false
+    for q in 0..4 { p.eq_l[q].reset(); p.eq_r[q].reset() }
+    p.lp_l.reset(); p.lp_r.reset()
+    arkp_case_er_reset(mut p.case_er)
+    p.dc_l.reset(); p.dc_r.reset()
+    if p.room_used { p.room.reset(); p.room_used = false }
+    p.keys = [0; 88]
+    pg_tail_reset(mut p.tail)
+    p.sustain = 0.0; p.una_corda = 0.0; p.pedal_latch = 0.0; p.drop_heat = 0.0
+    p.strikes = 0; p.frame = 0
+}
+
+priv fn arkp_piano_take_voice(mut p: ArkpPianoCore) -> u64 {
+    for i in 0..ARKP_PN_VOICES { if !p.voices[i].active { return i } }
+    let best: u64 = 0; let score: f32 = 1.0e30
+    for i in 0..ARKP_PN_VOICES {
+        let s = pg_steal_score(p.voices[i].level, p.voices[i].held, p.voices[i].age)
+        if s < score { score = s; best = i }
+    }
+    let zero = std.simd.f32x4.splat(0.0)
+    for blk in 0..3 {
+        let al: [simd<f32, 4>; 64] = [zero; 64]; let ar: [simd<f32, 4>; 64] = [zero; 64]
+        pv_render(mut p.voices[best], 64, mut al, mut ar)
+        for k in 0..64 {
+            pg_tail_push(mut p.tail, blk * 64 + k, std.simd.f32x4.reduce_add(al[k]), std.simd.f32x4.reduce_add(ar[k]))
+        }
+    }
+    p.tail.left = PG_TAIL
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_piano_damp_voice(mut p: ArkpPianoCore, i: u64, contact: f32) {
+    let prev = p.voices[i].contact
+    if (contact - prev).abs() < 0.004 && !(contact == 0.0 && prev != 0.0) { return }
+    p.voices[i].contact = contact
+    p.voices[i].drain = 1.0
+    p.aux[i].settle = if contact > 0.5 {
+        std.num.max(1u64, (pv_damper_settle_frames(p.voices[i].midi, contact) + 0.5).to_u64())
+    } else { 0u64 }
+    pv_press(mut p.voices[i])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_piano_init_stn(mut ax: ArkpPianoAux, s: PianoVoicingSpec, midi: u8, vel: f32, raw_felt: f32, wide: f32, mut st: u64) {
+    let u = clamp_f32((midi.to_f32() - 21.0) / 87.0, 0.0, 1.0)
+    let base_db = s.stn_db + s.stn_vel_db * (vel - 0.6)
+    let slow_s = clamp_f32(s.stn_slow_s, 0.08, 2.5)
+    let use_stn = s.stn_db > -119.0
+    let use_cloth = raw_felt > 0.01 && s.felt_air_db > -119.0
+    let mask: u8 = 0
+    for q4 in 0..4 {
+        let ef: [f32; 4] = [0.0; 4]; let df: [f32; 4] = [0.0; 4]
+        let es: [f32; 4] = [0.0; 4]; let ds: [f32; 4] = [0.0; 4]
+        for j in 0..4 {
+            let bi = q4 * 4 + j
+            let shape = if s.is_upright { ARKP_STN_UP_DB[bi] } else { ARKP_STN_GP_DB[bi] }
+            let reg = if bi < 3 { s.stn_lo_db } else if bi >= 13 { s.stn_hf_db + s.stn_top_db } else if bi >= 10 { s.stn_hf_db } else { 0.0 }
+            // Higher keys bring slightly brighter hammer-felt contact; felt strip gently hushes raw hammer snap.
+            let key_tilt = if bi >= 10 { 3.5 * (u - 0.45) } else if bi < 3 { -1.5 * u } else { 0.0 }
+            let felt_trim = if bi >= 10 { -5.0 * raw_felt } else { -2.0 * raw_felt }
+            let jit = (pv_unit(mut st) * 2.0 - 1.0) * 1.1
+            let af: f32 = 0.0; let as_: f32 = 0.0
+            if use_stn {
+                let fdb = base_db + shape + reg + key_tilt + felt_trim + jit
+                let sdb = fdb + s.stn_slow_db
+                if fdb > -118.0 { af = pv_db(clamp_f32(fdb, -120.0, -10.0)) }
+                if sdb > -118.0 { as_ = pv_db(clamp_f32(sdb, -120.0, -14.0)) }
+            }
+            if use_cloth {
+                // Intimate close-mic wool-felt / hammer-cloth brush: stays alive at soft touch (vel 0.18-0.25).
+                let cdb = s.felt_air_db + ARKP_FELT_CLOTH_DB[bi] + 6.0 * (vel - 0.35) + 0.7 * jit
+                let ca = pv_db(clamp_f32(cdb, -120.0, -18.0)) * raw_felt
+                af = std.f32.sqrt(af * af + ca * ca)
+                let cs = ca * 0.06
+                as_ = std.f32.sqrt(as_ * as_ + cs * cs)
+            }
+            let ft = ARKP_STN_FAST_S[bi] * (1.0 + 0.85 * raw_felt) * (1.15 - 0.30 * vel)
+            let st_s = slow_s * (if bi < 4 { 1.15 } else if bi >= 12 { 0.48 } else if bi >= 9 { 0.68 } else { 0.95 })
+            ef[j] = af; es[j] = as_
+            df[j] = fast_exp(-6.907755 / (std.num.max(ft, 0.005) * SR_F32))
+            ds[j] = fast_exp(-6.907755 / (std.num.max(st_s, 0.040) * SR_F32))
+        }
+        ax.n_ef[q4] = std.simd.f32x4.from_array(ef); ax.n_df[q4] = std.simd.f32x4.from_array(df)
+        ax.n_es[q4] = std.simd.f32x4.from_array(es); ax.n_ds[q4] = std.simd.f32x4.from_array(ds)
+        if std.simd.f32x4.reduce_max(ax.n_ef[q4] + ax.n_es[q4]) >= 1.0e-6 { mask = mask | PN_NBIT[q4] }
+    }
+    // Softer ~3 ms rise when the wool-felt strip is lowered so cloth air feels velvety, never spitty.
+    ax.n_atk_inv = 1.0 / (28.0 + 115.0 * raw_felt)
+    ax.n_width = clamp_f32(wide * (if s.is_upright { 1.25 } else { 1.10 }), 0.0, 1.45)
+    ax.n_mask = mask; ax.n_on = mask != 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_piano_init_duplex(mut ax: ArkpPianoAux, s: PianoVoicingSpec, midi: u8, f1: f64, vel: f32, q: PvColor, mut st: u64) {
+    ax.dup_on = false
+    if midi < 58 || s.duplex_db <= -39.5 || q.symp <= 0.01 { return }
+    let u = clamp_f32((midi.to_f32() - 58.0) / 50.0, 0.0, 1.0)
+    let g = pv_db(s.gain_db + s.duplex_db - 46.0 + 4.0 * u) * (0.10 + 0.90 * vel * vel) * clamp_f32(2.0 * q.symp, 0.0, 1.5) * (1.0 - 0.75 * q.felt)
+    if g < 1.0e-6 { return }
+    let mults: [f64; 4] = [2.0035, 3.0052, 4.0090, 5.0140]
+    let wts: [f32; 4] = [0.55, 0.42, 0.28, 0.18]
+    let dx: [f32; 4] = [0.0; 4]; let dy: [f32; 4] = [0.0; 4]
+    let dc: [f32; 4] = [0.0; 4]; let ds: [f32; 4] = [0.0; 4]
+    let dl: [f32; 4] = [0.0; 4]; let dr: [f32; 4] = [0.0; 4]
+    let any = false
+    for j in 0..4 {
+        let hz = f1 * mults[j] * (if f1 < 700.0 { 2.0 } else { 1.0 })
+        if hz < 2000.0 || hz > 19200.0 { continue }
+        let det = 1.0 + (pv_unit(mut st) - 0.5).to_f64() * 0.004 * q.detune.to_f64()
+        let ph = std.f64.TAU * pv_unit(mut st).to_f64()
+        let dec = (110.0 + 80.0 * j.to_f32() + 55.0 * u) * q.decay_mul
+        let rad = fast_exp(-dec * 0.11512925 / SR_F32).to_f64()
+        let w = std.f64.TAU * hz * det / SR_F64
+        let amp = g * wts[j]
+        let sd = (if (j & 1) == 1 { -0.58 } else { 0.58 }) * clamp_f32(q.width, 0.0, 1.3)
+        dx[j] = (amp.to_f64() * std.f64.cos(ph)).to_f32()
+        dy[j] = (amp.to_f64() * std.f64.sin(ph)).to_f32()
+        dc[j] = (rad * std.f64.cos(w)).to_f32(); ds[j] = (rad * std.f64.sin(w)).to_f32()
+        dl[j] = 1.0 - sd; dr[j] = 1.0 + sd
+        any = true
+    }
+    if any {
+        ax.dup_x = std.simd.f32x4.from_array(dx); ax.dup_y = std.simd.f32x4.from_array(dy)
+        ax.dup_c = std.simd.f32x4.from_array(dc); ax.dup_s = std.simd.f32x4.from_array(ds)
+        ax.dup_l = std.simd.f32x4.from_array(dl); ax.dup_r = std.simd.f32x4.from_array(dr)
+        ax.dup_on = true
+    }
+}
+
+priv fn arkp_piano_note_on(mut p: ArkpPianoCore, midi: u8, vel: f32) {
+    if midi < PG_FIRST_MIDI || midi > PG_LAST_MIDI { return }
+    let ki = pg_key_down(mut p.keys, midi)
+    let v = clamp_f32(vel, 0.01, 1.0)
+    for i in 0..ARKP_PN_VOICES {
+        if !pg_rings(p.voices[i], midi) { continue }
+        let later: u64 = 0
+        for j in 0..ARKP_PN_VOICES { if pg_rings(p.voices[j], midi) && p.voices[j].order > p.voices[i].order { later += 1 } }
+        p.voices[i].held = true
+        arkp_piano_damp_voice(mut p, i, 0.0)
+        pv_choke(mut p.voices[i], if later >= 3 { 0.0 } else { 0.62 - 0.27 * v }, 260.0)
+    }
+    let i = arkp_piano_take_voice(mut p)
+    p.strikes += 1
+    let t = p.trim; let s = p.spec
+    let soft = clamp_f32((p.book.knots[1] - v) / (p.book.knots[1] - p.book.knots[0]), 0.0, 1.5)
+    let hard = clamp_f32((v - p.book.knots[1]) / (p.book.knots[2] - p.book.knots[1]), 0.0, 1.3)
+    let q = pg_strike_color(p.color, t, soft, hard, p.una_corda, 2.2)
+    if s.felt_vel_open > 0.001 && q.felt > 0.001 {
+        q.felt = clamp_f32(q.felt * (1.0 - clamp_f32(s.felt_vel_open, 0.0, 0.85) * v * v), 0.0, 1.0)
+    }
+    if s.decay_reg.abs() > 0.001 {
+        let ru = clamp_f32((midi.to_f32() - 60.0) / 28.0, -1.0, 1.0)
+        q.decay_mul = clamp_f32(q.decay_mul * fast_exp2(clamp_f32(s.decay_reg, -0.8, 0.8) * ru), 0.25, 4.0)
+    }
+    let even = p.even[ki]
+    let hi_u = smoothstep_f32(74.0, 96.0, midi.to_f32())
+    let hi_soft = clamp_f32(1.0 - v / 0.55, 0.0, 1.0)
+    let treb = hi_u * (s.treble_lift_db + s.treble_soft_db * hi_soft)
+    let trim = t[14] * (even[1] + pq_touch(p.book.knots, even[0] - even[1], even[2] - even[1], clamp_f32(v, 0.12, 1.0))) + treb
+    let ratio = arkp_key_ratio(p, midi)
+    let sseed = pg_strike_seed(p.seed, p.strikes)
+    pv_strike(mut p.voices[i], p.book, p.strings, midi, v, q, trim, ratio, sseed)
+    p.voices[i].order = p.strikes
+    let ax = arkp_aux_new()
+    ax.bw = Soundboard2D.bridge_weights(midi)
+    let st = sseed ^ 0x41F9_2C3B_8E11_0055u64
+    let raw_felt = clamp_f32(p.knobs.felt, 0.0, 1.0)
+    if s.stn_mode == 1u8 {
+        let nrms = arkp_note_rms_db(p.book, midi, v, q, trim)
+        arkp_piano_init_stn_fitted(mut ax, s, midi, v, nrms, raw_felt, p.una_corda, q.width, mut st)
+    } else {
+        arkp_piano_init_stn(mut ax, s, midi, v, raw_felt, q.width, mut st)
+    }
+    arkp_piano_init_duplex(mut ax, s, midi, p.book.key_hz(midi) * ratio, v, q, mut st)
+    let keep_on = ax.n_on || ax.dup_on
+    p.aux[i] = ax
+    if keep_on { p.voices[i].active = true }
+    // Low wooden keybed/cabinet resonance (keeps treble & soft strikes grounded in a real body).
+    if s.thump_db > -119.0 {
+        let tg = pv_db(s.thump_db + 10.0 * (v - 0.55)) * (0.7 + 0.3 * clamp_f32(p.knobs.body, 0.0, 1.0))
+        let wts: [f32; 4] = [0.65, 0.90, 0.75, 0.45]
+        let ky: [f32; 4] = [0.0; 4]
+        for j in 0..4 {
+            let sgn = if pv_unit(mut st) >= 0.5 { 1.0 } else { -1.0 }
+            ky[j] = sgn * tg * wts[j] * (0.8 + 0.4 * pv_unit(mut st))
+        }
+        p.cab_y = p.cab_y + std.simd.f32x4.from_array(ky)
+        p.cab_on = true
+    }
+    // Un-gated JazzAction strike knock + key-action whisper (stronger when felt strip is lowered).
+    let mg = pj_gain(p.knobs.mech_noise)
+    if mg > 0.0 {
+        let u = (midi.to_f32() - 21.0) / 87.0
+        let wide = clamp_f32(p.knobs.stereo_width, 0.0, 1.0)
+        let pan = (u - 0.5) * 0.72 * wide
+        let g = pv_db(t[19] - 58.0 + 10.0 * v) * mg * (1.0 + 2.2 * raw_felt)
+        let ng = pv_db(t[19] - 68.0 + 11.0 * v) * mg * (1.0 + 1.8 * raw_felt)
+        let br = 0.65 + 0.75 * v
+        pa2_trigger(
+            mut p.action,
+            g, 0.4 + 2.2 * v, 0.86 + 0.28 * u, pan, 0.50 * wide, 48.0, 0,
+            [ng * 0.9, ng * 0.65 * br, ng * 0.42 * br, ng * 0.24 * br],
+            [0.036, 0.024, 0.016, 0.012], 20.0, 0.26,
+        )
+    }
+    p.bank.set_key(midi, 1.0)
+}
+
+priv fn arkp_piano_note_off(mut p: ArkpPianoCore, midi: u8, rel_vel: f32) {
+    if midi < PG_FIRST_MIDI || midi > PG_LAST_MIDI { return }
+    if !pg_key_up(mut p.keys, midi) { return }
+    p.bank.set_key(midi, 0.0)
+    let contact = pg_contact(p.sustain)
+    let live = false
+    for i in 0..ARKP_PN_VOICES {
+        if p.voices[i].active && p.voices[i].midi == midi && p.voices[i].held {
+            p.voices[i].held = false
+            arkp_piano_damp_voice(mut p, i, contact)
+            live = true
+        }
+    }
+    let mg = pj_gain(p.knobs.mech_noise)
+    if live && mg > 0.0 {
+        let u = (midi.to_f32() - 21.0) / 87.0
+        let lift = clamp_f32(rel_vel, 0.0, 1.0)
+        let wide = clamp_f32(p.knobs.stereo_width, 0.0, 1.0)
+        let pan = (u - 0.5) * 0.68 * wide
+        let g = pv_db(p.trim[19] - 45.0) * mg * (0.45 + 1.05 * lift) / (1.0 + p.drop_heat)
+        let size = 0.90 + 0.24 * u
+        let state = pg_release_seed(p.seed, p.strikes, midi)
+        let gap = (2400.0 + 1400.0 * pv_unit(mut state)).to_u64()
+        let fg = if midi < PG_UNDAMPED_FROM && contact > 0.2 { g * 0.30 * contact } else { g * 0.07 }
+        pa2_trigger(
+            mut p.action,
+            0.68 * g, 0.0, size, pan, 0.5 * wide, 96.0, 160,
+            [fg, fg * 0.72, fg * 0.32, fg * 0.12],
+            [0.055, 0.042, 0.028, 0.018], 72.0, 0.30,
+        )
+        pa2_trigger(
+            mut p.action,
+            g, 0.8 + 1.8 * lift, size, pan, 0.5 * wide, 120.0, gap,
+            [fg * 0.35, fg * 0.20, fg * 0.08, fg * 0.02],
+            [0.040, 0.025, 0.015, 0.010], 96.0, 0.35,
+        )
+        p.drop_heat = std.num.min(p.drop_heat + 0.6, 4.0)
+    }
+}
+
+priv fn arkp_piano_set_sustain(mut p: ArkpPianoCore, value: f32) {
+    let s = clamp_f32(value, 0.0, 1.0)
+    p.sustain = s
+    let contact = pg_contact(s)
+    for i in 0..ARKP_PN_VOICES {
+        if p.voices[i].active && !p.voices[i].held { arkp_piano_damp_voice(mut p, i, contact) }
+    }
+    p.bank.set_sustain(1.0 - contact)
+    let move_by = s - p.pedal_latch
+    if move_by.abs() > 0.16 {
+        p.pedal_latch = s
+        let mg = pj_gain(p.knobs.mech_noise)
+        if mg > 0.0 {
+            let amt = std.num.min(move_by.abs(), 1.0)
+            let wide = clamp_f32(p.knobs.stereo_width, 0.0, 1.0)
+            let g = pv_db(p.trim[19] + p.spec.pedal_db - 46.0) * mg * amt
+            if move_by > 0.0 {
+                let wg = g * 0.30
+                pa2_trigger(mut p.action, g, -3.6, 0.82, 0.0, 0.55 * wide, 180.0, 240,
+                    [wg * 1.15, wg * 0.72, wg * 0.28, wg * 0.10], [0.22, 0.17, 0.11, 0.07], 1100.0, 0.56)
+                // Gentle low wooden pedal-trapwork thump into the cabinet modes.
+                if p.spec.thump_db > -119.0 {
+                    let pt = pv_db(p.spec.thump_db + p.spec.pedal_db - 12.0) * mg * amt
+                    p.cab_y = p.cab_y + std.simd.f32x4.from_array([pt * 0.7, -pt * 0.5, pt * 0.3, -pt * 0.15])
+                    p.cab_on = true
+                }
+            } else {
+                let wg = g * 0.18
+                pa2_trigger(mut p.action, 0.78 * g, -2.5, 0.88, 0.0, 0.60 * wide, 140.0, 240,
+                    [wg * 0.9, wg * 0.55, wg * 0.22, wg * 0.06], [0.12, 0.09, 0.06, 0.04], 480.0, 0.42)
+                pa2_trigger(mut p.action, 0.55 * g, -1.8, 0.95, 0.0, 0.60 * wide, 160.0, 2100,
+                    [0.0; 4], [0.02; 4], 64.0, 0.45)
+            }
+        }
+    }
+}
+
+priv fn arkp_piano_set_params(mut p: ArkpPianoCore, vals: [f32]) {
+    for i in 0..std.num.min(vals.len(), PG_PARAMS) {
+        let s = pg_spec(i)
+        p.trim[i] = clamp_f32(vals[i], s.lo, s.hi)
+    }
+    arkp_piano_configure(mut p)
+}
