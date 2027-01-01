@@ -1,0 +1,652 @@
+/// Offline waveform restoration: constrained Burg-LPC/Janssen declipper (`DeclipSpec`,
+/// `DeclipReport`, `DeclipMonoResult`, `DeclipResult`, `declip_mono`, `declip`) and
+/// double-sided AR/MAD impulse decrackler (`DecrackleSpec`, `DecrackleReport`,
+/// `decrackle_mono`, `decrackle`). (`namespace sounds`, `caps: []`, `priv` prefixes `vdc_`, `vcr_`).
+namespace sounds
+
+priv const VDC_MIN_DB: f32 = -120.0
+priv const VDC_MAX_ORDER: u64 = 48
+priv const VDC_MAX_PEAK_MULT: f64 = 3.5
+priv const VDC_JANSSEN_PASSES: u64 = 3
+
+/// Settings for `declip_mono` and `declip` (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DeclipSpec {
+    /// Manual clipping ceiling in `[0.5, 0.999]` (also caps `auto_detect`).
+    pub threshold: f32 = 0.98
+    /// Automatically detect flat-topped hard-clip ceilings at or above `0.50`.
+    pub auto_detect: bool = true
+    /// Also detect flattened soft-clipped knees and adjacent saturated shoulders.
+    pub soft_clip: bool = true
+    /// Longest contiguous clipped run to reconstruct (samples).
+    pub max_run_samples: u32 = 160u32
+    /// Autoregressive LPC order for peak reconstruction (`4..=48`).
+    pub lpc_order: u32 = 24u32
+    /// Target peak ceiling in dBFS when reconstructed peaks exceed it (`> 0.0` skips scaling).
+    pub makeup_headroom_db: f32 = -1.0
+    /// Populate `residual` (`repaired - input`, before makeup gain) when true.
+    pub emit_residual: bool = false
+}
+
+/// Summary diagnostics returned by `declip_mono` and `declip` (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DeclipReport {
+    pub clipped_runs: u32 = 0u32
+    pub repaired_samples: u32 = 0u32
+    pub peak_before_db: f32 = -120.0
+    pub peak_after_db: f32 = -120.0
+    pub detected_threshold: f32 = 0.98
+    pub makeup_gain_db: f32 = 0.0
+}
+
+/// Mono output of `declip_mono`. `residual` is empty unless `spec.emit_residual`.
+pub struct DeclipMonoResult {
+    pub audio: Vec<f32>
+    pub residual: Vec<f32>
+    pub report: DeclipReport
+}
+
+/// Stereo `AudioBuffer` output of `declip`. `residual` is empty unless `spec.emit_residual`.
+pub struct DeclipResult {
+    pub audio: AudioBuffer
+    pub residual: AudioBuffer
+    pub report: DeclipReport
+}
+
+@derive(Copy)
+priv struct VdcRun {
+    s0: u64
+    s1: u64
+    sgn: f64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vdc_peak(x: [f32]) -> f32 {
+    let pk: f32 = 0.0
+    for i in 0..x.len() {
+        let v = x[i].abs()
+        if std.f32.is_finite(v) && v > pk { pk = v }
+    }
+    pk
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vdc_amp_db(a: f32) -> f32 {
+    if a > 1.0e-6 { lin_to_db(a.to_f64()) } else { VDC_MIN_DB }
+}
+
+/// Detects a flat-topped hard-clip ceiling in `x`, bounded above by `th_cfg`.
+@budget(max_heap_allocs: 0)
+priv fn vdc_detect_ceiling(x: [f32], pk: f32, th_cfg: f32, auto_detect: bool) -> f32 {
+    if !auto_detect || pk < 0.50 || x.len() < 8 { return th_cfg }
+    let near = pk * 0.9985
+    let tol_tight = pk * 1.0e-5
+    let tol_q16 = pk * 4.0e-5
+    let run_tight: u64 = 1
+    let run_q16: u64 = 1
+    let max_tight: u64 = 0
+    let max_q16: u64 = 0
+    let tight_pairs: u64 = 0
+    let flat_min = pk
+    for i in 1..x.len() {
+        let a = x[i].abs()
+        let prev = x[i - 1]
+        let same_sign = (x[i] >= 0.0) == (prev >= 0.0)
+        let d = (x[i] - prev).abs()
+        if same_sign && a >= near && prev.abs() >= near && d <= tol_tight {
+            run_tight += 1
+            if run_tight == 2 { tight_pairs += 1 }
+            if run_tight > max_tight { max_tight = run_tight }
+            if a < flat_min { flat_min = a }
+        } else {
+            run_tight = 1
+        }
+        if same_sign && a >= near && prev.abs() >= near && d <= tol_q16 {
+            run_q16 += 1
+            if run_q16 > max_q16 { max_q16 = run_q16 }
+            if a < flat_min { flat_min = a }
+        } else {
+            run_q16 = 1
+        }
+    }
+    if max_tight >= 3 || tight_pairs >= 4 || max_q16 >= 5 {
+        let det = clamp_f32(flat_min * 0.999, 0.49, 0.999)
+        if det < th_cfg { return det }
+    }
+    th_cfg
+}
+
+/// Builds a boolean mask of hard-clipped (and optionally soft-clipped) samples.
+priv fn vdc_build_mask(x: [f32], ceil: f32, soft_clip: bool) -> Vec<bool> {
+    let n = x.len()
+    let mask: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if x[i].abs() >= ceil { mask[i] = true }
+    }
+    if !soft_clip || n < 10 { return mask }
+    // Detect flattened soft-clipped plateaus just under `ceil` (steep shoulders, flat crown).
+    let knee_lo = ceil * 0.975
+    let flat_dx = ceil * 0.004
+    let i: u64 = 2
+    while i + 2 < n {
+        if !mask[i] && x[i].abs() >= knee_lo {
+            let pos = x[i] >= 0.0
+            let j = i
+            let max_dx: f32 = 0.0
+            while j + 2 < n && !mask[j] && (x[j] >= 0.0) == pos && x[j].abs() >= knee_lo {
+                if j > i {
+                    let d = (x[j] - x[j - 1]).abs()
+                    if d > max_dx { max_dx = d }
+                }
+                j += 1
+            }
+            if j - i >= 4 && max_dx <= flat_dx {
+                let sl = (x[i] - x[i - 2]).abs() * 0.5
+                let sr_d = (x[j + 1] - x[j - 1]).abs() * 0.5
+                let shoulder = if sl < sr_d { sl } else { sr_d }
+                if shoulder > max_dx * 4.0 && shoulder > ceil * 0.008 {
+                    for k in i..j { mask[k] = true }
+                }
+            }
+            i = if j > i { j } else { i + 1 }
+        } else {
+            i += 1
+        }
+    }
+    // Gently pull in immediately adjacent saturated shoulder samples (within 0.6% of ceiling).
+    let sh_lo = ceil * 0.994
+    for _ in 0..2 {
+        let k: u64 = 1
+        while k + 1 < n {
+            if !mask[k] && x[k].abs() >= sh_lo {
+                let l_hit = mask[k - 1] && (x[k - 1] >= 0.0) == (x[k] >= 0.0)
+                let r_hit = mask[k + 1] && (x[k + 1] >= 0.0) == (x[k] >= 0.0)
+                if l_hit || r_hit { mask[k] = true }
+            }
+            k += 1
+        }
+    }
+    mask
+}
+
+/// Extracts contiguous same-sign clipped runs up to `max_run` samples.
+priv fn vdc_collect_runs(x: [f32], mask: [bool], max_run: u64) -> Vec<VdcRun> {
+    let n = x.len()
+    let runs: Vec<VdcRun> = []
+    let i: u64 = 0
+    while i < n {
+        if !mask[i] { i += 1; continue }
+        let pos = x[i] >= 0.0
+        let s0 = i
+        while i < n && mask[i] && (x[i] >= 0.0) == pos { i += 1 }
+        let s1 = i
+        // Skip runs touching the very first/last sample with no clean flank on either side,
+        // or runs longer than `max_run`.
+        if s1 - s0 <= max_run && (s0 >= 2 || s1 + 2 <= n) {
+            runs.push(VdcRun { s0, s1, sgn: if pos { 1.0 } else { -1.0 } })
+        }
+    }
+    runs
+}
+
+/// Smooth cubic-Hermite arch constrained to `sgn * y >= ceil` and `|y| <= lim`.
+priv fn vdc_hermite_arch(x: [f32], run: VdcRun, ceil: f64, lim: f64) -> Vec<f64> {
+    let n = x.len()
+    let g = run.s1 - run.s0
+    let out: Vec<f64> = Vec.filled(g, run.sgn * ceil)
+    if run.s0 == 0 || run.s1 >= n {
+        return out
+    }
+    let y0 = x[run.s0 - 1].to_f64()
+    let y1 = x[run.s1].to_f64()
+    // 2nd-order one-sided slope estimates when 3 clean samples are available.
+    let m0_raw = if run.s0 >= 3 {
+        1.5 * y0 - 2.0 * x[run.s0 - 2].to_f64() + 0.5 * x[run.s0 - 3].to_f64()
+    } else if run.s0 >= 2 {
+        y0 - x[run.s0 - 2].to_f64()
+    } else {
+        0.0
+    }
+    let m1_raw = if run.s1 + 2 < n {
+        -1.5 * y1 + 2.0 * x[run.s1 + 1].to_f64() - 0.5 * x[run.s1 + 2].to_f64()
+    } else if run.s1 + 1 < n {
+        x[run.s1 + 1].to_f64() - y1
+    } else {
+        0.0
+    }
+    let sgn = run.sgn
+    let m0 = if m0_raw * sgn > 0.0 { m0_raw } else { 0.0 }
+    let m1 = if m1_raw * sgn < 0.0 { m1_raw } else { 0.0 }
+    let h = (g + 1).to_f64()
+    let max_slope = 4.0 * (lim - ceil) / h
+    let m0c = clamp_f64(m0, -max_slope, max_slope)
+    let m1c = clamp_f64(m1, -max_slope, max_slope)
+    for i in 0..g {
+        let t = (i + 1).to_f64() / h
+        let t2 = t * t
+        let t3 = t2 * t
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        let h10 = t3 - 2.0 * t2 + t
+        let h01 = -2.0 * t3 + 3.0 * t2
+        let h11 = t3 - t2
+        let v = h00 * y0 + h10 * h * m0c + h01 * y1 + h11 * h * m1c
+        let proj = if std.f64.is_finite(v) { clamp_f64(v * sgn, ceil, lim) * sgn } else { sgn * ceil }
+        out[i] = proj
+    }
+    out
+}
+
+/// Strictly stable Burg autoregressive estimator returning `a[0..=order]` (`a[0] = 1.0`).
+/// Zero window-edge bias makes it accurate on multi-harmonic tones and voiced vowels.
+priv fn vdc_burg_lpc(x: [f32], lo: u64, hi: u64, order: u64) -> Vec<f64> {
+    let a: Vec<f64> = Vec.filled(order + 1, 0.0)
+    a[0] = 1.0
+    if hi <= lo + 4 || order == 0 { return a }
+    let m = hi - lo
+    let p = if order >= m / 2 { m / 2 - 1 } else { order }
+    if p == 0 { return a }
+    let ef: Vec<f64> = Vec.filled(m, 0.0)
+    let eb: Vec<f64> = Vec.filled(m, 0.0)
+    let e0: f64 = 0.0
+    for i in 0..m {
+        let v = x[lo + i].to_f64()
+        ef[i] = v; eb[i] = v; e0 += v * v
+    }
+    if !(e0 > 1.0e-18) || !std.f64.is_finite(e0) { return a }
+    let tmp: Vec<f64> = Vec.filled(p + 1, 0.0)
+    let err = e0
+    for k in 1..=p {
+        let num: f64 = 0.0
+        let den: f64 = 0.0
+        for i in k..m {
+            let f = ef[i]
+            let b = eb[i - 1]
+            num += f * b
+            den += f * f + b * b
+        }
+        if !(den > 1.0e-18) || !std.f64.is_finite(den) { break }
+        let rc = -2.0 * num / (den * (1.0 + 1.0e-7))
+        if !std.f64.is_finite(rc) || rc.abs() >= 0.9995 { break }
+        for j in 1..k { tmp[j] = a[j] + rc * a[k - j] }
+        for j in 1..k { a[j] = tmp[j] }
+        a[k] = rc
+        let i = m
+        while i > k {
+            i -= 1
+            let f = ef[i]
+            let b = eb[i - 1]
+            ef[i] = f + rc * b
+            eb[i] = b + rc * f
+        }
+        err *= 1.0 - rc * rc
+        if err <= 1.0e-12 * e0 { break }
+    }
+    a
+}
+
+/// Reconstructs hard- and soft-clipped peaks on mono `x` using constrained iterative
+/// Burg-LPC / Janssen LSAR interpolation (with cubic-Hermite initialization and fallback).
+pub fn declip_mono(x: [f32], sr: SampleRate, spec: DeclipSpec) -> DeclipMonoResult {
+    let n = x.len()
+    let th_cfg = clamp_f32(vf_fin(spec.threshold, 0.98), 0.5, 0.999)
+    let rep = DeclipReport { detected_threshold: th_cfg }
+    if n < 8 {
+        let pk0 = vdc_peak(x)
+        rep.peak_before_db = vdc_amp_db(pk0)
+        rep.peak_after_db = rep.peak_before_db
+        let res = if spec.emit_residual { Vec.filled(n, 0.0f32) } else { [] }
+        return DeclipMonoResult { audio: vs_copy_f32(x), residual: res, report: rep }
+    }
+    let clean = sanitize_mono(x)
+    let pk_in = vdc_peak(clean.view_of())
+    rep.peak_before_db = vdc_amp_db(pk_in)
+    let ceil = vdc_detect_ceiling(clean.view_of(), pk_in, th_cfg, spec.auto_detect)
+    rep.detected_threshold = ceil
+
+    let max_run = std.num.max(1u64, std.num.min(spec.max_run_samples.to_u64(), 1024u64))
+    let mask = vdc_build_mask(clean.view_of(), ceil, spec.soft_clip)
+    let runs = vdc_collect_runs(clean.view_of(), mask.view_of(), max_run)
+    if runs.is_empty() {
+        rep.peak_after_db = rep.peak_before_db
+        let res = if spec.emit_residual { Vec.filled(n, 0.0f32) } else { [] }
+        return DeclipMonoResult { audio: clean, residual: res, report: rep }
+    }
+
+    let ceil64 = ceil.to_f64()
+    let lim64 = ceil64 * VDC_MAX_PEAK_MULT
+    let lim32 = lim64.to_f32()
+    let out = vs_copy_f32(clean.view_of())
+    let arches: Vec<Vec<f64>> = []
+    let repaired: u64 = 0
+    for ri in 0..runs.len() {
+        let r = runs[ri]
+        let arch = vdc_hermite_arch(clean.view_of(), r, ceil64, lim64)
+        for i in 0..(r.s1 - r.s0) { out[r.s0 + i] = arch[i].to_f32() }
+        repaired += r.s1 - r.s0
+        arches.push(arch)
+    }
+
+    let base_ctx = std.num.max(256u64, std.num.min(sr.frames_ms(12.0), 1024u64))
+    let ord_req = std.num.max(4u64, std.num.min(spec.lpc_order.to_u64(), VDC_MAX_ORDER))
+    let work: Vec<f32> = vs_copy_f32(out.view_of())
+
+    for _pass in 0..VDC_JANSSEN_PASSES {
+        for ri in 0..runs.len() {
+            let r = runs[ri]
+            let g = r.s1 - r.s0
+            if g <= 2 || r.s0 < 4 || r.s1 + 4 > n { continue }
+            let ctx = std.num.max(base_ctx, std.num.min(g * 4, 1024u64))
+            let c0 = if r.s0 > ctx { r.s0 - ctx } else { 0 }
+            let c1 = if r.s1 + ctx < n { r.s1 + ctx } else { n }
+            if c1 - c0 < ord_req * 3 { continue }
+            let a = vdc_burg_lpc(out.view_of(), c0, c1, ord_req)
+            // Copy local slice into `work` so `vs_ar_solve_*` reads the latest context cleanly.
+            for k in c0..c1 { work[k] = out[k] }
+            if g <= VS_AR_LSAR_MAX {
+                vs_ar_solve_lsar(mut work, r.s0, g, a.view_of(), lim32)
+            } else {
+                vs_ar_solve_blend(mut work, r.s0, g, a.view_of(), lim32)
+            }
+            // Check whether AR stayed plausibly above the clip ceiling and did not blow up.
+            let ar_pk: f64 = 0.0
+            let bad = for i in 0..g {
+                let v = work[r.s0 + i].to_f64()
+                if !std.f64.is_finite(v) || v.abs() >= lim64 * 0.995 { break true }
+                let sv = v * r.sgn
+                if sv > ar_pk { ar_pk = sv }
+            } else { false }
+            let arch = arches[ri].view_of()
+            let arch_pk: f64 = ceil64
+            for i in 0..g {
+                let sv = arch[i] * r.sgn
+                if sv > arch_pk { arch_pk = sv }
+            }
+            if bad || (ar_pk <= ceil64 * 1.002 && arch_pk > ceil64 * 1.02) {
+                for i in 0..g { out[r.s0 + i] = arch[i].to_f32() }
+            } else {
+                // Project onto the feasible half-space `sgn * y >= ceil` (keeping smooth edges).
+                let use_blend = g > VS_AR_LSAR_MAX
+                for i in 0..g {
+                    let v = work[r.s0 + i].to_f64()
+                    let sv = v * r.sgn
+                    let proj = if sv < ceil64 {
+                        if use_blend { arch[i] } else { r.sgn * ceil64 }
+                    } else {
+                        clamp_f64(sv, ceil64, lim64) * r.sgn
+                    }
+                    out[r.s0 + i] = proj.to_f32()
+                }
+            }
+        }
+    }
+
+    let residual: Vec<f32> = if spec.emit_residual {
+        let d: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n { d[i] = out[i] - clean[i] }
+        d
+    } else { [] }
+
+    let pk_rec = vdc_peak(out.view_of())
+    let hr_db = vf_fin(spec.makeup_headroom_db, -1.0)
+    if hr_db <= 0.0 && pk_rec > 1.0e-6 {
+        let tgt = db_to_lin(clamp_f32(hr_db, -24.0, 0.0))
+        if pk_rec > tgt {
+            let g = tgt / pk_rec
+            for i in 0..n { out[i] *= g }
+            rep.makeup_gain_db = lin_to_db(g.to_f64())
+        }
+    }
+    rep.clipped_runs = runs.len().to_u32()
+    rep.repaired_samples = repaired.to_u32()
+    rep.peak_after_db = vdc_amp_db(vdc_peak(out.view_of()))
+    DeclipMonoResult { audio: out, residual, report: rep }
+}
+
+/// Reconstructs clipped peaks on a mono or stereo `AudioBuffer` with linked makeup headroom.
+pub fn declip(buf: AudioBuffer, spec: DeclipSpec) -> DeclipResult {
+    let sr = voice_rate(buf)
+    let sr_u = buf.sample_rate
+    if buf.frames() == 0 {
+        return DeclipResult {
+            audio: AudioBuffer.silent(sr_u, 0),
+            residual: AudioBuffer.silent(sr_u, 0),
+            report: DeclipReport { detected_threshold: clamp_f32(spec.threshold, 0.5, 0.999) },
+        }
+    }
+    if buf_is_mono(buf) {
+        let ch = channel_from_buf(buf, 0)
+        let r = declip_mono(ch.view_of(), sr, spec)
+        let res_b = if spec.emit_residual { buf_from_mono(sr_u, r.residual.view_of()) }
+            else { AudioBuffer.silent(sr_u, 0) }
+        return DeclipResult { audio: buf_from_mono(sr_u, r.audio.view_of()), residual: res_b, report: r.report }
+    }
+    // Disable per-channel makeup so L and R receive identical linked headroom attenuation.
+    let sub = spec
+    sub.makeup_headroom_db = 1.0
+    let rl = declip_mono(channel_from_buf(buf, 0).view_of(), sr, sub)
+    let rr = declip_mono(channel_from_buf(buf, 1).view_of(), sr, sub)
+    let ol = rl.audio
+    let or_ = rr.audio
+    let pk_l = vdc_peak(ol.view_of())
+    let pk_r = vdc_peak(or_.view_of())
+    let pk_rec = if pk_l > pk_r { pk_l } else { pk_r }
+    let gain_db: f32 = 0.0
+    let hr_db = vf_fin(spec.makeup_headroom_db, -1.0)
+    if hr_db <= 0.0 && pk_rec > 1.0e-6 {
+        let tgt = db_to_lin(clamp_f32(hr_db, -24.0, 0.0))
+        if pk_rec > tgt {
+            let g = tgt / pk_rec
+            for i in 0..ol.len() { ol[i] *= g; or_[i] *= g }
+            gain_db = lin_to_db(g.to_f64())
+        }
+    }
+    let pk_after = std.num.max(vdc_peak(ol.view_of()), vdc_peak(or_.view_of()))
+    let rep = DeclipReport {
+        clipped_runs: rl.report.clipped_runs + rr.report.clipped_runs,
+        repaired_samples: rl.report.repaired_samples + rr.report.repaired_samples,
+        peak_before_db: std.num.max(rl.report.peak_before_db, rr.report.peak_before_db),
+        peak_after_db: vdc_amp_db(pk_after),
+        detected_threshold: std.num.min(rl.report.detected_threshold, rr.report.detected_threshold),
+        makeup_gain_db: gain_db,
+    }
+    let res_b = if spec.emit_residual {
+        buf_from_lr(sr_u, rl.residual.view_of(), rr.residual.view_of())
+    } else { AudioBuffer.silent(sr_u, 0) }
+    DeclipResult { audio: buf_from_lr(sr_u, ol.view_of(), or_.view_of()), residual: res_b, report: rep }
+}
+
+// ── Decrackle (dense 1..8 sample broadband impulses via double-sided AR/MAD) ─
+
+/// Settings for `decrackle_mono` and `decrackle` (20 bytes, `Copy`).
+/// `sensitivity <= 0.0` is a bit-identical bypass.
+@derive(Copy, Eq, Show)
+pub struct DecrackleSpec {
+    /// Detection sensitivity in `[0.0, 10.0]` (`5.0` balanced, `<= 0.0` off).
+    pub sensitivity: f32 = 5.0
+    /// Maximum impulse width in samples (`1..=16`). Longer bursts are preserved as transients.
+    pub max_width_samples: u32 = 8u32
+    /// Minimum residual amplitude in dBFS considered for crackle removal.
+    pub min_amp_db: f32 = -68.0
+    /// Autoregressive order for residual detection and gap interpolation (`4..=24`).
+    pub lpc_order: u32 = 12u32
+    /// Number of detection/repair passes (`1..=4`) for dense crackle.
+    pub passes: u32 = 2u32
+}
+
+/// Summary diagnostics returned by `decrackle_mono` and `decrackle` (12 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DecrackleReport {
+    pub impulses_found: u32 = 0u32
+    pub repaired_samples: u32 = 0u32
+    pub max_residual_db: f32 = -120.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vcr_median_slice(src: [f32], a: u64, b: u64, mut scratch: Vec<f32>) -> f32 {
+    let cnt = b - a
+    if cnt == 0 { return 0.0 }
+    for i in 0..cnt { scratch[i] = src[a + i] }
+    // Insertion sort on small local windows (<= 129) avoids heap allocation.
+    for i in 1..cnt {
+        let v = scratch[i]
+        let j = i
+        while j > 0 && scratch[j - 1] > v {
+            scratch[j] = scratch[j - 1]
+            j -= 1
+        }
+        scratch[j] = v
+    }
+    scratch[cnt / 2]
+}
+
+/// Computes double-sided AR prediction error `min(|e_fwd|, |e_bwd|)` so an impulse at `i`
+/// spikes sharply at `i` without leaving a trailing `p`-sample AR echo.
+priv fn vcr_double_ar_err(x: [f32], frame_len: u64, order: u64) -> Vec<f32> {
+    let n = x.len()
+    let err: Vec<f32> = Vec.filled(n, 0.0)
+    let hop = frame_len / 2
+    let pos: u64 = 0
+    while pos < n {
+        let f0 = if pos > order { pos - order } else { 0 }
+        let f1 = std.num.min(n, pos + frame_len)
+        if f1 - f0 <= order * 3 { break }
+        let (a, _) = lpc_levinson(x[f0..f1], order)
+        let w0 = if pos == 0 { order } else { pos }
+        let w1 = std.num.min(n - order, if pos + frame_len >= n { n - order } else { pos + hop })
+        for i in w0..w1 {
+            let ef = x[i].to_f64()
+            let eb = x[i].to_f64()
+            for k in 1..=order {
+                ef += a[k] * x[i - k].to_f64()
+                eb += a[k] * x[i + k].to_f64()
+            }
+            let af = ef.abs()
+            let ab = eb.abs()
+            // For multi-sample impulses (2..8 samples), `ef` spikes at the start and `eb` at the end;
+            // blend `min` with a high-pass 2nd-difference guard so both 1-sample and 4-sample ticks show.
+            let d2 = (x[i].to_f64() - 0.5 * (x[i - 1].to_f64() + x[i + 1].to_f64())).abs()
+            let mn = if af < ab { af } else { ab }
+            let mx = if af > ab { af } else { ab }
+            let comb = if mn > 0.35 * mx { mn } else { std.num.min(mx, d2) }
+            err[i] = if std.f64.is_finite(comb) { comb.to_f32() } else { 0.0 }
+        }
+        if pos + frame_len >= n { break }
+        pos += hop
+    }
+    err
+}
+
+/// Removes dense, low-amplitude 1..`max_width_samples` broadband impulses on mono `x`.
+/// Preserves clean tones/vowels and longer transients; bit-identical when `sensitivity <= 0.0`.
+pub fn decrackle_mono(x: [f32], sr: SampleRate, spec: DecrackleSpec) -> (Vec<f32>, DecrackleReport) {
+    let rep = DecrackleReport {}
+    let n = x.len()
+    let sens = vf_fin(spec.sensitivity, 5.0)
+    if n < 64 || sens <= 0.0 { return (vs_copy_f32(x), rep) }
+    let s_cl = clamp_f32(sens, 0.1, 10.0)
+    let max_w = std.num.max(1u64, std.num.min(spec.max_width_samples.to_u64(), 16u64))
+    let order = std.num.max(4u64, std.num.min(spec.lpc_order.to_u64(), 24u64))
+    if n <= order * 4 { return (vs_copy_f32(x), rep) }
+    let passes = std.num.max(1u64, std.num.min(spec.passes.to_u64(), 4u64))
+    let min_amp = db_to_lin(clamp_f32(vf_fin(spec.min_amp_db, -68.0), -96.0, -12.0))
+    // Sensitivity 1 -> k=11.0 (very gentle), 5 -> k=6.2, 10 -> k=3.6.
+    let k_mad = clamp_f32(12.2 - 0.86 * s_cl - if s_cl > 5.0 { 0.0 } else { 0.34 * (5.0 - s_cl) }, 3.5, 13.0)
+    let rel_floor = clamp_f32(0.012 - 0.0008 * s_cl, 0.003, 0.014)
+    let frame_len = std.num.max(256u64, std.num.min(sr.frames_ms(22.0), 2048u64))
+    let blk: u64 = 32
+    let half_w: u64 = 48
+    let scratch: Vec<f32> = Vec.filled(half_w * 2 + 2, 0.0)
+
+    let out = sanitize_mono(x)
+    let orig = vs_copy_f32(out.view_of())
+    let flag: Vec<bool> = Vec.filled(n, false)
+    let total_imp: u64 = 0
+    let total_samp: u64 = 0
+
+    for _p in 0..passes {
+        let err = vcr_double_ar_err(out.view_of(), frame_len, order)
+        for i in 0..n { flag[i] = false }
+        let b0: u64 = order
+        while b0 + order < n {
+            let b1 = std.num.min(n - order, b0 + blk)
+            let mid = (b0 + b1) / 2
+            let wa = if mid > half_w + order { mid - half_w } else { order }
+            let wb = std.num.min(n - order, mid + half_w)
+            let mad = vcr_median_slice(err.view_of(), wa, wb, mut scratch)
+            let sq: f64 = 0.0
+            for j in wa..wb { let v = out[j].to_f64(); sq += v * v }
+            let rms = std.f64.sqrt(sq / std.num.max(1u64, wb - wa).to_f64()).to_f32()
+            let sigma = std.num.max(1.4826 * mad, rms * rel_floor)
+            let th = std.num.max(k_mad * sigma, min_amp)
+            for i in b0..b1 {
+                if err[i] > th { flag[i] = true }
+            }
+            b0 = b1
+        }
+        let pass_hits: u64 = 0
+        let i: u64 = order
+        while i + order < n {
+            if !flag[i] { i += 1; continue }
+            let s0 = i
+            let s1 = i + 1
+            // Merge flagged samples separated by at most 1 clean sample (e.g. bipolar ticks).
+            while s1 + order < n {
+                if flag[s1] { s1 += 1 }
+                else if s1 + 1 + order < n && flag[s1 + 1] && (s1 + 2 - s0) <= max_w { s1 += 2 }
+                else { break }
+            }
+            let len = s1 - s0
+            if len <= max_w {
+                // Guard against sustained broadband transients (stops, snare hits, dense fricatives).
+                let fa = if s0 > 16 { s0 - 16 } else { 0 }
+                let fb = std.num.min(n, s1 + 16)
+                let flank_hits: u64 = 0
+                let flank_tot = (s0 - fa) + (fb - s1)
+                for j in fa..s0 { if flag[j] { flank_hits += 1 } }
+                for j in s1..fb { if flag[j] { flank_hits += 1 } }
+                if flank_tot == 0 || flank_hits * 5 <= flank_tot * 2 {
+                    ar_interp_gap(mut out, s0, len, order)
+                    pass_hits += 1
+                    total_imp += 1
+                    total_samp += len
+                }
+            }
+            i = s1 + 1
+        }
+        if pass_hits == 0 { break }
+    }
+
+    if total_imp == 0 {
+        return (vs_copy_f32(x), rep)
+    }
+    let max_d: f32 = 0.0
+    for i in 0..n {
+        let d = (orig[i] - out[i]).abs()
+        if d > max_d { max_d = d }
+    }
+    rep.impulses_found = total_imp.to_u32()
+    rep.repaired_samples = total_samp.to_u32()
+    rep.max_residual_db = vdc_amp_db(max_d)
+    (out, rep)
+}
+
+/// Removes dense short broadband impulses on a mono or stereo `AudioBuffer`.
+pub fn decrackle(buf: AudioBuffer, spec: DecrackleSpec) -> (AudioBuffer, DecrackleReport) {
+    let sr = voice_rate(buf)
+    let sr_u = buf.sample_rate
+    if buf.frames() == 0 { return (AudioBuffer.silent(sr_u, 0), DecrackleReport {}) }
+    if buf_is_mono(buf) {
+        let (y, r) = decrackle_mono(channel_from_buf(buf, 0).view_of(), sr, spec)
+        return (buf_from_mono(sr_u, y.view_of()), r)
+    }
+    let (yl, rl) = decrackle_mono(channel_from_buf(buf, 0).view_of(), sr, spec)
+    let (yr, rr) = decrackle_mono(channel_from_buf(buf, 1).view_of(), sr, spec)
+    let rep = DecrackleReport {
+        impulses_found: rl.impulses_found + rr.impulses_found,
+        repaired_samples: rl.repaired_samples + rr.repaired_samples,
+        max_residual_db: std.num.max(rl.max_residual_db, rr.max_residual_db),
+    }
+    (buf_from_lr(sr_u, yl.view_of(), yr.view_of()), rep)
+}

@@ -1,0 +1,407 @@
+/// Formant-transfer vocal FX: LPC `talkbox` (`TalkboxCarrier`, `TalkboxSpec`,
+/// `talkbox_carrier`, `talkbox`) and upgraded STFT-ERB `vocode32` (`Vocoder32Spec`,
+/// `vocode32`). (`namespace sounds`, `caps: []`, `priv` prefix `vtb_`).
+namespace sounds
+
+priv const VTB_LPC_GAMMA: f64 = 0.992
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vtb_tanh(x: f64) -> f64 {
+    let xc = clamp_f64(x, -12.0, 12.0)
+    let e = std.f64.exp(2.0 * xc)
+    (e - 1.0) / (e + 1.0)
+}
+
+// ── Talkbox (LPC formant-envelope transfer onto internal/external carrier) ──
+
+/// Built-in or external carrier selection for `talkbox`.
+@derive(Copy, Eq, Show)
+pub enum TalkboxCarrier {
+    Saw,
+    Pulse,
+    Chord,
+    Guitar,
+    External,
+}
+
+/// Settings for `talkbox` (32 bytes, `Copy`). `mix <= 0.0` returns a copy of `modulator`.
+@derive(Copy, Eq, Show)
+pub struct TalkboxSpec {
+    pub carrier: TalkboxCarrier = .Saw
+    pub carrier_hz: f32 = 110.0
+    /// LPC order (`0` = auto `clamp(2 + sr/1000, 14, 48)`).
+    pub lpc_order: u32 = 0u32
+    /// Optional formant shift in semitones (`-12..=12`).
+    pub formant_shift_st: f32 = 0.0
+    /// Unvoiced consonant/sibilance blend from `modulator` (`0..=1`).
+    pub sibilance_blend: f32 = 0.35
+    /// Carrier tilt / high-formant clarity (`0..=1`).
+    pub brightness: f32 = 0.65
+    /// Gentle output saturation (`0..=1`).
+    pub drive: f32 = 0.15
+    pub mix: f32 = 1.0
+}
+
+/// Generates a deterministic band-limited internal carrier for `talkbox`.
+pub fn talkbox_carrier(kind: TalkboxCarrier, hz: f32, frames: u64, sr: SampleRate) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames, 0.0)
+    if frames == 0 || kind is .External { return out }
+    let sr_hz = sr.hz()
+    let f0 = clamp_f64(vf_fin(hz, 110.0).to_f64(), 30.0, 0.25 * sr_hz)
+    let dt = f0 / sr_hz
+    match kind {
+        .Saw => {
+            let p0: f64 = 0.0; let p1: f64 = 0.37
+            let dt1 = dt * 1.0035
+            for i in 0..frames {
+                out[i] = (0.65 * vo_saw(p0, dt) + 0.35 * vo_saw(p1, dt1)).to_f32()
+                p0 = vo_wrap01(p0 + dt); p1 = vo_wrap01(p1 + dt1)
+            }
+        }
+        .Pulse => {
+            let p0: f64 = 0.0
+            for i in 0..frames {
+                let pw = 0.32 + 0.14 * std.f64.sin(std.f64.TAU * 0.6 * i.to_f64() / sr_hz)
+                out[i] = vo_pulse(p0, dt, pw).to_f32()
+                p0 = vo_wrap01(p0 + dt)
+            }
+        }
+        .Chord => {
+            // Root, fifth, octave, and minor/major-neutral 9th-free warm major third.
+            let mults: [f64; 4] = [1.0, 1.4983, 2.0, 1.2599]
+            let ph: [f64; 4] = [0.0, 0.19, 0.41, 0.73]
+            for i in 0..frames {
+                let s: f64 = 0.0
+                for v in 0..4 {
+                    let dv = dt * mults[v]
+                    if dv < 0.45 { s += vo_saw(ph[v], dv) }
+                    ph[v] = vo_wrap01(ph[v] + dv)
+                }
+                out[i] = (0.28 * s).to_f32()
+            }
+        }
+        .Guitar => {
+            let p0: f64 = 0.0; let p1: f64 = 0.25
+            let lp = RateBiquad.lowpass(sr, clamp_f32(5200.0, 800.0, (0.44 * sr_hz).to_f32()), 0.85)
+            for i in 0..frames {
+                let raw = 0.55 * vo_saw(p0, dt) + 0.45 * vo_pulse(p1, dt * 1.0015, 0.28)
+                let drv = vtb_tanh(raw * 2.6) * 0.7
+                out[i] = lp.step(drv.to_f32())
+                p0 = vo_wrap01(p0 + dt); p1 = vo_wrap01(p1 + dt * 1.0015)
+            }
+        }
+        .External => {}
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtb_lpc_filter_frame(
+    exc: [f64], a: [f64], order: u64, cap: f64, mut y: Vec<f64>,
+) -> f64 {
+    let n = exc.len()
+    let sq: f64 = 0.0
+    for i in 0..n {
+        let s = exc[i]
+        let kmax = if i < order { i } else { order }
+        for k in 1..=kmax { s -= a[k] * y[i - k] }
+        if !std.f64.is_finite(s) { s = 0.0 }
+        else if s > cap { s = cap }
+        else if s < -cap { s = -cap }
+        y[i] = s
+        sq += s * s
+    }
+    sq
+}
+
+/// Imprints the LPC vocal-tract formant envelope of `modulator` onto an internal or external
+/// `carrier`, blending crisp unvoiced consonants/sibilance.
+pub fn talkbox(modulator: [f32], carrier: [f32], sr: SampleRate, spec: TalkboxSpec) -> Vec<f32> {
+    let n = modulator.len()
+    let mix = clamp_f32(vf_fin(spec.mix, 1.0), 0.0, 1.0)
+    if n < 64 || mix <= 0.0 { return vs_copy_f32(modulator) }
+    let mod_c = sanitize_mono(modulator)
+    let in_rms = vo_rms_mono(mod_c.view_of())
+    if !(in_rms > 1.0e-8) { return Vec.filled(n, 0.0) }
+
+    let car_buf = if spec.carrier is .External && carrier.len() > 0 {
+        let c: Vec<f32> = Vec.filled(n, 0.0)
+        let cl = carrier.len()
+        for i in 0..n {
+            let v = carrier[i % cl]
+            c[i] = if std.f32.is_finite(v) { v } else { 0.0 }
+        }
+        c
+    } else {
+        let kind = if spec.carrier is .External { TalkboxCarrier.Saw } else { spec.carrier }
+        talkbox_carrier(kind, spec.carrier_hz, n, sr)
+    }
+
+    let sr_hz = sr.hz()
+    let bright = clamp_f32(vf_fin(spec.brightness, 0.65), 0.0, 1.0).to_f64()
+    // Pre-emphasize modulator for crisp F2/F3 LPC estimation and flatten carrier tilt.
+    let pre_m: Vec<f32> = Vec.filled(n, 0.0)
+    let pre_c: Vec<f32> = Vec.filled(n, 0.0)
+    let c_pe = 0.55 + 0.38 * bright
+    for i in 0..n {
+        let pm = if i > 0 { mod_c[i - 1].to_f64() } else { 0.0 }
+        let pc = if i > 0 { car_buf[i - 1].to_f64() } else { 0.0 }
+        pre_m[i] = (mod_c[i].to_f64() - 0.94 * pm).to_f32()
+        pre_c[i] = (car_buf[i].to_f64() - c_pe * pc).to_f32()
+    }
+
+    let win_len = std.num.max(128u64, std.num.min(sr.frames_ms(25.0), 4096u64))
+    let hop = win_len / 2
+    let ord_auto = (2u32 + sr.hz_u32() / 1000u32).to_u64()
+    let ord_raw = if spec.lpc_order == 0u32 { ord_auto } else { spec.lpc_order.to_u64() }
+    let order = std.num.min(win_len / 4, std.num.max(8u64, std.num.min(ord_raw, 48u64)))
+    let win: Vec<f32> = Vec.filled(win_len, 0.0)
+    let wstep = std.f64.TAU / win_len.to_f64()
+    for k in 0..win_len { win[k] = (0.5 - 0.5 * std.f64.cos(k.to_f64() * wstep)).to_f32() }
+
+    let acc: Vec<f32> = Vec.filled(n, 0.0)
+    let wsum: Vec<f32> = Vec.filled(n, 0.0)
+    let mf: Vec<f32> = Vec.filled(win_len, 0.0)
+    let cf: Vec<f32> = Vec.filled(win_len, 0.0)
+    let exc: Vec<f64> = Vec.filled(win_len, 0.0)
+    let y: Vec<f64> = Vec.filled(win_len, 0.0)
+    let n_i = n.to_i64()
+    let half_i = hop.to_i64()
+    let nf = (n + hop - 1) / hop + 1
+
+    for f in 0..nf {
+        let base = (f * hop).to_i64() - half_i
+        let m_sq: f64 = 0.0; let c_sq: f64 = 0.0
+        for k in 0..win_len {
+            let idx = base + k.to_i64()
+            let mv = if idx >= 0 && idx < n_i { pre_m[idx.to_u64()] } else { 0.0 }
+            let cv = if idx >= 0 && idx < n_i { pre_c[idx.to_u64()] } else { 0.0 }
+            let mw = mv * win[k]
+            let cw = cv * win[k]
+            mf[k] = mw; cf[k] = cw
+            m_sq += mw.to_f64() * mw.to_f64()
+            c_sq += cw.to_f64() * cw.to_f64()
+        }
+        if m_sq > 1.0e-12 && c_sq > 1.0e-12 {
+            let (am, _) = lpc_levinson(mf.view_of(), order)
+            // Bandwidth expansion guarantees stability and smooth vocal-tract peaks.
+            let gk: f64 = 1.0
+            for k in 1..=order { gk *= VTB_LPC_GAMMA; am[k] *= gk }
+            // Lightly whiten carrier with a 6th-order inverse LPC filter so its own tilt yields to formants.
+            let c_ord: u64 = 6
+            let (ac, _) = lpc_levinson(cf.view_of(), c_ord)
+            for k in 0..win_len {
+                let s = cf[k].to_f64()
+                let km = if k < c_ord { k } else { c_ord }
+                for j in 1..=km { s += ac[j] * cf[k - j].to_f64() }
+                exc[k] = s
+            }
+            let y_sq = vtb_lpc_filter_frame(exc.view_of(), am.view_of(), order, 32.0, mut y)
+            let sc = if y_sq > 1.0e-14 { std.f64.sqrt(m_sq / y_sq) } else { 0.0 }
+            for k in 0..win_len {
+                let idx = base + k.to_i64()
+                if idx >= 0 && idx < n_i {
+                    let u = idx.to_u64()
+                    let wk = win[k]
+                    acc[u] += (y[k] * sc).to_f32() * wk
+                    wsum[u] += wk * wk
+                }
+            }
+        } else {
+            for k in 0..win_len {
+                let idx = base + k.to_i64()
+                if idx >= 0 && idx < n_i {
+                    let u = idx.to_u64()
+                    wsum[u] += win[k] * win[k]
+                }
+            }
+        }
+    }
+
+    // De-emphasize and normalize.
+    let wet: Vec<f32> = Vec.filled(n, 0.0)
+    let de_z: f64 = 0.0
+    let de_c = 0.90 - 0.14 * bright
+    for i in 0..n {
+        let v = if wsum[i] > 1.0e-6 { (acc[i] / wsum[i]).to_f64() } else { 0.0 }
+        de_z = v + de_c * de_z
+        wet[i] = de_z.to_f32()
+    }
+    let fsemi = clamp_f32(vf_fin(spec.formant_shift_st, 0.0), -12.0, 12.0)
+    if fsemi.abs() > 0.05 {
+        let empty_tr = PitchTrack.empty(sr.hz_u32(), 256u32)
+        wet = vf_formant_warp_unvoiced(wet.view_of(), sr, empty_tr, fsemi)
+    }
+    vf_match_rms(mut wet, in_rms)
+
+    // Blend crisp unvoiced consonants/sibilance from the original modulator.
+    let sib = clamp_f32(vf_fin(spec.sibilance_blend, 0.35), 0.0, 1.0)
+    if sib > 0.001 && sr_hz >= 10000.0 {
+        let hp_hz = clamp_f32(3600.0, 1500.0, (0.38 * sr_hz).to_f32())
+        let mod_hp = filtfilt_hp(mod_c.view_of(), sr, hp_hz, 2u32)
+        let uvm = vo_unvoiced_mask(mod_c.view_of(), sr)
+        for i in 0..n {
+            let u = if i < uvm.len() { uvm[i] } else { 0.0 }
+            let w = sib * u
+            wet[i] = wet[i] * (1.0 - 0.5 * w) + mod_hp[i] * w
+        }
+    }
+    let drv = clamp_f32(vf_fin(spec.drive, 0.15), 0.0, 1.0).to_f64()
+    if drv > 0.001 {
+        let g = 1.0 + 3.5 * drv
+        let inv = 1.0 / vtb_tanh(g)
+        for i in 0..n { wet[i] = (vtb_tanh(wet[i].to_f64() * g) * inv).to_f32() }
+    }
+    let out = mod_c
+    vx_mix_inplace(mut out, wet.view_of(), mix)
+    out
+}
+
+// ── Vocoder32 (STFT-ERB vocoder with formant shift, freeze, sibilance bypass) ─
+
+/// Settings for `vocode32` (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct Vocoder32Spec {
+    pub band_count: u32 = 32u32
+    pub lo_hz: f32 = 80.0
+    pub hi_hz: f32 = 12000.0
+    pub attack_ms: f32 = 2.5
+    pub release_ms: f32 = 22.0
+    pub formant_shift_st: f32 = 0.0
+    pub sibilance_bypass: f32 = 0.40
+    /// When `>= 0.0`, latches and freezes the modulator formant envelope at `freeze_at_s`.
+    pub freeze_at_s: f32 = -1.0
+    pub mix: f32 = 1.0
+}
+
+priv fn vtb_voc32_ch(
+    mod_env: [f32], nb: u64, b_k0: [u64], b_k1: [u64],
+    car: [f32], n_fft: u64, hop: u64, shift_r: f64, b_hz: [f64],
+) -> Vec<f32> {
+    let gc = stft_forward(car, n_fft, hop)
+    let nf = gc.frames; let bins = gc.bins
+    let env_nf = mod_env.len() / nb
+    for f in 0..nf {
+        let ef = if f < env_nf { f } else { env_nf - 1 }
+        let row = f * bins
+        for b in 0..nb {
+            let k0 = b_k0[b]; let k1 = b_k1[b]
+            let c_sq: f64 = 0.0
+            for k in k0..k1 {
+                let r = gc.re[row + k].to_f64(); let m = gc.im[row + k].to_f64()
+                c_sq += r * r + m * m
+            }
+            let c_rms = std.f64.sqrt(c_sq / std.num.max(1u64, k1 - k0).to_f64())
+            // Read modulator envelope at `hz / shift_r` for exact formant shifting.
+            let src_hz = b_hz[b] / shift_r
+            let sb: u64 = 0
+            while sb + 1 < nb && b_hz[sb + 1] < src_hz { sb += 1 }
+            let m_rms = if sb + 1 < nb && b_hz[sb + 1] > b_hz[sb] {
+                let t = clamp_f64((src_hz - b_hz[sb]) / (b_hz[sb + 1] - b_hz[sb]), 0.0, 1.0)
+                mod_env[ef * nb + sb].to_f64() * (1.0 - t) + mod_env[ef * nb + sb + 1].to_f64() * t
+            } else { mod_env[ef * nb + sb].to_f64() }
+            let g = if c_rms > 1.0e-7 { clamp_f64(m_rms / c_rms, 0.0, 16.0).to_f32() } else { 0.0 }
+            for k in k0..k1 {
+                gc.re[row + k] = gc.re[row + k] * g
+                gc.im[row + k] = gc.im[row + k] * g
+            }
+        }
+        for k in 0..b_k0[0] { gc.re[row + k] = 0.0; gc.im[row + k] = 0.0 }
+        for k in b_k1[nb - 1]..bins { gc.re[row + k] = 0.0; gc.im[row + k] = 0.0 }
+    }
+    stft_inverse(gc)
+}
+
+/// Upgraded 8..48-band ERB vocoder with `formant_shift_st`, `freeze_at_s`, and `sibilance_bypass`.
+pub fn vocode32(modulator: [f32], carrier: AudioBuffer, spec: Vocoder32Spec) -> AudioBuffer {
+    let n = modulator.len()
+    let sr = voice_rate(carrier)
+    let sr_u = sr.hz_u32()
+    if n < 64 || carrier.frames() == 0 { return AudioBuffer.silent(sr_u, n) }
+    let mix = clamp_f32(vf_fin(spec.mix, 1.0), 0.0, 1.0)
+    if mix <= 0.0 { return buf_from_mono(sr_u, modulator) }
+    let sr_hz = sr.hz()
+    let n_fft = fft_next_pow2((0.021 * sr_hz).to_u64())
+    let hop = n_fft / 4
+    let bin_hz = sr_hz / n_fft.to_f64()
+    let bins = n_fft / 2 + 1
+    let nb_req = std.num.max(8u64, std.num.min(spec.band_count.to_u64(), 48u64))
+    let lo_hz = clamp_f64(vf_fin(spec.lo_hz, 80.0).to_f64(), 40.0, 0.25 * sr_hz)
+    let hi_hz = clamp_f64(vf_fin(spec.hi_hz, 12000.0).to_f64(), lo_hz * 2.0, 0.46 * sr_hz)
+    let e0 = vo_erb(lo_hz); let e1 = vo_erb(hi_hz)
+    let b_k0: Vec<u64> = []; let b_k1: Vec<u64> = []; let b_hz: Vec<f64> = []
+    let prev_k: u64 = 1
+    for b in 0..nb_req {
+        let f_lo = vo_inv_erb(e0 + (e1 - e0) * b.to_f64() / nb_req.to_f64())
+        let f_hi = vo_inv_erb(e0 + (e1 - e0) * (b + 1).to_f64() / nb_req.to_f64())
+        let k0 = std.num.max(prev_k, std.f64.floor(f_lo / bin_hz).to_u64())
+        let k1 = std.num.min(bins, std.num.max(k0 + 1, std.f64.ceil(f_hi / bin_hz).to_u64()))
+        if k0 < bins && k1 > k0 {
+            b_k0.push(k0); b_k1.push(k1)
+            b_hz.push(0.5 * (k0 + k1).to_f64() * bin_hz)
+            prev_k = k1
+        }
+    }
+    let nb = b_k0.len()
+    if nb == 0 { return buf_from_mono(sr_u, modulator) }
+
+    let mod_c = sanitize_mono(modulator)
+    let gm = stft_forward(mod_c.view_of(), n_fft, hop)
+    let nf = gm.frames
+    let hop_ms = 1000.0 * hop.to_f64() / sr_hz
+    let att = 1.0 - std.f64.exp(-hop_ms / clamp_f64(vf_fin(spec.attack_ms, 2.5).to_f64(), 0.5, 100.0))
+    let rel = 1.0 - std.f64.exp(-hop_ms / clamp_f64(vf_fin(spec.release_ms, 22.0).to_f64(), 2.0, 500.0))
+    let freeze_s = vf_fin(spec.freeze_at_s, -1.0).to_f64()
+    let env: Vec<f32> = Vec.filled(nf * nb, 0.0)
+    let cur: Vec<f64> = Vec.filled(nb, 0.0)
+    for f in 0..nf {
+        let t_s = (f * hop).to_f64() / sr_hz
+        let frozen = freeze_s >= 0.0 && t_s >= freeze_s && f > 0
+        if !frozen {
+            let row = f * bins
+            for b in 0..nb {
+                let sq: f64 = 0.0
+                for k in b_k0[b]..b_k1[b] {
+                    let r = gm.re[row + k].to_f64(); let m = gm.im[row + k].to_f64()
+                    sq += r * r + m * m
+                }
+                let rms = std.f64.sqrt(sq / (b_k1[b] - b_k0[b]).to_f64())
+                let a = if rms > cur[b] { att } else { rel }
+                cur[b] += a * (rms - cur[b])
+            }
+        }
+        for b in 0..nb { env[f * nb + b] = cur[b].to_f32() }
+    }
+
+    let cf = carrier.frames()
+    let cl: Vec<f32> = Vec.filled(n, 0.0)
+    let cr: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let j = i % cf
+        cl[i] = carrier.samples[j * 2]; cr[i] = carrier.samples[j * 2 + 1]
+    }
+    let shift_r = std.f64.exp2(clamp_f64(vf_fin(spec.formant_shift_st, 0.0).to_f64(), -12.0, 12.0) / 12.0)
+    let ol = vtb_voc32_ch(env.view_of(), nb, b_k0.view_of(), b_k1.view_of(), cl.view_of(), n_fft, hop, shift_r, b_hz.view_of())
+    let or_ = vtb_voc32_ch(env.view_of(), nb, b_k0.view_of(), b_k1.view_of(), cr.view_of(), n_fft, hop, shift_r, b_hz.view_of())
+
+    let sib = clamp_f32(vf_fin(spec.sibilance_bypass, 0.40), 0.0, 1.0)
+    if sib > 0.001 && sr_hz >= 10000.0 {
+        let hp = filtfilt_hp(mod_c.view_of(), sr, clamp_f32(4000.0, 1500.0, (0.38 * sr_hz).to_f32()), 2u32)
+        let uvm = vo_unvoiced_mask(mod_c.view_of(), sr)
+        for i in 0..n {
+            let s = hp[i] * sib * (if i < uvm.len() { uvm[i] } else { 0.0 })
+            ol[i] += s; or_[i] += s
+        }
+    }
+    if mix < 0.9999 {
+        let dm = 1.0 - mix
+        for i in 0..n {
+            ol[i] = mod_c[i] * dm + ol[i] * mix
+            or_[i] = mod_c[i] * dm + or_[i] * mix
+        }
+    }
+    let out = buf_from_lr(sr_u, ol.view_of(), or_.view_of())
+    vf_cap_buf(mut out)
+    out
+}
