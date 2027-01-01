@@ -126,6 +126,6 @@ others, an abrupt ending and energy where there should be none. Compare two vers
 - Do not edit `pkg/sounds/*/data/`. Those tables are generated.
 - If you render at 96 kHz or 44.1 kHz, check the result at that rate. Pianos are resampled from
   48 kHz.
-- Ship [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md) whenever you redistribute the
+- Ship [THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood-sound/blob/main/THIRD-PARTY-NOTICES.md) whenever you redistribute the
   WebAssembly module, the piano app or anything else that embeds the fitted instrument tables
   (such as `jazz_grand`), speaker-cabinet IRs or measured rooms.

@@ -29,7 +29,7 @@ outside the main catalog and remain available via `guitar_family_entries()` and
 `./scripts/sounds compose <id>` renders a short phrase for any of the 124 (defaulting to
 `EngineGen.Studio`). Add `--classic` for `0.1.0` engines, `--dyn` for soft, medium and loud, or
 `--dry` to remove the room. `Chain` provides 59 rate-aware effects, and `plugins/` packages 40 DAW
-plugins (12 instruments, 28 effects; see [plugins/README.md](../../../plugins/README.md)).
+plugins (12 instruments, 28 effects; see [plugins/README.md](https://github.com/anomalyco/blood-sound/blob/main/plugins/README.md)).
 
 Organ channels: on `pipe_organ`, channel 0 is Great, 1 is Swell and 2 is Pedal. On `accordion`, channel
 1 is the bass side. On `bagpipe`, channel 1 holds the drones, and so do keys below C4 on any channel.
@@ -88,7 +88,7 @@ that same impulse response `maida_vale`.
 
 Many fitted instrument tables (including `jazz_grand`), speaker-cabinet IRs and all four measured
 rooms carry CC BY attribution requirements. Ship
-[THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) whenever you redistribute the WebAssembly
+[THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood-sound/blob/main/THIRD-PARTY-NOTICES.md) whenever you redistribute the WebAssembly
 module, the piano app or anything else that embeds these tables, cabinet IRs or measured rooms.
 
 ## Charts: 28
