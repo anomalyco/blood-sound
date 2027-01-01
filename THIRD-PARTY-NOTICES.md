@@ -172,6 +172,100 @@ MIS); no NC, SA, GPL, or CC Sampling Plus material is used.
 | [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | `pkg/sounds/synth/data/hn_{trumpet,alto}.blood`, `pkg/sounds/synth/data/st_{violin,viola,cello,pizz_violin,pizz_viola,pizz_cello}.blood` | University of Iowa Electronic Music Studios (Lawrence Fritts). `train` splits only; reduced to parametric tables (zero raw PCM retained). | Unrestricted |
 | [ferrosintesis mandolin-src](https://github.com/0x4D44/ferrosintesis/blob/3a928e5af71259a9aaa672280f3867e039bb15c3/crates/ferrosintesis-samples-mandolin/PROVENANCE.md) | `pkg/sounds/synth/data/plk_mandolin.blood` | Owner-recorded; path-local `LICENSE-CC0` at commit `3a928e5`. 28 `train`-split takes, reduced to parametric plucked-string tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
+### 1.3.1 Parametric Speech Tables and WORLD Vocoder
+
+Only compact parametric spectral-envelope (MGC-40), band-aperiodicity (BAP-5), energy, and duration
+tables are stored; no sampled audio, raw PCM, or waveform residuals are retained. The WORLD vocoder
+in `pkg/sounds/synth/vocal/world_vocoder.blood` and `labs/speech_lab.blood` is a clean-room
+pure-Blood implementation of the published algorithm (no C++ code vendored).
+
+| Component / Dataset | Source / Citation | Scope & Modifications | License |
+| --- | --- | --- | --- |
+| WORLD vocoder (algorithm) | M. Morise, F. Yokomori, and K. Ozawa, "WORLD: A Vocoder-Based High-Quality Speech Synthesis System Design," *IEICE Trans. Inf. & Syst.*, E99-D(7):1877-1884, 2016; [mmorise/World](https://github.com/mmorise/World) (Copyright (c) 2010 M. Morise) | Clean-room pure-Blood implementation in `pkg/sounds/synth/vocal/world_vocoder.blood` and `labs/speech_lab.blood` (no C++ code vendored) | Modified BSD (3-Clause) |
+| CMU ARCTIC `cmu_us_bdl_arctic` 0.95 & `WAVEGG` | J. Kominek and A. W. Black, "The CMU Arctic Speech Databases," *SSW5*, 2004 (CMU-LTI-03-177); [festvox.org/cmu_arctic](http://www.festvox.org/cmu_arctic/) (Copyright (c) 2003 Carnegie Mellon University) | Offline parametric fitting of `pkg/sounds/synth/data/sp_voice_m.blood` on `a0001..b0500` `train` split (1,091 utterances). Modifications: 32 kHz ch0 speech resampled to 24 kHz and reduced to quantized MGC-40 + BAP-5 diphone tables (1,338 diphones); no audio retained | CMU BSD-like permissive (`COPYING`) |
+| CMU ARCTIC `cmu_us_slt_arctic` 0.95 & `WAVEGG` | J. Kominek and A. W. Black, "The CMU Arctic Speech Databases," *SSW5*, 2004 (CMU-LTI-03-177); [festvox.org/cmu_arctic](http://www.festvox.org/cmu_arctic/) (Copyright (c) 2003 Carnegie Mellon University) | Offline parametric fitting of `pkg/sounds/synth/data/sp_voice_f.blood` on `a0001..b0500` `train` split (1,093 utterances). Modifications: 32 kHz ch0 speech resampled to 24 kHz and reduced to quantized MGC-40 + BAP-5 diphone tables (1,324 diphones); no audio retained | CMU BSD-like permissive (`COPYING`) |
+
+#### CMU ARCTIC `COPYING` (`cmu_us_bdl_arctic` and `cmu_us_slt_arctic` 0.95)
+
+```text
+
+This voice is free for use for any purpose (commercial or otherwise)
+subject to the pretty light restrictions detailed below.
+
+############################################################################
+###                                                                       ##
+###                     Carnegie Mellon University                        ##
+###                         Copyright (c) 2003                            ##
+###                        All Rights Reserved.                           ##
+###                                                                       ##
+###  Permission to use, copy, modify,  and licence this software and its  ##
+###  documentation for any purpose, is hereby granted without fee,        ##
+###  subject to the following conditions:                                 ##
+###   1. The code must retain the above copyright notice, this list of    ##
+###      conditions and the following disclaimer.                         ##
+###   2. Any modifications must be clearly marked as such.                ##
+###   3. Original authors' names are not deleted.                         ##
+###                                                                       ##
+###  THE AUTHORS OF THIS WORK DISCLAIM ALL WARRANTIES WITH REGARD TO      ##
+###  THIS SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY   ##
+###  AND FITNESS, IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY         ##
+###  SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES            ##
+###  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN   ##
+###  AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,          ##
+###  ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF       ##
+###  THIS SOFTWARE.                                                       ##
+###                                                                       ##
+############################################################################
+###                                                                       ##
+###  See http://www.festvox.org/cmu_arctic/ for more details              ##
+###                                                                       ##
+############################################################################
+```
+
+#### WORLD `LICENSE.txt` (`mmorise/World`, reference notice)
+
+```text
+/* ----------------------------------------------------------------- */
+/*           WORLD: High-quality speech analysis,                    */
+/*           manipulation and synthesis system                       */
+/*           developed by M. Morise                                  */
+/*           http://www.kisc.meiji.ac.jp/~mmorise/world/english/     */
+/* ----------------------------------------------------------------- */
+/*                                                                   */
+/*  Copyright (c) 2010  M. Morise                                    */
+/*                                                                   */
+/* All rights reserved.                                              */
+/*                                                                   */
+/* Redistribution and use in source and binary forms, with or        */
+/* without modification, are permitted provided that the following   */
+/* conditions are met:                                               */
+/*                                                                   */
+/* - Redistributions of source code must retain the above copyright  */
+/*   notice, this list of conditions and the following disclaimer.   */
+/* - Redistributions in binary form must reproduce the above         */
+/*   copyright notice, this list of conditions and the following     */
+/*   disclaimer in the documentation and/or other materials provided */
+/*   with the distribution.                                          */
+/* - Neither the name of the M. Morise nor the names of its          */
+/*   contributors may be used to endorse or promote products derived */
+/*   from this software without specific prior written permission.   */
+/*                                                                   */
+/* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND            */
+/* CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,       */
+/* INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF          */
+/* MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE          */
+/* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS */
+/* BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,          */
+/* EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED   */
+/* TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,     */
+/* DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON */
+/* ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,   */
+/* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY    */
+/* OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE           */
+/* POSSIBILITY OF SUCH DAMAGE.                                       */
+/* ----------------------------------------------------------------- */
+```
+
 ### 1.4 Offline Parametric Tuning References (Freesound CC0 1.0)
 
 Scalar acoustic parameters (formant centers and bandwidths, spectral rolloffs, envelope contours,
