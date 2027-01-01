@@ -1,0 +1,396 @@
+/// Real-time zero-allocation STFT tonal-peak vs broadband-noise separator and
+/// clarity shaper (`SpectralContrast`, `SpectralContrastSpec`). Uses
+/// packed-stereo 75%-overlap square-root-Hann COLA overlap-add (`N = 1024` at
+/// `44.1 / 48 kHz`, `2048` at `96 kHz`, exact constant latency `N` frames,
+/// `DryLine`-aligned `mix`). A temporally smoothed log-power spectrum and a
+/// 9-tap strided local spectral-median floor estimator partition each bin
+/// smoothly into tonal weight `w` and noise weight `1 - w` (exact partition of
+/// unity; exact COLA unity when `tonal_db == 0 && noise_db == 0`)
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SCT_OLA_SCALE: f32 = 0.5
+priv const SCT_IN_CLAMP: f32 = 32.0
+priv const SCT_DB_PER_LOG2: f32 = 6.0205999
+priv const SCT_EPS: f32 = 1.0e-22
+priv const SCT_FLOOR_DB: f32 = -120.0
+priv const SCT_OFFSETS: [i64; 9] = [-12, -9, -6, -3, 0, 3, 6, 9, 12]
+
+/// Configuration for [[SpectralContrast]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SpectralContrastSpec {
+    /// Gain applied to detected tonal peaks in dB (`-24..=12`).
+    pub tonal_db: f32 = 0.0
+    /// Gain applied to the broadband noise floor in dB (`-24..=12`).
+    pub noise_db: f32 = 0.0
+    /// Peak-detection threshold and sharpness in `0..=1`.
+    pub selectivity: f32 = 0.5
+    /// Lower edge of the active focus band in Hz (`20..=4000`).
+    pub focus_lo_hz: f32 = 80.0
+    /// Upper edge of the active focus band in Hz (`200..=20000`).
+    pub focus_hi_hz: f32 = 16000.0
+    /// Temporal smoothing time constant in ms (`2..=300`).
+    pub smooth_ms: f32 = 35.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Lifts harmonic focus while gently tucking broadband haze.
+pub fn SpectralContrastSpec.tonal_clarity() -> SpectralContrastSpec {
+    SpectralContrastSpec {
+        tonal_db: 3.0, noise_db: -6.0, selectivity: 0.50,
+        focus_lo_hz: 120.0, focus_hi_hz: 14000.0, smooth_ms: 35.0, mix: 1.0,
+    }
+}
+
+/// Stronger broadband noise-floor suppression preserving steady tones.
+pub fn SpectralContrastSpec.de_noise_focus() -> SpectralContrastSpec {
+    SpectralContrastSpec {
+        tonal_db: 0.0, noise_db: -14.0, selectivity: 0.55,
+        focus_lo_hz: 80.0, focus_hi_hz: 18000.0, smooth_ms: 45.0, mix: 1.0,
+    }
+}
+
+/// Brings forward breath, bow noise, and airy texture in the upper band.
+pub fn SpectralContrastSpec.airy_breath_lift() -> SpectralContrastSpec {
+    SpectralContrastSpec {
+        tonal_db: -1.5, noise_db: 5.5, selectivity: 0.60,
+        focus_lo_hz: 1200.0, focus_hi_hz: 18000.0, smooth_ms: 25.0, mix: 1.0,
+    }
+}
+
+/// Tames ringing tonal resonances while keeping crisp percussive wash.
+pub fn SpectralContrastSpec.drum_room_carve() -> SpectralContrastSpec {
+    SpectralContrastSpec {
+        tonal_db: -8.0, noise_db: 1.5, selectivity: 0.65,
+        focus_lo_hz: 180.0, focus_hi_hz: 10000.0, smooth_ms: 30.0, mix: 1.0,
+    }
+}
+
+/// Real-time STFT tonal-vs-noise clarity shaper (`Module` + `Effect`).
+pub struct SpectralContrast {
+    priv spec: SpectralContrastSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv sm_db: Vec<f32>
+    priv sm_w: Vec<f32>
+    priv focus: Vec<f32>
+    priv dry: DryLine
+    priv inv_n2: f32
+    priv g_tonal: f32
+    priv g_noise: f32
+    priv thr_lo: f32
+    priv inv_width: f32
+    priv sm_alpha: f32
+    priv flat: bool
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sct_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 4096 } else if hz >= 72000u32 { 2048 } else { 1024 }
+}
+
+/// Zero-allocation median of 9 strided neighbor bins using insertion sort.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sct_median9(buf: [f32], k: u64, hi_idx: u64) -> f32 {
+    let a: [f32; 9] = [0.0; 9]
+    let ki = k.to_i64()
+    let hi = hi_idx.to_i64()
+    for j in 0..9 {
+        let idx = ki + SCT_OFFSETS[j]
+        let c = if idx < 1 { 1 } else if idx > hi { hi } else { idx }
+        a[j] = buf[c.to_u64()]
+    }
+    for i in 1..9 {
+        let key = a[i]
+        let j = i
+        while j > 0 && a[j - 1] > key {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = key
+    }
+    a[4]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sct_recalc(mut e: SpectralContrast) {
+    let sp = e.spec
+    let r = e.rate
+    let sr = r.hz()
+    let nyq = (sr * 0.45).to_f32()
+    let t_db = peq_san_f32(sp.tonal_db, 0.0, -24.0, 12.0)
+    let n_db = peq_san_f32(sp.noise_db, 0.0, -24.0, 12.0)
+    e.g_tonal = db_to_lin(t_db)
+    e.g_noise = db_to_lin(n_db)
+    e.flat = t_db.abs() < 1.0e-5 && n_db.abs() < 1.0e-5
+
+    let sel = peq_san_f32(sp.selectivity, 0.5, 0.0, 1.0)
+    let thr = 3.0 + 9.0 * sel
+    let wid = 6.0 - 3.5 * sel
+    e.thr_lo = thr - 0.5 * wid
+    e.inv_width = 1.0 / std.f32.max(wid, 0.5)
+
+    let hop = if e.hop == 0 { 256 } else { e.hop }
+    let sm_ms = peq_san_f32(sp.smooth_ms, 35.0, 2.0, 300.0)
+    e.sm_alpha = r.smooth_alpha(sm_ms, hop)
+
+    let flo = peq_san_f32(sp.focus_lo_hz, 80.0, 20.0, std.f32.min(4000.0, nyq * 0.5)).to_f64()
+    let fhi = std.f64.max(flo + 40.0, peq_san_f32(sp.focus_hi_hz, 16000.0, 200.0, std.f32.min(20000.0, nyq)).to_f64())
+    let bin_hz = sr / std.f64.max(e.n.to_f64(), 2.0)
+    let nb = e.focus.len()
+    for k in 0..nb {
+        let f = k.to_f64() * bin_hz
+        let m_lo = if f >= flo {
+            1.0
+        } else {
+            let t = clamp_f64((f - flo * 0.5) / std.f64.max(flo * 0.5, bin_hz), 0.0, 1.0)
+            t * t * (3.0 - 2.0 * t)
+        }
+        let m_hi = if f <= fhi {
+            1.0
+        } else {
+            let t = clamp_f64((fhi * 1.35 - f) / std.f64.max(fhi * 0.35, bin_hz), 0.0, 1.0)
+            t * t * (3.0 - 2.0 * t)
+        }
+        e.focus[k] = (m_lo * m_hi).to_f32()
+    }
+
+    let inv_n = 1.0 / std.f32.max(e.n.to_f32(), 2.0)
+    e.inv_n2 = inv_n * inv_n
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = r.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sct_process_frame(mut e: SpectralContrast) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    if !e.flat {
+        let inv_n2 = e.inv_n2
+        let sa = e.sm_alpha
+        for k in 1..half {
+            let mk = n - k
+            let rk = e.re[k]; let ik = e.im[k]
+            let rm = e.re[mk]; let imk = e.im[mk]
+            let pwr = 0.25 * (rk * rk + ik * ik + rm * rm + imk * imk) * inv_n2
+            let db = if pwr <= SCT_EPS { SCT_FLOOR_DB } else { 0.5 * SCT_DB_PER_LOG2 * fast_log2(pwr) }
+            e.sm_db[k] = e.sm_db[k] + sa * (db - e.sm_db[k])
+        }
+
+        let hi_idx = half - 1
+        let tlo = e.thr_lo
+        let iwid = e.inv_width
+        let gt = e.g_tonal
+        let gn = e.g_noise
+        for k in 1..half {
+            let fm = e.focus[k]
+            if fm <= 1.0e-5 { continue }
+            let fl = sct_median9(e.sm_db.view_of(), k, hi_idx)
+            let ex = e.sm_db[k] - fl
+            let t = clamp_f32((ex - tlo) * iwid, 0.0, 1.0)
+            let wt = t * t * (3.0 - 2.0 * t)
+            let w = e.sm_w[k] + sa * (wt - e.sm_w[k])
+            e.sm_w[k] = w
+            // Exact partition of unity: w + (1 - w) == 1.
+            let g_band = w * gt + (1.0 - w) * gn
+            let g = 1.0 + fm * (g_band - 1.0)
+            let mk = n - k
+            e.re[k] = e.re[k] * g
+            e.im[k] = e.im[k] * g
+            e.re[mk] = e.re[mk] * g
+            e.im[mk] = e.im[mk] * g
+        }
+        let f0 = e.focus[0]
+        if f0 > 1.0e-5 {
+            let g0 = 1.0 + f0 * (gn - 1.0)
+            e.re[0] = e.re[0] * g0; e.im[0] = e.im[0] * g0
+        }
+        let fh = e.focus[half]
+        if fh > 1.0e-5 {
+            let gh = 1.0 + fh * (gn - 1.0)
+            e.re[half] = e.re[half] * gh; e.im[half] = e.im[half] * gh
+        }
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * SCT_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[SpectralContrast]]; call `prepare` before `process`.
+pub fn SpectralContrast.new(spec: SpectralContrastSpec) -> SpectralContrast {
+    let rate = SampleRate.studio()
+    let n = sct_fft_len(rate)
+    let e = SpectralContrast {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        sm_db: [], sm_w: [], focus: [],
+        dry: DryLine.new(),
+        inv_n2: 1.0, g_tonal: 1.0, g_noise: 1.0,
+        thr_lo: 5.0, inv_width: 0.25, sm_alpha: 0.15, flat: true,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        ready: false,
+    }
+    sct_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn SpectralContrast.set_spec(mut e: SpectralContrast, spec: SpectralContrastSpec) {
+    e.spec = spec
+    sct_recalc(mut e)
+}
+
+/// Returns the current [[SpectralContrastSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn SpectralContrast.spec(e: SpectralContrast) -> SpectralContrastSpec {
+    e.spec
+}
+
+impl Module for SpectralContrast {
+    fn prepare(mut e: SpectralContrast, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = sct_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 2; e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0); e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0); e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0); e.im = Vec.filled(n, 0.0)
+        e.sm_db = Vec.filled(bins, SCT_FLOOR_DB)
+        e.sm_w = Vec.filled(bins, 0.0)
+        e.focus = Vec.filled(bins, 1.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        sct_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: SpectralContrast, _seed: u64) {
+        e.pos = 0; e.hop_cnt = 0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.sm_db { v = SCT_FLOOR_DB }
+        for v in mut e.sm_w { v = 0.0 }
+        e.dry.reset()
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: SpectralContrast, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "tonal_db", label: "Tonal Gain", lo: -24.0, hi: 12.0, nominal: s.tonal_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "noise_db", label: "Noise Gain", lo: -24.0, hi: 12.0, nominal: s.noise_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "selectivity", label: "Selectivity", lo: 0.0, hi: 1.0, nominal: s.selectivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "focus_lo_hz", label: "Focus Lo", lo: 20.0, hi: 4000.0, nominal: s.focus_lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "focus_hi_hz", label: "Focus Hi", lo: 200.0, hi: 20000.0, nominal: s.focus_hi_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_ms", label: "Smooth", lo: 2.0, hi: 300.0, nominal: s.smooth_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: SpectralContrast, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = e.spec
+        s.tonal_db = v[0]; s.noise_db = v[1]; s.selectivity = v[2]
+        s.focus_lo_hz = v[3]; s.focus_hi_hz = v[4]; s.smooth_ms = v[5]
+        s.mix = v[6]; s.bypass = v[7] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SpectralContrast {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SpectralContrast, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask; let hop = e.hop
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -SCT_IN_CLAMP, SCT_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -SCT_IN_CLAMP, SCT_IN_CLAMP)
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                sct_process_frame(mut e)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: SpectralContrast) -> u32 { e.n.to_u32() }
+    fn tail_s(e: SpectralContrast) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}
