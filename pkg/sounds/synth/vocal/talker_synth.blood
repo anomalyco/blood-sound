@@ -1,0 +1,397 @@
+/// Offline segment renderer, coarticulation, micro-prosody, and dual-mono vocal-booth leveling
+/// for [[speak_phonemes]], [[speak_text]], and [[sing_text]] (split from `vocal/talker.blood`;
+/// `priv` prefix `vtl_`).
+namespace sounds
+
+/// Intrinsic vowel F0 offset in semitones (high vowels sit slightly higher than open low vowels).
+@inline
+priv fn vtl_intrinsic_f0_st(ph: Phoneme) -> f32 {
+    match ph {
+        .IY | .UW => 0.55
+        .IH | .UH => 0.30
+        .EY | .OW | .ER => 0.10
+        .AA | .AE | .AO => -0.35
+        _ => 0.0
+    }
+}
+
+/// Applies gentle, strictly dual-mono studio voice EQ and subtle vocal-booth reflection to
+/// offline speech while preserving `L == R`.
+priv fn vtl_apply_speech_finish(mut samples: Vec<f32>, total_frames: u64, rate: SampleRate, seed: u64, is_whisper: bool, base_hz: f32) {
+    if total_frames == 0 { return }
+    let cs = ChainSpec.new()
+    let lo_db: f32 = if is_whisper { -1.5 } else if base_hz < 160.0 { 0.8 } else { 0.4 }
+    cs.then(.Eq(EqSpec {
+        hp_hz: if is_whisper { 180.0 } else if base_hz < 85.0 { 52.0 } else { 78.0 },
+        low_hz: 150.0,
+        low_db: lo_db,
+        mid1_hz: 360.0, mid1_q: 0.90, mid1_db: -1.6,
+        mid2_hz: 2700.0, mid2_q: 1.05, mid2_db: if is_whisper { 1.2 } else { 0.8 },
+        high_hz: 5200.0, high_db: if is_whisper { -0.5 } else { 1.4 },
+        lp_hz: std.num.min(14200.0, 0.44 * rate.hz_f32()),
+    }))
+    let chain = Chain.from_spec(cs)
+    chain.prepare(StreamSpec { rate, seed: seed ^ 0xB007_0002u64 })
+    let quiet = StereoBlock {}
+    let pos: u64 = 0
+    while pos < total_frames {
+        let n = std.num.min(QUANTUM, total_frames - pos)
+        let blk = StereoBlock {}
+        for k in 0..n {
+            let s = samples[(pos + k) * 2]
+            blk.l[k] = s; blk.r[k] = s
+        }
+        chain.process(ProcessContext { frame: pos, lo: 0, hi: n, bpm: 120.0 }, quiet, mut blk)
+        for k in 0..n {
+            let y = 0.5 * (blk.l[k] + blk.r[k])
+            samples[(pos + k) * 2] = y
+            samples[(pos + k) * 2 + 1] = y
+        }
+        pos += n
+    }
+    vfm_apply_booth(mut samples, total_frames, rate, seed, if is_whisper { 0.06 } else { 0.14 })
+}
+
+priv fn vtl_render_segs(segs: [VtlSeg], total_frames: u64, spec: TalkSpec, rate: SampleRate, singing: bool) -> AudioBuffer {
+    let sr_u32 = rate.hz_u32()
+    if total_frames == 0 || segs.is_empty() { return AudioBuffer.silent(sr_u32, 0) }
+    let sr = rate.hz_f32()
+    let inv_sr = 1.0 / sr
+    let base_hz = clamp_f32(if std.f32.is_finite(spec.base_hz) { spec.base_hz } else { 124.0 }, 38.0, 900.0)
+    let prange = clamp_f32(spec.pitch_range, 0.0, 2.8)
+    let tscale = clamp_f32(spec.tract_scale, 0.55, 1.65)
+    let tense = clamp_f32(spec.tenseness, 0.05, 0.98)
+    let vmix = clamp_f32(spec.voiced, 0.0, 1.0)
+    let is_whisper = vmix < 0.12
+    let nasal_base = clamp_f32(spec.nasality, 0.0, 0.85)
+    let wob = clamp_f32(spec.wobble, 0.0, 1.0)
+    let sub = clamp_f32(spec.subharmonic, 0.0, 1.0)
+    let clarity = clamp_f32(spec.clarity, 0.0, 1.0)
+    let f_sc = 1.0 / tscale
+
+    let glot = Glottis.new()
+    glot.prepare(rate, spec.seed ^ 0x1111_2222u64)
+    glot.set_drift(0.0045 + 0.014 * wob)
+    glot.snap_pitch(base_hz, 0.0, 0.1)
+
+    let klatt = vfm_new()
+    vfm_prepare(mut klatt, rate, f_sc)
+    let nbank = VfmNoise {}
+    vfm_noise_prepare(mut nbank, rate, spec.seed ^ 0x7777_8888u64)
+    let asp_rng: u64 = spec.seed ^ 0xA590_1234u64
+    let asp_lp = RatePole.new(); asp_lp.set_lp(rate, std.num.min(6400.0, 0.40 * sr))
+    let vbar_lp = RateSvf.new(); vbar_lp.set(rate, clamp_f32(250.0 * f_sc, 140.0, 420.0), 0.95)
+    let out_dc = RateDc.new(); out_dc.prepare(rate, 34.0)
+    let out_lp = RateBiquad.lowpass(rate, std.num.min(13800.0, 0.44 * sr), 0.707)
+
+    let use_tube = clarity < 0.98
+    let tract = VocalTract.new()
+    if use_tube {
+        tract.prepare(rate, spec.seed ^ 0x3333_4444u64)
+        tract.set_move_rate(0.28)
+    }
+
+    let cur_hz: [f32; 5] = [500.0, 1500.0, 2500.0, 3350.0, 4200.0]
+    let cur_bw: [f32; 5] = [60.0, 85.0, 115.0, 175.0, 250.0]
+    let cur_nas: f32 = 0.0
+    let cur_fnz: f32 = 950.0
+    let ctrl_dt = 32.0 * inv_sr
+    let av_on_a = rate.alpha(34.0)
+    let av_off_a = rate.alpha(68.0)
+    let env_a = rate.alpha(52.0)
+    let fric_a = rate.alpha(62.0)
+    let av_cur: f32 = 0.0; let av_tgt: f32 = 0.0
+    let vb_cur: f32 = 0.0; let vb_tgt: f32 = 0.0
+    let asp_cur: f32 = 0.0; let asp_tgt: f32 = 0.0
+    let fr_cur: f32 = 0.0; let fr_tgt: f32 = 0.0
+    let fr_vmod: f32 = 0.0
+    let sg_cur: f32 = 0.0; let sg_tgt: f32 = 1.0
+
+    let samples: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+    let si: u64 = 0
+    let last_si: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let burst_fired = false
+    let cur_tgt = vtl_target_for(.Sil, 0u8)
+    let next_tgt = vtl_target_for(.Sil, 0u8)
+    let prev_ph = Phoneme.Sil
+    let next_ph = Phoneme.Sil
+    let wob_ph: f32 = 0.0
+    let gp = GlottisParams { f0_hz: base_hz, tenseness: tense, voiced: 1.0, intensity: 0.0, subharmonic: sub }
+    let hpc_base: f32 = if singing { 3.0 } else if is_whisper { 4.8 } else { 3.1 }
+    let hi_cap = std.num.min(15000.0, 0.43 * sr)
+
+    for f in 0..total_frames {
+        while si + 1 < segs.len() && f >= segs[si].start + segs[si].len { si += 1 }
+        let seg = segs[si]
+        if si != last_si {
+            last_si = si
+            burst_fired = false
+            prev_ph = if si > 0 { segs[si - 1].ev.phoneme } else { Phoneme.Sil }
+            next_ph = if si + 1 < segs.len() { segs[si + 1].ev.phoneme } else { Phoneme.Sil }
+            cur_tgt = vtl_target_for(seg.ev.phoneme, seg.ev.stress)
+            next_tgt = if si + 1 < segs.len() { vtl_target_for(next_ph, segs[si + 1].ev.stress) } else { vtl_target_for(.Sil, 0u8) }
+            // Coarticulate /l/ (light before vowel, dark in coda) and velar /k, g/ pinch with next vowel.
+            if seg.ev.phoneme is .L && next_ph.is_vowel() {
+                cur_tgt.hz[1] = 1280.0; cur_tgt.hz_end[1] = 1280.0
+            } else if seg.ev.phoneme is .L {
+                cur_tgt.hz[1] = 900.0; cur_tgt.hz_end[1] = 900.0
+            }
+            if cur_tgt.stop_place == 3u8 {
+                let nf2 = if next_ph.is_vowel() || next_ph is .W || next_ph is .Y || next_ph is .R || next_ph is .L { next_tgt.hz[1] } else { cur_hz[1] }
+                let vf2 = if nf2 > 1550.0 { 2060.0 } else if nf2 < 1050.0 { 980.0 } else { 1480.0 }
+                let vf3 = if nf2 > 1550.0 { 2220.0 } else { 1920.0 }
+                cur_tgt.hz[1] = vf2; cur_tgt.hz_end[1] = vf2
+                cur_tgt.hz[2] = vf3; cur_tgt.hz_end[2] = vf3
+            }
+            // /h/ takes the following vowel's formant shape directly.
+            if seg.ev.phoneme is .HH && next_ph.is_vowel() {
+                cur_tgt.hz = next_tgt.hz
+                cur_tgt.hz_end = [next_tgt.hz[0], next_tgt.hz[1], next_tgt.hz[2]]
+                cur_tgt.pose = next_tgt.pose
+            }
+            if cur_tgt.fric_kind > 0u8 {
+                vfm_noise_set_fric(mut nbank, rate, cur_tgt.fric_kind, f_sc)
+            }
+            if seg.scoop_st.abs() > 0.01 {
+                let hz0 = base_hz * fast_exp2(seg.ev.pitch_st * prange / 12.0)
+                glot.snap_pitch(hz0, seg.scoop_st, 0.14)
+            }
+        }
+
+        if (f & 31u64) == 0u64 {
+            let local = if f >= seg.start { f - seg.start } else { 0u64 }
+            let in_seg = f >= seg.start && local < seg.len
+            let u = if in_seg && seg.len > 0 { local.to_f32() / seg.len.to_f32() } else { 1.0 }
+            let seg_ms = seg.len.to_f32() * inv_sr * 1000.0
+            let loc_ms = local.to_f32() * inv_sr * 1000.0
+
+            let thz = cur_tgt.hz
+            let tbw = cur_tgt.bw
+            if cur_tgt.has_glide {
+                // Smooth diphthong glide with steady-state onset and crisp offglide.
+                let g = clamp_f32((u - 0.18) / 0.68, 0.0, 1.0)
+                let gs = g * g * (3.0 - 2.0 * g)
+                for k in 0..3 { thz[k] = cur_tgt.hz[k] + (cur_tgt.hz_end[k] - cur_tgt.hz[k]) * gs }
+            }
+            // Anticipatory coarticulation toward following consonant locus or vowel in final 28%.
+            if in_seg && u > 0.72 && cur_tgt.stop_kind == 0u8 && !(next_ph is .Sil) && !(seg.ev.phoneme is .Sil) {
+                let ca = (u - 0.72) / 0.28 * 0.46
+                for k in 0..3 { thz[k] = thz[k] + (next_tgt.hz[k] - thz[k]) * ca }
+            }
+
+            let t_av = if in_seg { cur_tgt.av } else { 0.0 }
+            let t_vb: f32 = 0.0
+            let t_asp = if in_seg { cur_tgt.asp } else { 0.0 }
+            let t_fr = if in_seg { cur_tgt.fric_amp } else { 0.0 }
+            fr_vmod = if cur_tgt.voiced > 0.5 { 0.65 } else { 0.0 }
+            let t_nas = if in_seg { clamp_f32(cur_tgt.nasal + nasal_base * (1.0 - cur_tgt.nasal), 0.0, 0.96) } else { 0.0 }
+            if in_seg && seg.ev.phoneme.is_vowel() {
+                if (next_ph is .M || next_ph is .N || next_ph is .NG) && u > 0.62 {
+                    t_nas = std.num.max(t_nas, 0.26 * (u - 0.62) / 0.38)
+                }
+                if (prev_ph is .M || prev_ph is .N || prev_ph is .NG) && u < 0.24 {
+                    t_nas = std.num.max(t_nas, 0.20 * (1.0 - u / 0.24))
+                }
+            }
+            let tau_f1: f32 = 0.015
+            let tau_f2: f32 = 0.019
+
+            // 3-phase stop & affricate articulation: closure -> place-specific burst -> VOT / frication.
+            if in_seg && cur_tgt.stop_kind > 0u8 {
+                let is_unv = cur_tgt.stop_kind == 1u8 || cur_tgt.stop_kind == 3u8
+                let is_aff = cur_tgt.stop_kind == 3u8 || cur_tgt.stop_kind == 4u8
+                let after_s = prev_ph is .S || prev_ph is .SH
+                let before_v = next_ph.is_vowel() || next_ph is .R || next_ph is .L || next_ph is .W || next_ph is .Y
+                let vot_ms: f32 = if is_aff {
+                    seg_ms * 0.54
+                } else if is_unv {
+                    if after_s { 12.0 } else if before_v { if cur_tgt.stop_place == 3u8 { 48.0 } else if cur_tgt.stop_place == 2u8 { 44.0 } else { 36.0 } } else { 16.0 }
+                } else {
+                    if before_v { 12.0 } else { 9.0 }
+                }
+                let clos_ms = clamp_f32(seg_ms - vot_ms, seg_ms * 0.38, seg_ms * 0.86)
+                t_nas = 0.0
+                if loc_ms < clos_ms {
+                    t_av = 0.0
+                    t_vb = if is_unv { 0.0 } else { 0.36 }
+                    t_asp = 0.0; t_fr = 0.0
+                    tau_f1 = 0.009; tau_f2 = 0.013
+                } else {
+                    if !burst_fired {
+                        burst_fired = true
+                        let b_base: f32 = if is_unv {
+                            if cur_tgt.stop_place == 1u8 { 0.26 } else if cur_tgt.stop_place == 2u8 { 0.34 } else { 0.42 }
+                        } else {
+                            if cur_tgt.stop_place == 1u8 { 0.13 } else { 0.17 }
+                        }
+                        let b_mul: f32 = if before_v { 1.0 } else { 0.56 }
+                        let nf2 = if before_v { next_tgt.hz[1] } else { cur_hz[1] }
+                        vfm_noise_burst(mut nbank, rate, cur_tgt.stop_place, b_base * b_mul, nf2, f_sc)
+                        if is_aff { vfm_noise_set_fric(mut nbank, rate, 2u8, f_sc) }
+                    }
+                    if is_aff {
+                        t_fr = if is_unv { 0.30 } else { 0.18 }
+                        fr_vmod = if is_unv { 0.0 } else { 0.58 }
+                        t_av = if is_unv { 0.0 } else { 0.32 }
+                        t_asp = 0.0
+                    } else {
+                        if before_v {
+                            for k in 0..3 { thz[k] = cur_tgt.hz[k] + (next_tgt.hz[k] - cur_tgt.hz[k]) * 0.76 }
+                        }
+                        tau_f1 = 0.010; tau_f2 = 0.016
+                        if is_unv {
+                            let rel_u = clamp_f32((loc_ms - clos_ms) / std.num.max(6.0, seg_ms - clos_ms), 0.0, 1.0)
+                            t_av = 0.0
+                            t_asp = (if before_v && !after_s { 0.48 } else { 0.18 }) * (1.0 - 0.42 * rel_u)
+                        } else {
+                            t_av = 0.70; t_vb = 0.16; t_asp = 0.05
+                        }
+                    }
+                }
+            } else if in_seg && seg.ev.phoneme is .Laugh {
+                let pulse = std.num.max(0.0, fast_sin01(u * 3.0))
+                t_av = if pulse > 0.32 { pulse } else { 0.0 }
+                t_asp = if pulse > 0.32 { 0.12 } else { 0.38 }
+            } else if in_seg && (seg.ev.phoneme is .Sil || seg.ev.phoneme is .GlottalStop) {
+                if !(next_ph is .Sil) { thz = next_tgt.hz }
+                tau_f1 = 0.010; tau_f2 = 0.010
+            }
+
+            if is_whisper {
+                t_asp = std.num.max(t_asp, (t_av + t_vb * 0.4) * 0.78)
+                t_av = 0.0; t_vb = 0.0
+            } else {
+                t_asp = t_asp + t_av * (1.0 - vmix) * 0.62
+                t_av *= vmix; t_vb *= vmix
+            }
+            av_tgt = t_av; vb_tgt = t_vb; asp_tgt = t_asp; fr_tgt = t_fr
+            sg_tgt = clamp_f32(seg.ev.gain, 0.0, 1.5)
+
+            let a1 = 1.0 - fast_exp(-ctrl_dt / tau_f1)
+            let a2 = 1.0 - fast_exp(-ctrl_dt / tau_f2)
+            let wob_s = fast_sin01(wob_ph)
+            let wob_m = 1.0 + wob * 0.045 * wob_s
+            for k in 0..5 {
+                let ak = if k == 0 { a1 } else { a2 }
+                cur_hz[k] = cur_hz[k] + ak * (thz[k] - cur_hz[k])
+                cur_bw[k] = cur_bw[k] + a2 * (tbw[k] - cur_bw[k])
+            }
+            cur_nas = cur_nas + a1 * (t_nas - cur_nas)
+            cur_fnz = cur_fnz + a2 * (cur_tgt.fnz - cur_fnz)
+
+            let fhz: [f32; 5] = [0.0; 5]
+            let fbw: [f32; 5] = [0.0; 5]
+            let bw_m: f32 = if is_whisper { 0.82 } else { 0.96 }
+            for k in 0..5 {
+                let fk = cur_hz[k] * f_sc * wob_m + (if is_whisper && k == 0 { 130.0 } else { 0.0 })
+                let fs = if singing && k == 3 { fk * 0.89 } else if singing && k == 4 { fk * 0.86 } else { fk }
+                fhz[k] = clamp_f32(fs, 130.0, hi_cap)
+                fbw[k] = std.num.max(38.0, cur_bw[k] * bw_m * (if singing && k >= 2 { 0.86 } else { 1.0 }))
+            }
+            let dark_v = clamp_f32((1150.0 - cur_hz[1]) / 550.0, 0.0, 1.0)
+            vfm_set(mut klatt, rate, VfmFrame {
+                hz: fhz, bw: fbw, fmul: f_sc,
+                nasal: cur_nas, fnz_hz: cur_fnz,
+                hpc_boost: hpc_base + (if seg.ev.stress >= 1u8 { 0.65 } else { 0.0 }) + 0.9 * dark_v,
+                air_gain: if is_whisper { 0.32 } else if singing { 0.26 } else { 0.22 },
+            })
+
+            if use_tube {
+                let p_out = if cur_tgt.has_glide { lerp_tract_pose(cur_tgt.pose, cur_tgt.end_pose, u) } else { cur_tgt.pose }
+                p_out.tract_scale = tscale
+                p_out.velum = cur_nas
+                // Keep frication in the dedicated VfmNoise branch so the tube adds only warm body.
+                p_out.fric_gain = 0.0
+                tract.set_pose(p_out)
+            }
+
+            let st_base = seg.ev.pitch_st + (seg.ev.pitch_end_st - seg.ev.pitch_st) * u
+            // Smooth micro-prosody in speech: intrinsic vowel F0 + post-voiceless-obstruent onset lift.
+            let micro_st: f32 = if !singing && in_seg && seg.ev.phoneme.is_vowel() {
+                let post_uv = if (prev_ph is .P || prev_ph is .T || prev_ph is .K || prev_ph is .S || prev_ph is .SH || prev_ph is .F) && loc_ms < 45.0 {
+                    0.85 * (1.0 - loc_ms / 45.0)
+                } else { 0.0 }
+                let stress_arch = if seg.ev.stress >= 1u8 { 0.45 * fast_sin01(0.5 * u) } else { 0.0 }
+                vtl_intrinsic_f0_st(seg.ev.phoneme) + post_uv + stress_arch
+            } else { 0.0 }
+            let wob_st = wob * 0.85 * fast_sin01(wrap01(wob_ph * 1.73 + 0.2))
+            let stress_tn = if seg.ev.stress >= 2u8 { 0.08 } else if seg.ev.stress == 1u8 { 0.04 } else { -0.04 }
+            let phr_end = if !singing && (next_ph is .Sil) && u > 0.55 { (u - 0.55) / 0.45 } else { 0.0 }
+            let vib_env = clamp_f32((u - 0.14) / 0.30, 0.0, 1.0)
+            let g_on = if t_av > 0.005 || t_vb > 0.005 { 1.0 } else { 0.0 }
+            gp = GlottisParams {
+                f0_hz: base_hz * fast_exp2(((st_base + micro_st) * prange + wob_st) / 12.0),
+                tenseness: clamp_f32(tense + stress_tn - 0.08 * phr_end, 0.18, 0.92),
+                voiced: 1.0,
+                intensity: g_on,
+                subharmonic: sub,
+                jitter: 0.0034 + 0.010 * wob,
+                shimmer: 0.022 + 0.032 * wob,
+                vib_hz: 5.4 + 0.5 * wob,
+                vib_st: seg.vib_st * (if seg.ev.phoneme.is_vowel() { 0.30 + 0.70 * vib_env } else { 0.15 }),
+                aspiration: 0.0,
+                glide_ms: if singing { 26.0 } else { 25.0 },
+            }
+            if (f & 63u64) == 0u64 {
+                glot.flush(); vfm_flush(mut klatt); vfm_noise_flush(mut nbank)
+                asp_lp.flush(); vbar_lp.flush(); out_dc.flush(); out_lp.flush()
+                if use_tube { tract.flush() }
+            }
+        }
+
+        wob_ph = wrap01(wob_ph + 2.9 * inv_sr)
+        let ava = if av_tgt > av_cur { av_on_a } else { av_off_a }
+        av_cur += ava * (av_tgt - av_cur)
+        vb_cur += env_a * (vb_tgt - vb_cur)
+        asp_cur += env_a * (asp_tgt - asp_cur)
+        fr_cur += fric_a * (fr_tgt - fr_cur)
+        sg_cur += env_a * (sg_tgt - sg_cur)
+
+        let (g_exc, nmod) = glot.step(gp)
+        let asp_n = asp_lp.step_lp(rng_bipolar(mut asp_rng))
+        let k_in = g_exc * av_cur + asp_n * asp_cur * 0.38
+        let k_air = g_exc * av_cur * 0.68 + asp_n * (asp_cur * 0.72 + av_cur * 0.08 * nmod)
+        let y_klatt = vfm_step(mut klatt, k_in, k_air) * 0.22
+        let y_vb = if vb_cur > 1.0e-4 { vbar_lp.step_lp(g_exc) * vb_cur * 0.44 } else { 0.0 }
+        let fr_mod = if fr_vmod > 0.01 { (1.0 - fr_vmod) + fr_vmod * nmod } else { 1.0 }
+        let y_noise = vfm_noise_step(mut nbank, fr_cur * fr_mod)
+        let y_voice = if use_tube {
+            let y_tube = tract.step(k_in, nmod) * 0.60
+            y_klatt * clarity + y_tube * (1.0 - clarity)
+        } else {
+            y_klatt
+        }
+        let raw = (y_voice + y_vb + y_noise * (0.35 + 0.65 * clarity)) * sg_cur
+        let shaped = out_lp.step(out_dc.step(raw))
+        let s = if std.f32.is_finite(shaped) { shaped } else { 0.0 }
+        samples[f * 2] = s
+        samples[f * 2 + 1] = s
+    }
+
+    if !singing { vtl_apply_speech_finish(mut samples, total_frames, rate, spec.seed, is_whisper, base_hz) }
+    // Gentle 8 ms edge fades + safe RMS/peak normalization so every persona speaks clearly.
+    let fade = std.num.min(total_frames / 2, std.num.max(1u64, (0.008 * rate.hz()).to_u64()))
+    for i in 0..fade {
+        let g = i.to_f32() / fade.to_f32()
+        samples[i * 2] *= g; samples[i * 2 + 1] *= g
+        let j = total_frames - 1 - i
+        samples[j * 2] *= g; samples[j * 2 + 1] *= g
+    }
+    let pk: f32 = 0.0
+    let e_sum: f64 = 0.0
+    for i in 0..total_frames {
+        let s = samples[i * 2]
+        let a = s.abs()
+        if a > pk { pk = a }
+        e_sum += s.to_f64() * s.to_f64()
+    }
+    if pk > 1.0e-5 {
+        let rms = std.f64.sqrt(e_sum / total_frames.to_f64()).to_f32()
+        let want_rms: f32 = if is_whisper { 0.095 } else { 0.145 }
+        let g_rms = if rms > 1.0e-5 { clamp_f32(want_rms / rms, 0.15, 8.0) } else { 1.0 }
+        let g_pk = 0.72 / pk
+        let g = std.num.min(g_rms, g_pk)
+        for i in 0..samples.len() { samples[i] *= g }
+    }
+    AudioBuffer { sample_rate: sr_u32, samples }
+}
