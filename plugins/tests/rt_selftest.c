@@ -479,10 +479,12 @@ static int run_cycle(const char *path, Worker workers[NUM_WORKERS], bool full, b
                 return 1;
             }
 
-            /* Warm 1 block on main thread, then 32 blocks hopping across 4 worker threads (at 48k; 8 at 44.1/96k). */
+            /* Hop across 4 worker threads (32 blocks at 48k; 16 at 44.1/96k), extending past reported FX latency. */
             int nblocks = (ri == 1) ? 32 : 16;
+            uint32_t need_p0 = is_inst ? 0u : (le->get(p0) + 256u);
+            uint32_t p0_frames = 0u;
             float peak = 0.0f;
-            for (int b = 0; b < nblocks; ++b) {
+            for (int b = 0; b < nblocks || (p0_frames < need_p0 && b < 128); ++b) {
                 uint32_t sz = sizes[b % 7];
                 bool inplace = (!is_inst && (b % 3 == 1) && sz > 0);
                 bool inject_nan = (!is_inst && ri == 1 && b == 20 && sz > 8);
@@ -551,6 +553,7 @@ static int run_cycle(const char *path, Worker workers[NUM_WORKERS], bool full, b
                         if (fabsf(op[1][s]) > peak) peak = fabsf(op[1][s]);
                     }
                 }
+                if (target == p0) p0_frames += sz;
                 ++total_blocks;
             }
             if (peak <= 1e-4f) {

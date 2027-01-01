@@ -373,7 +373,7 @@ static void bs_fill_features(BsPluginMeta *m) {
         if ((f & BS_FEAT_EQ) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_EQUALIZER;
         if ((f & BS_FEAT_COMPRESSOR) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_COMPRESSOR;
         if ((f & BS_FEAT_LIMITER) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_LIMITER;
-        if ((f & BS_FEAT_DISTORTION) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_DISTORTION;
+        if ((f & (BS_FEAT_DISTORTION | BS_FEAT_TAPE)) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_DISTORTION;
         if ((f & BS_FEAT_REVERB) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_REVERB;
         if ((f & BS_FEAT_DELAY) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_DELAY;
         if ((f & BS_FEAT_CHORUS) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_CHORUS;
@@ -384,7 +384,6 @@ static void bs_fill_features(BsPluginMeta *m) {
         if ((f & BS_FEAT_DEESSER) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_DEESSER;
         if ((f & BS_FEAT_GATE) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_GATE;
         if ((f & BS_FEAT_MASTERING) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_MASTERING;
-        if ((f & BS_FEAT_TAPE) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_DISTORTION;
         if ((f & BS_FEAT_UTILITY) && n + 2 < BS_MAX_FEATURES) m->features[n++] = CLAP_PLUGIN_FEATURE_UTILITY;
     }
     if (n + 1 < BS_MAX_FEATURES) {
