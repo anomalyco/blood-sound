@@ -1,0 +1,533 @@
+/// Latency-compensated offline [[Chain]] runner and complete 150-effect [[Chain]] name registry
+/// (139 compact [[Fx]] + 11 [[FxExt]]-only stages; `caps: []`, `priv` prefix `fxr_` / `FXR_`).
+namespace sounds
+
+/// Maximum number of stages accepted by [[parse_fx_chain]].
+pub const FX_CHAIN_MAX_STAGES: u64 = 32
+
+/// Maximum offline tail duration in seconds accepted by [[apply_chain]] and [[apply_chain_mix]].
+pub const FX_MAX_TAIL_S: f64 = 15.0
+
+priv const FXR_DEFAULT_SEED: u64 = 1u64
+
+/// Metadata row for one registered [[Chain]] effect kind.
+@derive(Eq, Show)
+pub struct FxKindInfo {
+    pub id: str
+    pub category: str
+    pub is_ext: bool
+    pub latency_48k: u64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fxr_san(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+@inline
+priv fn fxr_clamp_tail(tail_s: f64) -> f64 {
+    if !std.f64.is_finite(tail_s) || tail_s <= 0.0 {
+        0.0
+    } else if tail_s > FX_MAX_TAIL_S {
+        FX_MAX_TAIL_S
+    } else {
+        tail_s
+    }
+}
+
+@inline
+priv fn fxr_clamp_mix(mix: f32) -> f32 {
+    if !std.f32.is_finite(mix) { 0.0 } else { clamp_f32(mix, 0.0, 1.0) }
+}
+
+/// Zero-allocation fixed-quantum (`QUANTUM = 64`) offline kernel that flushes
+/// `lat + tail` silence, strips the leading `lat` frames for lag-0 alignment,
+/// and blends wet with dry according to `mix`.
+@budget(max_heap_allocs: 0)
+priv fn fxr_run_chain_kernel(
+    src: [f32],
+    in_frames: u64,
+    mut chain: Chain,
+    lat: u64,
+    out_frames: u64,
+    mix: f32,
+    mut dst: Vec<f32>,
+) {
+    let total = out_frames + lat
+    let pure_wet = mix >= 1.0
+    let dry_g = 1.0 - mix
+    let io = StereoBlock {}
+    let key = StereoBlock {}
+    let pos: u64 = 0
+    while pos < total {
+        for i in 0..QUANTUM {
+            let idx = pos + i
+            if idx < in_frames {
+                let off = idx * 2
+                io.l[i] = fxr_san(src[off])
+                io.r[i] = fxr_san(src[off + 1])
+            } else {
+                io.l[i] = 0.0
+                io.r[i] = 0.0
+            }
+        }
+        chain.process(ProcessContext { frame: pos, lo: 0, hi: QUANTUM, bpm: 120.0 }, key, mut io)
+        for i in 0..QUANTUM {
+            let idx = pos + i
+            if idx >= lat && idx < total {
+                let oi = idx - lat
+                let doff = oi * 2
+                let wl = fxr_san(io.l[i])
+                let wr = fxr_san(io.r[i])
+                if pure_wet {
+                    dst[doff] = wl
+                    dst[doff + 1] = wr
+                } else {
+                    let dl = if oi < in_frames { fxr_san(src[doff]) } else { 0.0 }
+                    let dr = if oi < in_frames { fxr_san(src[doff + 1]) } else { 0.0 }
+                    dst[doff] = dl * dry_g + wl * mix
+                    dst[doff + 1] = dr * dry_g + wr * mix
+                }
+            }
+        }
+        pos += QUANTUM
+    }
+}
+
+priv fn fxr_resolve_rate(buf: AudioBuffer) -> SampleRate {
+    let sr_in = if buf.sample_rate == 0u32 { SR } else { buf.sample_rate }
+    SampleRate.from_hz(sr_in) ?? SampleRate.studio()
+}
+
+priv fn fxr_prepare_and_run(
+    buf: AudioBuffer,
+    rate: SampleRate,
+    mut chain: Chain,
+    mix: f32,
+    out_frames: u64,
+) -> AudioBuffer {
+    let out = AudioBuffer.silent(rate.hz_u32(), out_frames)
+    chain.prepare(StreamSpec { rate, seed: FXR_DEFAULT_SEED })
+    let lat = chain.latency().to_u64()
+    let total = out_frames + lat
+    let padded = ((total + QUANTUM - 1) / QUANTUM) * QUANTUM
+    chain.prepare_duration(padded)
+    chain.reset(FXR_DEFAULT_SEED)
+    fxr_run_chain_kernel(buf.samples.view_of(), buf.frames(), mut chain, lat, out_frames, mix, mut out.samples)
+    out
+}
+
+/// Runs `chain` offline over `buf` at `buf`'s sample rate with exact latency compensation,
+/// appending `tail_s` (clamped to `0.0..15.0`, NaN -> `0.0`) and blending `mix` (`0.0..1.0`,
+/// clamped, NaN -> `0.0`) against the lag-0 aligned dry signal.
+pub fn apply_chain_mix(buf: AudioBuffer, mut chain: Chain, mix: f32, tail_s: f64) -> AudioBuffer {
+    let rate = fxr_resolve_rate(buf)
+    let in_frames = buf.frames()
+    if in_frames == 0 { return AudioBuffer.silent(rate.hz_u32(), 0) }
+    let out_frames = in_frames + rate.frames(fxr_clamp_tail(tail_s))
+    let safe_mix = fxr_clamp_mix(mix)
+    if safe_mix <= 0.0 {
+        let out = AudioBuffer.silent(rate.hz_u32(), out_frames)
+        let sv = buf.samples.view_of()
+        for i in 0..(in_frames * 2) { out.samples[i] = fxr_san(sv[i]) }
+        return out
+    }
+    fxr_prepare_and_run(buf, rate, mut chain, safe_mix, out_frames)
+}
+
+/// Runs `chain` offline over `buf` at 100% wet with exact latency compensation and `tail_s` tail.
+pub fn apply_chain(buf: AudioBuffer, mut chain: Chain, tail_s: f64) -> AudioBuffer {
+    let rate = fxr_resolve_rate(buf)
+    let in_frames = buf.frames()
+    if in_frames == 0 { return AudioBuffer.silent(rate.hz_u32(), 0) }
+    let out_frames = in_frames + rate.frames(fxr_clamp_tail(tail_s))
+    fxr_prepare_and_run(buf, rate, mut chain, 1.0, out_frames)
+}
+
+priv fn fxr_default_compact(id: str) -> Option<Fx> {
+    match id {
+        "eq" => .Some(.Eq(EqSpec {}))
+        "comp" => .Some(.Comp(CompSpec {}))
+        "drive" => .Some(.Drive(DriveSpec {}))
+        "room" => .Some(.Room(RoomSpec {}))
+        "hall" => .Some(.Hall(HallSpec {}))
+        "echo" => .Some(.Echo(EchoSpec {}))
+        "tremolo" => .Some(.Tremolo(TremoloSpec {}))
+        "crusher" => .Some(.Crusher(CrushSpec {}))
+        "rotary" => .Some(.Rotary(RotarySpec {}))
+        "amp" => .Some(.Amp(AmpSpec {}))
+        "pass" => .Some(.Pass(PassSpec {}))
+        "limit" => .Some(.Limit(LimitSpec {}))
+        "analog_tape" => .Some(.AnalogTape(.Tape15))
+        "console_bus" => .Some(.ConsoleBus(.Clean))
+        "glue_comp" => .Some(.GlueComp(GlueSpec {}))
+        "true_peak_limiter" => .Some(.TruePeakLimiter(TruePeakLimiterSpec {}))
+        "master_bus" => .Some(.MasterBus(.JazzLive))
+        "steel_plate" => .Some(.SteelPlate(.Classic))
+        "tile_chamber" => .Some(.TileChamber(.WarmBallad))
+        "spring_tank" => .Some(.SpringTank(SpringTankSpec {}))
+        "channel_comp" => .Some(.ChannelComp(ChannelCompSpec {}))
+        "gate_expander" => .Some(.GateExpander(GateExpanderSpec {}))
+        "channel_transient" => .Some(.ChannelTransient(ChannelTransientSpec {}))
+        "soft_clipper" => .Some(.SoftClipper(SoftClipperSpec {}))
+        "stereo_imager" => .Some(.StereoImager(StereoImagerSpec {}))
+        "utility" => .Some(.Utility(UtilitySpec {}))
+        "channel_de_esser" => .Some(.ChannelDeEsser(ChannelDeEsserSpec {}))
+        "wavefolder" => .Some(.Wavefolder(WavefolderSpec {}))
+        "vinyl_lofi" => .Some(.VinylLofi(VinylLofiSpec {}))
+        "harmonic_exciter" => .Some(.HarmonicExciter(HarmonicExciterSpec {}))
+        "chorus" => .Some(.Chorus(ChorusSpec {}))
+        "flanger" => .Some(.Flanger(FlangerSpec {}))
+        "vibrato" => .Some(.Vibrato(VibratoSpec {}))
+        "phaser" => .Some(.Phaser(PhaserSpec {}))
+        "auto_pan" => .Some(.AutoPan(AutoPanSpec {}))
+        "ring_mod" => .Some(.RingMod(RingModSpec {}))
+        "freq_shifter" => .Some(.FreqShifter(FreqShifterSpec {}))
+        "auto_filter" => .Some(.AutoFilter(AutoFilterSpec {}))
+        "reverse_delay" => .Some(.ReverseDelay(ReverseDelaySpec {}))
+        "gated_reverb" => .Some(.GatedReverb(GatedReverbSpec {}))
+        "buffer_freeze" => .Some(.BufferFreeze(BufferFreezeSpec {}))
+        "formant_filter" => .Some(.FormantFilter(FormantFilterSpec {}))
+        "subharmonic_synth" => .Some(.SubharmonicSynth(SubharmonicSynthSpec {}))
+        "pitch_shifter" => .Some(.PitchShifter(PitchShifterSpec {}))
+        "tape_stop" => .Some(.TapeStop(TapeStopSpec {}))
+        "tilt_eq" => .Some(.TiltEq(TiltEqSpec {}))
+        "bitcrusher" => .Some(.Bitcrusher(BitcrusherSpec {}))
+        "modal_resonator" => .Some(.ModalResonator(ModalResonatorSpec {}))
+        "ir_reverb" => .Some(.IrReverb(IrReverbSpec {}))
+        "live_vocoder" => .Some(.LiveVocoder(LiveVocoderSpec {}))
+        "live_pitch_tune" => .Some(.LivePitchTune(LivePitchTuneSpec {}))
+        "live_harmonizer" => .Some(.LiveHarmonizer(LiveHarmonizerSpec {}))
+        "live_declip" => .Some(.LiveDeClip(LiveDeClipSpec {}))
+        "live_decrackle" => .Some(.LiveDeCrackle(LiveDeCrackleSpec {}))
+        "live_dehum" => .Some(.LiveDeHum(LiveDeHumSpec {}))
+        "live_deplosive" => .Some(.LiveDePlosive(LiveDePlosiveSpec {}))
+        "live_deharsh" => .Some(.LiveDeHarsh(LiveDeHarshSpec {}))
+        "live_denoise" => .Some(.LiveDeNoise(LiveDeNoiseSpec {}))
+        "live_phase_rotate" => .Some(.LivePhaseRotate(LivePhaseRotateSpec {}))
+        "live_deverb" => .Some(.LiveDeVerb(LiveDeVerbSpec {}))
+        "live_debreath" => .Some(.LiveDeBreath(LiveDeBreathSpec {}))
+        "live_talkbox" => .Some(.LiveTalkbox(LiveTalkboxSpec {}))
+        "granular_delay" => .Some(.GranularDelay(GranularDelaySpec {}))
+        "spectral_blur" => .Some(.SpectralBlur(SpectralBlurSpec {}))
+        "passive_eq" => .Some(.PassiveEq(PassiveEqSpec {}))
+        "spatial_chorus" => .Some(.SpatialChorus(SpatialChorusSpec {}))
+        "channel_ducker" => .Some(.ChannelDucker(ChannelDuckerSpec {}))
+        "doppler_panner" => .Some(.DopplerPanner(DopplerPannerSpec {}))
+        "tape_echo" => .Some(.TapeEcho(TapeEchoSpec {}))
+        "upward_comp" => .Some(.UpwardComp(UpwardCompSpec {}))
+        "mid_side_comp" => .Some(.MidSideComp(MidSideCompSpec {}))
+        "transient_split" => .Some(.TransientSplit(TransientSplitSpec {}))
+        "live_dewind" => .Some(.LiveDeWind(LiveDeWindSpec {}))
+        "live_declick" => .Some(.LiveDeClick(LiveDeClickSpec {}))
+        "live_leveler" => .Some(.LiveLeveler(LiveLevelerSpec {}))
+        "binaural_panner" => .Some(.BinauralPanner(BinauralPannerSpec {}))
+        "beat_repeat" => .Some(.BeatRepeat(BeatRepeatSpec {}))
+        "comb_filter" => .Some(.CombFilter(CombFilterSpec {}))
+        "live_spectral_gate" => .Some(.LiveSpectralGate(LiveSpectralGateSpec {}))
+        "live_vocal_doubler" => .Some(.LiveVocalDoubler(LiveVocalDoublerSpec {}))
+        "live_derustle" => .Some(.LiveDeRustle(LiveDeRustleSpec {}))
+        "live_debuzz" => .Some(.LiveDeBuzz(LiveDeBuzzSpec {}))
+        "live_spectral_deess" => .Some(.LiveSpectralDeEss(LiveSpectralDeEssSpec {}))
+        "harmonic_tremolo" => .Some(.HarmonicTremolo(HarmonicTremoloSpec {}))
+        "optical_vibe" => .Some(.OpticalVibe(OpticalVibeSpec {}))
+        "reverse_reverb" => .Some(.ReverseReverb(ReverseReverbSpec {}))
+        "pitch_delay" => .Some(.PitchDelay(PitchDelaySpec {}))
+        "mid_side_eq" => .Some(.MidSideEq(MidSideEqSpec {}))
+        "auto_swell" => .Some(.AutoSwell(AutoSwellSpec {}))
+        "master_dither" => .Some(.MasterDither(MasterDitherSpec {}))
+        "phase_align" => .Some(.PhaseAlign(PhaseAlignSpec {}))
+        "spectral_comp" => .Some(.SpectralComp(SpectralCompSpec {}))
+        "graphic_eq" => .Some(.GraphicEq(GraphicEqSpec {}))
+        "speaker_sim" => .Some(.SpeakerSim(SpeakerSimSpec {}))
+        "tube_preamp" => .Some(.TubePreamp(TubePreampSpec {}))
+        "multiband_imager" => .Some(.MultibandImager(MultibandImagerSpec {}))
+        "spectral_freeze" => .Some(.SpectralFreeze(SpectralFreezeSpec {}))
+        "rt_azimuth" => .Some(.RtAzimuth(RtAzimuthSpec {}))
+        "multiband_limiter" => .Some(.MultibandLimiter(MultibandLimiterSpec {}))
+        "through_zero_flanger" => .Some(.ThroughZeroFlanger(ThroughZeroFlangerSpec {}))
+        "allpass_disperser" => .Some(.AllpassDisperser(AllpassDisperserSpec {}))
+        "multiband_transient" => .Some(.MultibandTransient(MultibandTransientSpec {}))
+        "spectral_delay" => .Some(.SpectralDelay(SpectralDelaySpec {}))
+        "mid_side_sat" => .Some(.MidSideSat(MidSideSatSpec {}))
+        "dynamic_tilt" => .Some(.DynamicTilt(DynamicTiltSpec {}))
+        "rt_mouth_declick" => .Some(.RtMouthDeclick(RtMouthDeclickSpec {}))
+        "rt_feedback_suppressor" => .Some(.RtFeedbackSuppressor(RtFeedbackSuppressorSpec {}))
+        "headphone_crossfeed" => .Some(.HeadphoneCrossfeed(HeadphoneCrossfeedSpec {}))
+        "multiband_gate" => .Some(.MultibandGate(MultibandGateSpec {}))
+        "slow_time" => .Some(.SlowTime(SlowTimeSpec {}))
+        "bloom_reverb" => .Some(.BloomReverb(BloomReverbSpec {}))
+        "ensemble_chorus" => .Some(.EnsembleChorus(EnsembleChorusSpec {}))
+        "spectral_pan" => .Some(.SpectralPan(SpectralPanSpec {}))
+        "rhythm_pump" => .Some(.RhythmPump(RhythmPumpSpec {}))
+        "pseudo_stereo" => .Some(.PseudoStereo(PseudoStereoSpec {}))
+        "dual_filter" => .Some(.DualFilter(DualFilterSpec {}))
+        "transformer_sat" => .Some(.TransformerSat(TransformerSatSpec {}))
+        "harmonic_feedback" => .Some(.HarmonicFeedback(HarmonicFeedbackSpec {}))
+        "acoustic_body" => .Some(.AcousticBody(AcousticBodySpec {}))
+        "bass_enhancer" => .Some(.BassEnhancer(BassEnhancerSpec {}))
+        "cassette_deck" => .Some(.CassetteDeck(CassetteDeckSpec {}))
+        "early_reflections" => .Some(.EarlyReflections(EarlyReflectionsSpec {}))
+        "octave_fuzz" => .Some(.OctaveFuzz(OctaveFuzzSpec {}))
+        "poly_octaver" => .Some(.PolyOctaver(PolyOctaverSpec {}))
+        "spectral_contrast" => .Some(.SpectralContrast(SpectralContrastSpec {}))
+        "mid_side_limiter" => .Some(.MidSideLimiter(MidSideLimiterSpec {}))
+        "live_debleed" => .Some(.LiveDeBleed(LiveDeBleedSpec {}))
+        "barberpole" => .Some(.Barberpole(BarberpoleSpec {}))
+        "formant_shifter" => .Some(.FormantShifter(FormantShifterSpec {}))
+        "spectral_duck" => .Some(.SpectralDuck(SpectralDuckSpec {}))
+        "spectral_morph" => .Some(.SpectralMorph(SpectralMorphSpec {}))
+        "match_eq" => .Some(.MatchEq(MatchEqSpec {}))
+        "tonal_noise_split" => .Some(.TonalNoiseSplit(TonalNoiseSpec {}))
+        "vocal_ensemble" => .Some(.VocalEnsemble(VocalEnsembleSpec {}))
+        "mid_side_delay" => .Some(.MidSideDelay(MidSideDelaySpec {}))
+        "drum_bus" => .Some(.DrumBus(DrumBusSpec {}))
+        "air_band_eq" => .Some(.AirBandEq(AirBandEqSpec {}))
+        "live_desqueak" => .Some(.LiveDeSqueak(LiveDeSqueakSpec {}))
+        "live_dewow" => .Some(.LiveDeWow(LiveDeWowSpec {}))
+        _ => .None
+    }
+}
+
+priv fn fxr_default_ext(id: str) -> Option<FxExt> {
+    match id {
+        "parametric_eq" => .Some(.ParametricEq(ParametricEqSpec {}))
+        "linear_phase_eq" => .Some(.LinearPhaseEq(LinearPhaseEqSpec {}))
+        "multiband_comp" => .Some(.MultibandComp(MultibandCompSpec {}))
+        "multiband_sat" => .Some(.MultibandSat(MultibandSatSpec {}))
+        "slicer" => .Some(.Slicer(SlicerSpec {}))
+        "stereo_delay" => .Some(.StereoDelay(StereoDelaySpec {}))
+        "multi_tap_delay" => .Some(.MultiTapDelay(MultiTapDelaySpec {}))
+        "shimmer_reverb" => .Some(.ShimmerReverb(ShimmerReverbSpec {}))
+        "pedalboard" => .Some(.Pedalboard(PedalboardSpec {}))
+        "dynamic_eq" => .Some(.DynamicEq(DynamicEqSpec {}))
+        "step_filter" => .Some(.StepFilter(StepFilterSpec {}))
+        _ => .None
+    }
+}
+
+priv fn fxr_push_entry(mut chain: Chain, fx: Fx, ev: [FxExt]) -> bool {
+    let opts = ChxOptions { mix: 1.0, law: .Linear, bypass: .Active }
+    let kind = fx.kind_name()
+    let .Some(sr) = ch_push_stage(mut chain, fx, ev, opts) else { return false }
+    chain.order.push(ChEntry {
+        tag: sr.tag,
+        pool_idx: sr.idx,
+        name: kind.clone(),
+        kind,
+        group: ParamGroup {},
+        mix_id: ParamId.of(""),
+        mounted: false,
+    })
+    true
+}
+
+/// Appends the default-spec instance of any of the 150 registered [[Chain]] effects by its
+/// exact `kind_name`. Returns `false` when `id` is unknown.
+pub fn chain_push_by_name(mut chain: Chain, id: str) -> bool {
+    if fxr_default_compact(id) is .Some(fx) {
+        return fxr_push_entry(mut chain, fx, [])
+    }
+    if fxr_default_ext(id) is .Some(ext_fx) {
+        let kind = ext_fx.kind()
+        let ev: Vec<FxExt> = [move ext_fx]
+        let handle = Fx.Ext(FxExtRef { kind, idx: 0u32 })
+        return fxr_push_entry(mut chain, handle, ev.view_of())
+    }
+    false
+}
+
+/// Parses a comma-separated list of [[Chain]] effect `kind_name`s (up to [[FX_CHAIN_MAX_STAGES]]).
+/// Trims whitespace around each token and rejects empty specs, empty tokens, and unknown names.
+pub fn parse_fx_chain(spec: str) -> Chain fails { SoundError } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        fail sound_err("effect chain cannot be empty")
+    }
+    let parts = trimmed.split(",")
+    if parts.len() > FX_CHAIN_MAX_STAGES {
+        fail sound_err("effect chain has ${parts.len()} stages (max ${FX_CHAIN_MAX_STAGES})")
+    }
+    let chain = Chain.empty()
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() {
+            fail sound_err("effect chain contains an empty stage at position ${i + 1}")
+        }
+        if !chain_push_by_name(mut chain, tok) {
+            fail sound_err("unknown effect '${tok}'")
+        }
+    }
+    chain
+}
+
+priv fn fxr_add_info(mut out: Vec<FxKindInfo>, id: str, category: str, is_ext: bool) {
+    let c = Chain.empty()
+    let _ = chain_push_by_name(mut c, id)
+    c.prepare(StreamSpec { rate: SampleRate.studio(), seed: FXR_DEFAULT_SEED })
+    let lat = c.latency().to_u64()
+    out.push(FxKindInfo {
+        id: id.clone(),
+        category: category.clone(),
+        is_ext,
+        latency_48k: lat,
+    })
+}
+
+/// Returns metadata for all 150 registered [[Chain]] effects (139 compact [[Fx]] + 11
+/// [[FxExt]]-only), with each `latency_48k` measured directly from a prepared 48 kHz stage.
+pub fn fx_kind_catalog() -> Vec<FxKindInfo> {
+    let out: Vec<FxKindInfo> = Vec.with_capacity(150)
+    fxr_add_info(mut out, "eq", "eq", false)
+    fxr_add_info(mut out, "comp", "dynamics", false)
+    fxr_add_info(mut out, "drive", "color", false)
+    fxr_add_info(mut out, "room", "reverb", false)
+    fxr_add_info(mut out, "hall", "reverb", false)
+    fxr_add_info(mut out, "echo", "delay", false)
+    fxr_add_info(mut out, "tremolo", "modulation", false)
+    fxr_add_info(mut out, "crusher", "color", false)
+    fxr_add_info(mut out, "rotary", "modulation", false)
+    fxr_add_info(mut out, "amp", "color", false)
+    fxr_add_info(mut out, "pass", "spatial", false)
+    fxr_add_info(mut out, "limit", "dynamics", false)
+    fxr_add_info(mut out, "analog_tape", "color", false)
+    fxr_add_info(mut out, "console_bus", "color", false)
+    fxr_add_info(mut out, "glue_comp", "dynamics", false)
+    fxr_add_info(mut out, "true_peak_limiter", "dynamics", false)
+    fxr_add_info(mut out, "master_bus", "dynamics", false)
+    fxr_add_info(mut out, "steel_plate", "reverb", false)
+    fxr_add_info(mut out, "tile_chamber", "reverb", false)
+    fxr_add_info(mut out, "spring_tank", "reverb", false)
+    fxr_add_info(mut out, "channel_comp", "dynamics", false)
+    fxr_add_info(mut out, "gate_expander", "dynamics", false)
+    fxr_add_info(mut out, "channel_transient", "dynamics", false)
+    fxr_add_info(mut out, "soft_clipper", "color", false)
+    fxr_add_info(mut out, "stereo_imager", "spatial", false)
+    fxr_add_info(mut out, "utility", "utility", false)
+    fxr_add_info(mut out, "channel_de_esser", "dynamics", false)
+    fxr_add_info(mut out, "wavefolder", "color", false)
+    fxr_add_info(mut out, "vinyl_lofi", "color", false)
+    fxr_add_info(mut out, "harmonic_exciter", "color", false)
+    fxr_add_info(mut out, "chorus", "modulation", false)
+    fxr_add_info(mut out, "flanger", "modulation", false)
+    fxr_add_info(mut out, "vibrato", "modulation", false)
+    fxr_add_info(mut out, "phaser", "modulation", false)
+    fxr_add_info(mut out, "auto_pan", "modulation", false)
+    fxr_add_info(mut out, "ring_mod", "modulation", false)
+    fxr_add_info(mut out, "freq_shifter", "modulation", false)
+    fxr_add_info(mut out, "auto_filter", "filter", false)
+    fxr_add_info(mut out, "reverse_delay", "delay", false)
+    fxr_add_info(mut out, "gated_reverb", "reverb", false)
+    fxr_add_info(mut out, "buffer_freeze", "creative", false)
+    fxr_add_info(mut out, "formant_filter", "filter", false)
+    fxr_add_info(mut out, "subharmonic_synth", "color", false)
+    fxr_add_info(mut out, "pitch_shifter", "creative", false)
+    fxr_add_info(mut out, "tape_stop", "creative", false)
+    fxr_add_info(mut out, "tilt_eq", "eq", false)
+    fxr_add_info(mut out, "bitcrusher", "color", false)
+    fxr_add_info(mut out, "modal_resonator", "creative", false)
+    fxr_add_info(mut out, "ir_reverb", "reverb", false)
+    fxr_add_info(mut out, "live_vocoder", "vocal", false)
+    fxr_add_info(mut out, "live_pitch_tune", "vocal", false)
+    fxr_add_info(mut out, "live_harmonizer", "vocal", false)
+    fxr_add_info(mut out, "live_declip", "repair", false)
+    fxr_add_info(mut out, "live_decrackle", "repair", false)
+    fxr_add_info(mut out, "live_dehum", "repair", false)
+    fxr_add_info(mut out, "live_deplosive", "repair", false)
+    fxr_add_info(mut out, "live_deharsh", "repair", false)
+    fxr_add_info(mut out, "live_denoise", "repair", false)
+    fxr_add_info(mut out, "live_phase_rotate", "repair", false)
+    fxr_add_info(mut out, "live_deverb", "repair", false)
+    fxr_add_info(mut out, "live_debreath", "repair", false)
+    fxr_add_info(mut out, "live_talkbox", "vocal", false)
+    fxr_add_info(mut out, "granular_delay", "delay", false)
+    fxr_add_info(mut out, "spectral_blur", "creative", false)
+    fxr_add_info(mut out, "passive_eq", "eq", false)
+    fxr_add_info(mut out, "spatial_chorus", "modulation", false)
+    fxr_add_info(mut out, "channel_ducker", "dynamics", false)
+    fxr_add_info(mut out, "doppler_panner", "spatial", false)
+    fxr_add_info(mut out, "tape_echo", "delay", false)
+    fxr_add_info(mut out, "upward_comp", "dynamics", false)
+    fxr_add_info(mut out, "mid_side_comp", "dynamics", false)
+    fxr_add_info(mut out, "transient_split", "dynamics", false)
+    fxr_add_info(mut out, "live_dewind", "repair", false)
+    fxr_add_info(mut out, "live_declick", "repair", false)
+    fxr_add_info(mut out, "live_leveler", "repair", false)
+    fxr_add_info(mut out, "binaural_panner", "spatial", false)
+    fxr_add_info(mut out, "beat_repeat", "creative", false)
+    fxr_add_info(mut out, "comb_filter", "filter", false)
+    fxr_add_info(mut out, "live_spectral_gate", "repair", false)
+    fxr_add_info(mut out, "live_vocal_doubler", "vocal", false)
+    fxr_add_info(mut out, "live_derustle", "repair", false)
+    fxr_add_info(mut out, "live_debuzz", "repair", false)
+    fxr_add_info(mut out, "live_spectral_deess", "repair", false)
+    fxr_add_info(mut out, "harmonic_tremolo", "modulation", false)
+    fxr_add_info(mut out, "optical_vibe", "modulation", false)
+    fxr_add_info(mut out, "reverse_reverb", "reverb", false)
+    fxr_add_info(mut out, "pitch_delay", "delay", false)
+    fxr_add_info(mut out, "mid_side_eq", "eq", false)
+    fxr_add_info(mut out, "auto_swell", "dynamics", false)
+    fxr_add_info(mut out, "master_dither", "utility", false)
+    fxr_add_info(mut out, "phase_align", "utility", false)
+    fxr_add_info(mut out, "spectral_comp", "dynamics", false)
+    fxr_add_info(mut out, "graphic_eq", "eq", false)
+    fxr_add_info(mut out, "speaker_sim", "color", false)
+    fxr_add_info(mut out, "tube_preamp", "color", false)
+    fxr_add_info(mut out, "multiband_imager", "spatial", false)
+    fxr_add_info(mut out, "spectral_freeze", "creative", false)
+    fxr_add_info(mut out, "rt_azimuth", "repair", false)
+    fxr_add_info(mut out, "multiband_limiter", "dynamics", false)
+    fxr_add_info(mut out, "through_zero_flanger", "modulation", false)
+    fxr_add_info(mut out, "allpass_disperser", "filter", false)
+    fxr_add_info(mut out, "multiband_transient", "dynamics", false)
+    fxr_add_info(mut out, "spectral_delay", "delay", false)
+    fxr_add_info(mut out, "mid_side_sat", "color", false)
+    fxr_add_info(mut out, "dynamic_tilt", "eq", false)
+    fxr_add_info(mut out, "rt_mouth_declick", "repair", false)
+    fxr_add_info(mut out, "rt_feedback_suppressor", "repair", false)
+    fxr_add_info(mut out, "headphone_crossfeed", "spatial", false)
+    fxr_add_info(mut out, "multiband_gate", "dynamics", false)
+    fxr_add_info(mut out, "slow_time", "creative", false)
+    fxr_add_info(mut out, "bloom_reverb", "reverb", false)
+    fxr_add_info(mut out, "ensemble_chorus", "modulation", false)
+    fxr_add_info(mut out, "spectral_pan", "spatial", false)
+    fxr_add_info(mut out, "rhythm_pump", "dynamics", false)
+    fxr_add_info(mut out, "pseudo_stereo", "spatial", false)
+    fxr_add_info(mut out, "dual_filter", "filter", false)
+    fxr_add_info(mut out, "transformer_sat", "color", false)
+    fxr_add_info(mut out, "harmonic_feedback", "color", false)
+    fxr_add_info(mut out, "acoustic_body", "color", false)
+    fxr_add_info(mut out, "bass_enhancer", "color", false)
+    fxr_add_info(mut out, "cassette_deck", "color", false)
+    fxr_add_info(mut out, "early_reflections", "reverb", false)
+    fxr_add_info(mut out, "octave_fuzz", "color", false)
+    fxr_add_info(mut out, "poly_octaver", "creative", false)
+    fxr_add_info(mut out, "spectral_contrast", "creative", false)
+    fxr_add_info(mut out, "mid_side_limiter", "dynamics", false)
+    fxr_add_info(mut out, "live_debleed", "repair", false)
+    fxr_add_info(mut out, "barberpole", "modulation", false)
+    fxr_add_info(mut out, "formant_shifter", "creative", false)
+    fxr_add_info(mut out, "spectral_duck", "dynamics", false)
+    fxr_add_info(mut out, "spectral_morph", "creative", false)
+    fxr_add_info(mut out, "match_eq", "eq", false)
+    fxr_add_info(mut out, "tonal_noise_split", "creative", false)
+    fxr_add_info(mut out, "vocal_ensemble", "vocal", false)
+    fxr_add_info(mut out, "mid_side_delay", "delay", false)
+    fxr_add_info(mut out, "drum_bus", "dynamics", false)
+    fxr_add_info(mut out, "air_band_eq", "eq", false)
+    fxr_add_info(mut out, "live_desqueak", "repair", false)
+    fxr_add_info(mut out, "live_dewow", "repair", false)
+    fxr_add_info(mut out, "parametric_eq", "eq", true)
+    fxr_add_info(mut out, "linear_phase_eq", "eq", true)
+    fxr_add_info(mut out, "multiband_comp", "dynamics", true)
+    fxr_add_info(mut out, "multiband_sat", "color", true)
+    fxr_add_info(mut out, "slicer", "modulation", true)
+    fxr_add_info(mut out, "stereo_delay", "delay", true)
+    fxr_add_info(mut out, "multi_tap_delay", "delay", true)
+    fxr_add_info(mut out, "shimmer_reverb", "reverb", true)
+    fxr_add_info(mut out, "pedalboard", "color", true)
+    fxr_add_info(mut out, "dynamic_eq", "eq", true)
+    fxr_add_info(mut out, "step_filter", "filter", true)
+    out
+}
