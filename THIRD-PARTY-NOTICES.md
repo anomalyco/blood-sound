@@ -182,6 +182,28 @@ raw audio, PCM, samples, or residual fragments are retained or redistributed in 
 | Vocal synthesis and choirs | `pkg/sounds/synth/vocal/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Guitar, specialty acoustic, and world plucked strings | `pkg/sounds/synth/guitar/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Polyphonic, FM, wavetable, west-coast, and analog drum synths | `pkg/sounds/synth/poly/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| World winds, mallets, and percussion | `pkg/sounds/synth/world/*.blood` | Freesound CC0 1.0 and VCSL CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+
+### 1.5 Offline Parametric Tuning References (Freesound CC BY 3.0 / 4.0)
+
+In addition to the CC0 1.0 references above, the Freesound recordings below were used strictly
+offline for parametric tuning and acoustic evaluation of the listed procedural engines (zero raw
+audio, PCM, samples, or residual fragments are retained or redistributed in this repository;
+modifications consist solely of deriving scalar physical-model parameters and evaluating
+synthesized output).
+
+| Source (Freesound) | Author | Engine / File Scope | License |
+| --- | --- | --- | --- |
+| [Freesound 84870](https://freesound.org/people/Draconihype/sounds/84870/) | Draconihype | `shakuhachi` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 61498](https://freesound.org/people/UncleSigmund/sounds/61498/) | UncleSigmund | `shakuhachi` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 380473](https://freesound.org/people/arakedikian/sounds/380473/) | arakedikian | `duduk` (`pkg/sounds/synth/world/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 184267](https://freesound.org/people/juskiddink/sounds/184267/) | juskiddink | `duduk` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 390588](https://freesound.org/people/CarlosCarty/sounds/390588/) | CarlosCarty | `pan_flute` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 674290](https://freesound.org/people/kevp888/sounds/674290/) | kevp888 | `steelpan` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 125997](https://freesound.org/people/xserra/sounds/125997/) | xserra | `tabla` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 475189](https://freesound.org/people/kevp888/sounds/475189/) | kevp888 | `taiko` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 112248](https://freesound.org/people/jobro/sounds/112248/) | jobro | `taiko` (`pkg/sounds/synth/world/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
