@@ -1,0 +1,143 @@
+/// Pure-Blood AR5 bowed-string voice (`ArsBowedVoice`):
+/// - Up to 256 harmonics (64 SIMD `f32x4` quads) via exact Helmholtz-locked recurrence + Bode phase
+/// - Per-string, open-vs-stopped-separated, continuous 3-layer (`pp/mf/ff`) dynamic morphing
+/// - Live 512-bin (20.3-cent) stationary body sampling at instantaneous `k * f0` (true vibrato AM shimmer)
+/// - Pre-Helmholtz stick-slip rosin bite, fast bow-lift noise cutoff (~14 ms), two-stage free-string ring
+/// - Unit-RMS pitch-synchronous 32-band rosin residual, subtle `beta_bow` comb delta, up/down-bow asymmetry,
+///   automatic bow-change, zero vibrato on open strings, and continuous-phase legato/portamento slurs.
+/// Zero raw PCM, zero heap allocations in `start`/`slur`/`control`/`step`.
+namespace sounds
+
+/// Decodes the embedded AR5 bowed-string parametric table for `kind`.
+priv fn ars_bowed_table(kind: BowedKind) -> ArsBowedTable {
+    let t = match kind {
+        .Cello => ars_bowed_table_decode(.Cello, ARS_VCL_BODY, ARS_VCL_STEREO, ARS_VCL_MODES, ARS_VCL_ROWS)
+        .Viola => ars_bowed_table_decode(.Viola, ARS_VLA_BODY, ARS_VLA_STEREO, ARS_VLA_MODES, ARS_VLA_ROWS)
+        .Violin => ars_bowed_table_decode(.Violin, ARS_VLN_BODY, ARS_VLN_STEREO, ARS_VLN_MODES, ARS_VLN_ROWS)
+    }
+    t.fine_db = ars_build_fine_body(t.body_db.view_of())
+    t.sms = ars_decode_sms(kind)
+    t
+}
+
+/// Builds a per-chair scaled/jittered 512-bin body curve (and optional `ModalLive` compensation).
+priv fn ars_make_chair_body(base: [f32], scale: f32, jitter: f32, depth: f32, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(ARS_BODY_N, 0.0)
+    let sc = clamp_f32(scale, 0.85, 1.18)
+    let jt = clamp_f32(jitter, 0.0, 0.06)
+    let rng = if seed == 0 { 0xC4A1_0001u64 } else { seed ^ 0x7F4A_7C15u64 }
+    let w_sm: f32 = 0.0
+    for i in 0..ARS_BODY_N {
+        w_sm = 0.82 * w_sm + 0.55 * rng_bipolar(mut rng)
+        let hz = ars_body_hz(i).to_f32()
+        let fq = hz / (sc * (1.0 + jt * w_sm))
+        let dj = if jt > 0.0 { jt * 38.0 * w_sm } else { 0.0 }
+        out[i] = clamp_f32(ars_sample_body(base, fq) * depth + dj, -30.0, 24.0)
+    }
+    out
+}
+
+/// Maps harmonic index `h` (1..=256) to `(band0, band1, frac)` in `ARS_TBAND_H`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_tband_lerp(h: u64) -> (u64, u64, f32) {
+    let hf = h.to_f32()
+    if hf <= ARS_TBAND_H[0] { return (0, 0, 0.0) }
+    if hf >= ARS_TBAND_H[ARS_TBANDS - 1] { return (ARS_TBANDS - 1, ARS_TBANDS - 1, 0.0) }
+    for b in 0..(ARS_TBANDS - 1) {
+        let a = ARS_TBAND_H[b]; let c = ARS_TBAND_H[b + 1]
+        if hf <= c {
+            let u = (std.f32.log2(hf) - std.f32.log2(a)) / (std.f32.log2(c) - std.f32.log2(a))
+            return (b, b + 1, clamp_f32(u, 0.0, 1.0))
+        }
+    }
+    (ARS_TBANDS - 1, ARS_TBANDS - 1, 0.0)
+}
+
+/// Samples an 80-slot `ARS_SRC_GRID` curve at 1-based harmonic `h` (1..=256).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_sample_src(grid: [f32], h: u64) -> f32 {
+    if h <= 48 { return grid[h - 1] }
+    let l2 = std.f32.log2(h.to_f32() / 48.0) / 2.4150375 // log2(256/48)
+    let pos = 47.0 + clamp_f32(l2, 0.0, 1.0) * 32.0
+    let i = std.num.min(ARS_SRC_GRID - 2, pos.to_u64())
+    let u = pos - i.to_f32()
+    grid[i] + u * (grid[i + 1] - grid[i])
+}
+
+/// Brackets `midi` in `rows` with optional `(layer, str_idx, want_open)` filters (`255` = wildcard).
+@budget(max_heap_allocs: 0)
+priv fn ars_bow_bracket(
+    rows: [ArsBowedRow],
+    midi: u8,
+    layer: u8,
+    str_idx: u8,
+    open_mode: u8, // 0=stopped, 1=open, 2=any
+) -> (u64, u64, f32) {
+    let n = rows.len()
+    let lo_i = n; let lo_m: i32 = -999
+    let hi_i = n; let hi_m: i32 = 999
+    let mt = midi.to_i32()
+    for i in 0..n {
+        let r = rows[i]
+        if layer != 255u8 && r.layer != layer { continue }
+        if str_idx != 255u8 && r.str_idx != str_idx { continue }
+        if open_mode == 0u8 && r.is_open { continue }
+        if open_mode == 1u8 && !r.is_open { continue }
+        let rm = r.midi.to_i32()
+        if rm == mt { return (i, i, 0.0) }
+        if rm < mt && rm > lo_m { lo_m = rm; lo_i = i }
+        if rm > mt && rm < hi_m { hi_m = rm; hi_i = i }
+    }
+    if lo_i < n && hi_i < n {
+        (lo_i, hi_i, (mt - lo_m).to_f32() / std.num.max(1, hi_m - lo_m).to_f32())
+    } else if lo_i < n { (lo_i, lo_i, 0.0) }
+    else if hi_i < n { (hi_i, hi_i, 0.0) }
+    else { (n, n, 0.0) }
+}
+
+/// String-matching flags for `ars_bow_pick_layer`.
+@derive(Copy)
+priv struct ArsPickFlags {
+    is_open: bool
+    per_str: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ars_bow_pick_layer(rows: [ArsBowedRow], midi: u8, lay: u8, si: u8, flags: ArsPickFlags) -> (u64, u64, f32, bool) {
+    let n = rows.len()
+    if flags.is_open {
+        let (a, b, u) = ars_bow_bracket(rows, midi, lay, 255u8, 1u8)
+        if a < n && rows[a].midi == midi { return (a, b, u, true) }
+        // Missing mf (lay=1): interpolate exact open pp (0) and ff (2) instead of grabbing raw pp!
+        if lay == 1u8 {
+            let (p0, _, _) = ars_bow_bracket(rows, midi, 0u8, 255u8, 1u8)
+            let (f2, _, _) = ars_bow_bracket(rows, midi, 2u8, 255u8, 1u8)
+            if p0 < n && f2 < n && rows[p0].midi == midi && rows[f2].midi == midi {
+                return (p0, f2, 0.55, true)
+            }
+        }
+        // Missing pp or ff: prefer adjacent mf (1) open row, else fall through to same-string same-layer stopped!
+        let (m1, _, _) = ars_bow_bracket(rows, midi, 1u8, 255u8, 1u8)
+        if m1 < n && rows[m1].midi == midi {
+            let (s0, _, _) = ars_bow_bracket(rows, midi, lay, si, 0u8)
+            if s0 < n && (rows[s0].midi.to_i32() - midi.to_i32()).abs() <= 4 {
+                return (m1, s0, 0.45, true)
+            }
+            return (m1, m1, 0.0, true)
+        }
+    }
+    if flags.per_str {
+        let (a, b, u) = ars_bow_bracket(rows, midi, lay, si, 0u8)
+        if a < n {
+            let da = (rows[a].midi.to_i32() - midi.to_i32()).abs()
+            let db = (rows[b].midi.to_i32() - midi.to_i32()).abs()
+            if std.num.min(da, db) <= 7 { return (a, b, u, false) }
+        }
+    }
+    let (a3, b3, u3) = ars_bow_bracket(rows, midi, lay, 255u8, 0u8)
+    if a3 < n { return (a3, b3, u3, false) }
+    let (a4, b4, u4) = ars_bow_bracket(rows, midi, 255u8, 255u8, 2u8)
+    (a4, b4, u4, false)
+}

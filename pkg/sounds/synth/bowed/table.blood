@@ -1,0 +1,436 @@
+/// Compact parametric tables, codec, and runtime configuration for the AR5 bowed and pizzicato
+/// string synthesis engine (violin, viola, cello). Strictly zero raw PCM note samples; all curves,
+/// modes, and harmonic/residual rows are fitted offline on `train` splits only.
+namespace sounds
+
+/// High-resolution stationary wooden-body curve bins (50 Hz .. 20 kHz, ~59.1 bins/oct, ~20.3 c/bin).
+priv const ARS_BODY_N: u64 = 512
+/// Lower frequency bound (Hz) of the stationary body curve.
+priv const ARS_BODY_LO: f64 = 50.0
+/// Upper frequency bound (Hz) of the stationary body curve.
+priv const ARS_BODY_HI: f64 = 20000.0
+/// Stereo L/R differential radiation curve bins (50 Hz .. 20 kHz, log-spaced).
+priv const ARS_STEREO_N: u64 = 64
+/// Maximum resonant Cytomic TPT SVF wooden-body modes (24 SIMD `f32x4` quads).
+priv const ARS_MAX_MODES: u64 = 96
+/// SIMD quad count for `ARS_MAX_MODES`.
+priv const ARS_MODE_QUADS: u64 = 24
+/// Maximum bowed-string harmonics (64 SIMD `f32x4` groups; C2 65.4 Hz reaches 16.7 kHz).
+priv const ARS_MAX_H: u64 = 256
+/// SIMD group count for `ARS_MAX_H`.
+priv const ARS_H_GROUPS: u64 = 64
+/// Deconvolved bowed-string source grid points per row (1..48 exact, 49..80 log to 256).
+priv const ARS_SRC_GRID: u64 = 80
+/// Time-varying bowed attack/bloom/sustain keyframes (ms from onset).
+priv const ARS_FRAMES: u64 = 12
+/// Harmonic bands for bowed trajectory deltas and free-string release T60.
+priv const ARS_TBANDS: u64 = 16
+/// Log-spaced rosin/residual noise bands (55 Hz .. 19 kHz, 8 SIMD `f32x4` quads).
+priv const ARS_NBANDS: u64 = 32
+/// SIMD quad count for `ARS_NBANDS`.
+priv const ARS_NQUADS: u64 = 8
+/// Packed byte length of one bowed-string `(string, midi, layer)` row.
+/// Layout: 16 hdr + 80 src + 192 traj (12*16) + 16 rel_t60 + 96 noise (3*32) + 16 beta + 16 stac_d = 432 B.
+priv const ARS_BOW_ROW_BYTES: u64 = 432
+/// Magic byte for `ArsBowedRow`.
+priv const ARS_BOW_MAGIC: u8 = 0xA5u8
+/// Pizzicato harmonic-free residual noise bands (60 Hz .. 18.5 kHz, 6 SIMD quads).
+priv const ARS_PZ_NBANDS: u64 = 24
+/// Denormal bias constant.
+priv const ARS_DENORM: f32 = 1.0e-18
+/// `log2(10) / 20` for `fast_exp2(db * ARS_DB2)`.
+priv const ARS_DB2: f32 = 0.16609640474436813
+
+/// Bowed-string trajectory keyframe times in seconds.
+priv const ARS_FRAME_S: [f32; 12] = [
+    0.004, 0.010, 0.020, 0.036, 0.060, 0.095,
+    0.150, 0.240, 0.380, 0.600, 1.000, 1.700,
+]
+
+/// Center harmonic numbers for the 16 trajectory/release/beta bands.
+priv const ARS_TBAND_H: [f32; 16] = [
+    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 11.0,
+    15.0, 21.0, 30.0, 43.0, 62.0, 92.0, 148.0, 256.0,
+]
+
+/// Violin-family instrument identity.
+@derive(Copy, Eq, Show)
+pub enum BowedKind {
+    Violin
+    Viola
+    Cello
+}
+
+/// Body-filter rendering architecture (for controlled ablation and production use).
+@derive(Copy, Eq, Show)
+pub enum BowedBodyMode {
+    /// 512-bin fixed-frequency spectral body + Bode phase on harmonics; live modal bank on noise/bite/symp.
+    Spectral512
+    /// Live 64/96-mode SIMD SVF wooden body on full bridge force with exact residual compensation (no double-coloration).
+    ModalLive
+    /// Short minimum-phase + stereo-dispersed LTI body FIR (1024 taps @ 48 kHz, rate-scaled) via `StereoConvolver`.
+    FirLti
+}
+
+/// Open-string MIDI pitches (lowest to highest, index 0..3) for `kind`.
+@inline
+priv fn ars_open_midi(kind: BowedKind) -> [u8; 4] {
+    match kind {
+        .Violin => [55u8, 62u8, 69u8, 76u8]
+        .Viola => [48u8, 55u8, 62u8, 69u8]
+        .Cello => [36u8, 43u8, 50u8, 57u8]
+    }
+}
+
+/// Returns true if `midi` matches one of the 4 open strings of `kind`.
+@inline
+priv fn ars_is_open_midi(kind: BowedKind, midi: u8) -> bool {
+    let o = ars_open_midi(kind)
+    midi == o[0] || midi == o[1] || midi == o[2] || midi == o[3]
+}
+
+/// Typical string inharmonicity coefficient `B` for each of the 4 strings (low..high).
+@inline
+priv fn ars_string_inharm(kind: BowedKind, s: u64) -> f64 {
+    let idx = if s < 4 { s } else { 3 }
+    match kind {
+        .Violin => { let a: [f64; 4] = [1.4e-4, 1.1e-4, 0.9e-4, 0.7e-4]; a[idx] }
+        .Viola => { let a: [f64; 4] = [1.6e-4, 1.2e-4, 1.0e-4, 0.8e-4]; a[idx] }
+        .Cello => { let a: [f64; 4] = [1.8e-4, 1.3e-4, 1.0e-4, 0.75e-4]; a[idx] }
+    }
+}
+
+/// Picks the natural playing string `0..3` (low..high) for `midi`.
+@inline
+priv fn ars_pick_string(kind: BowedKind, midi: u8) -> u64 {
+    let o = ars_open_midi(kind)
+    if midi >= o[3] { 3 }
+    else if midi >= o[2] { 2 }
+    else if midi >= o[1] { 1 }
+    else { 0 }
+}
+
+/// Center frequency (Hz) of stationary body bin `i` in `0..ARS_BODY_N`.
+@inline
+priv fn ars_body_hz(i: u64) -> f64 {
+    ARS_BODY_LO * std.f64.pow(ARS_BODY_HI / ARS_BODY_LO, i.to_f64() / (ARS_BODY_N - 1).to_f64())
+}
+
+/// Center frequency (Hz) of stereo differential bin `i` in `0..ARS_STEREO_N`.
+@inline
+priv fn ars_stereo_hz(i: u64) -> f64 {
+    ARS_BODY_LO * std.f64.pow(ARS_BODY_HI / ARS_BODY_LO, i.to_f64() / (ARS_STEREO_N - 1).to_f64())
+}
+
+/// Harmonic index (1-based, float) of deconvolved source grid slot `g` in `0..ARS_SRC_GRID`.
+@inline
+priv fn ars_src_grid_h(g: u64) -> f64 {
+    if g < 48 { (g + 1).to_f64() }
+    else {
+        let u = (g - 47).to_f64() / (ARS_SRC_GRID - 48).to_f64()
+        48.0 * std.f64.pow(256.0 / 48.0, u)
+    }
+}
+
+/// Center frequency (Hz) of 32-band bowed rosin residual band `b` in `0..ARS_NBANDS`.
+@inline
+priv fn ars_nband_hz(b: u64) -> f64 {
+    55.0 * std.f64.pow(19000.0 / 55.0, b.to_f64() / (ARS_NBANDS - 1).to_f64())
+}
+
+/// Center frequency (Hz) of 24-band pizzicato residual band `b` in `0..ARS_PZ_NBANDS`.
+@inline
+priv fn ars_pz_nband_hz(b: u64) -> f64 {
+    60.0 * std.f64.pow(18500.0 / 60.0, b.to_f64() / (ARS_PZ_NBANDS - 1).to_f64())
+}
+
+/// Decodes a log-quantized `t60` byte back to seconds.
+@inline
+priv fn ars_dec_t60(b: u8) -> f32 {
+    (0.015 * std.f64.pow(8.0 / 0.015, b.to_f64() / 255.0)).to_f32()
+}
+
+/// Decodes `0..=255` back to `[lo, hi]`.
+@inline
+priv fn ars_dec_u8(b: u8, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * (b.to_f32() / 255.0)
+}
+
+/// One fitted resonant wooden-body mode.
+@derive(Copy, Eq, Show)
+priv struct ArsMode {
+    hz: f32 = 200.0
+    q: f32 = 25.0
+    gain_l: f32 = 0.0
+    gain_r: f32 = 0.0
+}
+
+/// Decodes base64-packed `ArsMode` entries.
+priv fn ars_decode_modes(b64: str) -> Vec<ArsMode> {
+    let out: Vec<ArsMode> = []
+    if b64.is_empty() { return out }
+    let buf: Vec<u8> = Vec.filled(ARS_MAX_MODES * 8, 0u8)
+    let bv = buf.items.slice_mut(0, buf.len())
+    let got = h2_b64_decode_into(b64, mut bv)
+    let n = std.num.min(got / 8, ARS_MAX_MODES)
+    for i in 0..n {
+        let o = i * 8
+        let hu = buf[o].to_u32() | (buf[o + 1].to_u32() << 8u32)
+        let qu = buf[o + 2].to_u32() | (buf[o + 3].to_u32() << 8u32)
+        let gl = buf[o + 4].to_u32() | (buf[o + 5].to_u32() << 8u32)
+        let gr = buf[o + 6].to_u32() | (buf[o + 7].to_u32() << 8u32)
+        let hz = (40.0 * std.f64.pow(500.0, hu.to_f64() / 65535.0)).to_f32()
+        let q = (2.0 * std.f64.pow(60.0, qu.to_f64() / 65535.0)).to_f32()
+        let g_l = ((gl.to_f64() / 65535.0 - 0.5) * 8.0).to_f32()
+        let g_r = ((gr.to_f64() / 65535.0 - 0.5) * 8.0).to_f32()
+        out.push(ArsMode { hz, q, gain_l: g_l, gain_r: g_r })
+    }
+    out
+}
+
+/// Decodes a 512-bin body curve from base64 (returns zeros if empty).
+priv fn ars_decode_body(b64: str) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(ARS_BODY_N, 0.0)
+    if b64.is_empty() { return out }
+    let raw: Vec<u8> = Vec.filled(ARS_BODY_N, 128u8)
+    let rv = raw.items.slice_mut(0, ARS_BODY_N)
+    let got = h2_b64_decode_into(b64, mut rv)
+    for i in 0..std.num.min(got, ARS_BODY_N) { out[i] = ars_dec_u8(raw[i], -32.0, 32.0) }
+    out
+}
+
+/// Decodes a 64-bin stereo curve from base64.
+priv fn ars_decode_stereo(b64: str) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(ARS_STEREO_N, 0.0)
+    if b64.is_empty() { return out }
+    let raw: Vec<u8> = Vec.filled(ARS_STEREO_N, 128u8)
+    let rv = raw.items.slice_mut(0, ARS_STEREO_N)
+    let got = h2_b64_decode_into(b64, mut rv)
+    for i in 0..std.num.min(got, ARS_STEREO_N) { out[i] = ars_dec_u8(raw[i], -12.0, 12.0) }
+    out
+}
+
+/// Computes Bode minimum phase (radians) on the 512-bin log grid via a 2048-point FFT cepstrum.
+priv fn ars_bode_phase(body_db: [f32]) -> Vec<f32> {
+    let n_fft: u64 = 2048
+    let half = n_fft / 2
+    let plan = FftPlan.new(n_fft)
+    let re: Vec<f32> = Vec.filled(n_fft, 0.0)
+    let im: Vec<f32> = Vec.filled(n_fft, 0.0)
+    let sr = 48000.0
+    let ln10_20 = 0.11512925464970229
+    let scale = (ARS_BODY_N - 1).to_f64() / std.f64.log2(ARS_BODY_HI / ARS_BODY_LO)
+    for k in 0..=half {
+        let hz = k.to_f64() * sr / n_fft.to_f64()
+        let db = if body_db.len() < ARS_BODY_N { 0.0 }
+            else if hz <= ARS_BODY_LO { body_db[0].to_f64() }
+            else if hz >= ARS_BODY_HI { body_db[ARS_BODY_N - 1].to_f64() }
+            else {
+                let p = std.f64.log2(hz / ARS_BODY_LO) * scale
+                let i = p.to_u64()
+                let u = p - i.to_f64()
+                let j = std.num.min(i + 1, ARS_BODY_N - 1)
+                body_db[i].to_f64() * (1.0 - u) + body_db[j].to_f64() * u
+            }
+        let v = (db * ln10_20).to_f32()
+        re[k] = v
+        if k > 0 && k < half { re[n_fft - k] = v }
+    }
+    plan.exec_inv(mut re, mut im)
+    // Real-cepstrum Hilbert window: 0 at DC/Nyquist, +2 on causal, 0 on anti-causal.
+    re[0] = 0.0; im[0] = 0.0
+    re[half] = 0.0; im[half] = 0.0
+    for k in 1..half { re[k] *= 2.0; im[k] = 0.0 }
+    for k in (half + 1)..n_fft { re[k] = 0.0; im[k] = 0.0 }
+    plan.exec(mut re, mut im)
+    let out: Vec<f32> = Vec.filled(ARS_BODY_N, 0.0)
+    for i in 0..ARS_BODY_N {
+        let hz = ars_body_hz(i)
+        let kf = clamp_f64(hz * n_fft.to_f64() / sr, 0.0, (half - 1).to_f64())
+        let k0 = kf.to_u64()
+        let u = (kf - k0.to_f64()).to_f32()
+        out[i] = im[k0] + u * (im[k0 + 1] - im[k0])
+    }
+    out
+}
+
+/// Samples a 512-bin log-spaced curve (`50..20000 Hz`) with linear interpolation (zero-alloc).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_sample_body(curve: [f32], hz: f32) -> f32 {
+    if curve.len() < ARS_BODY_N { return 0.0 }
+    if !(hz > 50.0) { return curve[0] }
+    if hz >= 20000.0 { return curve[ARS_BODY_N - 1] }
+    // (511) / log2(400) = 59.117134
+    let pos = std.f32.log2(hz * 0.02) * 59.117134
+    let i = pos.to_u64()
+    if i >= ARS_BODY_N - 1 { return curve[ARS_BODY_N - 1] }
+    let u = pos - i.to_f32()
+    curve[i] + u * (curve[i + 1] - curve[i])
+}
+
+/// Precomputed 32-band bowed-residual center frequencies (Hz), matching `ars_nband_hz(0..32)`.
+priv const ARS_NB_HZ: [f32; 32] = [
+    55.000, 66.412, 80.192, 96.831, 116.922, 141.182, 170.476, 205.849,
+    248.560, 300.134, 362.409, 437.605, 528.403, 638.042, 770.429, 930.286,
+    1123.311, 1356.387, 1637.823, 1977.656, 2388.000, 2883.486, 3481.781, 4204.216,
+    5076.549, 6129.882, 7401.772, 8937.567, 10792.023, 13031.261, 15735.119, 19000.000,
+]
+
+/// Fast `log2`-free lookup of a 512-bin body curve given `l2 = log2(hz / 60.0)`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_sample_body_l2(curve: [f32], l2: f32) -> f32 {
+    if curve.len() < ARS_BODY_N { return 0.0 }
+    let pos = (l2 + 0.2630344) * 59.117134
+    if !(pos > 0.0) { return curve[0] }
+    if pos >= 511.0 { return curve[ARS_BODY_N - 1] }
+    let i = pos.to_u64()
+    if i >= ARS_BODY_N - 1 { return curve[ARS_BODY_N - 1] }
+    let u = pos - i.to_f32()
+    curve[i] + u * (curve[i + 1] - curve[i])
+}
+
+/// Fast `log2`-free lookup of a 64-bin stereo curve given `l2 = log2(hz / 60.0)`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_sample_stereo_l2(curve: [f32], l2: f32) -> f32 {
+    if curve.len() < ARS_STEREO_N { return 0.0 }
+    let pos = (l2 + 0.2630344) * 7.288414
+    if !(pos > 0.0) { return curve[0] }
+    if pos >= 63.0 { return curve[ARS_STEREO_N - 1] }
+    let i = pos.to_u64()
+    if i >= ARS_STEREO_N - 1 { return curve[ARS_STEREO_N - 1] }
+    let u = pos - i.to_f32()
+    curve[i] + u * (curve[i + 1] - curve[i])
+}
+
+/// Samples a 64-bin stereo curve (`50..20000 Hz`) with linear interpolation (zero-alloc).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_sample_stereo(curve: [f32], hz: f32) -> f32 {
+    if curve.len() < ARS_STEREO_N { return 0.0 }
+    if !(hz > 50.0) { return curve[0] }
+    if hz >= 20000.0 { return curve[ARS_STEREO_N - 1] }
+    // 63 / log2(400) = 7.288414
+    let pos = std.f32.log2(hz * 0.02) * 7.288414
+    let i = pos.to_u64()
+    if i >= ARS_STEREO_N - 1 { return curve[ARS_STEREO_N - 1] }
+    let u = pos - i.to_f32()
+    curve[i] + u * (curve[i + 1] - curve[i])
+}
+
+/// One decoded bowed-string parametric row (strictly body-deconvolved source + dynamics + residual).
+priv struct ArsBowedRow {
+    midi: u8 = 60u8
+    str_idx: u8 = 0u8
+    layer: u8 = 1u8
+    is_open: bool = false
+    vel: f32 = 0.62
+    rise_ms: f32 = 45.0
+    bite_db: f32 = -18.0
+    bite_ms: f32 = 22.0
+    psync: f32 = 0.35
+    beta_bow: f32 = 0.11
+    drift_db: f32 = 1.2
+    vib_c: f32 = 0.0
+    vib_hz: f32 = 5.4
+    scoop_c: f32 = -4.0
+    rel_rms_db: f32 = 0.0
+    /// Deconvolved steady harmonic source (dB, length `ARS_SRC_GRID`).
+    src_db: Vec<f32> = []
+    /// Trajectory deltas (dB relative to steady, `ARS_FRAMES * ARS_TBANDS`).
+    traj_db: Vec<f32> = []
+    /// Free-string bow-lift release T60 (s, length `ARS_TBANDS`).
+    rel_t60: Vec<f32> = []
+    /// 32-band harmonic-subtracted rosin residual (dB rel steady RMS: atk, sus, rel -> 96).
+    noise_db: Vec<f32> = []
+    /// Per-band gentle bandwidth-enhancement noisiness `0..0.5` (length `ARS_TBANDS`).
+    beta: Vec<f32> = []
+    /// Staccato/spiccato spectral delta (dB, length `ARS_TBANDS`).
+    stac_db: Vec<f32> = []
+}
+
+/// Unpacks one `ArsBowedRow` from base64.
+priv fn ars_unpack_bow_row(s: str) -> Option<ArsBowedRow> {
+    let b: Vec<u8> = Vec.filled(ARS_BOW_ROW_BYTES, 0u8)
+    let bv = b.items.slice_mut(0, ARS_BOW_ROW_BYTES)
+    let got = h2_b64_decode_into(s, mut bv)
+    if got < ARS_BOW_ROW_BYTES || b[0] != ARS_BOW_MAGIC { return .None }
+    let src_db: Vec<f32> = Vec.filled(ARS_SRC_GRID, -96.0)
+    let traj_db: Vec<f32> = Vec.filled(ARS_FRAMES * ARS_TBANDS, 0.0)
+    let rel_t60: Vec<f32> = Vec.filled(ARS_TBANDS, 0.35)
+    let noise_db: Vec<f32> = Vec.filled(3 * ARS_NBANDS, -90.0)
+    let beta: Vec<f32> = Vec.filled(ARS_TBANDS, 0.0)
+    let stac_db: Vec<f32> = Vec.filled(ARS_TBANDS, 0.0)
+    let o: u64 = 16
+    for i in 0..ARS_SRC_GRID { src_db[i] = ars_dec_u8(b[o + i], -96.0, 12.0) }
+    o += ARS_SRC_GRID
+    let nt = ARS_FRAMES * ARS_TBANDS
+    for i in 0..nt { traj_db[i] = ars_dec_u8(b[o + i], -48.0, 16.0) }
+    o += nt
+    for i in 0..ARS_TBANDS { rel_t60[i] = ars_dec_t60(b[o + i]) }
+    o += ARS_TBANDS
+    let nn = 3 * ARS_NBANDS
+    for i in 0..nn { noise_db[i] = ars_dec_u8(b[o + i], -100.0, 0.0) }
+    o += nn
+    for i in 0..ARS_TBANDS { beta[i] = ars_dec_u8(b[o + i], 0.0, 0.60) }
+    o += ARS_TBANDS
+    for i in 0..ARS_TBANDS { stac_db[i] = ars_dec_u8(b[o + i], -24.0, 24.0) }
+    .Some(ArsBowedRow {
+        midi: b[1], str_idx: b[2], layer: b[3], is_open: b[4] != 0u8,
+        vel: ars_dec_u8(b[5], 0.0, 1.0),
+        rise_ms: ars_dec_u8(b[6], 2.0, 400.0),
+        bite_db: ars_dec_u8(b[7], -60.0, 6.0),
+        bite_ms: ars_dec_u8(b[8], 3.0, 120.0),
+        psync: ars_dec_u8(b[9], 0.0, 1.0),
+        beta_bow: ars_dec_u8(b[10], 0.03, 0.28),
+        drift_db: ars_dec_u8(b[11], 0.0, 8.0),
+        vib_c: ars_dec_u8(b[12], 0.0, 60.0),
+        vib_hz: ars_dec_u8(b[13], 3.0, 8.5),
+        scoop_c: ars_dec_u8(b[14], -40.0, 20.0),
+        rel_rms_db: ars_dec_u8(b[15], -36.0, 12.0),
+        src_db, traj_db, rel_t60, noise_db, beta, stac_db,
+    })
+}
+
+/// Complete decoded bowed-string instrument table.
+priv struct ArsBowedTable {
+    kind: BowedKind = .Cello
+    body_db: Vec<f32> = []
+    body_ph: Vec<f32> = []
+    stereo_db: Vec<f32> = []
+    modes: Vec<ArsMode> = []
+    rows: Vec<ArsBowedRow> = []
+    /// Per-layer nominal velocity `[pp, mf, ff]`.
+    layer_vel: [f32; 3] = [0.25, 0.62, 0.92]
+    /// Staccato/spiccato global profile: (rise_ms, rel_t60_scale, open_t60_mul, bite_db, tail_noise_ms).
+    stac_rise_ms: f32 = 22.0
+    stac_rel_mul: f32 = 1.0
+    stac_open_mul: f32 = 2.4
+    stac_bite_db: f32 = 0.0
+    stac_noise_ms: f32 = 14.0
+    /// Zero-mean sharp 512-bin carved-wood resonance residual (`body_db - smooth(body_db)`).
+    fine_db: Vec<f32> = []
+    /// Strictly `train`-fitted SMS H+N+T v4 table (`BWD_VCL/VLA/VLN`) with raw sub-f0 wood intact.
+    sms: HornV2Table = HornV2Table {}
+}
+
+/// Decodes an `ArsBowedTable` from packed base64 strings.
+priv fn ars_bowed_table_decode(
+    kind: BowedKind,
+    body_b64: str,
+    stereo_b64: str,
+    modes_b64: str,
+    row_strs: [str],
+) -> ArsBowedTable {
+    let body_db = ars_decode_body(body_b64)
+    let body_ph = ars_bode_phase(body_db.view_of())
+    let stereo_db = ars_decode_stereo(stereo_b64)
+    let modes = ars_decode_modes(modes_b64)
+    let rows: Vec<ArsBowedRow> = []
+    for s in row_strs {
+        if ars_unpack_bow_row(s) is .Some(r) { rows.push(r) }
+    }
+    ArsBowedTable { kind, body_db, body_ph, stereo_db, modes, rows }
+}

@@ -1,0 +1,521 @@
+/// Round-3 (v6) DSP helpers for [[ArhVoice]] and [[HornEngine]]:
+/// - Per-quantum slur-bridge phasor renormalization (128-partial bridge)
+/// - Loudness-coupled soft-note key/valve click and tongue-tick scaling
+/// - Fixed-body FM-to-AM vibrato/bend shimmer and pitch-to-embouchure coupling
+/// - Multi-band per-model residual shaping and subtle onset-tied close-mic breath-wind puff
+/// - High-dynamic (`ff`) brass wave-steepening extension and v6 staccato decay-shape helper
+/// - Single-player full-bandwidth trumpet table loader (`ARH_TPT_TS`) and hybrid splice modes
+/// - Zero-alloc, sub-block bit-identical, mono-safe measured-IR studio room (`ArhIrRoom`)
+/// Strictly pure Blood (`caps: []`), zero raw PCM note samples, zero heap allocations in kernel.
+namespace sounds
+
+/// Renormalizes the departing-mode slur-bridge unit phasor once per quantum to stop drift.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_bridge_renorm(mut br: ArhSlurBridge) {
+    if !br.active { return }
+    let m2 = br.zr * br.zr + br.zi * br.zi
+    if m2 > 1.0e-24 {
+        let inv = 1.0 / std.f32.sqrt(m2)
+        br.zr *= inv; br.zi *= inv
+    } else {
+        br.zr = 1.0; br.zi = 0.0
+    }
+}
+
+/// Scales mechanical key/valve click amplitude with the note's actual loudness curve so
+/// soft (`pp`) notes do not suffer +15..20 dB oversized clicks after loudness normalization,
+/// while preserving natural subtle mechanism presence (0.72 dB/dB slope, floored at -28 dB).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_click_gain(vel: f32, eff_loud_db: f32, floor_db: f32, amt: f32) -> f32 {
+    if amt <= 1.0e-4 { return 1.0 }
+    let a = clamp_f32(amt, 0.0, 1.0)
+    let p_db = arh_loud_curve_db(clamp_f32(vel, 0.01, 1.0), eff_loud_db, floor_db)
+    let g_db = clamp_f32(0.72 * p_db, -28.0, 2.0)
+    let g = fast_exp2(g_db * ARH_L2_DB)
+    1.0 + a * (g - 1.0)
+}
+
+/// Computes the velocity-dependent dB offset for the tongue-chiff tick, tracking `arh_loud_curve_db`
+/// (including the soft-note `dyn_floor_db` drop) when `amt > 0` so `pp` entries stay clean.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_tick_vel_db(vel: f32, eff_loud_db: f32, floor_db: f32, amt: f32) -> f32 {
+    let legacy = eff_loud_db * 0.7 * (vel - ARH_REF_VEL)
+    if amt <= 1.0e-4 { return legacy }
+    let a = clamp_f32(amt, 0.0, 1.0)
+    let p_db = arh_loud_curve_db(clamp_f32(vel, 0.01, 1.0), eff_loud_db, floor_db)
+    let scaled = 0.88 * p_db
+    legacy + a * (scaled - legacy)
+}
+
+/// Tracks smoothed instantaneous pitch `f_mid` (~10 ms) against slow note-center `f_slow` (~160 ms)
+/// and returns the high-passed pitch excursion in cents (`[-85, +85]`). Captures both external
+/// continuous `.Bend` vibrato/scoops and internal auto-vibrato without spiking across slur leaps.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_track_pitch(
+    mut f_slow: f32, mut f_mid: f32, f: f32, dt: f32,
+    note_age: f32, is_slur: bool, slur_u: f32,
+) -> f32 {
+    if !(f > 16.0) { return 0.0 }
+    if f_slow <= 16.0 || f_mid <= 16.0 || (!is_slur && note_age < 0.010) {
+        f_slow = f; f_mid = f
+        return 0.0
+    }
+    if is_slur && slur_u < 0.96 {
+        let af = 1.0 - h2_decay(dt, 0.010)
+        f_slow += af * (f - f_slow)
+        f_mid += af * (f - f_mid)
+        return 0.0
+    }
+    // Snap slow center if a sudden un-slurred leap exceeds 1.8 semitones.
+    let jump = (12.0 * std.f32.log2(f / f_slow)).abs()
+    if jump > 1.8 {
+        f_slow = f; f_mid = f
+        return 0.0
+    }
+    let am = 1.0 - h2_decay(dt, 0.009)
+    let as_ = 1.0 - h2_decay(dt, 0.165)
+    f_mid += am * (f - f_mid)
+    f_slow += as_ * (f_mid - f_slow)
+    let dc = 1200.0 * std.f32.log2(std.num.max(16.0, f_mid) / std.num.max(16.0, f_slow))
+    clamp_f32(dc, -85.0, 85.0)
+}
+
+/// Coupled embouchure/jaw-tension `(d_loud_db, d_bright_db, d_air_db)` driven by high-passed pitch
+/// excursion `dc_cents` (vibrato and expressive bends). Strictly zero at steady pitch.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_bend_expr(dc_cents: f32, amt: f32, fam: ArhFamilyFlags) -> (f32, f32, f32) {
+    if amt <= 1.0e-4 || dc_cents.abs() < 0.15 { return (0.0, 0.0, 0.0) }
+    let a = clamp_f32(amt, 0.0, 2.5)
+    let l_sc = if fam.is_muted { 0.042 } else if fam.is_reed { 0.036 } else { 0.028 }
+    let b_sc = if fam.is_muted { 0.105 } else if fam.is_reed { 0.095 } else { 0.075 }
+    let n_sc = if fam.is_muted { 0.035 } else if fam.is_reed { 0.028 } else { 0.020 }
+    (
+        clamp_f32(a * l_sc * dc_cents, -2.4, 2.4),
+        clamp_f32(a * b_sc * dc_cents, -5.0, 5.0),
+        clamp_f32(a * n_sc * dc_cents, -2.0, 2.0),
+    )
+}
+
+/// Deterministic sum of 3 incommensurate fixed-frequency bore/bell/cavity reflection ripples (dB).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_cavity_ripple(hz: f32, t1: f32, t2: f32, t3: f32) -> f32 {
+    let r1 = fast_sin01(wrap01(hz * t1 + 0.13))
+    let r2 = fast_sin01(wrap01(hz * t2 + 0.47))
+    let r3 = fast_sin01(wrap01(hz * t3 + 0.79))
+    2.6 * r1 + 2.0 * r2 + 1.4 * r3
+}
+
+/// Fixed-body FM-to-AM per-partial amplitude shimmer (dB) as harmonic `k` sweeps from `fk_slow`
+/// to `fk` during vibrato or bends. Combines the note's own local measured spectral-envelope slope
+/// with `R(fk) - R(fk_slow)` across fixed acoustic cavity/bell reflection delays.
+/// Strictly `0.0` dB when pitch is steady, so steady-state ERB/octave timbre is untouched.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_fm_am_db(
+    fk: f32, fk_slow: f32, k: u64, s_prev: f32, s_next: f32,
+    dc_oct: f32, amt: f32, fam: ArhFamilyFlags,
+) -> f32 {
+    if amt <= 1.0e-4 || dc_oct.abs() < 1.0e-4 { return 0.0 }
+    let kw = if k == 0 { 0.18 } else if k == 1 { 0.48 } else { clamp_f32(0.55 + 0.08 * k.to_f32(), 0.55, 1.35) }
+    // Local fixed-formant slope from neighboring stored source harmonics (dB/octave).
+    let kf = (k + 1).to_f32()
+    let span_oct = if k == 0 { 1.0 } else { std.num.max(0.06, std.f32.log2((kf + 1.0) / (kf - 1.0))) }
+    let slope = clamp_f32((s_next - s_prev) / span_oct, -42.0, 42.0)
+    let env_d = 0.85 * slope * dc_oct
+    // Fixed-frequency acoustic standing-wave / tone-hole / mute-cavity ripple difference.
+    let (t1, t2, t3) = if fam.is_muted {
+        (0.00071f32, 0.00167f32, 0.00319f32)
+    } else if fam.is_reed {
+        (0.00053f32, 0.00131f32, 0.00257f32)
+    } else {
+        (0.00043f32, 0.00109f32, 0.00203f32)
+    }
+    let rip_d = arh_v6_cavity_ripple(fk, t1, t2, t3) - arh_v6_cavity_ripple(fk_slow, t1, t2, t3)
+    clamp_f32(amt * kw * (env_d + rip_d), -5.5, 5.5)
+}
+
+/// Blends coherence-gated micro-phase drift (`w = 1`) with baseline `h4_phase_delta` (`w = 0`)
+/// so low-f0 brass (e.g. tuba) avoids harsh impulse-locked buzz while crisp reeds keep focus.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_phase_delta(
+    lf: HornV4Life, k: u64, ti0: u64, tf: f32, coh: f32, depth: f32, coh_gate: bool, gate_w: f32,
+) -> f32 {
+    if k == 0 || depth <= 1.0e-5 { return 0.0 }
+    let w = if !coh_gate { 0.0 } else { clamp_f32(gate_w, 0.0, 1.0) }
+    if w <= 1.0e-4 { return h4_phase_delta(lf, k, ti0, tf, depth) }
+    let cg = arh_phase_delta(lf, k, ti0, tf, coh, depth, true)
+    if w >= 0.999 { return cg }
+    let lg = h4_phase_delta(lf, k, ti0, tf, depth)
+    lg + w * (cg - lg)
+}
+
+/// Multi-band residual-noise shaping (dB) at band center `bf` (Hz):
+/// low-mid (`< 1.0 kHz`), mid (`~1.7 kHz`), HF roll (`> hf_hz`), and air shelf (`> 7.5 kHz`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_res_shape_db(
+    bf: f32, lf_db: f32, mid_db: f32, hf_db: f32, hf_hz: f32, air_db: f32,
+    stac_on: bool, stac_burgers: f32, press: f32,
+) -> f32 {
+    let out: f32 = 0.0
+    if lf_db != 0.0 && bf < 1600.0 {
+        // Smooth bell/shelf peaking across 200-800 Hz, tapering off by 1.6 kHz.
+        let u = clamp_f32(std.f32.log2(1600.0 / std.num.max(120.0, bf)) / 1.15, 0.0, 1.0)
+        out += lf_db * u
+    }
+    if mid_db != 0.0 {
+        let d = std.f32.log2(std.num.max(80.0, bf) / 1750.0) * 1.15
+        out += mid_db / (1.0 + d * d)
+    }
+    let h0 = std.num.max(600.0, hf_hz)
+    if hf_db != 0.0 && bf > h0 {
+        let st_hf = if stac_on && stac_burgers > 0.0 && press > 0.85 {
+            3.5 * clamp_f32((press - 0.85) / 0.13, 0.0, 1.2)
+        } else { 0.0 }
+        out += (hf_db + st_hf) * clamp_f32(std.f32.log2(bf / h0) / 2.0, 0.0, 1.0)
+    }
+    if air_db != 0.0 && bf > 7000.0 {
+        out += air_db * clamp_f32(std.f32.log2(bf / 7000.0) / 1.1, 0.0, 1.15)
+    }
+    out
+}
+
+/// Subtle onset-tied 60-160 Hz close-mic breath-wind puff (linear, relative to `ref_rms`).
+/// Used only on intimate close-mic stem-out muted trumpet; strictly zero when `puff_db <= -100`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_wind_puff(bf: f32, note_age: f32, p_loud_db: f32, puff_db: f32, is_slur: bool) -> f32 {
+    if puff_db <= -100.0 || is_slur || bf > 210.0 || note_age > 0.14 { return 0.0 }
+    let env = h2_smooth(note_age / 0.008) * fast_exp(-note_age / 0.032)
+    let d = std.f32.log2(std.num.max(40.0, bf) / 105.0) * 1.4
+    let bw = 1.0 / (1.0 + d * d)
+    env * bw * fast_exp2(clamp_f32(puff_db + 0.75 * p_loud_db, -120.0, -18.0) * ARH_L2_DB)
+}
+
+/// Extra `ff` (`press > 0.86`) 4.5-18 kHz cylindrical-bore wave-steepening lift (dB) for trombone.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_ff_steep_db(fk: f32, press: f32, amt: f32, is_reed: bool) -> f32 {
+    if is_reed || amt <= 1.0e-4 || press <= 0.86 || fk <= 4200.0 { return 0.0 }
+    let u = clamp_f32((press - 0.86) / 0.14, 0.0, 1.2)
+    let oct = clamp_f32(std.f32.log2(fk / 4200.0) / 1.8, 0.0, 1.15)
+    clamp_f32(amt * u * u * 7.5 * oct, 0.0, 11.0)
+}
+
+/// Applies the calibrated v6 3-band body-EQ trim (320 Hz / 1.8 kHz / 5.2 kHz) for `model`
+/// plus any per-run `cfg.eq_*_db` ablation offsets (no-op when all three are zero).
+priv fn arh_v6_model_eq_db(model: HornModel) -> (f32, f32, f32) {
+    match model {
+        .Trumpet => (1.5f32, 0.0f32, -1.0f32)
+        .MutedTrumpet => (-2.2f32, 1.0f32, 0.0f32)
+        .AltoSax => (0.0f32, 0.0f32, 1.2f32)
+        .FrenchHorn => (0.0f32, 1.0f32, 0.0f32)
+        .Trombone => (-1.0f32, 3.0f32, 3.2f32)
+        _ => (0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+priv fn arh_v6_apply_model_eq(mut t: HornV2Table, model: HornModel, cfg: HornConfig) {
+    let (ml, mm, mh) = if cfg.model_eq { arh_v7_eff_model_eq_db(model, cfg) } else { (0.0f32, 0.0f32, 0.0f32) }
+    let lo = ml + cfg.eq_lo_db; let mid = mm + cfg.eq_mid_db; let hi = mh + cfg.eq_hi_db
+    if lo == 0.0 && mid == 0.0 && hi == 0.0 { return }
+    let eq = EqSpec {
+        hp_hz: 20.0, low_hz: 320.0, low_db: lo,
+        mid1_hz: 1800.0, mid1_q: 0.75, mid1_db: mid,
+        mid2_hz: 4000.0, mid2_q: 0.8, mid2_db: 0.0,
+        high_hz: 5200.0, high_db: hi, lp_hz: 19500.0,
+    }
+    arh_apply_body_eq(mut t, eq)
+}
+
+
+
+/// Decodes the single-player full-bandwidth `ARH_TPT_TS` trumpet table (fitted on `train` split,
+/// 66 rows) using the calibrated baseline trumpet breath and valve-click envelopes.
+priv fn arh_decode_tpt_ts_raw() -> HornV2Table {
+    let t = HornV2Table.decode(ARH_TPT_TS_ROWS, HornV2Meta {
+        body: ARH_TPT_TS_BODY, click: HT2_TPT_CLICK, breath: HT2_TPT_BREATH,
+    })
+    h5_fix_body_edges(mut t)
+    t
+}
+
+/// Decodes open-trumpet table for `cfg.tpt_mode`:
+/// - `0`: delegates to `arh_decode_tpt_hybrid(bbm, am)` (v5 behavior)
+/// - `1`: pure single-player `ARH_TPT_TS` (full-bandwidth, clean 66-row chromatic grid)
+/// - `2`: `HT2_TPT` backbone + `ARH_TPT_TS` HF splice above 3.6 kHz (plus gentle `0.30*am` body)
+/// - `3`: `ARH_TPT_TS` backbone + `0.30*am` `ARH_TPT` blend (keeps `ARH_TPT_TS` phase/rise/life)
+/// - `4`: `ARH_TPT_TS` backbone + `0.35*am` `HT2_TPT` low/mid blend (keeps `ARH_TPT_TS` HF/phase)
+/// - `5`: `HT2_TPT` backbone + `ARH_TPT_TS` pure HF-only splice above 5.2 kHz (0 low/mid blend)
+/// - `6` (v6 default): `HT2_TPT` backbone + `ARH_TPT_TS` HF splice above 5.2 kHz (0 low/mid and 0 noise blend)
+/// - `7`: `HT2_TPT` backbone + `0.35*am` `ARH_TPT_TS` body + HF splice above 4.2 kHz (`8+` delegates to `arh_decode_tpt_v7`; v7 default is `18`)
+priv fn arh_decode_tpt_v6(tpt_mode: u8, bbm: u8, am: f32) -> HornV2Table {
+    if tpt_mode == 0u8 { return arh_decode_tpt_hybrid(bbm, am) }
+    if tpt_mode >= 8u8 { return arh_decode_tpt_v7(tpt_mode, am) }
+    let a_m = clamp_f32(am, 0.0, 2.0)
+    let t = if tpt_mode == 1u8 {
+        let x = arh_decode_tpt_ts_raw()
+        wp_smooth_rise(mut x, 6.0, 72.0, 2.0)
+        arh_cap_atk_noise(mut x, -27.0, 7.99)
+        let eq = EqSpec { hp_hz: 110.0, low_hz: 340.0, low_db: -0.6, mid1_hz: 820.0, mid1_q: 0.85, mid1_db: 0.6, mid2_hz: 1850.0, mid2_q: 0.75, mid2_db: 0.6, high_hz: 6000.0, high_db: 0.0, lp_hz: 19000.0 }
+        arh_apply_body_eq(mut x, eq)
+        x
+    } else if tpt_mode == 2u8 {
+        let b = HornV2Table.decode(HT2_TPT_ROWS, HornV2Meta { body: HT2_TPT_BODY, stac: "", click: HT2_TPT_CLICK, breath: HT2_TPT_BREATH })
+        let ts = arh_decode_tpt_ts_raw()
+        h5_fix_body_edges(mut b)
+        arh_blend_aux_into(mut b, ts, clamp_f32(0.30 * a_m, 0.0, 0.85), clamp_f32(0.95 * a_m, 0.0, 1.0), 3600.0, clamp_f32(0.55 * a_m, 0.0, 0.95))
+        wp_smooth_rise(mut b, 6.0, 72.0, 2.0)
+        arh_cap_atk_noise(mut b, -27.0, 7.99)
+        let eq = EqSpec { hp_hz: 110.0, low_hz: 340.0, low_db: 1.0, mid1_hz: 760.0, mid1_q: 0.85, mid1_db: 1.8, mid2_hz: 1700.0, mid2_q: 0.80, mid2_db: -1.2, high_hz: 6200.0, high_db: 0.0, lp_hz: 19000.0 }
+        arh_apply_body_eq(mut b, eq)
+        b
+    } else if tpt_mode == 3u8 {
+        let x = arh_decode_tpt_ts_raw()
+        let a = HornV2Table.decode(ARH_TPT_ROWS, HornV2Meta { body: ARH_TPT_BODY, click: HT2_TPT_CLICK, breath: HT2_TPT_BREATH })
+        h5_fix_body_edges(mut a)
+        arh_blend_aux_into(mut x, a, clamp_f32(0.30 * a_m, 0.0, 0.85), clamp_f32(0.30 * a_m, 0.0, 0.85), 4500.0, clamp_f32(0.35 * a_m, 0.0, 0.85))
+        wp_smooth_rise(mut x, 6.0, 72.0, 2.0)
+        arh_cap_atk_noise(mut x, -27.0, 7.99)
+        let eq = EqSpec { hp_hz: 110.0, low_hz: 340.0, low_db: -1.0, mid1_hz: 820.0, mid1_q: 0.85, mid1_db: 0.8, mid2_hz: 1800.0, mid2_q: 0.75, mid2_db: 0.8, high_hz: 6000.0, high_db: 0.0, lp_hz: 19000.0 }
+        arh_apply_body_eq(mut x, eq)
+        x
+    } else if tpt_mode == 4u8 {
+        let x = arh_decode_tpt_ts_raw()
+        let b = HornV2Table.decode(HT2_TPT_ROWS, HornV2Meta { body: HT2_TPT_BODY, stac: "", click: HT2_TPT_CLICK, breath: HT2_TPT_BREATH })
+        h5_fix_body_edges(mut b)
+        arh_blend_aux_into(mut x, b, clamp_f32(0.35 * a_m, 0.0, 0.85), 0.0, 4200.0, 0.0)
+        wp_smooth_rise(mut x, 6.0, 72.0, 2.0)
+        arh_cap_atk_noise(mut x, -27.0, 7.99)
+        x
+    } else if tpt_mode == 5u8 {
+        let b = HornV2Table.decode(HT2_TPT_ROWS, HornV2Meta { body: HT2_TPT_BODY, stac: "", click: HT2_TPT_CLICK, breath: HT2_TPT_BREATH })
+        let ts = arh_decode_tpt_ts_raw()
+        h5_fix_body_edges(mut b)
+        arh_blend_aux_into(mut b, ts, 0.0, clamp_f32(0.95 * a_m, 0.0, 1.0), 5200.0, clamp_f32(0.35 * a_m, 0.0, 0.90))
+        wp_smooth_rise(mut b, 6.0, 72.0, 2.0)
+        arh_cap_atk_noise(mut b, -27.0, 7.99)
+        let eq = EqSpec { hp_hz: 110.0, low_hz: 360.0, low_db: 1.8, mid1_hz: 720.0, mid1_q: 0.85, mid1_db: 2.6, mid2_hz: 1600.0, mid2_q: 0.80, mid2_db: -1.6, high_hz: 6800.0, high_db: 0.5, lp_hz: 19000.0 }
+        arh_apply_body_eq(mut b, eq)
+        b
+    } else if tpt_mode == 6u8 {
+        // HT2_TPT backbone preserving clean low/mid residual, with ARH_TPT_TS HF splice above 5.2 kHz
+        // (harmonic-only below 5.2 kHz, gentle HF noise extension above 5.2 kHz).
+        let b = HornV2Table.decode(HT2_TPT_ROWS, HornV2Meta { body: HT2_TPT_BODY, stac: "", click: HT2_TPT_CLICK, breath: HT2_TPT_BREATH })
+        let ts = arh_decode_tpt_ts_raw()
+        h5_fix_body_edges(mut b)
+        arh_blend_aux_into(mut b, ts, 0.0, clamp_f32(0.90 * a_m, 0.0, 1.0), 5200.0, 0.0)
+        wp_smooth_rise(mut b, 6.0, 72.0, 2.0)
+        arh_cap_atk_noise(mut b, -27.0, 7.99)
+        let eq = EqSpec { hp_hz: 110.0, low_hz: 380.0, low_db: 2.8, mid1_hz: 720.0, mid1_q: 0.80, mid1_db: 3.2, mid2_hz: 1580.0, mid2_q: 0.80, mid2_db: -1.8, high_hz: 6400.0, high_db: -1.5, lp_hz: 19000.0 }
+        arh_apply_body_eq(mut b, eq)
+        b
+    } else {
+        // HT2_TPT backbone + 0.35*ARH_TPT_TS body + full HF splice, zero low/mid noise bleed.
+        let b = HornV2Table.decode(HT2_TPT_ROWS, HornV2Meta { body: HT2_TPT_BODY, stac: "", click: HT2_TPT_CLICK, breath: HT2_TPT_BREATH })
+        let ts = arh_decode_tpt_ts_raw()
+        h5_fix_body_edges(mut b)
+        arh_blend_aux_into(mut b, ts, clamp_f32(0.35 * a_m, 0.0, 0.85), clamp_f32(0.95 * a_m, 0.0, 1.0), 4200.0, 0.0)
+        wp_smooth_rise(mut b, 6.0, 72.0, 2.0)
+        arh_cap_atk_noise(mut b, -27.0, 7.99)
+        let eq = EqSpec { hp_hz: 110.0, low_hz: 360.0, low_db: 1.8, mid1_hz: 740.0, mid1_q: 0.80, mid1_db: 2.4, mid2_hz: 1650.0, mid2_q: 0.80, mid2_db: -1.4, high_hz: 6200.0, high_db: -1.8, lp_hz: 19000.0 }
+        arh_apply_body_eq(mut b, eq)
+        b
+    }
+    wp_adjust_residual(mut t, WpResidualSpec {
+        sub_f0_ratio: 0.75, hum_min_f0_hz: 160.0, hum_cap_hi_db: -68.0,
+        sub_min_db: -34.0, lf_min_db: -38.0, cap_attack: false,
+    })
+    t
+}
+
+/// Decodes tenor saxophone table for `cfg.ten_mode` (`1` = HT2_TEN + ARH_TEN blend, `2` = ARH_TEN + HT2_TEN blend).
+priv fn arh_decode_ten_v6(ten_mode: u8, am: f32) -> HornV2Table {
+    if ten_mode >= 3u8 { return arh_decode_ten_v7(ten_mode, am) }
+    let a_m = clamp_f32(am, 0.0, 2.0)
+    let x = if ten_mode == 1u8 {
+        let b = HornV2Table.decode(HT2_TEN_ROWS, HornV2Meta { body: HT2_TEN_BODY, click: HT2_TEN_CLICK, breath: HT2_TEN_BREATH })
+        let a = HornV2Table.decode(ARH_TEN_ROWS, HornV2Meta { body: ARH_TEN_BODY, click: HT2_TEN_CLICK, breath: HT2_TEN_BREATH })
+        h5_fix_body_edges(mut b); h5_fix_body_edges(mut a)
+        arh_blend_aux_into(mut b, a, clamp_f32(0.40 * a_m, 0.0, 0.85), clamp_f32(0.55 * a_m, 0.0, 0.95), 3200.0, clamp_f32(0.35 * a_m, 0.0, 0.85))
+        b
+    } else {
+        let a = HornV2Table.decode(ARH_TEN_ROWS, HornV2Meta { body: ARH_TEN_BODY, click: HT2_TEN_CLICK, breath: HT2_TEN_BREATH })
+        let b = HornV2Table.decode(HT2_TEN_ROWS, HornV2Meta { body: HT2_TEN_BODY, click: HT2_TEN_CLICK, breath: HT2_TEN_BREATH })
+        h5_fix_body_edges(mut a); h5_fix_body_edges(mut b)
+        arh_blend_aux_into(mut a, b, clamp_f32(0.85 * a_m, 0.0, 0.92), clamp_f32(0.70 * a_m, 0.0, 0.90), 3600.0, clamp_f32(0.70 * a_m, 0.0, 0.90))
+        a
+    }
+    wp_smooth_rise(mut x, 8.0, 84.0, 2.0)
+    arh_cap_atk_noise(mut x, -22.0, 8.5)
+    let eq = EqSpec { hp_hz: 60.0, low_hz: 200.0, low_db: 1.6, mid1_hz: 360.0, mid1_q: 0.95, mid1_db: -2.4, mid2_hz: 2650.0, mid2_q: 0.65, mid2_db: 3.6, high_hz: 6800.0, high_db: 3.8, lp_hz: 19000.0 }
+    arh_apply_body_eq(mut x, eq)
+    wp_adjust_residual(mut x, WpResidualSpec {
+        sub_f0_ratio: 0.75, hum_min_f0_hz: 0.0, hum_cap_hi_db: -68.0,
+        sub_min_db: -24.0, lf_min_db: -30.0, cap_attack: false,
+    })
+    x
+}
+
+/// Decodes baritone saxophone table for `cfg.bs_mode`:
+/// `1` = LBD_BS + 195 Hz narrow trim (preserving 98 Hz H1) + gentle ARH_BS HF blend,
+/// `2` = pure LBD_BS + 195 Hz trim + cleaner HF residual,
+/// `3` = LBD_BS + 0.40*ARH_BS full-band + 0.65*ARH_BS HF blend.
+priv fn arh_decode_bs_v6(bs_mode: u8, am: f32) -> HornV2Table {
+    if bs_mode >= 4u8 { return arh_decode_bs_v7(bs_mode, am) }
+    let a_m = clamp_f32(am, 0.0, 2.0)
+    let x = HornV2Table.decode(LBD_BS_ROWS, HornV2Meta { body: LBD_BS_BODY, click: LBD_BS_CLICK, breath: LBD_BS_BREATH })
+    if bs_mode == 1u8 {
+        let a = HornV2Table.decode(ARH_BS_ROWS, HornV2Meta { body: ARH_BS_BODY, click: LBD_BS_CLICK, breath: LBD_BS_BREATH })
+        h5_fix_body_edges(mut x); h5_fix_body_edges(mut a)
+        arh_blend_aux_into(mut x, a, clamp_f32(0.12 * a_m, 0.0, 0.5), clamp_f32(0.42 * a_m, 0.0, 0.9), 2600.0, 0.0)
+        lb_polish_v4(mut x, WpPolishSpec {
+            min_rise_ms: 8.0, max_rise_ms: 110.0, atk_cap_db: -24.0, atk_over_sus_db: 8.0,
+            warm_comp: 0.0, hf_noise_hz: 4200.0, hf_noise_db: -2.2,
+            eq: EqSpec { hp_hz: 28.0, low_hz: 120.0, low_db: 1.0, mid1_hz: 195.0, mid1_q: 1.65, mid1_db: -3.8, mid2_hz: 700.0, mid2_q: 0.95, mid2_db: -1.4, high_hz: 5200.0, high_db: 0.0, lp_hz: 18500.0 },
+        })
+    } else if bs_mode == 2u8 {
+        lb_polish_v4(mut x, WpPolishSpec {
+            min_rise_ms: 8.0, max_rise_ms: 110.0, atk_cap_db: -24.0, atk_over_sus_db: 8.0,
+            warm_comp: 0.0, hf_noise_hz: 3800.0, hf_noise_db: -3.0,
+            eq: EqSpec { hp_hz: 28.0, low_hz: 120.0, low_db: 1.2, mid1_hz: 195.0, mid1_q: 1.70, mid1_db: -4.2, mid2_hz: 700.0, mid2_q: 0.95, mid2_db: -1.2, high_hz: 6000.0, high_db: -1.0, lp_hz: 18500.0 },
+        })
+    } else {
+        let a = HornV2Table.decode(ARH_BS_ROWS, HornV2Meta { body: ARH_BS_BODY, click: LBD_BS_CLICK, breath: LBD_BS_BREATH })
+        h5_fix_body_edges(mut x); h5_fix_body_edges(mut a)
+        arh_blend_aux_into(mut x, a, clamp_f32(0.2275 * a_m, 0.0, 0.80), clamp_f32(0.4225 * a_m, 0.0, 0.95), 2400.0, 0.0)
+        lb_polish_v4(mut x, WpPolishSpec {
+            min_rise_ms: 8.0, max_rise_ms: 110.0, atk_cap_db: -24.0, atk_over_sus_db: 8.0,
+            warm_comp: 0.0, hf_noise_hz: 4200.0, hf_noise_db: -2.4,
+            eq: EqSpec { hp_hz: 28.0, low_hz: 120.0, low_db: 1.0, mid1_hz: 195.0, mid1_q: 1.65, mid1_db: -3.6, mid2_hz: 700.0, mid2_q: 0.95, mid2_db: -1.6, high_hz: 5200.0, high_db: 0.4, lp_hz: 18500.0 },
+        })
+    }
+    x
+}
+
+/// Evaluates the v6 staccato trajectory with optional decay-rate scaling and gentle late-tail
+/// bore-ring smoothing (keeps `t <= peak` crisp, avoids abrupt floor or hall-rebound plateaus).
+@budget(max_heap_allocs: 0)
+priv fn arh_v6_eval_stac_traj(
+    traj: [f32], spec: [f32; 20], rel_m: [f32; 20],
+    peak_ms: f32, decay_ms: f32, age_s: f32,
+    dec_mul: f32, mut out_tb: [f32; 20],
+) {
+    let t = std.num.max(0.0, age_s)
+    let dm = clamp_f32(dec_mul, 0.35, 2.5)
+    let pk_s = clamp_f32(peak_ms * 0.001, 0.020, 0.160)
+    let t_eval = if t <= pk_s { t } else { pk_s + (t - pk_s) * dm }
+    arh_eval_stac_traj(traj, spec, rel_m, decay_ms / dm, t_eval, mut out_tb)
+}
+
+/// Zero-allocation, sub-block bit-identical, mono-safe measured-IR room wrapper for [[HornEngine]].
+/// Inactive (zero memory, zero CPU) whenever `dry == true` or `room_mode == 0`.
+priv struct ArhIrRoom {
+    active: bool = false
+    wet_gain: f32 = 0.0
+    tail_s: f32 = 0.0
+    conv: StereoConvolver = StereoConvolver.new()
+}
+
+/// Resolves the effective embedded IR index (`0` = procedural FDN, `1..=3` = embedded `MeasuredIr`).
+@inline
+priv fn arh_ir_room_pick(spec: HornSpec, tune: ArhModelTune) -> u8 {
+    if spec.dry { return 0u8 }
+    let rm = spec.config.room_mode
+    if rm == 0u8 { return 0u8 }
+    if rm == 4u8 { return tune.room_ir_idx }
+    if rm <= 9u8 { rm } else { 0u8 }
+}
+
+/// Prepares `r` for `spec` at `rate`, conditioning the direct-stripped embedded stereo IR with
+/// model HPF, gentle warm air LPF, elliptical side HPF, and mono-safe M/S width.
+priv fn arh_ir_room_prepare(mut r: ArhIrRoom, spec: HornSpec, tune: ArhModelTune, room: RoomSpec, wet: f32, rate: SampleRate) {
+    let idx = arh_ir_room_pick(spec, tune)
+    if idx == 0u8 {
+        r.active = false; r.wet_gain = 0.0; r.tail_s = 0.0
+        r.conv = StereoConvolver.new()
+        return
+    }
+    let (ir, ir_gain_db, ir_rt60) = arh_v7_load_room_ir(idx, rate)
+    let n = ir.frames()
+    if n == 0 {
+        r.active = false; r.wet_gain = 0.0; r.tail_s = 0.0
+        return
+    }
+    let hp_hz = clamp_f32(room.hp_hz, 40.0, 220.0)
+    let lp_raw = if spec.config.room_lp_ov > 1000.0 { spec.config.room_lp_ov }
+        else if spec.config.refined_voicing && tune.room_ir_lp_hz > 1000.0 { tune.room_ir_lp_hz }
+        else { 16500.0 - 5500.0 * clamp_f32(room.damp, 0.0, 1.0) }
+    let lp_hz = clamp_f32(lp_raw, 3500.0, 0.45 * rate.hz_f32())
+    let hp_l = RateBiquad.highpass(rate, hp_hz, 0.707)
+    let hp_r = RateBiquad.highpass(rate, hp_hz, 0.707)
+    let lp_l = RateBiquad.lowpass(rate, lp_hz, 0.707)
+    let lp_r = RateBiquad.lowpass(rate, lp_hz, 0.707)
+    let w_in = if spec.config.room_width_ov >= 0.0 { spec.config.room_width_ov } else { tune.room_ir_width }
+    let width = clamp_f32(w_in, 0.0, 1.0)
+    // Prepend a small predelay (ms) directly into the IR so runtime needs no extra delay buffer.
+    let pre_ms = clamp_f32(room.predelay_ms * 0.5, 0.0, 12.0)
+    let pre_f = rate.frames_ms(pre_ms)
+    let ir_l: Vec<f32> = Vec.with_capacity(pre_f + n)
+    let ir_r: Vec<f32> = Vec.with_capacity(pre_f + n)
+    for _ in 0..pre_f { ir_l.push(0.0); ir_r.push(0.0) }
+    for i in 0..n {
+        let l0 = lp_l.step(hp_l.step(ir.samples[i * 2]))
+        let r0 = lp_r.step(hp_r.step(ir.samples[i * 2 + 1]))
+        let m = 0.5 * (l0 + r0)
+        let s = 0.5 * (l0 - r0) * width
+        ir_l.push(m + s)
+        ir_r.push(m - s)
+    }
+    let guard = std.num.min(rate.frames_ms(10.0), n)
+    let tot = ir_l.len()
+    for i in 0..guard {
+        let k = tot - guard + i
+        let c = std.f64.cos(0.5 * std.f64.PI * (i + 1).to_f64() / guard.to_f64())
+        let g = (c * c).to_f32()
+        ir_l[k] *= g; ir_r[k] *= g
+    }
+    // Mono-to-stereo: dry HornEngine voice is dual-mono, so only 2 convolvers run (half the CPU).
+    r.conv.prepare_mono_to_stereo(ir_l.view_of(), ir_r.view_of(), ConvolveSpec {
+        block_size: 1024, normalize: true, trim_db: -100.0,
+    })
+    let w_base = if spec.config.room_mode >= 4u8 {
+        if spec.prod_polish { tune.room_ir_prod_wet } else { tune.room_ir_wet }
+    } else if spec.prod_polish && spec.model is .MutedTrumpet {
+        std.num.max(wet, 0.34)
+    } else { wet }
+    let w = clamp_f32(w_base * spec.config.room_wet_mul, 0.0, 1.5)
+    // `normalize: true` yields unit-energy-ish IR; match procedural FDN wet energy via `room_gain_db`.
+    r.wet_gain = db_to_lin(ir_gain_db + 3.0) * w
+    r.tail_s = ir_rt60 + 0.12
+    r.active = w > 1.0e-5
+}
+
+/// Clears convolution history without reallocating.
+@budget(max_heap_allocs: 0)
+priv fn arh_ir_room_reset(mut r: ArhIrRoom) {
+    if r.active { r.conv.clear() }
+}
+
+/// Adds the mono-to-stereo measured-IR wet return in `.DryUnity` over `ctx.lo..ctx.hi`.
+/// Strictly zero heap allocations and sub-block bit-identical.
+@budget(max_heap_allocs: 0)
+priv fn arh_ir_room_process(mut r: ArhIrRoom, ctx: ProcessContext, mut io: StereoBlock) {
+    if !r.active { return }
+    let lo = ctx.lo
+    let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+    let g = r.wet_gain
+    for i in lo..hi {
+        let dl = io.l[i]; let dr = io.r[i]
+        let (wl, wr) = r.conv.step(dl, dr)
+        io.l[i] = dl + g * wl
+        io.r[i] = dr + g * wr
+    }
+}
