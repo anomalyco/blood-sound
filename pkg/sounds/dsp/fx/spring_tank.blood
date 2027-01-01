@@ -1,0 +1,346 @@
+/// Authentic dispersive helical-spring tank reverb (`SpringTankPreset`, `SpringTankSpec`,
+/// `SpringTank`): 2 or 3 coupled feedback springs (plus a 4th HF torsional-mode lane in
+/// `simd<f32, 4>`) with a 24-stage stretched 1st-order allpass chirp cascade tuned to `2..4 kHz`
+/// for rate-invariant downward-sweeping spring drip, transducer EQ, and mono-safe `< 160 Hz` side HP.
+namespace sounds
+
+priv const ARR_SP_STAGES: u64 = 24
+priv const ARR_SP_MAX_K: u64 = 64
+
+/// Four calibrated helical-spring tank presets.
+@derive(Copy, Eq, Show)
+pub enum SpringTankPreset {
+    ClassicDual
+    TripleLush
+    DarkNoir
+    ShortDrip
+}
+
+/// Configuration for [[SpringTank]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct SpringTankSpec {
+    pub t60_s: f32 = 1.85
+    /// High-frequency damping ratio (`0..1`; higher = darker decay).
+    pub damp: f32 = 0.52
+    /// Spring transition / chirp-cutoff frequency in Hz (`1800..4400`).
+    pub chirp_hz: f32 = 3100.0
+    /// Dispersive chirp / drip intensity (`0..1`).
+    pub drip: f32 = 0.62
+    /// Number of active coupled springs (`2` or `3`).
+    pub springs: u32 = 3u32
+    /// Inter-spring mechanical cross-coupling (`0..0.35`).
+    pub coupling: f32 = 0.18
+    pub predelay_ms: f32 = 4.0
+    pub hp_hz: f32 = 135.0
+    pub lp_hz: f32 = 5200.0
+    /// Subtle gentle modulation (`0..1`).
+    pub mod_depth: f32 = 0.14
+    pub side_hp_hz: f32 = 165.0
+    pub width: f32 = 0.78
+    pub gain_db: f32 = 0.0
+    pub mix: f32 = 1.0
+    pub seed: u32 = 1501u32
+}
+
+/// Returns the [[SpringTankSpec]] for `preset`.
+pub fn SpringTankSpec.from_preset(preset: SpringTankPreset) -> SpringTankSpec {
+    match preset {
+        .ClassicDual => SpringTankSpec {
+            t60_s: 1.75, damp: 0.50, chirp_hz: 3250.0, drip: 0.68, springs: 2u32,
+            coupling: 0.16, predelay_ms: 4.0, hp_hz: 140.0, lp_hz: 5400.0, width: 0.72, seed: 1501u32,
+        }
+        .TripleLush => SpringTankSpec {
+            t60_s: 2.15, damp: 0.48, chirp_hz: 3100.0, drip: 0.58, springs: 3u32,
+            coupling: 0.22, predelay_ms: 6.0, hp_hz: 130.0, lp_hz: 5800.0, width: 0.84, seed: 1502u32,
+        }
+        .DarkNoir => SpringTankSpec {
+            t60_s: 2.30, damp: 0.68, chirp_hz: 2450.0, drip: 0.52, springs: 3u32,
+            coupling: 0.24, predelay_ms: 8.0, hp_hz: 125.0, lp_hz: 3300.0, width: 0.76, seed: 1503u32,
+        }
+        .ShortDrip => SpringTankSpec {
+            t60_s: 1.15, damp: 0.46, chirp_hz: 3650.0, drip: 0.78, springs: 2u32,
+            coupling: 0.14, predelay_ms: 2.5, hp_hz: 155.0, lp_hz: 6000.0, width: 0.68, seed: 1504u32,
+        }
+    }
+}
+
+/// SIMD `f32x4` coupled dispersive helical-spring tank reverb.
+pub struct SpringTank {
+    priv spec: SpringTankSpec
+    priv rate: SampleRate
+    priv host_seed: u64
+    priv pre_l: RateDelay, priv pre_r: RateDelay, priv pre_samp: u64,
+    // 4-lane main spring delay ring (lanes 0..2 = coupled springs, lane 3 = diffuse HF/torsional mode).
+    priv ring: Vec<f32>, priv line_cap: u64, priv line_mask: u64, priv head: u64, priv lens: [f32; 4],
+    // 24-stage stretched 1st-order allpass cascade in `simd<f32, 4>`: H(z) = (a + z^-K)/(1 + a z^-K).
+    // State ring stores `24 * ap_cap` SIMD vectors; group delay peaks cleanly at `f_c = sr / (2*K)`.
+    priv ap_ring: Vec<simd<f32, 4>>, priv ap_cap: u64, priv ap_mask: u64, priv ap_head: u64,
+    priv ap_k: u64, priv ap_a: simd<f32, 4>,
+    // Gentle 2-stage output diffuser on lane 3 + per-lane 1-pole loop damping + chirp-cutoff LP.
+    priv lp_a: simd<f32, 4>, priv lp_z: simd<f32, 4>,
+    priv cut_a: simd<f32, 4>, priv cut_z1: simd<f32, 4>, priv cut_z2: simd<f32, 4>,
+    priv fb_g: simd<f32, 4>, priv active_mask: simd<f32, 4>,
+    priv c_self: f32, priv c_pos: f32, priv c_neg: f32, priv is_triple: bool,
+    // Transducer EQ & mono-safe output.
+    priv in_hp_l: RateBiquad64, priv in_hp_r: RateBiquad64,
+    priv drip_pk_l: RateBiquad, priv drip_pk_r: RateBiquad,
+    priv in_lp_l: RateBiquad, priv in_lp_r: RateBiquad,
+    priv out_lp_l: RateBiquad, priv out_lp_r: RateBiquad,
+    priv side_hp1: RateBiquad64, priv side_hp2: RateBiquad64,
+    priv lfo_ph: f64, priv lfo_inc: f64, priv mod_samp: f32,
+    priv width: f32, priv out_g: f32, priv mix: f32, priv tick: u64,
+}
+
+/// Creates an unprepared [[SpringTank]].
+pub fn SpringTank.new(spec: SpringTankSpec) -> SpringTank {
+    let z = std.simd.f32x4.splat(0.0); let one = std.simd.f32x4.splat(1.0)
+    let id = RateBiquad.identity(); let id64 = RateBiquad64.identity()
+    SpringTank {
+        spec, rate: SampleRate.studio(), host_seed: 1,
+        pre_l: RateDelay.new(), pre_r: RateDelay.new(), pre_samp: 0,
+        ring: [], line_cap: 0, line_mask: 0, head: 0, lens: [600.0; 4],
+        ap_ring: [], ap_cap: 0, ap_mask: 0, ap_head: 0, ap_k: 7, ap_a: z,
+        lp_a: one, lp_z: z, cut_a: one, cut_z1: z, cut_z2: z,
+        fb_g: z, active_mask: one, c_self: 1.0, c_pos: 0.0, c_neg: 0.0, is_triple: true,
+        in_hp_l: id64, in_hp_r: id64, drip_pk_l: id, drip_pk_r: id,
+        in_lp_l: id, in_lp_r: id, out_lp_l: id, out_lp_r: id,
+        side_hp1: id64, side_hp2: id64,
+        lfo_ph: 0.0, lfo_inc: 0.0, mod_samp: 0.0,
+        width: 0.78, out_g: 1.0, mix: 1.0, tick: 0,
+    }
+}
+
+/// Convenience constructor from a [[SpringTankPreset]].
+pub fn SpringTank.from_preset(preset: SpringTankPreset) -> SpringTank {
+    SpringTank.new(SpringTankSpec.from_preset(preset))
+}
+
+priv fn arr_spring_recalc(mut sp: SpringTank) {
+    let rate = sp.rate; let sr = rate.hz(); let s = sp.spec
+    let t60 = clamp_f64(if std.f32.is_finite(s.t60_s) { s.t60_s.to_f64() } else { 1.8 }, 0.15, 8.0)
+    let damp = clamp_f64(if std.f32.is_finite(s.damp) { s.damp.to_f64() } else { 0.5 }, 0.0, 1.0)
+    let fc = clamp_f64(if std.f32.is_finite(s.chirp_hz) { s.chirp_hz.to_f64() } else { 3100.0 }, 1600.0, 4800.0)
+    let drip = clamp_f64(if std.f32.is_finite(s.drip) { s.drip.to_f64() } else { 0.6 }, 0.0, 1.0)
+    sp.is_triple = s.springs >= 3u32
+
+    // Stretch factor K = round(sr / (2 * fc)) puts the allpass group-delay peak right at `fc`.
+    let k_raw = (sr / (2.0 * fc) + 0.5).to_u64()
+    sp.ap_k = std.num.clamp(k_raw, 2u64, if sp.ap_cap > 4 { sp.ap_cap - 2 } else { 16u64 })
+    let a_base = 0.28 + 0.36 * drip
+    // Slightly detuned dispersion per spring avoids identical stacked chirps; lane 3 is softer HF mode.
+    let aa: [f32; 4] = [
+        clamp_f64(a_base, 0.1, 0.68).to_f32(),
+        clamp_f64(a_base * 0.94, 0.1, 0.68).to_f32(),
+        clamp_f64(a_base * 1.05, 0.1, 0.70).to_f32(),
+        clamp_f64(a_base * 0.55, 0.05, 0.45).to_f32(),
+    ]
+    sp.ap_a = std.simd.f32x4.from_array(aa)
+
+    // Per-spring loop gain accounting for DC group delay of the 24 stretched allpasses.
+    let fg: [f32; 4] = [0.0; 4]; let lpa: [f32; 4] = [1.0; 4]; let cuta: [f32; 4] = [1.0; 4]
+    // Gentle per-pass Jot damping so 2..3.5 kHz drip rings musically across the target T60.
+    let t_hf = t60 * clamp_f64(0.72 - 0.46 * damp, 0.22, 0.72)
+    let w_ref = std.f64.TAU * std.f64.min(fc * 0.85, 0.35 * sr) / sr
+    for j in 0..4 {
+        let aj = aa[j].to_f64()
+        let ap_dc = ARR_SP_STAGES.to_f64() * sp.ap_k.to_f64() * (1.0 - aj) / (1.0 + aj)
+        let d_s = (sp.lens[j].to_f64() + ap_dc) / sr
+        let tj = if j == 3 { t60 * 0.78 } else { t60 }
+        let g_dc = clamp_f64(std.f64.exp(-ARR_LN_1000 * d_s / tj), 0.0, 0.996)
+        let g_hf = std.f64.exp(-ARR_LN_1000 * d_s / (if j == 3 { t_hf * 0.85 } else { t_hf }))
+        let rr = clamp_f64(g_hf / std.f64.max(g_dc, 1.0e-6), 0.15, 0.999)
+        let p_lp = if rr >= 0.998 { 0.0 } else {
+            let r2 = rr * rr
+            let b = (1.0 - r2 * std.f64.cos(w_ref)) / (1.0 - r2)
+            let disc = b * b - 1.0
+            if disc > 0.0 { clamp_f64(b - std.f64.sqrt(disc), 0.0, 0.88) } else { 0.0 }
+        }
+        fg[j] = g_dc.to_f32()
+        lpa[j] = (1.0 - p_lp).to_f32()
+        // Mild in-loop image guard above fc (main band-limiting is handled by in_lp/out_lp).
+        cuta[j] = rate.alpha(clamp_f64(if j == 3 { fc * 2.8 } else { fc * 2.2 }, 3500.0, 0.44 * sr).to_f32())
+    }
+    sp.fb_g = std.simd.f32x4.from_array(fg)
+    sp.lp_a = std.simd.f32x4.from_array(lpa)
+    sp.cut_a = std.simd.f32x4.from_array(cuta)
+    sp.active_mask = std.simd.f32x4.from_array([1.0, 1.0, if sp.is_triple { 1.0 } else { 0.0 }, 0.85])
+
+    // Exact orthogonal rotation (R^T R = I): preserves target T60 with zero coupling loss!
+    let cp = clamp_f64(s.coupling.to_f64(), 0.0, 0.45)
+    if sp.is_triple {
+        // Rodrigues rotation around (1, 1, 1) / sqrt(3).
+        let th = cp * 1.4
+        let (sn, cs) = std.f64.sin_cos(th)
+        let t = (1.0 - cs) / 3.0
+        let ss = sn * 0.5773502691896258
+        sp.c_self = (cs + t).to_f32()
+        sp.c_pos = (t + ss).to_f32()
+        sp.c_neg = (t - ss).to_f32()
+    } else {
+        let th = cp * 1.1
+        let (sn, cs) = std.f64.sin_cos(th)
+        sp.c_self = cs.to_f32()
+        sp.c_pos = sn.to_f32()
+        sp.c_neg = (-sn).to_f32()
+    }
+
+    sp.pre_samp = rate.frames_ms(clamp_f32(s.predelay_ms, 0.0, 80.0))
+    let ihp = RateBiquad64.highpass(rate, clamp_f32(s.hp_hz, 60.0, 500.0), 0.72)
+    sp.in_hp_l.set_coeffs(ihp); sp.in_hp_r.set_coeffs(ihp)
+    let dpk = RateBiquad.peak(rate, clamp_f64(fc * 0.86, 1400.0, 4000.0).to_f32(), 1.2, (1.8 * drip).to_f32())
+    sp.drip_pk_l.set_coeffs(dpk); sp.drip_pk_r.set_coeffs(dpk)
+    let lp_hz = std.f32.min(clamp_f32(if std.f32.is_finite(s.lp_hz) { s.lp_hz } else { 6200.0 }, 1800.0, 12000.0), (0.44 * sr).to_f32())
+    let ilp = RateBiquad.lowpass(rate, std.f32.min(lp_hz * 1.15, (0.44 * sr).to_f32()), 0.70)
+    let olp = RateBiquad.lowpass(rate, lp_hz, 0.68)
+    sp.in_lp_l.set_coeffs(ilp); sp.in_lp_r.set_coeffs(ilp)
+    sp.out_lp_l.set_coeffs(olp); sp.out_lp_r.set_coeffs(olp)
+    let shp = RateBiquad64.highpass(rate, clamp_f32(s.side_hp_hz, 60.0, 350.0), 0.70710678)
+    sp.side_hp1.set_coeffs(shp); sp.side_hp2.set_coeffs(shp)
+
+    sp.lfo_inc = 0.43 * rate.dt()
+    sp.mod_samp = clamp_f32((clamp_f32(s.mod_depth, 0.0, 1.0).to_f64() * 0.10 * 0.001 * sr).to_f32(), 0.0, 12.0)
+    sp.width = clamp_f32(s.width, 0.0, 1.3)
+    sp.out_g = db_to_lin(clamp_f32(s.gain_db, -36.0, 24.0))
+    sp.mix = clamp_f32(s.mix, 0.0, 1.0)
+}
+
+/// Advances the spring tank by one stereo sample (100% wet `(L, R)`).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn SpringTank.step_stereo(mut sp: SpringTank, l_in: f32, r_in: f32) -> (f32, f32) {
+    if sp.line_cap == 0 { return (0.0, 0.0) }
+    let il = sp.in_lp_l.step(sp.drip_pk_l.step(sp.in_hp_l.step(arr_clean(l_in))))
+    let ir = sp.in_lp_r.step(sp.drip_pk_r.step(sp.in_hp_r.step(arr_clean(r_in))))
+    sp.pre_l.write(il); sp.pre_r.write(ir)
+    let xl = sp.pre_l.read_int(sp.pre_samp)
+    let xr = sp.pre_r.read_int(sp.pre_samp)
+    let xm = 0.5 * (xl + xr)
+
+    let np = sp.lfo_ph + sp.lfo_inc
+    sp.lfo_ph = if np >= 1.0 { np - 1.0 } else { np }
+    let mv = std.simd.f32x4.to_array(
+        fast_sin01_x4(std.simd.f32x4.splat(sp.lfo_ph.to_f32()) + std.simd.f32x4.from_array([0.0, 0.25, 0.5, 0.75]))
+        * std.simd.f32x4.splat(sp.mod_samp)
+    )
+
+    let cap = sp.line_cap; let mask = sp.line_mask; let h = sp.head
+    let rv = sp.ring.view_of()
+    let x = std.simd.f32x4.from_array([
+        arr_read_hermite(rv, 0, mask, h, sp.lens[0] + mv[0]),
+        arr_read_hermite(rv, cap, mask, h, sp.lens[1] + mv[1]),
+        arr_read_hermite(rv, 2 * cap, mask, h, sp.lens[2] + mv[2]),
+        arr_read_hermite(rv, 3 * cap, mask, h, sp.lens[3] + mv[3]),
+    ])
+
+    // 24-stage SIMD stretched 1st-order allpass chirp cascade (all 4 lanes at once!).
+    let acap = sp.ap_cap; let amask = sp.ap_mask; let ah = sp.ap_head
+    let aw = ah & amask; let ar = (ah - sp.ap_k) & amask
+    let a = sp.ap_a
+    let bias = if (sp.tick & 63) == 0 { denorm_bias4() } else { std.simd.f32x4.splat(0.0) }
+    for st in 0..ARR_SP_STAGES {
+        let base = st * acap
+        let rd = sp.ap_ring[base + ar]
+        let w = x - a * rd
+        sp.ap_ring[base + aw] = w + bias
+        x = rd + a * w
+    }
+    sp.ap_head = ah + 1
+
+    // 2-pole chirp-cutoff LP + 1-pole loop damping + feedback gain.
+    let one = std.simd.f32x4.splat(1.0)
+    sp.cut_z1 = std.simd.f32x4.fma(sp.cut_a, x, (one - sp.cut_a) * sp.cut_z1) + bias
+    sp.lp_z = std.simd.f32x4.fma(sp.lp_a, sp.cut_z1, (one - sp.lp_a) * sp.lp_z) + bias
+    let y = sp.lp_z * sp.fb_g * sp.active_mask
+    let ya = std.simd.f32x4.to_array(y)
+
+    // Exact orthogonal inter-spring coupling (2x2 Givens or 3x3 Rodrigues, R^T R = I).
+    let cs = sp.c_self; let cp = sp.c_pos; let cn = sp.c_neg
+    let m0 = if sp.is_triple { cs * ya[0] + cn * ya[1] + cp * ya[2] } else { cs * ya[0] + cn * ya[1] }
+    let m1 = if sp.is_triple { cp * ya[0] + cs * ya[1] + cn * ya[2] } else { cp * ya[0] + cs * ya[1] }
+    let m2 = if sp.is_triple { cn * ya[0] + cp * ya[1] + cs * ya[2] } else { 0.0 }
+    let m3 = -0.92 * ya[3] + 0.10 * (ya[0] - ya[1])
+
+    let woff = h & mask
+    sp.ring[woff] = denorm_guard(m0 + (0.42 * xl + 0.18 * xm))
+    sp.ring[cap + woff] = denorm_guard(m1 + (0.42 * xr + 0.18 * xm))
+    sp.ring[2 * cap + woff] = denorm_guard(if sp.is_triple { m2 - 0.36 * xm } else { 0.0 })
+    sp.ring[3 * cap + woff] = denorm_guard(m3 + 0.28 * xm)
+    sp.head = h + 1; sp.tick += 1
+
+    // Mono-safe stereo pickup (shared center spring + balanced L/R springs).
+    let rl = if sp.is_triple { 0.62 * ya[0] + 0.24 * ya[1] + 0.42 * ya[2] + 0.22 * ya[3] } else { 0.72 * ya[0] + 0.30 * ya[1] + 0.24 * ya[3] }
+    let rr = if sp.is_triple { 0.24 * ya[0] + 0.62 * ya[1] + 0.42 * ya[2] - 0.18 * ya[3] } else { 0.30 * ya[0] + 0.72 * ya[1] - 0.20 * ya[3] }
+    let ol = sp.out_lp_l.step(rl)
+    let or = sp.out_lp_r.step(rr)
+    let mid = 0.5 * (ol + or)
+    let side = sp.side_hp2.step(sp.side_hp1.step(0.5 * (ol - or))) * sp.width
+    (arr_flush_out((mid + side) * sp.out_g), arr_flush_out((mid - side) * sp.out_g))
+}
+
+/// Offline stereo buffer helper.
+pub fn SpringTank.process_buffer(mut sp: SpringTank, input: AudioBuffer) -> AudioBuffer {
+    let rate = SampleRate.from_hz(input.sample_rate) ?? SampleRate.studio()
+    let need = sp.line_cap == 0 || rate.hz_u32() != sp.rate.hz_u32()
+    arr_process_buf_fx(mut sp, input, rate, need, sp.host_seed)
+}
+
+impl Module for SpringTank {
+    fn prepare(mut sp: SpringTank, spec: StreamSpec) {
+        sp.rate = spec.rate; sp.host_seed = spec.seed
+        let sr = spec.rate.hz()
+        sp.pre_l.prepare(spec.rate, 0.09); sp.pre_r.prepare(spec.rate, 0.09)
+        // Incommensurate spring lengths (ms) for organic non-metallic echo flutter.
+        let base_ms: [f64; 4] = [27.3, 34.9, 43.1, 19.7]
+        let max_l: u64 = 64
+        for j in 0..4 {
+            let p = arr_next_prime((base_ms[j] * 0.001 * sr + 0.5).to_u64(), 32)
+            sp.lens[j] = p.to_f32()
+            if p > max_l { max_l = p }
+        }
+        let lcap = arr_pow2(max_l + 32)
+        sp.line_cap = lcap; sp.line_mask = lcap - 1; sp.ring = Vec.filled(4 * lcap, 0.0); sp.head = 0
+        let acap = arr_pow2(std.num.max(ARR_SP_MAX_K, (sr / 2800.0).to_u64() + 8))
+        sp.ap_cap = acap; sp.ap_mask = acap - 1
+        sp.ap_ring = Vec.filled(ARR_SP_STAGES * acap, std.simd.f32x4.splat(0.0)); sp.ap_head = 0
+        let z = std.simd.f32x4.splat(0.0)
+        sp.lp_z = z; sp.cut_z1 = z; sp.cut_z2 = z; sp.lfo_ph = 0.0; sp.tick = 0
+        sp.in_hp_l.reset(); sp.in_hp_r.reset(); sp.drip_pk_l.reset(); sp.drip_pk_r.reset()
+        sp.in_lp_l.reset(); sp.in_lp_r.reset(); sp.out_lp_l.reset(); sp.out_lp_r.reset()
+        sp.side_hp1.reset(); sp.side_hp2.reset()
+        arr_spring_recalc(mut sp)
+    }
+
+    fn reset(mut sp: SpringTank, _seed: u64) {
+        sp.pre_l.reset(); sp.pre_r.reset()
+        for x in mut sp.ring { x = 0.0 }
+        let z = std.simd.f32x4.splat(0.0)
+        for x in mut sp.ap_ring { x = z }
+        sp.head = 0; sp.ap_head = 0; sp.lp_z = z; sp.cut_z1 = z; sp.cut_z2 = z
+        sp.lfo_ph = 0.0; sp.tick = 0
+        sp.in_hp_l.reset(); sp.in_hp_r.reset(); sp.drip_pk_l.reset(); sp.drip_pk_r.reset()
+        sp.in_lp_l.reset(); sp.in_lp_r.reset(); sp.out_lp_l.reset(); sp.out_lp_r.reset()
+        sp.side_hp1.reset(); sp.side_hp2.reset()
+    }
+}
+
+impl Effect for SpringTank {
+    @budget(max_heap_allocs: 0)
+    fn process(mut sp: SpringTank, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            sp.in_hp_l.flush(); sp.in_hp_r.flush(); sp.drip_pk_l.flush(); sp.drip_pk_r.flush()
+            sp.in_lp_l.flush(); sp.in_lp_r.flush(); sp.out_lp_l.flush(); sp.out_lp_r.flush()
+            sp.side_hp1.flush(); sp.side_hp2.flush()
+        }
+        let mx = sp.mix; let dry = 1.0 - mx
+        for i in lo..hi {
+            let dl = io.l[i]; let dr = io.r[i]
+            let (wl, wr) = sp.step_stereo(dl, dr)
+            io.l[i] = if mx >= 0.9999 { wl } else { dl * dry + wl * mx }
+            io.r[i] = if mx >= 0.9999 { wr } else { dr * dry + wr * mx }
+        }
+    }
+
+    fn tail_s(sp: SpringTank) -> f32 { sp.spec.t60_s }
+}
