@@ -1,0 +1,557 @@
+/// Real-time zero-allocation polyphonic 5-voice octave mixer (`PolyOctaver`,
+/// `PolyOctaverSpec`): independent `sub2` (`-24 st`), `sub1` (`-12 st`),
+/// latency-aligned `dry` (`0 st`), `up1` (`+12 st`), and `up2` (`+24 st`)
+/// voices. Uses a packed-stereo 75%-overlap square-root-Hann STFT phase
+/// vocoder with rigid-lobe identity phase-locking (`N = 2048` at
+/// `44.1 / 48 kHz`, `4096` at `96 kHz`, exact constant latency `N` frames),
+/// subtle stereo `detune_cents`, envelope-triggered `attack_ms` organ swell,
+/// `hp_hz` / `lp_hz` shaping, and `DryLine`-aligned `mix`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const POC_OLA_SCALE: f32 = 0.5
+priv const POC_IN_CLAMP: f32 = 16.0
+priv const POC_MAG_EPS: f32 = 1.0e-5
+priv const POC_VOICES: u64 = 4
+priv const POC_BASE_RATIOS: [f32; 4] = [0.25, 0.5, 2.0, 4.0]
+priv const POC_DET_SIGNS: [f32; 4] = [-0.5, -1.0, 1.0, 1.3]
+priv const POC_SWELL_ON: f32 = 0.0032
+priv const POC_SWELL_OFF: f32 = 0.0018
+
+/// Configuration for [[PolyOctaver]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PolyOctaverSpec {
+    /// Two-octaves-down (`-24 st`) voice level in `0..=1`.
+    pub sub2: f32 = 0.0
+    /// One-octave-down (`-12 st`) voice level in `0..=1`.
+    pub sub1: f32 = 0.5
+    /// Latency-aligned direct (`0 st`) voice level in `0..=1`.
+    pub dry: f32 = 0.8
+    /// One-octave-up (`+12 st`) voice level in `0..=1`.
+    pub up1: f32 = 0.5
+    /// Two-octaves-up (`+24 st`) voice level in `0..=1`.
+    pub up2: f32 = 0.0
+    /// Envelope-triggered swell attack time in ms (`0..=800`).
+    pub attack_ms: f32 = 0.0
+    /// Subtle opposite L/R detune shimmer in cents (`0..=25`).
+    pub detune_cents: f32 = 4.0
+    /// Highpass cutoff on the shifted octave voices in Hz (`20..=500`).
+    pub hp_hz: f32 = 30.0
+    /// Lowpass cutoff on the shifted octave voices in Hz (`800..=20000`).
+    pub lp_hz: f32 = 12000.0
+    /// Latency-aligned overall dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Lush multi-octave organ-like registration for guitar and keys.
+pub fn PolyOctaverSpec.organ_cathedral() -> PolyOctaverSpec {
+    PolyOctaverSpec {
+        sub2: 0.30, sub1: 0.65, dry: 0.70, up1: 0.60, up2: 0.30,
+        attack_ms: 35.0, detune_cents: 6.0, hp_hz: 40.0, lp_hz: 8500.0, mix: 1.0,
+    }
+}
+
+/// Bright twelve-string style upper-octave shimmer.
+pub fn PolyOctaverSpec.twelve_string_shimmer() -> PolyOctaverSpec {
+    PolyOctaverSpec {
+        sub2: 0.0, sub1: 0.0, dry: 0.85, up1: 0.55, up2: 0.12,
+        attack_ms: 0.0, detune_cents: 7.5, hp_hz: 120.0, lp_hz: 14000.0, mix: 1.0,
+    }
+}
+
+/// Clean lower-octave doubling for bass and baritone lines.
+pub fn PolyOctaverSpec.sub_bass_double() -> PolyOctaverSpec {
+    PolyOctaverSpec {
+        sub2: 0.25, sub1: 0.80, dry: 0.75, up1: 0.0, up2: 0.0,
+        attack_ms: 0.0, detune_cents: 1.5, hp_hz: 25.0, lp_hz: 4500.0, mix: 1.0,
+    }
+}
+
+/// Slow envelope-triggered polyphonic swell pad.
+pub fn PolyOctaverSpec.slow_swell_pad() -> PolyOctaverSpec {
+    PolyOctaverSpec {
+        sub2: 0.20, sub1: 0.55, dry: 0.25, up1: 0.65, up2: 0.35,
+        attack_ms: 320.0, detune_cents: 10.0, hp_hz: 60.0, lp_hz: 7200.0, mix: 1.0,
+    }
+}
+
+/// Per-channel STFT phase-vocoder storage for [[PolyOctaver]].
+priv struct PocChan {
+    cur_re: Vec<f32>
+    cur_im: Vec<f32>
+    prev_re: Vec<f32>
+    prev_im: Vec<f32>
+    mag: Vec<f32>
+    syn_re: Vec<f32>
+    syn_im: Vec<f32>
+    peaks: Vec<u64>
+    syn_ph: Vec<f32>
+    syn_tag: Vec<u32>
+}
+
+priv fn poc_chan_new() -> PocChan {
+    PocChan {
+        cur_re: [], cur_im: [], prev_re: [], prev_im: [], mag: [],
+        syn_re: [], syn_im: [], peaks: [], syn_ph: [], syn_tag: [],
+    }
+}
+
+priv fn poc_chan_prepare(mut c: PocChan, bins: u64) {
+    c.cur_re = Vec.filled(bins, 0.0)
+    c.cur_im = Vec.filled(bins, 0.0)
+    c.prev_re = Vec.filled(bins, 0.0)
+    c.prev_im = Vec.filled(bins, 0.0)
+    c.mag = Vec.filled(bins, 0.0)
+    c.syn_re = Vec.filled(bins, 0.0)
+    c.syn_im = Vec.filled(bins, 0.0)
+    c.peaks = Vec.filled(bins, 0u64)
+    c.syn_ph = Vec.filled(bins * POC_VOICES, 0.0)
+    c.syn_tag = Vec.filled(bins * POC_VOICES, 0u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn poc_chan_reset(mut c: PocChan) {
+    for v in mut c.prev_re { v = 0.0 }
+    for v in mut c.prev_im { v = 0.0 }
+    for v in mut c.syn_ph { v = 0.0 }
+    for v in mut c.syn_tag { v = 0u32 }
+}
+
+/// Polyphonic 5-voice STFT octave mixer (`Module` + `Effect`).
+pub struct PolyOctaver {
+    priv spec: PolyOctaverSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv frame_tag: u32
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv ch_l: PocChan
+    priv ch_r: PocChan
+    priv hp_l: RateBiquad
+    priv hp_r: RateBiquad
+    priv lp_l: RateBiquad
+    priv lp_r: RateBiquad
+    priv dry_line: DryLine
+    priv gains: [f32; 4]
+    priv ratio_l: [f32; 4]
+    priv ratio_r: [f32; 4]
+    priv dry_lvl: f32
+    priv env: f32
+    priv env_att: f32
+    priv env_rel: f32
+    priv swell: f32
+    priv swell_att: f32
+    priv swell_rel: f32
+    priv swell_on: bool
+    priv use_swell: bool
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn poc_fft_len(rate: SampleRate) -> u64 {
+    if rate.hz_u32() >= 72000u32 { 4096 } else { 2048 }
+}
+
+/// Fast `atan2(y, x) / TAU` in cycles `[-0.5, 0.5]` (max error `< 0.0007` cycles).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn poc_atan2_cyc(y: f32, x: f32) -> f32 {
+    let ax = x.abs()
+    let ay = y.abs()
+    let mx = std.f32.max(ax, ay)
+    if mx < 1.0e-18 { return 0.0 }
+    let z = std.f32.min(ax, ay) / mx
+    // (pi/4 + 0.273 * (1 - z)) * z / (2 * pi)
+    let a = z * (0.125 + 0.04345 * (1.0 - z))
+    let q = if ay > ax { 0.25 - a } else { a }
+    let h = if x < 0.0 { 0.5 - q } else { q }
+    if y < 0.0 { -h } else { h }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn poc_wrap_unit(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn poc_shift_chan(
+    mut c: PocChan, half: u64, bins: u64, tag: u32,
+    gains: [f32; 4], ratios: [f32; 4],
+) {
+    for k in 0..bins {
+        c.syn_re[k] = 0.0
+        c.syn_im[k] = 0.0
+    }
+    let np: u64 = 0
+    for k in 2..(half - 1) {
+        let mk = c.mag[k]
+        if mk > POC_MAG_EPS && mk >= c.mag[k - 1] && mk > c.mag[k + 1] {
+            c.peaks[np] = k
+            np += 1
+        }
+    }
+    let prev_tag = if tag > 1u32 { tag - 1u32 } else { 0u32 }
+    let half_i = half.to_i64()
+    let max_tp = (half - 2).to_f32()
+
+    for pi in 0..np {
+        let p = c.peaks[pi]
+        let p_flip: f32 = if (p & 1) != 0 { 0.5 } else { 0.0 }
+        let ph_c = poc_atan2_cyc(c.cur_im[p], c.cur_re[p]) + p_flip
+        let pr = c.prev_re[p]; let pim = c.prev_im[p]
+        let true_bin = if pr * pr + pim * pim > 1.0e-12 {
+            let prev_c = poc_atan2_cyc(pim, pr) + p_flip
+            let dph = ph_c - prev_c - p.to_f32() * 0.25
+            let dev = dph - std.f32.floor(dph + 0.5)
+            p.to_f32() + dev * 4.0
+        } else {
+            p.to_f32()
+        }
+
+        let lo_bound = if p > 4 { p - 4 } else { 1 }
+        let hi_bound = std.num.min(half - 1, p + 4)
+        let lo_k = if pi == 0 { lo_bound } else { std.num.max(lo_bound, (c.peaks[pi - 1] + p) / 2 + 1) }
+        let hi_k = if pi + 1 == np { hi_bound } else { std.num.min(hi_bound, (p + c.peaks[pi + 1]) / 2) }
+        let p_i = p.to_i64()
+
+        for v in 0..POC_VOICES {
+            let gv = gains[v]
+            if gv <= 1.0e-5 { continue }
+            let rv = ratios[v]
+            let tp = true_bin * rv
+            if tp < 1.0 || tp >= max_tp { continue }
+            let dst_p = std.f32.floor(tp + 0.5).to_i64()
+            let dk = dst_p - p_i
+            let base = v * bins
+            let idx = base + p
+            let sp_new = if prev_tag != 0u32 && c.syn_tag[idx] == prev_tag {
+                poc_wrap_unit(c.syn_ph[idx] + tp * 0.25)
+            } else if prev_tag != 0u32 && p > 1 && c.syn_tag[idx - 1] == prev_tag {
+                poc_wrap_unit(c.syn_ph[idx - 1] + tp * 0.25)
+            } else if prev_tag != 0u32 && p + 1 < bins && c.syn_tag[idx + 1] == prev_tag {
+                poc_wrap_unit(c.syn_ph[idx + 1] + tp * 0.25)
+            } else {
+                poc_wrap_unit(ph_c * rv)
+            }
+            c.syn_ph[idx] = sp_new
+            c.syn_tag[idx] = tag
+
+            let dk_flip: f32 = if (dk & 1) != 0 { 0.5 } else { 0.0 }
+            let rot = poc_wrap_unit(sp_new - ph_c + dk_flip)
+            let rot_c = poc_wrap_unit(rot + 0.25)
+            let cs = fast_sin01(rot_c) * gv
+            let sn = fast_sin01(rot) * gv
+
+            for k in lo_k..=hi_k {
+                let kd = k.to_i64() + dk
+                if kd >= 1 && kd < half_i {
+                    let ku = kd.to_u64()
+                    let xr = c.cur_re[k]
+                    let xi = c.cur_im[k]
+                    c.syn_re[ku] = c.syn_re[ku] + xr * cs - xi * sn
+                    c.syn_im[ku] = c.syn_im[ku] + xr * sn + xi * cs
+                }
+            }
+        }
+    }
+
+    for k in 0..bins {
+        c.prev_re[k] = c.cur_re[k]
+        c.prev_im[k] = c.cur_im[k]
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn poc_process_frame(mut e: PolyOctaver) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let bins = e.bins
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    e.ch_l.cur_re[0] = 0.0; e.ch_l.cur_im[0] = 0.0; e.ch_l.mag[0] = 0.0
+    e.ch_r.cur_re[0] = 0.0; e.ch_r.cur_im[0] = 0.0; e.ch_r.mag[0] = 0.0
+    e.ch_l.cur_re[half] = 0.0; e.ch_l.cur_im[half] = 0.0; e.ch_l.mag[half] = 0.0
+    e.ch_r.cur_re[half] = 0.0; e.ch_r.cur_im[half] = 0.0; e.ch_r.mag[half] = 0.0
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm); let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk); let xri = 0.5 * (rm - rk)
+        e.ch_l.cur_re[k] = xlr; e.ch_l.cur_im[k] = xli
+        e.ch_r.cur_re[k] = xrr; e.ch_r.cur_im[k] = xri
+        e.ch_l.mag[k] = std.f32.sqrt(xlr * xlr + xli * xli)
+        e.ch_r.mag[k] = std.f32.sqrt(xrr * xrr + xri * xri)
+    }
+
+    e.frame_tag += 1u32
+    if e.frame_tag == 0u32 { e.frame_tag = 1u32 }
+    let tag = e.frame_tag
+    poc_shift_chan(mut e.ch_l, half, bins, tag, e.gains, e.ratio_l)
+    poc_shift_chan(mut e.ch_r, half, bins, tag, e.gains, e.ratio_r)
+
+    e.re[0] = 0.0; e.im[0] = 0.0
+    e.re[half] = 0.0; e.im[half] = 0.0
+    for k in 1..half {
+        let mk = n - k
+        let ylr = e.ch_l.syn_re[k]; let yli = e.ch_l.syn_im[k]
+        let yrr = e.ch_r.syn_re[k]; let yri = e.ch_r.syn_im[k]
+        e.re[k] = ylr - yri
+        e.im[k] = yli + yrr
+        e.re[mk] = ylr + yri
+        e.im[mk] = yrr - yli
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * POC_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn poc_recalc(mut e: PolyOctaver) {
+    let sp = e.spec
+    let r = e.rate
+    let nyq = (r.hz() * 0.45).to_f32()
+    e.gains[0] = peq_san_f32(sp.sub2, 0.0, 0.0, 1.0)
+    e.gains[1] = peq_san_f32(sp.sub1, 0.5, 0.0, 1.0)
+    e.gains[2] = peq_san_f32(sp.up1, 0.5, 0.0, 1.0)
+    e.gains[3] = peq_san_f32(sp.up2, 0.0, 0.0, 1.0)
+    e.dry_lvl = peq_san_f32(sp.dry, 0.8, 0.0, 1.0)
+
+    let det = peq_san_f32(sp.detune_cents, 4.0, 0.0, 25.0)
+    for v in 0..POC_VOICES {
+        let dc = det * POC_DET_SIGNS[v] / 1200.0
+        e.ratio_l[v] = POC_BASE_RATIOS[v] * fast_exp2(-dc)
+        e.ratio_r[v] = POC_BASE_RATIOS[v] * fast_exp2(dc)
+    }
+
+    let hp = peq_san_f32(sp.hp_hz, 30.0, 20.0, std.f32.min(500.0, nyq * 0.25))
+    let lp = peq_san_f32(sp.lp_hz, 12000.0, 800.0, std.f32.min(20000.0, nyq))
+    let hpc = RateBiquad.highpass(r, hp, 0.70710678)
+    let lpc = RateBiquad.lowpass(r, lp, 0.70710678)
+    e.hp_l.set_coeffs(hpc); e.hp_r.set_coeffs(hpc)
+    e.lp_l.set_coeffs(lpc); e.lp_r.set_coeffs(lpc)
+
+    let atk = peq_san_f32(sp.attack_ms, 0.0, 0.0, 800.0)
+    e.use_swell = atk > 0.5
+    e.swell_att = if e.use_swell { r.smooth_alpha(atk, 1) } else { 1.0 }
+    e.swell_rel = r.smooth_alpha(40.0, 1)
+    e.env_att = r.smooth_alpha(2.0, 1)
+    e.env_rel = r.smooth_alpha(60.0, 1)
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1)
+}
+
+/// Creates a new [[PolyOctaver]]; call `prepare` before `process`.
+pub fn PolyOctaver.new(spec: PolyOctaverSpec) -> PolyOctaver {
+    let rate = SampleRate.studio()
+    let n = poc_fft_len(rate)
+    let e = PolyOctaver {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0, frame_tag: 0u32,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        ch_l: poc_chan_new(), ch_r: poc_chan_new(),
+        hp_l: RateBiquad.identity(), hp_r: RateBiquad.identity(),
+        lp_l: RateBiquad.identity(), lp_r: RateBiquad.identity(),
+        dry_line: DryLine.new(),
+        gains: [0.0, 0.5, 0.5, 0.0],
+        ratio_l: POC_BASE_RATIOS, ratio_r: POC_BASE_RATIOS,
+        dry_lvl: 0.8,
+        env: 0.0, env_att: 0.01, env_rel: 0.0003,
+        swell: 1.0, swell_att: 1.0, swell_rel: 0.0005,
+        swell_on: false, use_swell: false,
+        mix_tgt: 1.0, mix_cur: 1.0, sm_a: 0.002,
+        ready: false,
+    }
+    poc_recalc(mut e)
+    e.swell = if e.use_swell { 0.0 } else { 1.0 }
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn PolyOctaver.set_spec(mut e: PolyOctaver, spec: PolyOctaverSpec) {
+    e.spec = spec
+    poc_recalc(mut e)
+}
+
+/// Returns the current [[PolyOctaverSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn PolyOctaver.spec(e: PolyOctaver) -> PolyOctaverSpec {
+    e.spec
+}
+
+impl Module for PolyOctaver {
+    fn prepare(mut e: PolyOctaver, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = poc_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 2; e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0); e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0); e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0); e.im = Vec.filled(n, 0.0)
+        poc_chan_prepare(mut e.ch_l, bins)
+        poc_chan_prepare(mut e.ch_r, bins)
+        e.dry_line.prepare(n.to_u32())
+        e.ready = true
+        poc_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: PolyOctaver, _seed: u64) {
+        e.pos = 0; e.hop_cnt = 0; e.frame_tag = 0u32
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        poc_chan_reset(mut e.ch_l)
+        poc_chan_reset(mut e.ch_r)
+        e.hp_l.reset(); e.hp_r.reset()
+        e.lp_l.reset(); e.lp_r.reset()
+        e.dry_line.reset()
+        e.env = 0.0
+        e.swell_on = false
+        e.swell = if e.use_swell { 0.0 } else { 1.0 }
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: PolyOctaver, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "sub2", label: "Sub 2", lo: 0.0, hi: 1.0, nominal: s.sub2, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sub1", label: "Sub 1", lo: 0.0, hi: 1.0, nominal: s.sub1, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "dry", label: "Dry", lo: 0.0, hi: 1.0, nominal: s.dry, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "up1", label: "Up 1", lo: 0.0, hi: 1.0, nominal: s.up1, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "up2", label: "Up 2", lo: 0.0, hi: 1.0, nominal: s.up2, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.0, hi: 800.0, nominal: s.attack_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "detune_cents", label: "Detune", lo: 0.0, hi: 25.0, nominal: s.detune_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "hp_hz", label: "Highpass", lo: 20.0, hi: 500.0, nominal: s.hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lp_hz", label: "Lowpass", lo: 800.0, hi: 20000.0, nominal: s.lp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: PolyOctaver, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.sub2 = v[0]; s.sub1 = v[1]; s.dry = v[2]; s.up1 = v[3]; s.up2 = v[4]
+        s.attack_ms = v[5]; s.detune_cents = v[6]; s.hp_hz = v[7]; s.lp_hz = v[8]
+        s.mix = v[9]; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for PolyOctaver {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: PolyOctaver, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_l.flush(); e.hp_r.flush()
+            e.lp_l.flush(); e.lp_r.flush()
+            e.env = cl_flush_f32(e.env)
+            e.swell = cl_flush_f32(e.swell)
+        }
+
+        let mask = e.mask; let hop = e.hop
+        let dlvl = e.dry_lvl; let use_sw = e.use_swell
+        let ea = e.env_att; let er = e.env_rel
+        let swa = e.swell_att; let swr = e.swell_rel
+        let mtgt = e.mix_tgt; let sa = e.sm_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry_line.step(xl, xr)
+            let p = e.pos
+            let sl = e.out_l[p]
+            let sr_s = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -POC_IN_CLAMP, POC_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -POC_IN_CLAMP, POC_IN_CLAMP)
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                poc_process_frame(mut e)
+            }
+
+            let fl = e.lp_l.step(e.hp_l.step(sl))
+            let fr = e.lp_r.step(e.hp_r.step(sr_s))
+
+            let sw_g = if use_sw {
+                let pk = std.f32.min(std.f32.max(dl.abs(), dr.abs()), POC_IN_CLAMP)
+                e.env = e.env + (if pk > e.env { ea } else { er }) * (pk - e.env)
+                if !e.swell_on && e.env >= POC_SWELL_ON { e.swell_on = true }
+                else if e.swell_on && e.env <= POC_SWELL_OFF { e.swell_on = false }
+                let tgt: f32 = if e.swell_on { 1.0 } else { 0.0 }
+                e.swell = e.swell + (if e.swell_on { swa } else { swr }) * (tgt - e.swell)
+                e.swell
+            } else {
+                1.0
+            }
+
+            let wl = dl * dlvl + fl * sw_g
+            let wr = dr * dlvl + fr * sw_g
+
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: PolyOctaver) -> u32 { e.n.to_u32() }
+    fn tail_s(e: PolyOctaver) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() + 0.02 }
+}

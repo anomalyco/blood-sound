@@ -1,0 +1,448 @@
+/// Real-time zero-allocation STFT pitch-independent vocal and instrument
+/// formant / vocal-tract-scale shifter (`FormantShifter`,
+/// `FormantShifterSpec`). Uses packed-stereo 75%-overlap square-root-Hann
+/// COLA overlap-add (`N = 1024` at `44.1 / 48 kHz`, `2048` at `96 kHz`, exact
+/// constant latency `N` frames, `DryLine`-aligned `mix`). Extracts a smooth
+/// piecewise-linear harmonic-peak log-magnitude spectral envelope `E(f)` with
+/// `lifter_hz` peak-windowing and zero-phase `smooth_oct` smoothing, warps it
+/// to `E(f / ratio)` where `ratio = 2^(formant_st / 12)`, and applies a
+/// clamped (`-24..+18 dB`) real-valued gain so `f0` and fine harmonic spacing
+/// stay strictly untouched (`formant_st == 0 && tilt_db == 0` is exact COLA
+/// unity) (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const FSH_OLA_SCALE: f32 = 0.5
+priv const FSH_IN_CLAMP: f32 = 32.0
+priv const FSH_DB_PER_LOG2: f32 = 6.0205999
+priv const FSH_LN10_OVER_20: f32 = 0.11512925
+priv const FSH_EPS: f32 = 1.0e-22
+priv const FSH_FLOOR_DB: f32 = -100.0
+priv const FSH_MIN_GAIN_DB: f32 = -24.0
+priv const FSH_MAX_GAIN_DB: f32 = 18.0
+
+/// Configuration for [[FormantShifter]] (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct FormantShifterSpec {
+    /// Formant shift in semitones (`-12..=12`; pitch stays unchanged).
+    pub formant_st: f32 = 0.0
+    /// Harmonic-spacing envelope cutoff in Hz (`70..=600`).
+    pub lifter_hz: f32 = 220.0
+    /// Additional log-frequency envelope smoothing in octaves (`0.05..=0.75`).
+    pub smooth_oct: f32 = 0.20
+    /// Gentle spectral tilt across the spectrum in dB (`-12..=12`).
+    pub tilt_db: f32 = 0.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Matches output frame energy to input frame energy when true.
+    pub preserve_energy: bool = true
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Bright, smaller-tract upward vocal formant shift.
+pub fn FormantShifterSpec.bright_vocal_up() -> FormantShifterSpec {
+    FormantShifterSpec {
+        formant_st: 4.5, lifter_hz: 220.0, smooth_oct: 0.20,
+        tilt_db: 1.0, preserve_energy: true, mix: 1.0,
+    }
+}
+
+/// Deeper, larger-tract downward formant shift keeping pitch intact.
+pub fn FormantShifterSpec.deep_chest_down() -> FormantShifterSpec {
+    FormantShifterSpec {
+        formant_st: -5.0, lifter_hz: 180.0, smooth_oct: 0.22,
+        tilt_db: -1.0, preserve_energy: true, mix: 1.0,
+    }
+}
+
+/// Subtle, natural formant polish for lead vocals and acoustic instruments.
+pub fn FormantShifterSpec.subtle_air_shift() -> FormantShifterSpec {
+    FormantShifterSpec {
+        formant_st: 1.5, lifter_hz: 240.0, smooth_oct: 0.28,
+        tilt_db: 1.5, preserve_energy: true, mix: 1.0,
+    }
+}
+
+/// Wider peak-lifter setting tuned for high soprano and bright woodwinds.
+pub fn FormantShifterSpec.soprano_scale() -> FormantShifterSpec {
+    FormantShifterSpec {
+        formant_st: -3.5, lifter_hz: 440.0, smooth_oct: 0.25,
+        tilt_db: 0.0, preserve_energy: true, mix: 1.0,
+    }
+}
+
+/// Real-time STFT pitch-independent formant shifter (`Module` + `Effect`).
+pub struct FormantShifter {
+    priv spec: FormantShifterSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv pwr: Vec<f32>
+    priv mag_db: Vec<f32>
+    priv env_db: Vec<f32>
+    priv sm_env: Vec<f32>
+    priv gain: Vec<f32>
+    priv tilt: Vec<f32>
+    priv sm_pole: Vec<f32>
+    priv dry: DryLine
+    priv inv_n2: f32
+    priv inv_ratio: f32
+    priv pk_rad: u64
+    priv env_a: f32
+    priv has_env: bool
+    priv flat: bool
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fsh_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 4096 } else if hz >= 72000u32 { 2048 } else { 1024 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fsh_interp(buf: [f32], pos: f32, hi_idx: u64) -> f32 {
+    let hi_f = hi_idx.to_f32()
+    let p = clamp_f32(pos, 1.0, hi_f)
+    let i0 = std.f32.floor(p).to_u64()
+    if i0 >= hi_idx { return buf[hi_idx] }
+    let frac = p - i0.to_f32()
+    buf[i0] + frac * (buf[i0 + 1] - buf[i0])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fsh_recalc(mut e: FormantShifter) {
+    let sp = e.spec
+    let r = e.rate
+    let sr = r.hz()
+    let st = peq_san_f32(sp.formant_st, 0.0, -12.0, 12.0)
+    let tdb = peq_san_f32(sp.tilt_db, 0.0, -12.0, 12.0)
+    let lif = peq_san_f32(sp.lifter_hz, 220.0, 70.0, 600.0).to_f64()
+    let soct = peq_san_f32(sp.smooth_oct, 0.20, 0.05, 0.75).to_f64()
+
+    e.flat = st.abs() < 1.0e-4 && tdb.abs() < 1.0e-4
+    let ratio = std.f64.pow(2.0, st.to_f64() / 12.0)
+    e.inv_ratio = (1.0 / ratio).to_f32()
+
+    let bin_hz = sr / std.f64.max(e.n.to_f64(), 2.0)
+    // Half-window for picking true harmonic peaks without grabbing valley sidelobes.
+    let rad = std.f64.round(0.45 * lif / bin_hz).to_u64()
+    e.pk_rad = std.num.max(1, std.num.min(rad, 24))
+
+    let nb = e.tilt.len()
+    let oct_k = std.f64.pow(2.0, soct * 0.35) - 1.0
+    for k in 0..nb {
+        let f = std.f64.max(k.to_f64() * bin_hz, 80.0)
+        // Tilt pivots at 1 kHz, reaching +-tilt_db across ~3.5 octaves.
+        let u = clamp_f64(std.f64.log2(f / 1000.0) / 3.5, -1.0, 1.0)
+        e.tilt[k] = (u * tdb.to_f64()).to_f32()
+        let bw_bins = std.f64.max(0.5, k.to_f64() * oct_k)
+        e.sm_pole[k] = clamp_f32(fast_exp((-1.0 / bw_bins).to_f32()), 0.0, 0.94)
+    }
+
+    let hop = if e.hop == 0 { 256 } else { e.hop }
+    e.env_a = r.smooth_alpha(14.0, hop)
+    let inv_n = 1.0 / std.f32.max(e.n.to_f32(), 2.0)
+    e.inv_n2 = inv_n * inv_n
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = r.smooth_alpha(10.0, 1)
+}
+
+/// Builds a smooth piecewise-linear harmonic-peak log-magnitude envelope in `e.env_db`.
+@budget(max_heap_allocs: 0)
+priv fn fsh_extract_env(mut e: FormantShifter, half: u64, floor_db: f32) {
+    let hi_idx = half - 1
+    let rad = e.pk_rad
+    let prev_k: u64 = 0
+    let prev_v: f32 = floor_db
+
+    for k in 1..half {
+        let vk = e.mag_db[k]
+        let lo = if k > rad { k - rad } else { 1 }
+        let hi = std.num.min(hi_idx, k + rad)
+        let is_pk = for j in lo..=hi {
+            if j < k && e.mag_db[j] > vk { break false }
+            if j > k && e.mag_db[j] >= vk { break false }
+        } else {
+            true
+        }
+        if is_pk {
+            if prev_k == 0 {
+                for j in 0..=k { e.env_db[j] = vk }
+            } else {
+                let span = (k - prev_k).to_f32()
+                let dv = (vk - prev_v) / span
+                for j in (prev_k + 1)..=k {
+                    e.env_db[j] = prev_v + dv * (j - prev_k).to_f32()
+                }
+            }
+            prev_k = k
+            prev_v = vk
+        }
+    }
+    if prev_k == 0 {
+        for j in 0..=half { e.env_db[j] = floor_db }
+    } else {
+        for j in (prev_k + 1)..=half { e.env_db[j] = prev_v }
+    }
+
+    // Zero-phase forward/backward log-frequency smoothing.
+    let acc = e.env_db[1]
+    for k in 2..half {
+        let p = e.sm_pole[k]
+        acc = p * acc + (1.0 - p) * e.env_db[k]
+        e.env_db[k] = acc
+    }
+    let acc_b = e.env_db[hi_idx]
+    let k = hi_idx
+    while k > 1 {
+        k -= 1
+        let p = e.sm_pole[k]
+        acc_b = p * acc_b + (1.0 - p) * e.env_db[k]
+        e.env_db[k] = acc_b
+    }
+    e.env_db[0] = e.env_db[1]
+    e.env_db[half] = e.env_db[hi_idx]
+
+    let ea = e.env_a
+    if !e.has_env {
+        for j in 0..=half { e.sm_env[j] = e.env_db[j] }
+        e.has_env = true
+    } else {
+        for j in 0..=half {
+            e.sm_env[j] = e.sm_env[j] + ea * (e.env_db[j] - e.sm_env[j])
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fsh_process_frame(mut e: FormantShifter) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    if !e.flat {
+        let inv_n2 = e.inv_n2
+        let max_db: f32 = FSH_FLOOR_DB
+        let e_in: f64 = 0.0
+        for k in 1..half {
+            let mk = n - k
+            let rk = e.re[k]; let ik = e.im[k]
+            let rm = e.re[mk]; let imk = e.im[mk]
+            let p = 0.25 * (rk * rk + ik * ik + rm * rm + imk * imk) * inv_n2
+            e.pwr[k] = p
+            e_in = e_in + p.to_f64()
+            let db = if p <= FSH_EPS { FSH_FLOOR_DB } else { std.f32.max(FSH_FLOOR_DB, 0.5 * FSH_DB_PER_LOG2 * fast_log2(p)) }
+            e.mag_db[k] = db
+            if db > max_db { max_db = db }
+        }
+
+        if e_in > 1.0e-20 {
+            let fl = std.f32.max(FSH_FLOOR_DB, max_db - 75.0)
+            for k in 1..half {
+                if e.mag_db[k] < fl { e.mag_db[k] = fl }
+            }
+            fsh_extract_env(mut e, half, fl)
+
+            let hi_idx = half - 1
+            let ir = e.inv_ratio
+            let e_out: f64 = 0.0
+            for k in 1..half {
+                let ew = fsh_interp(e.sm_env.view_of(), k.to_f32() * ir, hi_idx)
+                let gdb = clamp_f32(ew - e.sm_env[k] + e.tilt[k], FSH_MIN_GAIN_DB, FSH_MAX_GAIN_DB)
+                let g = fast_exp(gdb * FSH_LN10_OVER_20)
+                e.gain[k] = g
+                e_out = e_out + e.pwr[k].to_f64() * (g * g).to_f64()
+            }
+            let norm: f32 = if e.spec.preserve_energy && e_out > 1.0e-20 {
+                clamp_f32(std.f64.sqrt(e_in / e_out).to_f32(), 0.25, 4.0)
+            } else {
+                1.0
+            }
+            for k in 1..half {
+                let g = e.gain[k] * norm
+                let mk = n - k
+                e.re[k] = e.re[k] * g
+                e.im[k] = e.im[k] * g
+                e.re[mk] = e.re[mk] * g
+                e.im[mk] = e.im[mk] * g
+            }
+        }
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * FSH_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[FormantShifter]]; call `prepare` before `process`.
+pub fn FormantShifter.new(spec: FormantShifterSpec) -> FormantShifter {
+    let rate = SampleRate.studio()
+    let n = fsh_fft_len(rate)
+    let e = FormantShifter {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        pwr: [], mag_db: [], env_db: [], sm_env: [], gain: [], tilt: [], sm_pole: [],
+        dry: DryLine.new(),
+        inv_n2: 1.0, inv_ratio: 1.0, pk_rad: 2, env_a: 0.3,
+        has_env: false, flat: true,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        ready: false,
+    }
+    fsh_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn FormantShifter.set_spec(mut e: FormantShifter, spec: FormantShifterSpec) {
+    e.spec = spec
+    fsh_recalc(mut e)
+}
+
+/// Returns the current [[FormantShifterSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn FormantShifter.spec(e: FormantShifter) -> FormantShifterSpec {
+    e.spec
+}
+
+impl Module for FormantShifter {
+    fn prepare(mut e: FormantShifter, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = fsh_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 2; e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0); e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0); e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0); e.im = Vec.filled(n, 0.0)
+        e.pwr = Vec.filled(bins, 0.0)
+        e.mag_db = Vec.filled(bins, FSH_FLOOR_DB)
+        e.env_db = Vec.filled(bins, FSH_FLOOR_DB)
+        e.sm_env = Vec.filled(bins, FSH_FLOOR_DB)
+        e.gain = Vec.filled(bins, 1.0)
+        e.tilt = Vec.filled(bins, 0.0)
+        e.sm_pole = Vec.filled(bins, 0.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        fsh_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: FormantShifter, _seed: u64) {
+        e.pos = 0; e.hop_cnt = 0; e.has_env = false
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.sm_env { v = FSH_FLOOR_DB }
+        e.dry.reset()
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: FormantShifter, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "formant_st", label: "Formant", lo: -12.0, hi: 12.0, nominal: s.formant_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "lifter_hz", label: "Lifter", lo: 70.0, hi: 600.0, nominal: s.lifter_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_oct", label: "Smooth", lo: 0.05, hi: 0.75, nominal: s.smooth_oct, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -12.0, hi: 12.0, nominal: s.tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "preserve_energy", label: "Keep Energy", lo: 0.0, hi: 1.0, nominal: if s.preserve_energy { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: FormantShifter, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = e.spec
+        s.formant_st = v[0]; s.lifter_hz = v[1]; s.smooth_oct = v[2]
+        s.tilt_db = v[3]; s.mix = v[4]
+        s.preserve_energy = v[5] >= 0.5; s.bypass = v[6] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for FormantShifter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: FormantShifter, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask; let hop = e.hop
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -FSH_IN_CLAMP, FSH_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -FSH_IN_CLAMP, FSH_IN_CLAMP)
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                fsh_process_frame(mut e)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: FormantShifter) -> u32 { e.n.to_u32() }
+    fn tail_s(e: FormantShifter) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}

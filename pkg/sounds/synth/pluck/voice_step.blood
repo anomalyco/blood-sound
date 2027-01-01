@@ -1,0 +1,387 @@
+/// Control-rate partial aiming, scalar step, and quad-outer block renderer for [[AruPlkVoice]]
+/// (split from `pluck/voice.blood`; prefix `aru_` / `ARU_`).
+namespace sounds
+
+/// Per-sample or constant slot control values for [[aru_pv_add_block]].
+priv struct AruPvControl {
+    is_const: bool = true
+    c_rat: f32 = 1.0
+    c_pm: f32 = 0.0
+    c_br: f32 = 0.0
+    c_pl: f32 = 0.0
+    rat: [f32; 64] = [1.0; 64]
+    pm: [f32; 64] = [0.0; 64]
+    br: [f32; 64] = [0.0; 64]
+    pl: [f32; 64] = [0.0; 64]
+}
+
+/// Output gain tuple matching `(a * g_c) * g_l` and `(b * g_c) * g_r` rounding order.
+@derive(Copy)
+priv struct AruPvGain {
+    g_c: f32
+    g_l: f32
+    g_r: f32
+}
+
+/// Result of [[aru_pv_add_block]]: frames rendered while live and final scaled stereo sample.
+@derive(Copy)
+priv struct AruPvBlockRes {
+    ran: u64
+    last_l: f32
+    last_r: f32
+}
+
+@inline
+priv fn aru_pv_touch(mut v: AruPlkVoice, palm: f32, bright: f32, place: f32) {
+    let p = clamp_f32(palm, 0.0, 1.0)
+    let b = clamp_f32(bright, -1.0, 1.0)
+    v.ring = clamp_f32(v.base_ring * (1.0 - 0.88 * p), 0.01, 8.0)
+    v.tilt_delta = 4.0 * b - 2.6 * p
+    v.vib_touch = clamp_f32(place, 0.0, 1.0)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn aru_pv_aim(mut v: AruPlkVoice, rate: SampleRate) {
+    let dt = ARU_PV_STEP.to_f32() * rate.dt_f32()
+    v.age_s += dt
+    v.at += dt / v.ring
+    let at = v.at; let ta = v.age_s
+    let was = v.seg
+    while v.seg + 2 < ARU_PLK_KNOTS && at > v.knots[v.seg + 1] { v.seg += 1 }
+    let seg = v.seg
+    let t0 = v.knots[seg]; let t1 = v.knots[seg + 1]
+    let u = std.num.max(0.0, (at - t0) / std.num.max(1.0e-5, t1 - t0))
+
+    // Optional vibrato (natural delayed + Place touch lane).
+    let vr: f32 = 1.0
+    if v.vib_c > 0.05 || v.vib_touch > 0.01 {
+        v.vib_ph = wrap01(v.vib_ph + v.vib_hz * dt)
+        let nat = if ta > v.vib_delay_s { clamp_f32((ta - v.vib_delay_s) / 0.35, 0.0, 1.0) * v.vib_c } else { 0.0 }
+        let dep = std.num.max(nat, v.vib_touch * std.num.max(14.0, v.vib_c * 2.0))
+        if dep > 0.02 { vr = fast_exp2(dep * fast_sin01(v.vib_ph) / 1200.0) }
+    }
+    let eff_r = v.ratio * vr
+    let turn = (eff_r - v.turned).abs() > v.turned * 1.0e-5 || seg != was || v.n == 0u32
+    if turn { v.turned = eff_r }
+
+    let has_live = v.live_amt > 0.001
+    if has_live {
+        let a = clamp_f32(dt / 0.045, 0.0, 0.5)
+        let sc = std.f32.sqrt(a) * 1.8 * v.live_amt
+        for gi in 0..8 {
+            v.ou[gi] = clamp_f32(v.ou[gi] * (1.0 - a) + sc * rng_bipolar(mut v.ou_seed), -2.5, 2.5)
+        }
+    }
+    let live_sc: f32 = if has_live { clamp_f32(ta / 0.12, 0.0, 1.0) } else { 0.0 }
+    let atk_max = std.num.max(v.atk_s, v.atk_hi_s)
+    let atk_fd = (v.atk_s - v.atk_hi_s).abs() > 0.00005 && ta < atk_max
+    let atk: f32 = if !atk_fd && v.atk_s > 0.0001 && ta < v.atk_s {
+        let x = ta / v.atk_s; x * x * (3.0 - 2.0 * x)
+    } else { 1.0 }
+    let bw = clamp_f32((at - 0.04) / 0.50, 0.0, 1.0)
+    let has_p2 = v.pol2_amt > 0.001
+    let p2_w = if has_p2 {
+        let fi = if v.pol2_onset_s > 0.01 { clamp_f32((ta - 0.05) / v.pol2_onset_s, 0.0, 1.0) } else { 1.0 }
+        v.pol2_amt * fi
+    } else { 0.0 }
+    let use_p2 = p2_w > 0.001
+    let p1_w = std.f32.sqrt(std.num.max(0.1, 1.0 - p2_w * p2_w))
+    let nyq = 0.46 * rate.hz_f32()
+    let sr_inv = std.f64.TAU / rate.hz()
+    let inv = std.simd.f32x4.splat(1.0 / ARU_PV_STEP.to_f32())
+    let k15 = std.simd.f32x4.splat(1.5)
+    let k05 = std.simd.f32x4.splat(0.5)
+    let rel = v.released
+    let td = v.tilt_delta
+    let has_tilt = td != 0.0
+    let over_u = u > 1.0
+    let dt_tail = at - t1
+    let gate: f32 = if v.tail_t60_s > 0.01 { 5.0e-7 } else { 2.0e-6 }
+    let nq = if v.quads > ARU_PV_QUADS { ARU_PV_QUADS } else { v.quads }
+    let lvl = v.level.view_of()
+    let det = v.detune.view_of()
+    let keep: u64 = 0; let es: f32 = 0.0
+
+    for q in 0..nq {
+        let tl: [f32; 4] = [0.0; 4]; let tr: [f32; 4] = [0.0; 4]
+        let tl2: [f32; 4] = [0.0; 4]; let tr2: [f32; 4] = [0.0; 4]
+        let c: [f32; 4] = [1.0; 4]; let s: [f32; 4] = [0.0; 4]
+        let c2: [f32; 4] = [1.0; 4]; let s2: [f32; 4] = [0.0; 4]
+        let raw_live = false
+        for l in 0..4 {
+            let p = q * 4 + l
+            let f0 = v.hz[p]
+            if !(f0 > 0.0) { continue }
+            if rel { v.drop[p] = std.num.max(-145.0, v.drop[p] + v.fall[p]) }
+            let base = p * ARU_PLK_KNOTS + seg
+            let da = lvl[base]; let dz = lvl[base + 1]
+            let extra = if has_tilt {
+                td * clamp_f32(std.f32.log2(std.num.max(40.0, f0 * eff_r) / 500.0), -4.0, 5.0)
+            } else { 0.0 }
+            let lmod = if has_live { v.ou[p & 7] * live_sc } else { 0.0 }
+            let db = (if over_u { dz + dt_tail * v.tail_sl[p] } else { da + u * (dz - da) })
+                + v.drop[p] + extra + lmod
+            let raw = fast_exp2(std.num.max(-150.0, db) * ARU_PV_DB2)
+            if raw > gate { raw_live = true }
+            let fk = (f0 + det[base]) * eff_r
+            if fk > 5.0 && fk <= nyq {
+                let ap = if atk_fd {
+                    let rs = v.atk_hi_s + (v.atk_s - v.atk_hi_s) * fast_exp(-fk / v.atk_xo_hz)
+                    if rs > 0.0001 && ta < rs { let x = ta / rs; x * x * (3.0 - 2.0 * x) } else { 1.0 }
+                } else { atk }
+                let am = raw * ap
+                let gl = v.gle[p] + bw * (v.gll[p] - v.gle[p])
+                let gr = v.gre[p] + bw * (v.grl[p] - v.gre[p])
+                if q < ARU_PV_P2Q && use_p2 {
+                    tl[l] = am * p1_w * gl; tr[l] = am * p1_w * gr
+                    tl2[l] = am * p2_w * gl; tr2[l] = am * p2_w * gr
+                } else {
+                    tl[l] = am * gl; tr[l] = am * gr
+                }
+                if q < ARU_PV_P2Q && has_p2 && turn {
+                    let fk2 = std.num.max(5.0, fk + v.p2_df[p])
+                    let (sn2, cs2) = std.f64.sin_cos(fk2.to_f64() * sr_inv)
+                    c2[l] = cs2.to_f32(); s2[l] = sn2.to_f32()
+                }
+                es += am * am
+                if turn {
+                    let (sn, cs) = std.f64.sin_cos(fk.to_f64() * sr_inv)
+                    c[l] = cs.to_f32(); s[l] = sn.to_f32()
+                }
+            }
+        }
+        let alq = v.al[q]; let arq = v.ar[q]
+        if raw_live || std.simd.f32x4.reduce_max(alq) > 2.0e-6 || std.simd.f32x4.reduce_max(arq) > 2.0e-6 {
+            keep = q + 1
+        }
+        v.il[q] = (std.simd.f32x4.from_array(tl) - alq) * inv
+        v.ir[q] = (std.simd.f32x4.from_array(tr) - arq) * inv
+        if turn { v.cr[q] = std.simd.f32x4.from_array(c); v.ci[q] = std.simd.f32x4.from_array(s) }
+        let zrq = v.zr[q]; let ziq = v.zi[q]
+        let m = ft_mul_add4(zrq, zrq, ziq * ziq)
+        let rg = k15 - k05 * m
+        v.zr[q] = zrq * rg; v.zi[q] = ziq * rg
+        if q < ARU_PV_P2Q && has_p2 {
+            v.p2_il[q] = (std.simd.f32x4.from_array(tl2) - v.p2_al[q]) * inv
+            v.p2_ir[q] = (std.simd.f32x4.from_array(tr2) - v.p2_ar[q]) * inv
+            if turn { v.p2_cr[q] = std.simd.f32x4.from_array(c2); v.p2_ci[q] = std.simd.f32x4.from_array(s2) }
+            let m2 = ft_mul_add4(v.p2_zr[q], v.p2_zr[q], v.p2_zi[q] * v.p2_zi[q])
+            let rg2 = k15 - k05 * m2
+            v.p2_zr[q] = v.p2_zr[q] * rg2; v.p2_zi[q] = v.p2_zi[q] * rg2
+        }
+    }
+    v.energy_est = std.f32.sqrt(0.5 * es)
+    if v.n > 0u32 && ta > 0.05 && keep < v.quads { v.quads = keep }
+    v.live = keep > 0 || v.hit.quads > 0 || ta < 0.06
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn aru_pv_step(mut v: AruPlkVoice, hv: HvBank) -> (f32, f32) {
+    if !v.live { return (0.0, 0.0) }
+    if (v.n & 31u32) == 0u32 {
+        aru_pv_aim(mut v, hv.rate)
+        if v.tail_t60_s > 0.01 && v.at > v.knots[21] && v.hit.live && v.hit.stop == 0.0 {
+            hv_stop(mut v.hit, hv, 1.2)
+        }
+    }
+    let sl = std.simd.f32x4.splat(0.0)
+    let sr = std.simd.f32x4.splat(0.0)
+    let nq = if v.quads > ARU_PV_QUADS { ARU_PV_QUADS } else { v.quads }
+    for q in 0..nq {
+        let a = v.zr[q]; let b = v.zi[q]
+        let al = v.al[q]; let ar = v.ar[q]
+        let cr = v.cr[q]; let ci = v.ci[q]
+        sl = ft_mul_add4(al, a, sl)
+        let yr = a * v.rc[q] - b * v.rs[q]
+        sr = ft_mul_add4(ar, yr, sr)
+        v.al[q] = al + v.il[q]; v.ar[q] = ar + v.ir[q]
+        v.zr[q] = a * cr - b * ci
+        v.zi[q] = ft_mul_add4(a, ci, b * cr)
+    }
+    if v.pol2_amt > 0.001 {
+        let pq = if nq < ARU_PV_P2Q { nq } else { ARU_PV_P2Q }
+        for q in 0..pq {
+            let a = v.p2_zr[q]; let b = v.p2_zi[q]
+            let al = v.p2_al[q]; let ar = v.p2_ar[q]
+            let cr = v.p2_cr[q]; let ci = v.p2_ci[q]
+            sl = ft_mul_add4(al, a, sl)
+            let yr = a * v.rc[q] - b * v.rs[q]
+            sr = ft_mul_add4(ar, yr, sr)
+            v.p2_al[q] = al + v.p2_il[q]; v.p2_ar[q] = ar + v.p2_ir[q]
+            v.p2_zr[q] = a * cr - b * ci
+            v.p2_zi[q] = ft_mul_add4(a, ci, b * cr)
+        }
+    }
+    let ni = v.n
+    v.n = ni.wrapping_add(1u32)
+    let (hl0, hr0) = hv_step(mut v.hit, hv)
+    let hg: f32 = if ni < v.hit_atk_n {
+        let u = ni.to_f32() / v.hit_atk_n.to_f32(); u * u * (3.0 - 2.0 * u)
+    } else { 1.0 }
+    (std.simd.f32x4.reduce_add(sl) + hl0 * hg, std.simd.f32x4.reduce_add(sr) + hr0 * hg)
+}
+
+/// Renders up to `n_in` (`<= 64`) frames of `v` quad-outer across each 32-sample control span,
+/// accumulating `(a * g.g_c) * g.g_l` and `(b * g.g_c) * g.g_r` into `sum_l`/`sum_r` with exact
+/// bit-for-bit parity against sequential `aru_pv_touch` + `aru_pv_step`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn aru_pv_add_block(
+    mut v: AruPlkVoice, hv: HvBank, ctrl: AruPvControl, g: AruPvGain,
+    n_in: u64, mut sum_l: [f32; 64], mut sum_r: [f32; 64],
+) -> AruPvBlockRes {
+    let n = if n_in > 64 { 64 } else { n_in }
+    if !v.live || n == 0 { return AruPvBlockRes { ran: 0, last_l: 0.0, last_r: 0.0 } }
+    if ctrl.is_const {
+        v.ratio = ctrl.c_rat
+        aru_pv_touch(mut v, ctrl.c_pm, ctrl.c_br, ctrl.c_pl)
+    }
+    let z4 = std.simd.f32x4.splat(0.0)
+    let sl_b: [simd<f32, 4>; 32] = [z4; 32]
+    let sr_b: [simd<f32, 4>; 32] = [z4; 32]
+    let has_p2 = v.pol2_amt > 0.001
+    let han = v.hit_atk_n
+    let han_f = han.to_f32()
+    let k: u64 = 0
+    let last_l: f32 = 0.0; let last_r: f32 = 0.0
+    while k < n && v.live {
+        let ph = v.n & 31u32
+        if ph == 0u32 {
+            if !ctrl.is_const {
+                v.ratio = ctrl.rat[k]
+                aru_pv_touch(mut v, ctrl.pm[k], ctrl.br[k], ctrl.pl[k])
+            }
+            aru_pv_aim(mut v, hv.rate)
+            if v.tail_t60_s > 0.01 && v.at > v.knots[21] && v.hit.live && v.hit.stop == 0.0 {
+                hv_stop(mut v.hit, hv, 1.2)
+            }
+        }
+        // When aru_pv_aim clears v.live, scalar aru_pv_step still emits this 1 sample then stops.
+        let rem32 = if v.live { (32u32 - ph).to_u64() } else { 1u64 }
+        let rem_n = n - k
+        let ch0 = if rem_n < rem32 { rem_n } else { rem32 }
+        let chunk = if ch0 > 32 { 32 } else { ch0 }
+        let nq = if v.quads > ARU_PV_QUADS { ARU_PV_QUADS } else { v.quads }
+        for j in 0..chunk { sl_b[j] = z4; sr_b[j] = z4 }
+        for q in 0..nq {
+            let a = v.zr[q]; let b = v.zi[q]
+            let cr = v.cr[q]; let ci = v.ci[q]
+            let rc = v.rc[q]; let rs = v.rs[q]
+            let al = v.al[q]; let il = v.il[q]
+            let ar = v.ar[q]; let ir = v.ir[q]
+            for j in 0..chunk {
+                sl_b[j] = ft_mul_add4(al, a, sl_b[j])
+                let yr = a * rc - b * rs
+                sr_b[j] = ft_mul_add4(ar, yr, sr_b[j])
+                al = al + il; ar = ar + ir
+                let na = a * cr - b * ci
+                b = ft_mul_add4(a, ci, b * cr)
+                a = na
+            }
+            v.zr[q] = a; v.zi[q] = b
+            v.al[q] = al; v.ar[q] = ar
+        }
+        if has_p2 {
+            let pq = if nq < ARU_PV_P2Q { nq } else { ARU_PV_P2Q }
+            for q in 0..pq {
+                let a = v.p2_zr[q]; let b = v.p2_zi[q]
+                let cr = v.p2_cr[q]; let ci = v.p2_ci[q]
+                let rc = v.rc[q]; let rs = v.rs[q]
+                let al = v.p2_al[q]; let il = v.p2_il[q]
+                let ar = v.p2_ar[q]; let ir = v.p2_ir[q]
+                for j in 0..chunk {
+                    sl_b[j] = ft_mul_add4(al, a, sl_b[j])
+                    let yr = a * rc - b * rs
+                    sr_b[j] = ft_mul_add4(ar, yr, sr_b[j])
+                    al = al + il; ar = ar + ir
+                    let na = a * cr - b * ci
+                    b = ft_mul_add4(a, ci, b * cr)
+                    a = na
+                }
+                v.p2_zr[q] = a; v.p2_zi[q] = b
+                v.p2_al[q] = al; v.p2_ar[q] = ar
+            }
+        }
+        for j in 0..chunk {
+            let ni = v.n
+            v.n = ni.wrapping_add(1u32)
+            let (hl0, hr0) = hv_step(mut v.hit, hv)
+            let hg: f32 = if ni < han {
+                let u = ni.to_f32() / han_f; u * u * (3.0 - 2.0 * u)
+            } else { 1.0 }
+            let sa = std.simd.f32x4.reduce_add(sl_b[j]) + hl0 * hg
+            let sb = std.simd.f32x4.reduce_add(sr_b[j]) + hr0 * hg
+            let ol = sa * g.g_c * g.g_l
+            let or_ = sb * g.g_c * g.g_r
+            let dst = (k + j) & 63
+            sum_l[dst] += ol; sum_r[dst] += or_
+            last_l = ol; last_r = or_
+        }
+        k += chunk
+    }
+    if !ctrl.is_const && k > 0 && v.live {
+        let li = (k - 1) & 63
+        v.ratio = ctrl.rat[li]
+        aru_pv_touch(mut v, ctrl.pm[li], ctrl.br[li], ctrl.pl[li])
+    }
+    if !v.live { last_l = 0.0; last_r = 0.0 }
+    AruPvBlockRes { ran: k, last_l, last_r }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_pv_stop(mut v: AruPlkVoice, hv: HvBank, t60: f32) {
+    v.released = t60 > 0.0
+    let step = ARU_PV_STEP.to_f32() * hv.rate.dt_f32()
+    let lim = std.num.min(ARU_PLK_MAX_P, v.quads * 4)
+    for p in 0..lim {
+        v.fall[p] = 0.0
+        if !(v.hz[p] > 0.0) || !v.released { continue }
+        let t = t60 * std.f32.pow(200.0 / clamp_f32(v.hz[p] * v.ratio, 50.0, 6000.0), 0.35)
+        v.fall[p] = -60.0 * step / std.num.max(0.010, t)
+    }
+    hv_stop(mut v.hit, hv, 0.6 * t60)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_pe_fire_course(mut p: PluckedEngine, si: u64) {
+    let sp = p.spec
+    let key = p.slots[si].note.key
+    let is_op = aru_pe_is_open(sp.model, key)
+    let st = AruPlkStroke {
+        midi: key, hz: p.slots[si].pend_hz, vel: p.slots[si].pend_vel,
+        seed: p.slots[si].pend_seed, rr_pick: p.slots[si].pend_rr,
+        level_db: sp.level_db, dyn_db: sp.dyn_db,
+        thump_db: sp.thump_db - 4.0, noise_db: sp.noise_db - 3.0, snap: sp.snap * 0.8,
+        tilt: sp.tilt_db + (if sp.pitch_tilt_db.abs() > 0.001 { sp.pitch_tilt_db * clamp_f32((key.to_f32() - 67.0) / 12.0, -2.5, 2.5) } else { 0.0 }),
+        ring: sp.ring, loose: sp.loose,
+        body_comp: sp.body_comp, body_clamp_db: sp.body_clamp_db,
+        bracket_interp: sp.bracket_interp, fixed_hit: sp.fixed_hit,
+        open_ring: sp.open_ring, target_open: is_op,
+        atk_ms: sp.atk_ms, atk_hi_ms: sp.atk_hi_ms, atk_xover_hz: sp.atk_xover_hz,
+        vel_atk_ms: sp.vel_atk_ms, hit_atk_ms: sp.hit_atk_ms,
+        vel_tilt_db: sp.vel_tilt_db, vel_res_db: sp.vel_res_db,
+        vel_pair_amt: sp.vel_pair_amt, vel_pair_sigma: sp.vel_pair_sigma,
+        bal_interp: sp.bal_interp, bal_clamp_db: sp.bal_clamp_db,
+        pos_pan: sp.pos_pan, pos_pan_span_db: sp.pos_pan_span_db, pos_itd_ms: sp.pos_itd_ms,
+        br_ceil_hz: sp.br_ceil_hz,
+        pol2_amt: 0.0, live_amt: sp.live_amt,
+        stereo_w: if p.dual_mic { 1.0 } else { sp.stereo_width },
+        hit_tail: sp.hit_tail, pitch_ring_exp: sp.pitch_ring_exp,
+        vel_pair_hit: sp.vel_pair_hit, vel_h_damp_db: sp.vel_h_damp_db, vel_h_decay: sp.vel_h_decay,
+        hit_tilt_db: sp.hit_tilt_db, max_ipd_turns: sp.max_ipd_turns,
+        h2_db: sp.h2_db, h_hi_db: sp.h_hi_db, h_hi_decay: sp.h_hi_decay,
+        dual_bal_interp: sp.dual_bal_interp, br_miss_db: sp.br_miss_db, vel_res_max_db: sp.vel_res_max_db,
+        tail_t60_s: sp.tail_t60_s, tail_f_exp: sp.tail_f_exp, tail_wide_slope: sp.tail_wide_slope,
+        vel_pair_max_db: sp.vel_pair_max_db, vel_pair_late_max_db: sp.vel_pair_late_max_db, vel_pair_min_db: sp.vel_pair_min_db,
+        pp_dark_db: sp.pp_dark_db, h3_db: sp.h3_db, pp_tail_db_s: sp.pp_tail_db_s,
+    }
+    if p.c_voices[si].live {
+        p.c_steal_l += p.c_last_l[si]
+        p.c_steal_r += p.c_last_r[si]
+    }
+    p.c_last_l[si] = 0.0; p.c_last_r[si] = 0.0
+    aru_pv_strike(mut p.c_voices[si], p.hv, p.bank, st)
+}
