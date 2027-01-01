@@ -74,7 +74,7 @@ All plugins share vendor `Anomaly`, AU manufacturer code `Anml`, CLAP ID prefix 
 | Blood West Coast | `west-coast` | `BsWc` | 5 | Complex oscillator with thru-zero FM, multi-stage wavefolder, and low-pass gate |
 | Blood Analog Drums | `analog-drums` | `BsAd` | 5 | 12-voice GM-mapped analog drum synth (kick 36, snare 38, clap 39, hats 42/46, toms, cowbell, crash) |
 | Blood Choir | `choir` | `BsCh` | 10 | 9 cascade-formant choirs/singers (SATB, Cathedral, S/A/T/B, Whisper, Throat, Solo) plus 44-section physical vocal tract |
-| Blood Drums | `drums` | `BsDr` | 10 | 10-style GM-mapped acoustic and hybrid drum kit (Studio Tight, Jazz Brush/Stick, Funk, Electronic, Cinematic, Hyper Tight, Orchestral, Chamber Folk, Metal) with CC4 hat pedal |
+| Blood Drums | `drums` | `BsDr` | 16 | 16-style GM-mapped acoustic and hybrid drum kit (Studio Tight, Jazz Brush/Stick, Funk, Electronic, Cinematic, Hyper Tight, Orchestral, Chamber Folk, Metal, Lo-Fi Dusty, Vintage Dry, Breakbeat, Afro-Latin, Industrial, Dub Reggae) with CC4 hat pedal |
 | Blood Mallets | `mallets` | `BsMl` | 10 | Marimba, vibraphone, glockenspiel, celesta, xylophone, tubular bells, hand chimes, kalimba, music box, and timpani |
 | Blood SFX | `sfx` | `BsSf` | 18 | MIDI-triggered procedural foley rack with 18 banks (173 presets: Farts, Body, Explosions, Impacts, Shatter, Liquids, Footsteps, Cloth, Mech, Ambience, Fire & Weather, Combat, Fauna, Vehicles, Props, Sci-Fi, Arcane, Cinema) mapped from C2 (36) |
 | Blood String Machine | `string-machine` | `BsSm` | 3 | 12-voice octave-locked 16'/8'/4' string and brass ensemble synth with 3-phase stereo chorus and hall |
