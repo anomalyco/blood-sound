@@ -59,7 +59,7 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
   64-voice `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
   `TactileSynth`, the 8-synth SFX pack, `FartSynth`, `BodyFoley`, `FireFoley`, `RainThunderFoley`,
   close-mic foley engines, and the 143-preset `sfx_catalog`), and `data/` (generated parametric tables).
-- **`synth/`**: sample-rate-aware composable synthesis (123 catalog instruments across 11 families,
+- **`synth/`**: sample-rate-aware composable synthesis (124 catalog instruments across 11 families,
   defaulting to `EngineGen.Studio` with `EngineGen.Classic` for `0.1.0` A/B), `exciter/`,
   `horn/` (H+N+T v4 engine with bandwidth-enhanced partials, OU liveness, `HornFir`, dedicated
   Harmon table support, and `HarmonCavity`), `low_brass.blood`, `woodwinds.blood`, `bowed.blood`,

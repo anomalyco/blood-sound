@@ -4,6 +4,13 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Steel drum:** `steel_drum`, a hand-made C tenor pan with all 24 notes from C4 to B5, fitted from
+  public domain recordings (parametric partial tables only). Each note keeps its own octave bloom,
+  hard strokes start sharp and settle, and repeated strokes ring into each other, so it can roll.
+  `StruckSpec.adds_up` turns that on. Everywhere else a new stroke stops the note, as before.
+
 ## [0.2.0] - 2027-01-01
 
 Targets Blood `0.0.29`. Expands the catalog to 123 instruments across 11 families (113 playable in
