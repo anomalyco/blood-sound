@@ -22,21 +22,18 @@ static LV2_URID dummy_map(LV2_URID_Map_Handle handle, const char *uri) {
     return 2u;
 }
 
-static bool is_inst_uri(const char *uri) {
-    const char *s = strrchr(uri, '/');
-    if (!s) return false;
-    ++s;
-    return strcmp(s, "piano") == 0 || strcmp(s, "keys") == 0 ||
-           strcmp(s, "organ") == 0 || strcmp(s, "analog-poly") == 0 ||
-           strcmp(s, "fm") == 0 || strcmp(s, "wavetable") == 0 ||
-           strcmp(s, "west-coast") == 0 || strcmp(s, "analog-drums") == 0;
-}
-
-static bool has_lat_uri(const char *uri) {
-    const char *s = strrchr(uri, '/');
-    if (!s) return false;
-    ++s;
-    return strcmp(s, "linear-eq") == 0 || strcmp(s, "mb-sat") == 0 || strcmp(s, "clipper") == 0 || strcmp(s, "color") == 0;
+static bool ttl_scan_flags(const char *path, bool *is_inst, bool *has_lat) {
+    FILE *tf = fopen(path, "r");
+    if (!tf) return false;
+    *is_inst = false;
+    *has_lat = false;
+    char line[512];
+    while (fgets(line, sizeof(line), tf)) {
+        if (strstr(line, "lv2:InstrumentPlugin")) *is_inst = true;
+        if (strstr(line, "lv2:reportsLatency")) *has_lat = true;
+    }
+    fclose(tf);
+    return true;
 }
 
 int main(int argc, char **argv) {
@@ -85,14 +82,16 @@ int main(int argc, char **argv) {
         if (!slug) { fprintf(stderr, "lv2_smoke: bad URI %s\n", d->URI); return 1; }
         char tpath[1024];
         snprintf(tpath, sizeof(tpath), "%s/%s.ttl", bundle, slug + 1);
-        FILE *tf = fopen(tpath, "r");
-        if (!tf) { fprintf(stderr, "lv2_smoke: missing %s\n", tpath); return 1; }
-        fclose(tf);
+        bool inst = false;
+        bool has_lat = false;
+        if (!ttl_scan_flags(tpath, &inst, &has_lat)) {
+            fprintf(stderr, "lv2_smoke: missing %s\n", tpath);
+            return 1;
+        }
 
         LV2_Handle h = d->instantiate(d, 48000.0, bundle, feats);
         if (!h) { fprintf(stderr, "lv2_smoke: instantiate failed for %s\n", d->URI); return 1; }
 
-        bool inst = is_inst_uri(d->URI);
         float lat_val = -1.0f;
         if (inst) {
             memset(&midi_buf, 0, sizeof(midi_buf));
@@ -102,18 +101,19 @@ int main(int argc, char **argv) {
             ev->body.type = 1u;
             uint8_t *msg = (uint8_t *)(ev + 1);
             msg[0] = 0x90u;
-            msg[1] = strcmp(slug + 1, "analog-drums") == 0 ? 36u : 60u;
+            msg[1] = (strstr(slug + 1, "drums") != NULL || strcmp(slug + 1, "sfx") == 0) ? 36u : 60u;
             msg[2] = 110u;
             midi_buf.seq.atom.size = (uint32_t)(sizeof(LV2_Atom_Sequence_Body) + sizeof(LV2_Atom_Event) + 8u);
             d->connect_port(h, 0, &midi_buf.seq);
             d->connect_port(h, 1, out_l);
             d->connect_port(h, 2, out_r);
+            if (has_lat) d->connect_port(h, 3, &lat_val);
         } else {
             d->connect_port(h, 0, in_l);
             d->connect_port(h, 1, in_r);
             d->connect_port(h, 2, out_l);
             d->connect_port(h, 3, out_r);
-            if (has_lat_uri(d->URI)) d->connect_port(h, 4, &lat_val);
+            if (has_lat) d->connect_port(h, 4, &lat_val);
         }
         d->activate(h);
         float peak = 0.0f;
@@ -133,8 +133,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "lv2_smoke: silent output in %s (peak=%g)\n", d->URI, (double)peak);
             return 1;
         }
-        if (has_lat_uri(d->URI) && lat_val <= 0.0f) {
-            fprintf(stderr, "lv2_smoke: expected latency > 0 for %s, got %g\n", d->URI, (double)lat_val);
+        if (has_lat && (lat_val < 0.0f || (!inst && lat_val <= 0.0f))) {
+            fprintf(stderr, "lv2_smoke: unexpected latency for %s, got %g\n", d->URI, (double)lat_val);
             return 1;
         }
         d->deactivate(h);

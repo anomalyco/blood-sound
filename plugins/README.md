@@ -1,6 +1,6 @@
 # Blood Sound DAW Plugins
 
-Use Blood Sound's instruments and studio effects inside your DAW as **CLAP**, **VST3**, **AUv2** (macOS), and **LV2** (Linux, optional macOS) plugins. All 25 plugins (8 instruments and 17 audio effects) compile from one shared, zero-allocation, pure-Blood static library (`sounds.plugins`, `caps: []`, zero `unsafe`, `--rt-prefix bs_plug_rt`).
+Use Blood Sound's instruments and studio effects inside your DAW as **CLAP**, **VST3**, **AUv2** (macOS), and **LV2** (Linux, optional macOS) plugins. All 40 plugins (12 instruments and 28 audio effects) compile from one shared, zero-allocation, pure-Blood static library (`sounds.plugins`, `caps: []`, zero `unsafe`, `--rt-prefix bs_plug_rt`).
 
 No third-party plugin SDK is vendored in this repository. CMake fetches permissively licensed SDKs at pinned immutable commit SHAs into `target/plugins/build/_deps/` during the build (see [PLUGIN-LICENSES.txt](PLUGIN-LICENSES.txt)).
 
@@ -50,18 +50,18 @@ On macOS, if Logic Pro or GarageBand does not show a newly copied AUv2 bundle ri
 | --- | --- | --- |
 | Bitwig Studio | CLAP | Native CLAP or VST3 |
 | REAPER | CLAP or VST3 | Also supports AUv2 (macOS) and LV2 (Linux) |
-| Logic Pro / GarageBand | AUv2 | All 25 plugins appear under `Anomaly` |
+| Logic Pro / GarageBand | AUv2 | All 40 plugins appear under `Anomaly` |
 | Ableton Live | VST3 (or AUv2 on macOS) | Rescan in Settings > Plug-Ins |
 | FL Studio | CLAP or VST3 | macOS (Windows pending `staticlib`) |
 | Cubase / Nuendo / Studio One | VST3 | Full plugin delay compensation (PDC) |
 | Ardour / Carla / Qtractor | LV2 or CLAP (or VST3) | Linux and macOS |
 | Pro Tools | Not supported natively | See AAX note below |
 
-## Included Plugins (25)
+## Included Plugins (40)
 
 All plugins share vendor `Anomaly`, AU manufacturer code `Anml`, CLAP ID prefix `ly.anoma.blood-sound.`, and LV2 URI prefix `https://anoma.ly/plugins/blood-sound/`.
 
-### Instruments (8, AU type `aumu`)
+### Instruments (12, AU type `aumu`)
 
 | Name | Slug | AU Subtype | Presets | Highlights |
 | --- | --- | --- | ---: | --- |
@@ -73,8 +73,12 @@ All plugins share vendor `Anomaly`, AU manufacturer code `Anml`, CLAP ID prefix 
 | Blood Wavetable | `wavetable` | `BsWt` | 6 | Dual-oscillator morphing wavetable synth with spectral warp, unison, and filter |
 | Blood West Coast | `west-coast` | `BsWc` | 5 | Complex oscillator with thru-zero FM, multi-stage wavefolder, and low-pass gate |
 | Blood Analog Drums | `analog-drums` | `BsAd` | 5 | 12-voice GM-mapped analog drum synth (kick 36, snare 38, clap 39, hats 42/46, toms, cowbell, crash) |
+| Blood Choir | `choir` | `BsCh` | 10 | 9 cascade-formant choirs/singers (SATB, Cathedral, S/A/T/B, Whisper, Throat, Solo) plus 44-section physical vocal tract |
+| Blood Drums | `drums` | `BsDr` | 10 | 10-style GM-mapped acoustic and hybrid drum kit (Studio Tight, Jazz Brush/Stick, Funk, Electronic, Cinematic, Hyper Tight, Orchestral, Chamber Folk, Metal) with CC4 hat pedal |
+| Blood Mallets | `mallets` | `BsMl` | 10 | Marimba, vibraphone, glockenspiel, celesta, xylophone, tubular bells, hand chimes, kalimba, music box, and timpani |
+| Blood SFX | `sfx` | `BsSf` | 10 | MIDI-triggered procedural foley rack with 10 banks (106 presets: Farts, Body, Explosions, Impacts, Shatter, Liquids, Footsteps, Cloth, Mech, Ambience) mapped from C2 (36) |
 
-### Audio Effects (17, AU type `aufx`, stereo in/out)
+### Audio Effects (28, AU type `aufx`, stereo in/out)
 
 | Name | Slug | AU Subtype | Latency (48 kHz) | Highlights |
 | --- | --- | --- | ---: | --- |
@@ -95,14 +99,25 @@ All plugins share vendor `Anomaly`, AU manufacturer code `Anml`, CLAP ID prefix 
 | Blood Amp | `amp` | `BsAm` | 0 | 4 tube amp voicings and 4 speaker-cabinet IR options (incl. bypass) |
 | Blood Color | `color` | `BsCo` | 192 | Wavefolder, Vinyl Lo-Fi, and Harmonic Exciter (latency-aligned across modes) |
 | Blood Utility | `utility` | `BsUt` | 0 | Gain, pan, pan law, width, mono sum, polarity, DC block, and mute |
+| Blood Limiter | `limiter` | `BsLm` | 264 | True-peak lookahead limiter (5.2 ms fixed lookahead), 3 release profiles, live drive and ceiling, GR meter |
+| Blood Master | `master` | `BsMt` | 278 | 4-stage mastering chain: console EQ, bus glue compressor, analog tape, and true-peak limiter (5.5 ms lookahead) |
+| Blood Bus Comp | `bus-comp` | `BsBc` | 0 | Stereo mix-bus glue compressor (Vari-Mu, VCA, Opto), auto-release, sidechain HPF, peak blend, mix |
+| Blood Pedalboard | `pedals` | `BsPd` | 4 | 5-stage stompbox chain: gate, comp, wah, 4x-oversampled ADAA drive (boost/OD/distortion/fuzz), and octave |
+| Blood Console | `console` | `BsCn` | 0 | Summing console bus with passive-style EQ, transformer drive, even bias, LF weight, crosstalk, and side HPF |
+| Blood Freeze | `freeze` | `BsFz` | 0 | Granular stereo buffer freeze and ambient cloud with pitch jitter, octave shimmer, scatter, and damping |
+| Blood Freq Mod | `freq-mod` | `BsFq` | 0 | Ring modulator, amplitude modulator, and quadrature frequency shifter with LFO, spread, and feedback |
+| Blood Rotary | `rotary` | `BsRt` | 0 | Dual-rotor rotating speaker cabinet with independent horn/drum inertia, crossover, depth, and width |
+| Blood Auto-Pan | `auto-pan` | `BsPa` | 0 | Stereo auto-panner, tremolo, and tempo-synced 16-step rhythmic slicer with 6 LFO shapes and swing |
+| Blood Vocal FX | `vocal-fx` | `BsVx` | 0 | Zero-latency stereo vocal doubler (1 to 4 voices, tightness, detune, formant tilt, darken) |
+| Blood Vocal Rider | `vocal-rider` | `BsVr` | 480 | Lookahead automatic vocal level rider (10 ms fixed lookahead) with target, floor, boost/cut limits, and hold |
 
-All effects include a `Bypass` parameter (latency-compensated on `Blood Linear EQ`, `Blood Multiband Sat`, `Blood Clipper`, and `Blood Color`) and sanitize NaN, Inf, and subnormal samples on both input and output.
+All effects include a `Bypass` parameter (latency-compensated on every plugin with non-zero PDC: `Blood Linear EQ`, `Blood Multiband Sat`, `Blood Clipper`, `Blood Color`, `Blood Limiter`, `Blood Master`, `Blood Pedalboard`, and `Blood Vocal Rider`) and sanitize NaN, Inf, and subnormal samples on both input and output. `Blood Piano` reports 0 frames of latency at 48 kHz and its resampler latency at other sample rates.
 
 ## Adding a New Plugin
 
-1. Add a `PLG_*` index, increment `PLG_COUNT`, and add its `PlgMeta`, parameter list, enum labels, and preset names in `plugins/catalog.blood` (or `plugins/catalog_fx.blood` for effects). Give it a unique slug and a unique 4-character AU subtype containing at least one uppercase letter.
-2. Wire its `new`, `apply`, `reset`, `process`/`render`, `latency`, and `tail_s` in `plugins/inst_synth.blood`, `plugins/fx_mix.blood`, or `plugins/fx_creative.blood`, and dispatch it in `plugins/instance.blood`. Keep `process` and `apply` strictly `@budget(max_heap_allocs: 0)`.
-3. Rebuild with `./scripts/sounds plugins-build`. CLAP, VST3, AUv2 (via `clap.plugin-factory-info-as-auv2.draft0`), and LV2 (including generated `.ttl` files from `bs_lv2_gen_ttl`) pick up the new entry automatically. If the new plugin has non-zero latency, also add its slug to `lv2_slug_has_latency` in `plugins/lv2/bs_lv2.c` and `slug_has_latency` in `plugins/lv2/bs_lv2_gen_ttl.c`.
+1. Add a `PLG_*` index, increment `PLG_COUNT`, and add its `PlgMeta`, parameter list, enum labels, and preset names in `plugins/catalog.blood` (or `plugins/catalog_fx.blood` / `plugins/catalog_wave2.blood`). Give it a unique slug and a unique 4-character AU subtype containing at least one uppercase letter. Include `FEAT_HAS_LATENCY` in `features` if the plugin can report non-zero latency at any sample rate (verified across 44.1, 48, and 96 kHz in `plugins/plugin_tests.blood`).
+2. Wire its `new`, `apply`, `reset`, `process`/`render`, `latency`, and `tail_s` in `plugins/inst_synth.blood`, `plugins/inst_acoustic.blood`, `plugins/fx_mix.blood`, `plugins/fx_creative.blood`, or `plugins/fx_wave2.blood`, and dispatch it in `plugins/instance.blood`. Keep `process` and `apply` strictly `@budget(max_heap_allocs: 0)`.
+3. Rebuild with `./scripts/sounds plugins-build`. CLAP, VST3, AUv2 (via `clap.plugin-factory-info-as-auv2.draft0`), and LV2 (including generated `.ttl` files and `lv2:reportsLatency` ports from `bs_lv2_gen_ttl`) pick up the new entry and its latency flag automatically from `bs_plugin_info`. Also add the new AU subtype to the `auval` loop in `.github/workflows/plugins.yml`.
 
 ## Notes and Limitations
 
@@ -115,7 +130,6 @@ All effects include a `Bypass` parameter (latency-compensated on `Blood Linear E
   ```
 - **Windows and Intel macOS:** Blood `0.0.29` supports `--emit staticlib` on arm64 Apple and Linux/Android ELF targets only (`x86_64-pc-windows-msvc` and `x86_64-apple-darwin` are not supported yet). CMake already carries the MSVC link/compile rules so Windows CLAP and VST3 builds can be enabled once Blood adds Windows `staticlib` output.
 - **No AAX (Pro Tools):** Avid's AAX SDK is proprietary and requires a signed developer agreement plus PACE/iLok signing for distribution, so AAX is not included.
-- **Reverb Chamber and Spring modes:** `Plate`, `Shimmer`, and `Gated` respond to all parameters live. `Chamber` and `Spring` currently use their fixed factory voicings (with live `Mix`, `Output`, and `Bypass`) because `TileChamber` and `SpringTank` in `pkg/sounds` do not yet expose a live `set_spec` method.
 - **Thread-attach and unload behavior:** `bs_plugin_process` performs zero heap allocations once a thread has called `bs_plug_rt_thread_enter()`. The very first call on a brand-new host worker thread performs one small runtime registration allocation (4,832 bytes on Linux x86_64) and registers a `pthread_key` exit hook. Because Blood `0.0.29` does not unregister that key on library unload, the Linux bundles link with `-Wl,-z,nodelete` and macOS bundles pin themselves with `RTLD_NODELETE` so host worker threads that outlive `dlclose()` exit safely.
 
 ## Licensing
