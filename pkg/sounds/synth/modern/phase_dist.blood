@@ -138,6 +138,7 @@ priv struct PdsVoice {
     svf_l: RateSvf = RateSvf {}
     svf_r: RateSvf = RateSvf {}
     ctrl_cnt: u32 = 0u32
+    last_fc: f32 = -1.0, last_q: f32 = -1.0
     bright: AnpRamp = AnpRamp { cur: 0.5, goal: 0.5 }
     pressure: AnpRamp = AnpRamp {}
     place: AnpRamp = AnpRamp {}
@@ -195,16 +196,12 @@ priv fn pds_fx_config(sp: PhaseDistSpec) -> MdcFinishConfig {
     }
 }
 
-/// Smooth C1 two-segment phase warp mapping `[0, 1)` -> `[0, 1)` with knee at `(d, 0.5)`.
+/// Smooth C1 two-segment phase warp mapping `[0, 1)` -> `[0, 1)` with precomputed knee constants.
 @inline
 @budget(max_heap_allocs: 0)
-priv fn pds_warp_saw(p: f32, d: f32) -> f32 {
-    // Cosine-blended smooth knee suppresses high-order derivative-kink aliasing.
-    let k = clamp_f32(d, 0.04, 0.50)
+priv fn pds_warp_saw_k(p: f32, sin_p: f32, k: f32, amt: f32, w: f32) -> f32 {
     let raw = if p < k { 0.5 * p / k } else { 0.5 + 0.5 * (p - k) / (1.0 - k) }
-    let amt = (0.5 - k) * 2.0
-    let smooth = p + amt * 0.14 * fast_sin01(p)
-    let w = 0.22 + 0.78 * clamp_f32(1.0 - amt * 0.18, 0.0, 1.0)
+    let smooth = p + amt * 0.14 * sin_p
     smooth + w * (raw - smooth)
 }
 
@@ -215,85 +212,111 @@ priv fn pds_smooth_step(u: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Evaluates one PD waveform at phase `p` in `[0, 1)`, 1x normalized frequency `inc1x`, and `dcw`.
+/// Evaluates a 2x-oversampled pair `(p0, p1)` of one PD waveform, sharing frequency/DCW setup
+/// and batching trig evaluations in `f32x4` with exact scalar `fast_sin01` bit-parity.
 @inline
 @budget(max_heap_allocs: 0)
-priv fn pds_eval_wave(wave: PdWave, p: f32, inc1x: f32, dcw_in: f32) -> f32 {
-    if inc1x >= 0.45 { return 0.0 }
+priv fn pds_eval_pair(wave: PdWave, p0: f32, p1: f32, inc1x: f32, dcw_in: f32) -> (f32, f32) {
+    if inc1x >= 0.45 { return (0.0, 0.0) }
     let nyq_g = mdc_nyq_taper(inc1x)
-    // Frequency-aware DCW cap: gently relaxes toward pure cosine as fundamental climbs.
     let cap = clamp_f32(1.0 - (inc1x - 0.018) * 9.0, 0.0, 1.0)
-    let dcw = clamp_f32(dcw_in, 0.0, 1.0) * cap * cap
+    let dcw_c = clamp_f32(dcw_in, 0.0, 1.0)
+    let dcw = dcw_c * cap * cap
     let d_min = clamp_f32(0.045 + inc1x * 3.2, 0.045, 0.50)
     let d = 0.5 - dcw * (0.5 - d_min)
-    let y = match wave {
-        .Saw => -mdc_cos01(pds_warp_saw(p, d))
+    let (y0, y1) = match wave {
+        .Saw => {
+            let k = clamp_f32(d, 0.04, 0.50)
+            let amt = (0.5 - k) * 2.0
+            let w = 0.22 + 0.78 * clamp_f32(1.0 - amt * 0.18, 0.0, 1.0)
+            let sv = std.simd.f32x4.to_array(mdc_sin01_unit_x4(std.simd.f32x4.from_array([p0, p1, 0.0, 0.0])))
+            let f0 = pds_warp_saw_k(p0, sv[0], k, amt, w)
+            let f1 = pds_warp_saw_k(p1, sv[1], k, amt, w)
+            let cv = std.simd.f32x4.to_array(mdc_sin01_unit_x4(std.simd.f32x4.from_array([f0 + 0.25, f1 + 0.25, 0.0, 0.0])))
+            (-cv[0], -cv[1])
+        }
         .Square => {
             let w = clamp_f32(0.5 - dcw * (0.46 - clamp_f32(inc1x * 2.8, 0.0, 0.46)), 0.04, 0.5)
-            let phi = if p < w { 0.5 * p / w }
-                else if p < 0.5 { 0.5 }
-                else if p < 0.5 + w { 0.5 + 0.5 * (p - 0.5) / w }
-                else { 1.0 }
-            -mdc_cos01(phi)
+            let f0 = if p0 < w { 0.5 * p0 / w } else if p0 < 0.5 { 0.5 } else if p0 < 0.5 + w { 0.5 + 0.5 * (p0 - 0.5) / w } else { 1.0 }
+            let f1 = if p1 < w { 0.5 * p1 / w } else if p1 < 0.5 { 0.5 } else if p1 < 0.5 + w { 0.5 + 0.5 * (p1 - 0.5) / w } else { 1.0 }
+            let cv = std.simd.f32x4.to_array(mdc_sin01_unit_x4(std.simd.f32x4.from_array([f0 + 0.25, f1 + 0.25, 0.0, 0.0])))
+            (-cv[0], -cv[1])
         }
         .Pulse => {
             let w = clamp_f32(0.5 - dcw * (0.44 - clamp_f32(inc1x * 2.8, 0.0, 0.44)), 0.06, 0.5)
             let hw = w * 0.5
-            let phi = if p < hw { 0.5 * p / hw }
-                else if p < w { 0.5 + 0.5 * (p - hw) / hw }
-                else { 1.0 }
-            -mdc_cos01(phi)
+            let f0 = if p0 < hw { 0.5 * p0 / hw } else if p0 < w { 0.5 + 0.5 * (p0 - hw) / hw } else { 1.0 }
+            let f1 = if p1 < hw { 0.5 * p1 / hw } else if p1 < w { 0.5 + 0.5 * (p1 - hw) / hw } else { 1.0 }
+            let cv = std.simd.f32x4.to_array(mdc_sin01_unit_x4(std.simd.f32x4.from_array([f0 + 0.25, f1 + 0.25, 0.0, 0.0])))
+            (-cv[0], -cv[1])
         }
         .DoubleSine => {
-            let p2 = if p < 0.5 { p * 2.0 } else { (p - 0.5) * 2.0 }
-            let phi = if p < 0.5 { 0.5 * pds_warp_saw(p2, d) } else { 0.5 + 0.5 * pds_warp_saw(p2, d) }
+            let k = clamp_f32(d, 0.04, 0.50)
+            let amt = (0.5 - k) * 2.0
+            let w = 0.22 + 0.78 * clamp_f32(1.0 - amt * 0.18, 0.0, 1.0)
+            let q0 = if p0 < 0.5 { p0 * 2.0 } else { (p0 - 0.5) * 2.0 }
+            let q1 = if p1 < 0.5 { p1 * 2.0 } else { (p1 - 0.5) * 2.0 }
+            let s0 = std.simd.f32x4.to_array(mdc_sin01_unit_x4(std.simd.f32x4.from_array([q0, q1, p0 + 0.25, p1 + 0.25])))
+            let w0 = pds_warp_saw_k(q0, s0[0], k, amt, w)
+            let w1 = pds_warp_saw_k(q1, s0[1], k, amt, w)
+            let f0 = if p0 < 0.5 { 0.5 * w0 } else { 0.5 + 0.5 * w0 }
+            let f1 = if p1 < 0.5 { 0.5 * w1 } else { 0.5 + 0.5 * w1 }
+            let cv = std.simd.f32x4.to_array(mdc_sin01_x4(std.simd.f32x4.from_array([f0 * 2.0 + 0.25, f1 * 2.0 + 0.25, 0.0, 0.0])))
             let g2 = mdc_nyq_taper(inc1x * 2.0)
-            let base = -mdc_cos01(p)
-            let dbl = -mdc_cos01(phi * 2.0) * 0.62 + base * 0.38
-            base + (dbl - base) * (0.35 + 0.65 * dcw) * g2
+            let dm = 0.35 + 0.65 * dcw
+            let b0 = -s0[2]; let b1 = -s0[3]
+            let d0 = -cv[0] * 0.62 + b0 * 0.38; let d1 = -cv[1] * 0.62 + b1 * 0.38
+            (b0 + (d0 - b0) * dm * g2, b1 + (d1 - b1) * dm * g2)
         }
         .SawPulse => {
-            let phi = if p < 0.5 {
-                p
-            } else {
-                let u = (p - 0.5) * 2.0
-                0.5 + 0.5 * pds_warp_saw(u, d)
-            }
-            -mdc_cos01(phi)
+            let k = clamp_f32(d, 0.04, 0.50)
+            let amt = (0.5 - k) * 2.0
+            let w = 0.22 + 0.78 * clamp_f32(1.0 - amt * 0.18, 0.0, 1.0)
+            let u0 = if p0 < 0.5 { 0.0 } else { (p0 - 0.5) * 2.0 }
+            let u1 = if p1 < 0.5 { 0.0 } else { (p1 - 0.5) * 2.0 }
+            let sv = std.simd.f32x4.to_array(mdc_sin01_unit_x4(std.simd.f32x4.from_array([u0, u1, 0.0, 0.0])))
+            let f0 = if p0 < 0.5 { p0 } else { 0.5 + 0.5 * pds_warp_saw_k(u0, sv[0], k, amt, w) }
+            let f1 = if p1 < 0.5 { p1 } else { 0.5 + 0.5 * pds_warp_saw_k(u1, sv[1], k, amt, w) }
+            let cv = std.simd.f32x4.to_array(mdc_sin01_unit_x4(std.simd.f32x4.from_array([f0 + 0.25, f1 + 0.25, 0.0, 0.0])))
+            (-cv[0], -cv[1])
         }
         .ResoSaw => {
-            let max_r = clamp_f32(0.32 / std.num.max(inc1x, 0.001) - 1.0, 0.0, 10.0)
-            let ratio = 1.0 + clamp_f32(dcw_in, 0.0, 1.0) * cap * max_r
+            let max_r = clamp_f32(0.32 / mdc_max_f32(inc1x, 0.001) - 1.0, 0.0, 10.0)
+            let ratio = 1.0 + dcw_c * cap * max_r
             let edge = clamp_f32(0.05 + inc1x * 2.2, 0.05, 0.45)
-            let win = pds_smooth_step(p / edge) * pds_smooth_step((1.0 - p) / (1.0 - edge * 0.5))
-            let car = 1.0 - mdc_cos01(p * ratio)
-            let reso = win * car - 0.38
-            let pure = -mdc_cos01(p)
-            pure + (reso - pure) * clamp_f32(cap * 1.4, 0.0, 1.0)
+            let tail = 1.0 - edge * 0.5
+            let mix = clamp_f32(cap * 1.4, 0.0, 1.0)
+            let cv = std.simd.f32x4.to_array(mdc_sin01_x4(std.simd.f32x4.from_array([p0 * ratio + 0.25, p1 * ratio + 0.25, p0 + 0.25, p1 + 0.25])))
+            let r0 = pds_smooth_step(p0 / edge) * pds_smooth_step((1.0 - p0) / tail) * (1.0 - cv[0]) - 0.38
+            let r1 = pds_smooth_step(p1 / edge) * pds_smooth_step((1.0 - p1) / tail) * (1.0 - cv[1]) - 0.38
+            let pu0 = -cv[2]; let pu1 = -cv[3]
+            (pu0 + (r0 - pu0) * mix, pu1 + (r1 - pu1) * mix)
         }
         .ResoTri => {
-            let max_r = clamp_f32(0.34 / std.num.max(inc1x, 0.001) - 1.0, 0.0, 10.0)
-            let ratio = 1.0 + clamp_f32(dcw_in, 0.0, 1.0) * cap * max_r
-            // Smooth Hann window gives C-infinity boundary at p=0 and p=1.
-            let win = 0.5 * (1.0 - mdc_cos01(p))
-            let car = 1.0 - mdc_cos01(p * ratio)
-            let reso = win * car - 0.45
-            let pure = -mdc_cos01(p)
-            pure + (reso - pure) * clamp_f32(cap * 1.4, 0.0, 1.0)
+            let max_r = clamp_f32(0.34 / mdc_max_f32(inc1x, 0.001) - 1.0, 0.0, 10.0)
+            let ratio = 1.0 + dcw_c * cap * max_r
+            let mix = clamp_f32(cap * 1.4, 0.0, 1.0)
+            let cv = std.simd.f32x4.to_array(mdc_sin01_x4(std.simd.f32x4.from_array([p0 * ratio + 0.25, p1 * ratio + 0.25, p0 + 0.25, p1 + 0.25])))
+            let r0 = 0.5 * (1.0 - cv[2]) * (1.0 - cv[0]) - 0.45
+            let r1 = 0.5 * (1.0 - cv[3]) * (1.0 - cv[1]) - 0.45
+            let pu0 = -cv[2]; let pu1 = -cv[3]
+            (pu0 + (r0 - pu0) * mix, pu1 + (r1 - pu1) * mix)
         }
         .ResoTrap => {
-            let max_r = clamp_f32(0.32 / std.num.max(inc1x, 0.001) - 1.0, 0.0, 10.0)
-            let ratio = 1.0 + clamp_f32(dcw_in, 0.0, 1.0) * cap * max_r
+            let max_r = clamp_f32(0.32 / mdc_max_f32(inc1x, 0.001) - 1.0, 0.0, 10.0)
+            let ratio = 1.0 + dcw_c * cap * max_r
             let edge = clamp_f32(0.06 + inc1x * 2.0, 0.06, 0.40)
-            let up = pds_smooth_step(p / edge)
-            let dn = if p < 0.45 { 1.0 } else { pds_smooth_step((1.0 - p) / 0.55) }
-            let car = 1.0 - mdc_cos01(p * ratio)
-            let reso = up * dn * car - 0.52
-            let pure = -mdc_cos01(p)
-            pure + (reso - pure) * clamp_f32(cap * 1.4, 0.0, 1.0)
+            let mix = clamp_f32(cap * 1.4, 0.0, 1.0)
+            let cv = std.simd.f32x4.to_array(mdc_sin01_x4(std.simd.f32x4.from_array([p0 * ratio + 0.25, p1 * ratio + 0.25, p0 + 0.25, p1 + 0.25])))
+            let dn0 = if p0 < 0.45 { 1.0 } else { pds_smooth_step((1.0 - p0) / 0.55) }
+            let dn1 = if p1 < 0.45 { 1.0 } else { pds_smooth_step((1.0 - p1) / 0.55) }
+            let r0 = pds_smooth_step(p0 / edge) * dn0 * (1.0 - cv[0]) - 0.52
+            let r1 = pds_smooth_step(p1 / edge) * dn1 * (1.0 - cv[1]) - 0.52
+            let pu0 = -cv[2]; let pu1 = -cv[3]
+            (pu0 + (r0 - pu0) * mix, pu1 + (r1 - pu1) * mix)
         }
     }
-    y * nyq_g
+    (y0 * nyq_g, y1 * nyq_g)
 }
 
 /// Creates a new [[PhaseDistSynth]] configured from `spec`.
@@ -424,7 +447,7 @@ priv fn pds_note_on(mut s: PhaseDistSynth, note: NoteRef, vel: f32) {
         s.voices[idx].svf_l.reset(); s.voices[idx].svf_r.reset()
         s.voices[idx].last_l = 0.0; s.voices[idx].last_r = 0.0
     }
-    s.voices[idx].ctrl_cnt = 0u32
+    s.voices[idx].ctrl_cnt = 0u32; s.voices[idx].last_fc = -1.0; s.voices[idx].last_q = -1.0
     s.voices[idx].bright = AnpRamp { cur: s.g_bright, goal: s.g_bright }
     s.voices[idx].pressure = AnpRamp { cur: s.g_pressure, goal: s.g_pressure }
     s.voices[idx].place = AnpRamp { cur: s.g_place, goal: s.g_place }
@@ -439,76 +462,94 @@ priv fn pds_release(mut v: PdsVoice, sp: PhaseDistSpec, sr: f32) {
     anp_adsr_gate_off(mut v.dcw, sp.dcw_env.release_s, sp.dcw_env.curve, sr)
 }
 
-@inline
+priv struct PdsRunConfig {
+    wave1: PdWave, wave2: PdWave, rate: SampleRate, dt: f32, sr: f32
+    pitch_ratio: f32, l2_ratio: f32, pe_s: f32, pe_st: f32
+    dcw1: f32, dcw2: f32, dcw_env_amt: f32, m1: f32, m2: f32, rm_base: f32
+    sp_p: f32, sp_m: f32, kt_amt: f32, cut_hz: f32, q: f32, vs: f32, mono_pan: bool
+}
+
 @budget(max_heap_allocs: 0)
-priv fn pds_step_voice(mut v: PdsVoice, sp: PhaseDistSpec, rate: SampleRate, pitch_ratio: f32, l2_ratio: f32) -> (f32, f32) {
-    let dt = rate.dt_f32()
-    let sr = rate.hz_f32()
-    let br = anp_ramp_tick(mut v.bright)
-    let pr = anp_ramp_tick(mut v.pressure)
-    let pl = anp_ramp_tick(mut v.place)
-    let spd = anp_ramp_tick(mut v.speed)
-    let bend = anp_ramp_tick(mut v.bend_st)
-    let ae = anp_adsr_tick(mut v.dca)
-    let de = anp_adsr_tick(mut v.dcw)
+priv fn pds_run_voice(mut v: PdsVoice, cfg: PdsRunConfig, lo: u64, hi: u64, mut out: StereoBlock) {
+    let dt = cfg.dt; let sr = cfg.sr
+    let key_f = v.note.key.to_f32()
+    let tol_st = v.tol_cents * 0.01
+    let vel_dcw = 0.55 + 0.45 * v.vel
+    let vel_base = 1.0 - cfg.vs + cfg.vs * v.vel
+    let vel_foct = (v.vel - 0.5) * 0.45
+    let kt = cfg.kt_amt * (key_f - 60.0) * (1.0 / 12.0)
+    let pan = if cfg.mono_pan { 0.0 } else { v.pan }
+    let pan_l = 1.0 - pan; let pan_r = 1.0 + pan
+    let fc_max = 0.43 * sr
+    let has_pe = cfg.pe_st != 0.0
+    let p1 = v.p1; let p2 = v.p2; let vib_p = v.vib_p; let ns = v.note_s
+    let ctrl_cnt = v.ctrl_cnt; let last_fc = v.last_fc; let last_q = v.last_q
+    let dec_l = v.dec_l; let dec_r = v.dec_r; let svf_l = v.svf_l; let svf_r = v.svf_r
+    let last_off = std.f32.NAN
+    let inc1: f32 = 0.0; let inc2: f32 = 0.0; let h1: f32 = 0.0; let h2: f32 = 0.0
+    let rm: f32 = 0.0; let use_l2 = false
+    let yl: f32 = v.last_l; let yr: f32 = v.last_r
 
-    let ns = v.note_s
-    v.note_s = ns + dt
-    let pe_s = std.num.max(0.004, sp.pitch_env_s)
-    let p_env = clamp_f32(sp.pitch_env_st, -24.0, 24.0) * fast_exp(-ns / pe_s)
-    let vib = fast_sin01(v.vib_p) * pl * 0.14
-    v.vib_p = wrap01(v.vib_p + (5.0 + spd * 3.0) * dt)
+    for i in lo..hi {
+        let br = anp_ramp_tick(mut v.bright)
+        let pr = anp_ramp_tick(mut v.pressure)
+        let pl = anp_ramp_tick(mut v.place)
+        let spd = anp_ramp_tick(mut v.speed)
+        let bend = anp_ramp_tick(mut v.bend_st)
+        let ae = anp_adsr_tick(mut v.dca)
+        let de = anp_adsr_tick(mut v.dcw)
 
-    let hz1 = anp_pitch_hz(v.note.key.to_f32(), pitch_ratio, bend + p_env + vib + v.tol_cents * 0.01)
-    let inc1 = hz1 * dt
-    let inc2 = inc1 * l2_ratio
-    let h1 = inc1 * 0.5
-    let h2 = inc2 * 0.5
+        let p_env = if has_pe { cfg.pe_st * mdc_exp_neg(-ns / cfg.pe_s) } else { 0.0 }
+        ns = ns + dt
+        let vib = if pl != 0.0 { mdc_sin01_fast(vib_p) * pl * 0.14 } else { 0.0 }
+        vib_p = mdc_wrap01_step(vib_p + (5.0 + spd * 3.0) * dt)
 
-    let mod_d = de * clamp_f32(sp.dcw_env_amt, -1.0, 1.0) * (0.55 + 0.45 * v.vel) + (br - 0.5) * 0.35 + pr * 0.25
-    let d1 = clamp_f32(sp.dcw1 + mod_d, 0.0, 1.0)
-    let d2 = clamp_f32(sp.dcw2 + mod_d * 0.85, 0.0, 1.0)
-    let m2 = clamp_f32(sp.line2_mix, 0.0, 1.0)
-    let m1 = 1.0 - m2 * 0.48
-    let rm = clamp_f32(sp.ring_mod, 0.0, 1.0) * mdc_nyq_taper(inc1 + inc2)
-    let sp_w = if sp.line2_oct < 0i8 { 0.0 } else { 0.18 }
+        let off_st = bend + p_env + vib + tol_st
+        if off_st != last_off {
+            last_off = off_st
+            let hz1 = anp_pitch_hz(key_f, cfg.pitch_ratio, off_st)
+            inc1 = hz1 * dt; inc2 = inc1 * cfg.l2_ratio
+            h1 = inc1 * 0.5; h2 = inc2 * 0.5
+            rm = cfg.rm_base * mdc_nyq_taper(inc1 + inc2)
+            use_l2 = cfg.m2 > 1.0e-4 || rm > 1.0e-4
+        }
 
-    // 2x oversampled dual-line PD + ring-mod evaluation.
-    let a0 = pds_eval_wave(sp.wave1, v.p1, inc1, d1)
-    let b0 = if m2 > 1.0e-4 || rm > 1.0e-4 { pds_eval_wave(sp.wave2, v.p2, inc2, d2) } else { 0.0 }
-    v.p1 = wrap01(v.p1 + h1); v.p2 = wrap01(v.p2 + h2)
-    let a1 = pds_eval_wave(sp.wave1, v.p1, inc1, d1)
-    let b1 = if m2 > 1.0e-4 || rm > 1.0e-4 { pds_eval_wave(sp.wave2, v.p2, inc2, d2) } else { 0.0 }
-    v.p1 = wrap01(v.p1 + h1); v.p2 = wrap01(v.p2 + h2)
+        let mod_d = de * cfg.dcw_env_amt * vel_dcw + (br - 0.5) * 0.35 + pr * 0.25
+        let d1 = clamp_f32(cfg.dcw1 + mod_d, 0.0, 1.0)
+        let p1_1 = mdc_wrap01_step(p1 + h1); let p2_1 = mdc_wrap01_step(p2 + h2)
+        let (a0, a1) = pds_eval_pair(cfg.wave1, p1, p1_1, inc1, d1)
+        let (b0, b1) = if use_l2 {
+            let d2 = clamp_f32(cfg.dcw2 + mod_d * 0.85, 0.0, 1.0)
+            pds_eval_pair(cfg.wave2, p2, p2_1, inc2, d2)
+        } else { (0.0f32, 0.0f32) }
+        p1 = mdc_wrap01_step(p1_1 + h1); p2 = mdc_wrap01_step(p2_1 + h2)
 
-    let r0 = a0 * b0 * rm
-    let r1 = a1 * b1 * rm
-    let l0 = a0 * m1 * (1.0 + sp_w) + b0 * m2 * (1.0 - sp_w) + r0
-    let l1 = a1 * m1 * (1.0 + sp_w) + b1 * m2 * (1.0 - sp_w) + r1
-    let rr0 = a0 * m1 * (1.0 - sp_w) + b0 * m2 * (1.0 + sp_w) + r0
-    let rr1 = a1 * m1 * (1.0 - sp_w) + b1 * m2 * (1.0 + sp_w) + r1
-    let xl = mdc_decim2_step(mut v.dec_l, l0, l1)
-    let xr = mdc_decim2_step(mut v.dec_r, rr0, rr1)
+        let r0 = a0 * b0 * rm; let r1 = a1 * b1 * rm
+        let a0m = a0 * cfg.m1; let a1m = a1 * cfg.m1
+        let b0m = b0 * cfg.m2; let b1m = b1 * cfg.m2
+        let xl = mdc_decim2_step(mut dec_l, a0m * cfg.sp_p + b0m * cfg.sp_m + r0, a1m * cfg.sp_p + b1m * cfg.sp_m + r1)
+        let xr = mdc_decim2_step(mut dec_r, a0m * cfg.sp_m + b0m * cfg.sp_p + r0, a1m * cfg.sp_m + b1m * cfg.sp_p + r1)
 
-    if v.ctrl_cnt == 0u32 {
-        let kt = clamp_f32(sp.key_track, 0.0, 1.0) * (v.note.key.to_f32() - 60.0) * (1.0 / 12.0)
-        let f_oct = kt + (br - 0.5) * 2.2 + de * 0.85 + pr * 0.45 + (v.vel - 0.5) * 0.45
-        let fc = clamp_f32(mdc_safe_f32(sp.cutoff_hz, 80.0, 18000.0, 4800.0) * fast_exp2(f_oct), 60.0, 0.43 * sr)
-        let res = clamp_f32(sp.resonance, 0.0, 0.95)
-        let q = 0.68 + res * res * 7.5
-        v.svf_l.set(rate, fc, q); v.svf_r.set(rate, fc, q)
+        if ctrl_cnt == 0u32 {
+            let f_oct = kt + (br - 0.5) * 2.2 + de * 0.85 + pr * 0.45 + vel_foct
+            let fc = clamp_f32(cfg.cut_hz * fast_exp2(f_oct), 60.0, fc_max)
+            if fc != last_fc || cfg.q != last_q {
+                svf_l.set(cfg.rate, fc, cfg.q)
+                cl_svf_copy_coeffs(mut svf_r, svf_l)
+                last_fc = fc; last_q = cfg.q
+            }
+        }
+        ctrl_cnt = if ctrl_cnt >= 15u32 { 0u32 } else { ctrl_cnt + 1u32 }
+
+        let fl = svf_l.step_lp(xl); let fr = svf_r.step_lp(xr)
+        let vg = vel_base * (1.0 + pr * 0.30) * ae
+        yl = fl * vg * pan_l; yr = fr * vg * pan_r
+        out.l[i] = out.l[i] + yl; out.r[i] = out.r[i] + yr
     }
-    v.ctrl_cnt = if v.ctrl_cnt >= 15u32 { 0u32 } else { v.ctrl_cnt + 1u32 }
-
-    let fl = v.svf_l.step_lp(xl)
-    let fr = v.svf_r.step_lp(xr)
-    let vs = clamp_f32(sp.vel_sens, 0.0, 1.0)
-    let vg = (1.0 - vs + vs * v.vel) * (1.0 + pr * 0.30) * ae
-    let pan = if sp.line2_oct < 0i8 { 0.0 } else { v.pan }
-    let yl = fl * vg * (1.0 - pan)
-    let yr = fr * vg * (1.0 + pan)
+    v.p1 = p1; v.p2 = p2; v.vib_p = vib_p; v.note_s = ns
+    v.ctrl_cnt = ctrl_cnt; v.last_fc = last_fc; v.last_q = last_q
+    v.dec_l = dec_l; v.dec_r = dec_r; v.svf_l = svf_l; v.svf_r = svf_r
     v.last_l = yl; v.last_r = yr
-    (yl, yr)
 }
 
 impl Module for PhaseDistSynth {
@@ -622,24 +663,38 @@ impl Playable for PhaseDistSynth {
             let changed = s.table.step_quantum()
             if changed || s.pending_sync { pds_sync_params(mut s) }
         }
-        let sp = s.spec.clone()
-        let oct = clamp_f32(sp.line2_oct.to_f32(), -2.0, 2.0)
-        let det = clamp_f32(sp.line2_detune_cents, -100.0, 100.0)
-        let l2_ratio = fast_exp2(oct + det * (1.0 / 1200.0))
-        let gain = db_to_lin(clamp_f32(sp.gain_db, -36.0, 12.0)) * 0.20
+        let oct = clamp_f32(s.spec.line2_oct.to_f32(), -2.0, 2.0)
+        let det = clamp_f32(s.spec.line2_detune_cents, -100.0, 100.0)
+        let m2 = clamp_f32(s.spec.line2_mix, 0.0, 1.0)
+        let mono_pan = s.spec.line2_oct < 0i8
+        let sp_w = if mono_pan { 0.0 } else { 0.18 }
+        let res = clamp_f32(s.spec.resonance, 0.0, 0.95)
+        let cfg = PdsRunConfig {
+            wave1: s.spec.wave1, wave2: s.spec.wave2, rate: s.rate, dt: s.rate.dt_f32(), sr: s.rate.hz_f32(),
+            pitch_ratio: s.pitch_ratio, l2_ratio: fast_exp2(oct + det * (1.0 / 1200.0)),
+            pe_s: mdc_max_f32(0.004, s.spec.pitch_env_s), pe_st: clamp_f32(s.spec.pitch_env_st, -24.0, 24.0),
+            dcw1: s.spec.dcw1, dcw2: s.spec.dcw2, dcw_env_amt: clamp_f32(s.spec.dcw_env_amt, -1.0, 1.0),
+            m1: 1.0 - m2 * 0.48, m2, rm_base: clamp_f32(s.spec.ring_mod, 0.0, 1.0),
+            sp_p: 1.0 + sp_w, sp_m: 1.0 - sp_w, kt_amt: clamp_f32(s.spec.key_track, 0.0, 1.0),
+            cut_hz: mdc_safe_f32(s.spec.cutoff_hz, 80.0, 18000.0, 4800.0), q: 0.68 + res * res * 7.5,
+            vs: clamp_f32(s.spec.vel_sens, 0.0, 1.0), mono_pan,
+        }
+        let gain = db_to_lin(clamp_f32(s.spec.gain_db, -36.0, 12.0)) * 0.20
+        let dry_flag = if s.spec.dry { 1u8 } else { 0u8 }
 
         for i in ctx.lo..hi {
-            let sl = s.spill_l; let sr_s = s.spill_r
+            out.l[i] = s.spill_l; out.r[i] = s.spill_r
             s.spill_l *= s.spill_mul; s.spill_r *= s.spill_mul
-            for vi in 0..PDS_MAX_VOICES {
-                if !s.voices[vi].active { continue }
-                let (vl, vr) = pds_step_voice(mut s.voices[vi], sp, s.rate, s.pitch_ratio, l2_ratio)
-                sl += vl; sr_s += vr
-            }
-            out.l[i] = s.dc_l.step(sl * gain)
-            out.r[i] = s.dc_r.step(sr_s * gain)
         }
-        mdc_finish_run(mut s.fx, ctx, mut out, if sp.dry { 1u8 } else { 0u8 })
+        for vi in 0..PDS_MAX_VOICES {
+            if !s.voices[vi].active { continue }
+            pds_run_voice(mut s.voices[vi], cfg, ctx.lo, hi, mut out)
+        }
+        for i in ctx.lo..hi {
+            out.l[i] = s.dc_l.step(out.l[i] * gain)
+            out.r[i] = s.dc_r.step(out.r[i] * gain)
+        }
+        mdc_finish_run(mut s.fx, ctx, mut out, dry_flag)
 
         if hi == QUANTUM {
             s.spill_l = denorm_guard(s.spill_l); s.spill_r = denorm_guard(s.spill_r)
