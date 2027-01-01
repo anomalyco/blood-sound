@@ -1,0 +1,315 @@
+/// Real-time zero-allocation 4-band phase-coherent Linkwitz-Riley (LR4)
+/// mastering stereo imager (`MultibandImager`, `MultibandImagerSpec`,
+/// `ImagerSolo`). Reuses the shared `f64` `MbcXover4` tree so the unity sum
+/// has flat magnitude (`< 0.001 dB`). Provides per-band width (`0..=2.0`),
+/// per-band balance/pan (`-1..=1`), strictly mono-compatible all-pass
+/// `stereoize` (injected purely into the Side channel of bands 1..3 so it
+/// cancels identically in `L + R`), optional band solo, and phase-aligned
+/// parallel `mix` with zero latency (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const MBI_STEREOIZE_GAIN: f64 = 0.38
+
+/// Optional band-solo selector for [[MultibandImager]].
+@derive(Copy, Eq, Show)
+pub enum ImagerSolo {
+    Off
+    Low
+    LowMid
+    HighMid
+    High
+}
+
+/// Configuration for [[MultibandImager]] (56 bytes, `Copy`).
+/// Default values sum to flat unity magnitude with zero latency.
+@derive(Copy, Eq, Show)
+pub struct MultibandImagerSpec {
+    /// Per-band stereo width in `0..=2` (`0` = mono, `1` = unity, `2` = wide).
+    pub width: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    /// Per-band stereo balance in `-1..=1` (`0` = center).
+    pub pan: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// Low / low-mid LR4 crossover in Hz (`40..=500`).
+    pub cross_low_hz: f32 = 120.0
+    /// Low-mid / high-mid LR4 crossover in Hz (`250..=4000`).
+    pub cross_mid_hz: f32 = 1200.0
+    /// High-mid / high LR4 crossover in Hz (`2000..=16000`).
+    pub cross_high_hz: f32 = 6000.0
+    /// Mono-compatible all-pass decorrelation amount in `0..=1` (bands 1..3).
+    pub stereoize: f32 = 0.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Optional single-band solo audition.
+    pub solo: ImagerSolo = .Off
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Anchors sub-bass in mono while progressively widening upper bands.
+pub fn MultibandImagerSpec.master_wide() -> MultibandImagerSpec {
+    MultibandImagerSpec {
+        width: [0.0, 0.95, 1.25, 1.45],
+        cross_low_hz: 120.0, cross_mid_hz: 1200.0, cross_high_hz: 6000.0,
+        stereoize: 0.12,
+    }
+}
+
+/// Strictly mono-locks the low end while leaving mids and highs untouched.
+pub fn MultibandImagerSpec.mono_sub_tight() -> MultibandImagerSpec {
+    MultibandImagerSpec {
+        width: [0.0, 1.0, 1.0, 1.0],
+        cross_low_hz: 140.0, cross_mid_hz: 1000.0, cross_high_hz: 5500.0,
+    }
+}
+
+/// Adds natural mono-compatible width to narrow or mono sources.
+pub fn MultibandImagerSpec.mono_to_stereo() -> MultibandImagerSpec {
+    MultibandImagerSpec {
+        width: [0.0, 1.0, 1.2, 1.3],
+        cross_low_hz: 130.0, cross_mid_hz: 900.0, cross_high_hz: 4500.0,
+        stereoize: 0.65,
+    }
+}
+
+/// Gently tightens sprawling mixes toward a focused center image.
+pub fn MultibandImagerSpec.focused_center() -> MultibandImagerSpec {
+    MultibandImagerSpec {
+        width: [0.0, 0.72, 0.85, 1.05],
+        cross_low_hz: 120.0, cross_mid_hz: 1200.0, cross_high_hz: 6000.0,
+    }
+}
+
+/// Zero-latency 4-band LR4 mastering stereo imager (`Module` + `Effect`).
+pub struct MultibandImager {
+    priv spec: MultibandImagerSpec
+    priv rate: SampleRate
+    priv xo_l: MbcXover4
+    priv xo_r: MbcXover4
+    priv ap1: [RateAllpass1; 3]
+    priv ap2: [RateAllpass1; 3]
+    priv w_tgt: [f64; 4]
+    priv w_cur: [f64; 4]
+    priv p_tgt: [f64; 4]
+    priv p_cur: [f64; 4]
+    priv st_tgt: f64
+    priv st_cur: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbi_ap_coeff(rate: SampleRate, hz: f64) -> f32 {
+    let fc = std.f64.min(hz, rate.hz() * 0.42)
+    let t = std.f64.tan(std.f64.PI * fc / rate.hz())
+    clamp_f64((t - 1.0) / (t + 1.0), -0.98, 0.98).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbi_recalc(mut e: MultibandImager) {
+    let r = e.rate
+    let max_f = (0.44 * r.hz()).to_f32()
+    let sp = e.spec
+    let f1 = peq_san_f32(sp.cross_low_hz, 120.0, 40.0, std.f32.min(500.0, max_f * 0.25))
+    let f2 = peq_san_f32(sp.cross_mid_hz, 1200.0, std.f32.max(250.0, f1 * 1.4), std.f32.min(4000.0, max_f * 0.55))
+    let f3 = peq_san_f32(sp.cross_high_hz, 6000.0, std.f32.max(2000.0, f2 * 1.4), std.f32.min(16000.0, max_f))
+    mbc_xo4_set(mut e.xo_l, r, f1, f2, f3)
+    mbc_xo4_set(mut e.xo_r, r, f1, f2, f3)
+
+    // Staggered all-pass decorrelators for bands 1, 2, 3.
+    e.ap1[0].set(mbi_ap_coeff(r, 290.0)); e.ap2[0].set(mbi_ap_coeff(r, 780.0))
+    e.ap1[1].set(mbi_ap_coeff(r, 1750.0)); e.ap2[1].set(mbi_ap_coeff(r, 3900.0))
+    e.ap1[2].set(mbi_ap_coeff(r, 6800.0)); e.ap2[2].set(mbi_ap_coeff(r, 11800.0))
+
+    for b in 0..4 {
+        e.w_tgt[b] = peq_san_f32(sp.width[b], 1.0, 0.0, 2.0).to_f64()
+        e.p_tgt[b] = peq_san_f32(sp.pan[b], 0.0, -1.0, 1.0).to_f64()
+    }
+    e.st_tgt = peq_san_f32(sp.stereoize, 0.0, 0.0, 1.0).to_f64()
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1).to_f64()
+}
+
+/// Creates a new [[MultibandImager]]; call `prepare` before `process`.
+pub fn MultibandImager.new(spec: MultibandImagerSpec) -> MultibandImager {
+    let ap = RateAllpass1.new(0.0)
+    let e = MultibandImager {
+        spec,
+        rate: SampleRate.studio(),
+        xo_l: mbc_xo4_new(),
+        xo_r: mbc_xo4_new(),
+        ap1: [ap; 3],
+        ap2: [ap; 3],
+        w_tgt: [1.0; 4], w_cur: [1.0; 4],
+        p_tgt: [0.0; 4], p_cur: [0.0; 4],
+        st_tgt: 0.0, st_cur: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0,
+        sm_a: 0.002,
+    }
+    mbi_recalc(mut e)
+    e.w_cur = e.w_tgt
+    e.p_cur = e.p_tgt
+    e.st_cur = e.st_tgt
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates imager parameters live without allocating or clearing crossover state.
+@budget(max_heap_allocs: 0)
+pub fn MultibandImager.set_spec(mut e: MultibandImager, spec: MultibandImagerSpec) {
+    e.spec = spec
+    mbi_recalc(mut e)
+}
+
+/// Returns the current [[MultibandImagerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MultibandImager.spec(e: MultibandImager) -> MultibandImagerSpec {
+    e.spec
+}
+
+impl Module for MultibandImager {
+    fn prepare(mut e: MultibandImager, spec: StreamSpec) {
+        e.rate = spec.rate
+        mbi_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: MultibandImager, _seed: u64) {
+        mbc_xo4_reset(mut e.xo_l)
+        mbc_xo4_reset(mut e.xo_r)
+        for k in 0..3 { e.ap1[k].reset(); e.ap2[k].reset() }
+        e.w_cur = e.w_tgt
+        e.p_cur = e.p_tgt
+        e.st_cur = e.st_tgt
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: MultibandImager, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        let sv = match s.solo { .Off => 0.0, .Low => 1.0, .LowMid => 2.0, .HighMid => 3.0, .High => 4.0 }
+        rows.push(ParamDesc { key: "cross_low_hz", label: "Xover Low", lo: 40.0, hi: 500.0, nominal: s.cross_low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "cross_mid_hz", label: "Xover Mid", lo: 250.0, hi: 4000.0, nominal: s.cross_mid_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "cross_high_hz", label: "Xover High", lo: 2000.0, hi: 16000.0, nominal: s.cross_high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "width_0", label: "Low Width", lo: 0.0, hi: 2.0, nominal: s.width[0], role: .Mix })
+        rows.push(ParamDesc { key: "width_1", label: "LoMid Width", lo: 0.0, hi: 2.0, nominal: s.width[1], role: .Mix })
+        rows.push(ParamDesc { key: "width_2", label: "HiMid Width", lo: 0.0, hi: 2.0, nominal: s.width[2], role: .Mix })
+        rows.push(ParamDesc { key: "width_3", label: "High Width", lo: 0.0, hi: 2.0, nominal: s.width[3], role: .Mix })
+        rows.push(ParamDesc { key: "pan_0", label: "Low Pan", lo: -1.0, hi: 1.0, nominal: s.pan[0], unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "pan_1", label: "LoMid Pan", lo: -1.0, hi: 1.0, nominal: s.pan[1], unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "pan_2", label: "HiMid Pan", lo: -1.0, hi: 1.0, nominal: s.pan[2], unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "pan_3", label: "High Pan", lo: -1.0, hi: 1.0, nominal: s.pan[3], unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "stereoize", label: "Stereoize", lo: 0.0, hi: 1.0, nominal: s.stereoize, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "solo", label: "Solo", lo: 0.0, hi: 4.0, nominal: sv, scale: .Choice, choices: "Off|Low|LowMid|HighMid|High", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: MultibandImager, v: [f32]) {
+        if v.len() < 15 { return }
+        let s = e.spec
+        s.cross_low_hz = v[0]; s.cross_mid_hz = v[1]; s.cross_high_hz = v[2]
+        for b in 0..4 { s.width[b] = v[3 + b]; s.pan[b] = v[7 + b] }
+        s.stereoize = v[11]
+        s.mix = v[12]
+        let si = clamp_f32(std.f32.floor(v[13] + 0.5), 0.0, 4.0).to_u64()
+        s.solo = if si == 1 { .Low } else if si == 2 { .LowMid } else if si == 3 { .HighMid } else if si == 4 { .High } else { .Off }
+        s.bypass = v[14] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MultibandImager {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MultibandImager, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            mbc_xo4_flush(mut e.xo_l)
+            mbc_xo4_flush(mut e.xo_r)
+            for k in 0..3 { e.ap1[k].flush(); e.ap2[k].flush() }
+        }
+
+        let sa = e.sm_a
+        let sa32 = sa.to_f32()
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+        let solo_idx: u64 = match e.spec.solo {
+            .Off => 4
+            .Low => 0
+            .LowMid => 1
+            .HighMid => 2
+            .High => 3
+        }
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            let bl = mbc_xo4_step(mut e.xo_l, xl.to_f64())
+            let br = mbc_xo4_step(mut e.xo_r, xr.to_f64())
+
+            e.st_cur = e.st_cur + sa * (e.st_tgt - e.st_cur)
+            e.mix_cur = e.mix_cur + sa32 * (mtgt - e.mix_cur)
+            let st = e.st_cur
+
+            let sum_l = 0.0
+            let sum_r = 0.0
+            let dry_l = 0.0
+            let dry_r = 0.0
+            for b in 0..4 {
+                e.w_cur[b] = e.w_cur[b] + sa * (e.w_tgt[b] - e.w_cur[b])
+                e.p_cur[b] = e.p_cur[b] + sa * (e.p_tgt[b] - e.p_cur[b])
+                let lb = bl[b]
+                let rb = br[b]
+                dry_l = dry_l + lb
+                dry_r = dry_r + rb
+
+                let m = 0.5 * (lb + rb)
+                let s = 0.5 * (lb - rb)
+                let w = e.w_cur[b]
+                if b > 0 && st > 1.0e-6 {
+                    let k = b - 1
+                    let d = e.ap2[k].step(e.ap1[k].step(m.to_f32())).to_f64()
+                    // Pure Side injection cancels identically when summed to mono (L + R).
+                    s = s + d * (MBI_STEREOIZE_GAIN * st * std.f64.min(w, 1.5))
+                }
+                let sw = s * w
+                let ol = m + sw
+                let or_v = m - sw
+                let p = e.p_cur[b]
+                if p > 0.0 {
+                    ol = ol * (1.0 - p)
+                } else if p < 0.0 {
+                    or_v = or_v * (1.0 + p)
+                }
+                if solo_idx == 4 || solo_idx == b {
+                    sum_l = sum_l + ol
+                    sum_r = sum_r + or_v
+                }
+            }
+
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(sum_l.to_f32())
+                    io.r[i] = arr_flush_out(sum_r.to_f32())
+                } else {
+                    let m64 = mx.to_f64()
+                    let dg = 1.0 - m64
+                    // Blend against phase-aligned LR4 sum to prevent crossover combing.
+                    io.l[i] = arr_flush_out((dry_l * dg + sum_l * m64).to_f32())
+                    io.r[i] = arr_flush_out((dry_r * dg + sum_r * m64).to_f32())
+                }
+            }
+        }
+    }
+
+    fn latency(_e: MultibandImager) -> u32 { 0u32 }
+    fn tail_s(_e: MultibandImager) -> f32 { 0.08 }
+}
