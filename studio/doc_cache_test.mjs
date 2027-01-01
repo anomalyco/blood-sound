@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   MAX_DOCS,
   clearDocs,
+  createDocLoader,
   projectDocUrls,
   pruneDocs,
   touchDoc,
@@ -19,33 +20,30 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-// Mirrors the cache lookup and commit guard in studio/web/js/api.js (doc()).
-function makeLoader(cache, maxEntries = MAX_DOCS) {
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function makeLoader(cache, maxEntries = MAX_DOCS, opts = {}) {
   let commits = 0;
-  function load(url, stamp, fetchPromise) {
-    let e = cache.get(url);
-    if (e && e.stamp === stamp) {
-      touchDoc(cache, url, e);
-      return { entry: e, done: Promise.resolve(false) };
-    }
-    if (!e) {
-      e = { value: undefined };
-      cache.set(url, e);
-      trimDocs(cache, maxEntries);
-    } else {
-      touchDoc(cache, url, e);
-    }
-    e.stamp = stamp;
-    const mark = (e.mark = {});
-    const done = fetchPromise.then((value) => {
-      if (e.mark !== mark || cache.get(url) !== e) return false;
-      e.value = value;
+  const queue = [];
+  const doc = createDocLoader(cache, {
+    maxEntries,
+    now: opts.now,
+    retryMs: opts.retryMs,
+    fetchDoc: () => {
+      const next = queue.shift();
+      assert.ok(next, "unexpected fetchDoc call");
+      return next;
+    },
+    onCommit: () => {
       commits++;
-      return true;
-    });
-    return { entry: e, done };
+    },
+  });
+  function load(url, stamp, fetchPromise) {
+    if (fetchPromise) queue.push(fetchPromise);
+    const value = doc(url, stamp);
+    return { entry: cache.get(url), value };
   }
-  return { load, getCommits: () => commits };
+  return { load, getCommits: () => commits, pendingFetches: () => queue.length };
 }
 
 const toUrl = (rel) => `/media/p1/${rel}`;
@@ -154,7 +152,7 @@ const toUrl = (rel) => `/media/p1/${rel}`;
   pruneDocs(cache, { takes: [], ideas: [] }, toUrl, 2);
   assert.equal(rPrune.entry.mark, null);
   dPrune.resolve({ stale: true });
-  assert.equal(await rPrune.done, false);
+  await flush();
   assert.equal(rPrune.entry.value, undefined);
   assert.equal(cache.has(toUrl("takes/old.json")), false);
 
@@ -163,22 +161,22 @@ const toUrl = (rel) => `/media/p1/${rel}`;
   const rLru = loader.load("/u/a", "s1", dLru.promise);
   const dB = deferred();
   const dC = deferred();
-  const rB = loader.load("/u/b", "s1", dB.promise);
-  const rC = loader.load("/u/c", "s1", dC.promise);
+  loader.load("/u/b", "s1", dB.promise);
+  loader.load("/u/c", "s1", dC.promise);
   assert.equal(cache.has("/u/a"), false);
   assert.equal(rLru.entry.mark, null);
   dLru.resolve({ stale: "a" });
-  assert.equal(await rLru.done, false);
+  await flush();
   assert.equal(rLru.entry.value, undefined);
 
   // 3c. Evicted by clearDocs.
   clearDocs(cache);
   dB.resolve({ stale: "b" });
   dC.resolve({ stale: "c" });
-  assert.equal(await rB.done, false);
-  assert.equal(await rC.done, false);
+  await flush();
   assert.equal(cache.size, 0);
   assert.equal(loader.getCommits(), 0);
+  assert.equal(loader.pendingFetches(), 0);
 }
 
 // 4. Same-URL reinsertion after eviction and same-URL stamp refresh.
@@ -197,13 +195,15 @@ const toUrl = (rel) => `/media/p1/${rel}`;
   assert.notEqual(r1.entry, r2.entry);
 
   d1.resolve({ rev: 1 });
-  assert.equal(await r1.done, false);
+  await flush();
   assert.equal(cache.get(url), r2.entry);
   assert.equal(r2.entry.value, undefined);
+  assert.equal(loader.getCommits(), 0);
 
   d2.resolve({ rev: 2 });
-  assert.equal(await r2.done, true);
+  await flush();
   assert.deepEqual(cache.get(url).value, { rev: 2 });
+  assert.equal(loader.getCommits(), 1);
 
   // Same-URL stamp refresh while an earlier refresh is still in flight.
   const d3 = deferred();
@@ -212,12 +212,43 @@ const toUrl = (rel) => `/media/p1/${rel}`;
   const r4 = loader.load(url, "v4", d4.promise);
   assert.equal(r3.entry, r4.entry);
   d3.resolve({ rev: 3 });
-  assert.equal(await r3.done, false);
+  await flush();
   assert.deepEqual(cache.get(url).value, { rev: 2 });
+  assert.equal(loader.getCommits(), 1);
   d4.resolve({ rev: 4 });
-  assert.equal(await r4.done, true);
+  await flush();
   assert.deepEqual(cache.get(url).value, { rev: 4 });
   assert.equal(loader.getCommits(), 2);
+  assert.equal(loader.pendingFetches(), 0);
+}
+
+// 5. Failed fetch records retry backoff and refetches once the window passes.
+{
+  let clock = 1000;
+  const cache = new Map();
+  const loader = makeLoader(cache, MAX_DOCS, { now: () => clock, retryMs: 8000 });
+  const url = toUrl("takes/t2.peaks.json");
+
+  assert.equal(loader.load("", "v1").value, null);
+  const dFail = deferred();
+  assert.equal(loader.load(url, "v1", dFail.promise).value, undefined);
+  dFail.reject(new Error("boom"));
+  await flush();
+  assert.equal(cache.get(url).value, null);
+  assert.equal(cache.get(url).retry, 9000);
+
+  // Within backoff window: returns cached null without starting a new fetch.
+  clock = 5000;
+  assert.equal(loader.load(url, "v1").value, null);
+
+  // Past backoff window: retries and commits the recovered value.
+  clock = 9001;
+  const dOk = deferred();
+  assert.equal(loader.load(url, "v1", dOk.promise).value, null);
+  dOk.resolve({ ok: true });
+  await flush();
+  assert.deepEqual(cache.get(url).value, { ok: true });
+  assert.equal(cache.get(url).retry, 0);
 }
 
 console.log("doc_cache_test: ok");

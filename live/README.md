@@ -34,6 +34,25 @@ node live/web/piano_worklet_test.mjs target/live/bs_piano.wasm
 
 Running `./scripts/sounds live-wasm` with its default output path also copies `LICENSE` and `THIRD-PARTY-NOTICES.md` into `target/live/` beside `bs_piano.wasm` (and `make -C live/macos/app` copies both into `Blood Piano.app/Contents/Resources/`). If you pass a custom `out.wasm` path or redistribute `bs_piano.wasm`, `libbs_piano.a`, or `Blood Piano.app`, ship both notice files with it because the engine embeds CC BY tables and measured room IRs.
 
+In the browser, serve `bs_piano.wasm` beside [piano_worklet.js](web/piano_worklet.js) and start it from a click or key press:
+
+```js
+const ctx = new AudioContext();
+await ctx.audioWorklet.addModule("piano_worklet.js");
+const piano = new AudioWorkletNode(ctx, "blood-piano-processor", {
+  numberOfInputs: 0,
+  outputChannelCount: [2],
+});
+piano.connect(ctx.destination);
+
+piano.port.onmessage = ({ data }) => {
+  // kind 1 is note on, data1 is the MIDI key, data2 is the velocity
+  if (data.type === "ready") piano.port.postMessage({ type: "event", kind: 1, data1: 60, data2: 96 });
+};
+const wasmBytes = await (await fetch("bs_piano.wasm")).arrayBuffer();
+piano.port.postMessage({ type: "init", wasmBytes, model: 0 }); // model 0 is jazz_grand
+```
+
 ## Usage
 
 ```sh

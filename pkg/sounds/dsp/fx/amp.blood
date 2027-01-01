@@ -1,0 +1,779 @@
+/// Rate-aware, zero-allocation high-gain tube amplifier and 2048-tap minimum-phase speaker-cabinet
+/// IR convolver (`Amp`).
+///
+/// Signal chain per channel:
+///   1. Non-finite input guard and fast hysteresis noise gate keyed off the pre-gain clean DI
+///      (VCA applied post-power-amp, pre-cabinet, so staccato gaps clamp dead quiet cleanly).
+///   2. Optional `BassBiAmp` phase-coherent parallel split: full-range warm-compressed clean path
+///      blended with a 320 Hz high-passed, oversampled tube-driven grit branch (zero crossover dip).
+///   3. 8x oversampled (at 44.1/48 kHz; 4x at 88.2/96 kHz; 2x at 176.4/192 kHz) tightening
+///      asymmetric-diode pre-boost (720 Hz HPF + 4.5 kHz LPF), 4-stage cascaded Koren/softplus
+///      3/2-power triode preamp (coupling HPFs, cathode-bypass shelves, cold-biased 3rd stage,
+///      dynamic grid-conduction bias shift, and Miller LPFs), exact 3rd-order bilinear-transformed
+///      passive 3-band RC tone stack, and push-pull Class-AB power amp with dynamic B+ supply sag.
+///   4. Post-decimation DC blocker, reactive-load negative-feedback `resonance` and `presence`,
+///      output-transformer LPF, and a zero-latency 2048-tap minimum-phase cabinet IR [[Convolver]]
+///      (resampled cleanly at non-48 kHz rates in `prepare`).
+namespace sounds
+
+priv const FA_WANT_OS_HZ: u32 = 352800u32
+priv const FA_DC_HZ: f32 = 14.0
+priv const FA_GATE_OFF_DB: f32 = -90.0
+priv const FA_GATE_HYST_DB: f32 = 6.0
+priv const FA_BASS_GRIT_HZ: f32 = 320.0
+priv const FA_BUTTER_Q: f32 = 0.70710678
+
+/// Preamp and tone-stack voicing for [[Amp]].
+@derive(Copy, Eq, Show)
+pub enum AmpVoicing {
+    /// Open, punchy, dynamic medium-gain drive.
+    Crunch
+    /// Tight, biting, aggressive 4-stage cascaded lead voicing with cold-biased 3rd stage.
+    ClassicThrash
+    /// Deeper, tighter, slightly scooped modern 4-stage high-gain voicing.
+    ModernHighGain
+    /// Phase-coherent parallel bass bi-amp: warm compressed full-range body + tube-driven HF grit.
+    BassBiAmp
+}
+
+/// Speaker cabinet and microphone voicing for [[Amp]].
+@derive(Copy, Eq, Show)
+pub enum CabVoicing {
+    /// Direct amplifier output with no cabinet filtering.
+    Bypass
+    /// Measured oversized closed-back 4x12, bright on-axis dynamic mic (2048-tap min-phase IR).
+    Closed4x12Bright
+    /// Measured oversized closed-back 4x12, fuller/darker second speaker for L/R double-tracking.
+    Closed4x12Dark
+    /// Sealed 8x10 bass enclosure (2048-tap min-phase IR): punchy 60-160 Hz, 1.2 kHz growl, steep roll-off.
+    Sealed8x10Bass
+}
+
+/// Declarative configuration for [[Amp]] (<= 56 bytes, `Copy`, fits inside [[Fx]] <= 64 bytes).
+@derive(Copy, Eq, Show)
+pub struct AmpSpec {
+    pub voicing: AmpVoicing = .ClassicThrash
+    pub cab: CabVoicing = .Closed4x12Bright
+    /// Preamp drive in `[0, 1]`.
+    pub gain: f32 = 0.72
+    /// Tightening mid-focused pre-boost in `[0, 1]`.
+    pub boost: f32 = 0.65
+    /// Passive tone-stack bass in `[0, 1]`.
+    pub bass: f32 = 0.55
+    /// Passive tone-stack mid in `[0, 1]`.
+    pub mid: f32 = 0.48
+    /// Passive tone-stack treble in `[0, 1]`.
+    pub treble: f32 = 0.62
+    /// Power-amp high-frequency edge in `[0, 1]`.
+    pub presence: f32 = 0.58
+    /// Power-amp low-frequency damping bump in `[0, 1]`.
+    pub resonance: f32 = 0.52
+    /// Dynamic power-supply sag in `[0, 1]`.
+    pub sag: f32 = 0.28
+    /// Pre-gain-keyed noise gate open threshold in dBFS (`<= -90` disables).
+    pub gate_db: f32 = -58.0
+    /// Output level trim in dB.
+    pub out_db: f32 = -6.0
+    /// Push-pull power-amp drive in `[0, 1]`.
+    pub master: f32 = 0.65
+}
+
+/// Precomputed per-stage Koren/softplus 3/2-power triode coefficients (shared across L and R).
+@derive(Copy)
+priv struct FaStageProfile {
+    drive: f32 = 1.0
+    vg: f32 = 1.0
+    kg: f32 = 2.6
+    inv_kg: f32 = 0.3846154
+    vc: f32 = 1.0
+    kc: f32 = 2.6
+    inv_kc: f32 = 0.3846154
+    ip0: f32 = 1.0
+    inv_norm: f32 = 1.0
+    shift: f32 = 0.08
+    ck_gain: f32 = 0.0
+}
+
+/// Precomputed scalar runtime parameters for [[Amp]] (borrowed read-only, > 64 bytes).
+priv struct FaTuning {
+    in_gain: f32 = 1.0
+    boost_amt: f32 = 0.0, boost_drv: f32 = 1.0, boost_zero: f32 = 0.0, bright_mix: f32 = 0.0
+    pa_drive: f32 = 1.0, sag_amt: f32 = 0.0, sag_att: f32 = 0.001, sag_rel: f32 = 0.0001
+    bias_att: f32 = 0.001, bias_rel: f32 = 0.0001
+    gate_on: bool = false, gate_open_lin: f32 = 0.0, gate_close_lin: f32 = 0.0
+    det_att: f32 = 0.1, det_rel: f32 = 0.001, gate_att: f32 = 0.05, gate_rel: f32 = 0.001
+    lf_att: f32 = 0.01, lf_rel: f32 = 0.001, lf_gain: f32 = 1.0, hf_gain: f32 = 0.45, out_lin: f32 = 0.5
+    cab_trim: f32 = 0.36
+    cab_idx: u8 = 1u8
+    is_bass: bool = false
+    has_cab: bool = true
+    tone: FaToneCoeffs = FaToneCoeffs {}
+}
+
+/// Per-channel runtime filter, envelope, and cabinet-convolver state for [[Amp]].
+priv struct FaChan {
+    up1: HalfbandPoly = HalfbandPoly {}, up2: HalfbandPoly = HalfbandPoly {}, up3: HalfbandPoly = HalfbandPoly {}
+    dn1: HalfbandPoly = HalfbandPoly {}, dn2: HalfbandPoly = HalfbandPoly {}, dn3: HalfbandPoly = HalfbandPoly {}
+    bst_hp: RatePole = RatePole {}, bst_lp: RatePole = RatePole {}, bright_hp: RatePole = RatePole {}
+    // 4 cascaded triode stages (at os_rate): coupling HPF, cathode-bypass shelf HPF, Miller LPF.
+    st_hp: [RatePole; 4] = [RatePole {}; 4]
+    st_ck: [RatePole; 4] = [RatePole {}; 4]
+    st_lp: [RatePole; 4] = [RatePole {}; 4]
+    st_env: [f32; 4] = [0.0; 4]
+    // Ultrasonic anti-alias guards inside os_rate.
+    mid_aa: RateBiquad = RateBiquad {}
+    post_aa: RateBiquad = RateBiquad {}
+    // Exact 3rd-order passive 3-band RC tone stack (at os_rate, ahead of power amp).
+    ts: FaToneState = FaToneState {}
+    sag_env: f32 = 0.0
+    // Post-decimation DC blocker, reactive-load resonance/depth, presence, and output-transformer LPF.
+    dc: RateDc = RateDc {}
+    depth: RateBiquad = RateBiquad {}
+    reso: RateBiquad = RateBiquad {}
+    pres: RateBiquad = RateBiquad {}
+    ot_lp: RateBiquad = RateBiquad {}
+    // BassBiAmp parallel grit pre/post HPFs and clean-path gentle LPF.
+    bg_pre: RateBiquad = RateBiquad {}
+    bg_post: RateBiquad = RateBiquad {}
+    bc_lp: RateBiquad = RateBiquad {}
+    lf_env_gr: f32 = 0.0
+    det_env: f32 = 0.0, gate_g: f32 = 1.0, gate_open: bool = false
+    // Pre-prepared zero-latency 2048-tap cabinet IR convolvers (zero-alloc live switching).
+    cab_bright: Convolver = Convolver.new()
+    cab_dark: Convolver = Convolver.new()
+    cab_bass: Convolver = Convolver.new()
+}
+
+/// Rate-aware stereo high-gain tube amplifier and speaker cabinet [[Effect]].
+pub struct Amp {
+    priv spec: AmpSpec
+    priv rate: SampleRate
+    priv os_rate: SampleRate
+    priv factor: u64
+    priv stages: [FaStageProfile; 4]
+    priv tune: FaTuning
+    priv left: FaChan
+    priv right: FaChan
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_c01(x: f32, fallback: f32) -> f32 {
+    clamp_f32(fa_finite(x, fallback), 0.0, 1.0)
+}
+
+/// Branchless, strictly C-infinity algebraic softplus `0.5 * (z + sqrt(z^2 + 1))` (smooth Koren knee).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_softplus(z: f32) -> f32 {
+    let zc = clamp_f32(z, -1.0e4, 1.0e4)
+    0.5 * (zc + std.f32.sqrt(zc * zc + 1.0))
+}
+
+/// C-infinity anti-parallel Shockley-diode soft clipper (`asinh` inverse of `sinh` with soft ceiling).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_diode(x: f32) -> f32 {
+    let xc = clamp_f32(x, -40.0, 40.0)
+    let a = std.f32.ln(xc + std.f32.sqrt(xc * xc + 1.0))
+    let s = 0.42 * a
+    s / std.f32.sqrt(1.0 + 0.55 * s * s)
+}
+
+/// Raw Koren/Child-Langmuir 3/2-power triode plate current with soft grid-current clamping at `vg`
+/// and smooth cutoff at `-vc`. Strictly monotonic and C-infinity everywhere.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_triode_raw(u: f32, vg: f32, kg: f32, inv_kg: f32, vc: f32, kc: f32, inv_kc: f32) -> f32 {
+    let xg = u - inv_kg * fa_softplus(kg * (u - vg))
+    let p = inv_kc * fa_softplus(kc * (xg + vc))
+    p * std.f32.sqrt(p + 1.0e-5)
+}
+
+/// Smooth C-infinity push-pull Class-AB power-tube + output-transformer saturation.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_power_sat(u: f32) -> f32 {
+    let u2 = u * u
+    // Slight matched-pair asymmetry for warm 2nd-harmonic body without harshness.
+    let s = u / std.f32.sqrt(1.0 + u2)
+    let k = 1.0 + 0.035 * s
+    let ku = k * u
+    // Gentle linear-to-soft-clip shoulder preserves pick-attack crest factor.
+    let ku2 = ku * ku
+    u / std.f32.sqrt(1.0 + ku2 * (0.65 + 0.35 * ku2 / (1.0 + ku2)))
+}
+
+priv fn fa_make_stage(drive: f32, vg: f32, kg: f32, vc: f32, kc: f32, shift: f32, ck_db: f32) -> FaStageProfile {
+    let ikg = 1.0 / kg
+    let ikc = 1.0 / kc
+    let ip0 = fa_triode_raw(0.0, vg, kg, ikg, vc, kc, ikc)
+    let ip_hi = fa_triode_raw(vg + 4.0, vg, kg, ikg, vc, kc, ikc)
+    let span = std.num.max(0.25, 0.5 * ip_hi)
+    let ck_gain = if ck_db > 0.01 { db_to_lin(ck_db) - 1.0 } else { 0.0 }
+    FaStageProfile { drive, vg, kg, inv_kg: ikg, vc, kc, inv_kc: ikc, ip0, inv_norm: 1.0 / span, shift, ck_gain }
+}
+
+priv fn fa_set_chan_filters(
+    mut ch: FaChan, rate: SampleRate, os_rate: SampleRate,
+    hp_hz: [f32; 4], ck_hz: [f32; 4], lp_hz: [f32; 4], bst_hp_hz: f32,
+    depth: RateBiquad, reso: RateBiquad, pres: RateBiquad, ot_lp: RateBiquad,
+) {
+    ch.bst_hp.set_lp(os_rate, bst_hp_hz)
+    ch.bst_lp.set_lp(os_rate, 4500.0)
+    ch.bright_hp.set_lp(os_rate, 1800.0)
+    for k in 0..4 {
+        ch.st_hp[k].set_lp(os_rate, hp_hz[k])
+        ch.st_ck[k].set_lp(os_rate, ck_hz[k])
+        ch.st_lp[k].set_lp(os_rate, lp_hz[k])
+    }
+    ch.mid_aa.set_coeffs(RateBiquad.lowpass(os_rate, 11500.0, FA_BUTTER_Q))
+    ch.post_aa.set_coeffs(RateBiquad.lowpass(os_rate, 14500.0, FA_BUTTER_Q))
+    ch.depth.set_coeffs(depth)
+    ch.reso.set_coeffs(reso)
+    ch.pres.set_coeffs(pres)
+    ch.ot_lp.set_coeffs(ot_lp)
+    let bhp = RateBiquad.highpass(rate, FA_BASS_GRIT_HZ, FA_BUTTER_Q)
+    ch.bg_pre.set_coeffs(bhp)
+    ch.bg_post.set_coeffs(bhp)
+    ch.bc_lp.set_coeffs(RateBiquad.lowpass(rate, 3600.0, 0.65))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fa_recalc(mut a: Amp) {
+    let s = a.spec
+    let g = fa_c01(s.gain, 0.72)
+    let bst = fa_c01(s.boost, 0.65)
+    let bass = fa_c01(s.bass, 0.55)
+    let mid = fa_c01(s.mid, 0.48)
+    let treb = fa_c01(s.treble, 0.62)
+    let pres = fa_c01(s.presence, 0.58)
+    let reso = fa_c01(s.resonance, 0.52)
+    let sag = fa_c01(s.sag, 0.28)
+    let mst = fa_c01(s.master, 0.65)
+    let gate_db = clamp_f32(fa_finite(s.gate_db, -58.0), -96.0, 0.0)
+    let out_db = clamp_f32(fa_finite(s.out_db, -6.0), -36.0, 18.0)
+
+    // Real inter-stage coupling-cap HPFs (gentle; bass tightening comes from cathode-bypass shelves
+    // and the optional pre-boost, never from a 4-pole 340 Hz cliff!).
+    let hp_hz: [f32; 4] = match s.voicing {
+        .Crunch => [24.0, 38.0, 48.0, 32.0]
+        .ClassicThrash => [28.0, 58.0, 68.0, 42.0]
+        .ModernHighGain => [32.0, 72.0, 82.0, 46.0]
+        .BassBiAmp => [90.0, 140.0, 160.0, 100.0]
+    }
+    // Cathode-bypass shelf corner frequencies (R_k || C_k).
+    let ck_hz: [f32; 4] = match s.voicing {
+        .Crunch => [220.0, 420.0, 300.0, 260.0]
+        .ClassicThrash => [280.0, 540.0, 400.0, 340.0]
+        .ModernHighGain => [320.0, 620.0, 420.0, 380.0]
+        .BassBiAmp => [360.0, 650.0, 500.0, 400.0]
+    }
+    // Grid-stopper / Miller-capacitance / plate-snubber LPFs.
+    let lp_hz: [f32; 4] = match s.voicing {
+        .Crunch => [11500.0, 9200.0, 7800.0, 7000.0]
+        .ClassicThrash => [11200.0, 8600.0, 6800.0, 6200.0]
+        .ModernHighGain => [11600.0, 9000.0, 7000.0, 6400.0]
+        .BassBiAmp => [8200.0, 6400.0, 5400.0, 4800.0]
+    }
+
+    // 4-stage preamp with warm V1a, driven V1b, COLD-BIASED V2a (stage 3: small vc, large vg!),
+    // and hot-biased V2b driver. Calibrated to ~56-64 dB small-signal gain at nominal drive so
+    // real instrument-level DIs sustain musically without amplifying quiet gaps into a hiss wall.
+    let g2 = g * g
+    a.stages = match s.voicing {
+        .Crunch => [
+            fa_make_stage(1.4 + 1.8 * g, 1.05, 2.2, 1.15, 2.1, 0.08, 3.8),
+            fa_make_stage(1.2 + 1.8 * g, 0.92, 2.3, 0.85, 2.3, 0.10, 3.4),
+            fa_make_stage(1.0 + 1.2 * g2, 1.30, 2.1, 0.55, 2.5, 0.08, 0.0),
+            fa_make_stage(1.0 + 0.9 * g2, 1.00, 2.2, 0.95, 2.2, 0.06, 2.0),
+        ]
+        .ClassicThrash => [
+            fa_make_stage(1.8 + 2.5 * g, 1.00, 2.3, 1.10, 2.2, 0.09, 4.4),
+            fa_make_stage(1.6 + 3.0 * g, 0.88, 2.4, 0.82, 2.4, 0.15, 4.0),
+            // Cold clipper (39k unbypassed cathode): firm smooth cutoff, wide positive swing.
+            fa_make_stage(1.4 + 2.4 * g, 1.48, 2.1, 0.34, 2.7, 0.12, 0.0),
+            fa_make_stage(1.2 + 1.9 * g2, 0.92, 2.4, 0.78, 2.4, 0.12, 2.6),
+        ]
+        .ModernHighGain => [
+            fa_make_stage(2.0 + 2.8 * g, 0.98, 2.3, 1.08, 2.2, 0.10, 4.8),
+            fa_make_stage(1.7 + 3.3 * g, 0.85, 2.5, 0.78, 2.4, 0.17, 4.4),
+            // Tighter cold clipper for aggressive modern chug and note separation.
+            fa_make_stage(1.5 + 2.7 * g, 1.52, 2.1, 0.30, 2.8, 0.13, 0.0),
+            fa_make_stage(1.3 + 2.1 * g2, 0.90, 2.4, 0.75, 2.4, 0.13, 2.8),
+        ]
+        .BassBiAmp => [
+            fa_make_stage(1.3 + 1.8 * g, 1.05, 2.1, 1.10, 2.1, 0.07, 2.6),
+            fa_make_stage(1.2 + 2.0 * g, 0.95, 2.2, 0.82, 2.3, 0.10, 2.2),
+            fa_make_stage(1.0 + 1.4 * g, 1.25, 2.1, 0.58, 2.4, 0.08, 0.0),
+            fa_make_stage(1.0 + 1.0 * g2, 1.00, 2.2, 0.92, 2.2, 0.06, 1.2),
+        ]
+    }
+
+    // Exact 3rd-order passive 3-band RC tone stack (textbook RC component values, ohms & farads).
+    let (r4, c1, c2, c3, mk): (f64, f64, f64, f64, f64) = match s.voicing {
+        .Crunch => (33.0e3, 470.0e-12, 22.0e-9, 22.0e-9, 2.15)
+        .ClassicThrash => (47.0e3, 250.0e-12, 22.0e-9, 22.0e-9, 2.55)
+        .ModernHighGain => (56.0e3, 390.0e-12, 22.0e-9, 22.0e-9, 2.65)
+        .BassBiAmp => (33.0e3, 250.0e-12, 47.0e-9, 47.0e-9, 2.10)
+    }
+    let tone = fa_tone_design(a.os_rate, FaToneCircuit { r1: 250.0e3, r2: 1.0e6, r3: 25.0e3, r4, c1, c2, c3 }, bass, mid, treb, mk)
+
+    // Reactive-load power-amp NFB: broad low-end depth + ~105 Hz speaker resonance bump,
+    // ~2.6-3.2 kHz voice-coil inductance / presence lift, and output-transformer HF roll-off.
+    let is_bass = s.voicing is .BassBiAmp
+    let depth_bq = if is_bass {
+        RateBiquad.low_shelf(a.rate, 110.0, 0.72, (bass - 0.5) * 8.0 + reso * 2.5)
+    } else {
+        let d_db = 1.8 + reso * 4.8 + (if s.voicing is .ModernHighGain { 1.2 } else { 0.0 })
+        RateBiquad.low_shelf(a.rate, 245.0, 0.66, d_db)
+    }
+    let reso_hz: f32 = if is_bass { 78.0 } else if s.voicing is .ModernHighGain { 102.0 } else { 110.0 }
+    let reso_db: f32 = if is_bass { reso * 4.0 } else { 0.5 + reso * 3.6 }
+    let reso_bq = RateBiquad.peak(a.rate, reso_hz, if is_bass { 1.05 } else { 0.95 }, reso_db)
+    let pres_hz: f32 = if is_bass { 2200.0 } else { 3150.0 }
+    let pres_db: f32 = if is_bass { (pres - 0.45) * 8.0 } else { (pres - 0.25) * 11.0 }
+    let pres_bq = RateBiquad.peak(a.rate, pres_hz, 0.72, pres_db)
+    let ot_hz: f32 = if is_bass { 6200.0 } else if s.voicing is .Crunch { 10200.0 } else { 9400.0 }
+    let ot_bq = RateBiquad.lowpass(a.rate, std.num.min(ot_hz, 0.44 * a.rate.hz_f32()), 0.64)
+
+    let bst_hp_hz: f32 = if is_bass { 520.0 } else if s.voicing is .ModernHighGain { 740.0 } else { 720.0 }
+    fa_set_chan_filters(mut a.left, a.rate, a.os_rate, hp_hz, ck_hz, lp_hz, bst_hp_hz, depth_bq, reso_bq, pres_bq, ot_bq)
+    fa_set_chan_filters(mut a.right, a.rate, a.os_rate, hp_hz, ck_hz, lp_hz, bst_hp_hz, depth_bq, reso_bq, pres_bq, ot_bq)
+
+    let (cidx, ctrim) = match s.cab {
+        .Bypass => (0u8, 0.42f32)
+        .Closed4x12Bright => (1u8, 0.16f32)
+        .Closed4x12Dark => (2u8, 0.15f32)
+        .Sealed8x10Bass => (3u8, 0.16f32)
+    }
+    let gate_on = gate_db > FA_GATE_OFF_DB
+    let in_gain: f32 = match s.voicing {
+        .Crunch => 1.40
+        .ClassicThrash => 2.15
+        .ModernHighGain => 2.45
+        .BassBiAmp => 1.20
+    }
+    a.tune = FaTuning {
+        in_gain,
+        boost_amt: bst,
+        boost_drv: 1.2 + 3.8 * bst,
+        boost_zero: fa_diode(0.10),
+        bright_mix: match s.voicing {
+            .Crunch => 0.18 * (1.0 - 0.5 * g)
+            .ClassicThrash => 0.32 * (1.0 - 0.35 * g)
+            .ModernHighGain => 0.28 * (1.0 - 0.35 * g)
+            .BassBiAmp => 0.12
+        },
+        pa_drive: 0.36 + 0.72 * mst,
+        sag_amt: sag,
+        sag_att: a.os_rate.smooth_alpha(14.0, 1),
+        sag_rel: a.os_rate.smooth_alpha(160.0, 1),
+        bias_att: a.os_rate.smooth_alpha(6.0, 1),
+        bias_rel: a.os_rate.smooth_alpha(65.0, 1),
+        gate_on,
+        gate_open_lin: if gate_on { db_to_lin(gate_db) } else { 0.0 },
+        gate_close_lin: if gate_on { db_to_lin(gate_db - FA_GATE_HYST_DB) } else { 0.0 },
+        det_att: a.rate.smooth_alpha(0.15, 1),
+        det_rel: a.rate.smooth_alpha(22.0, 1),
+        gate_att: a.rate.smooth_alpha(0.4, 1),
+        gate_rel: a.rate.smooth_alpha(38.0, 1),
+        lf_att: a.rate.smooth_alpha(6.0, 1),
+        lf_rel: a.rate.smooth_alpha(95.0, 1),
+        lf_gain: 1.15,
+        hf_gain: 0.18 + 0.42 * g,
+        out_lin: db_to_lin(out_db),
+        cab_trim: ctrim,
+        cab_idx: cidx,
+        is_bass,
+        has_cab: cidx != 0u8,
+        tone,
+    }
+}
+
+priv fn fa_reset_chan(mut ch: FaChan, gate_on: bool) {
+    ch.up1.reset(); ch.up2.reset(); ch.up3.reset()
+    ch.dn1.reset(); ch.dn2.reset(); ch.dn3.reset()
+    ch.bst_hp.reset(); ch.bst_lp.reset(); ch.bright_hp.reset()
+    for k in 0..4 {
+        ch.st_hp[k].reset()
+        ch.st_ck[k].reset()
+        ch.st_lp[k].reset()
+        ch.st_env[k] = 0.0
+    }
+    ch.mid_aa.reset(); ch.post_aa.reset()
+    fa_tone_reset(mut ch.ts)
+    ch.sag_env = 0.0
+    ch.dc.reset(); ch.depth.reset(); ch.reso.reset(); ch.pres.reset(); ch.ot_lp.reset()
+    ch.bg_pre.reset(); ch.bg_post.reset(); ch.bc_lp.reset()
+    ch.lf_env_gr = 0.0
+    ch.det_env = 0.0
+    ch.gate_g = if gate_on { 0.0 } else { 1.0 }
+    ch.gate_open = !gate_on
+    ch.cab_bright.reset(); ch.cab_dark.reset(); ch.cab_bass.reset()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_flush_chan(mut ch: FaChan) {
+    ch.bst_hp.flush(); ch.bst_lp.flush(); ch.bright_hp.flush()
+    for k in 0..4 {
+        ch.st_hp[k].flush()
+        ch.st_ck[k].flush()
+        ch.st_lp[k].flush()
+        ch.st_env[k] = denorm_guard(fa_finite(ch.st_env[k], 0.0))
+    }
+    ch.mid_aa.flush(); ch.post_aa.flush()
+    fa_tone_flush(mut ch.ts)
+    ch.sag_env = denorm_guard(fa_finite(ch.sag_env, 0.0))
+    ch.dc.flush(); ch.depth.flush(); ch.reso.flush(); ch.pres.flush(); ch.ot_lp.flush()
+    ch.bg_pre.flush(); ch.bg_post.flush(); ch.bc_lp.flush()
+    ch.lf_env_gr = denorm_guard(fa_finite(ch.lf_env_gr, 0.0))
+    ch.det_env = denorm_guard(fa_finite(ch.det_env, 0.0))
+    ch.gate_g = denorm_guard(fa_finite(ch.gate_g, 0.0))
+}
+
+/// One oversampled step: tightening diode pre-boost, 4-stage cascaded Koren triode preamp
+/// (with cathode-bypass shelves and cold-biased 3rd stage), exact passive 3-band RC tone stack,
+/// and push-pull Class-AB power amp with dynamic B+ sag.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_step_os(mut ch: FaChan, x_in: f32, stages: [FaStageProfile; 4], t: FaTuning) -> f32 {
+    let v = x_in * t.in_gain
+    if t.boost_amt > 0.001 {
+        // Non-inverting overdrive: 720 Hz HPF inside the diode-clipped feedback branch keeps
+        // low-end fundamentals tight while preserving a clean unity-ish floor below 720 Hz.
+        let mid_hp = ch.bst_hp.step_hp(v)
+        let clipped = fa_diode(mid_hp * t.boost_drv + 0.10) - t.boost_zero
+        let boosted = ch.bst_lp.step_lp(0.55 * v + 1.15 * clipped)
+        v = v + t.boost_amt * (boosted - v)
+    }
+    for k in 0..4 {
+        let sp = stages[k]
+        let c = ch.st_hp[k].step_hp(v)
+        // Cathode-bypass high shelf: boosts mids/highs above ck_hz without shelving bass to -inf.
+        let sh = if sp.ck_gain > 0.0 { c + sp.ck_gain * ch.st_ck[k].step_hp(c) } else { c }
+        let br = if k == 1 && t.bright_mix > 0.001 { sh + t.bright_mix * ch.bright_hp.step_hp(sh) } else { sh }
+        let g_in = br * sp.drive
+        // Dynamic grid-conduction bias shift (blocking-style tightening on positive peaks).
+        let over = if g_in > sp.vg * 0.5 { g_in - sp.vg * 0.5 } else { 0.0 }
+        let env = ch.st_env[k]
+        let ba = if over > env { t.bias_att } else { t.bias_rel }
+        let next_env = clamp_f32(env + ba * (over - env), 0.0, 3.0)
+        ch.st_env[k] = next_env
+        let u = g_in - sp.shift * clamp_f32(next_env, 0.0, 1.5)
+        // Common-cathode polarity inversion alternates which half-cycle hits cutoff vs grid clamp.
+        let ip = fa_triode_raw(u, sp.vg, sp.kg, sp.inv_kg, sp.vc, sp.kc, sp.inv_kc)
+        let y = -((ip - sp.ip0) * sp.inv_norm)
+        v = ch.st_lp[k].step_lp(y)
+        if k == 1 {
+            v = ch.mid_aa.step(v)
+        }
+    }
+    // Exact 3rd-order passive 3-band RC tone stack.
+    v = fa_tone_step(mut ch.ts, t.tone, v)
+    // Push-pull Class-AB power amp with dynamic B+ supply sag.
+    let ax = v.abs()
+    let sa = if ax > ch.sag_env { t.sag_att } else { t.sag_rel }
+    ch.sag_env = clamp_f32(ch.sag_env + sa * (ax - ch.sag_env), 0.0, 4.0)
+    let rail = 1.0 / (1.0 + t.sag_amt * 0.42 * ch.sag_env)
+    let pa_out = rail * fa_power_sat(v * t.pa_drive / rail)
+    ch.post_aa.step(pa_out)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_run_oversampled(mut ch: FaChan, fac: u64, x: f32, stages: [FaStageProfile; 4], t: FaTuning) -> f32 {
+    if fac == 1 { return fa_step_os(mut ch, x, stages, t) }
+    if fac == 2 {
+        let (x0, x1) = ch.up1.upsample(x)
+        let y0 = fa_step_os(mut ch, x0, stages, t)
+        let y1 = fa_step_os(mut ch, x1, stages, t)
+        return ch.dn1.downsample(y0, y1)
+    }
+    let (xa, xb) = ch.up1.upsample(x)
+    let (x0, x1) = ch.up2.upsample(xa)
+    let (x2, x3) = ch.up2.upsample(xb)
+    if fac == 4 {
+        let y0 = fa_step_os(mut ch, x0, stages, t)
+        let y1 = fa_step_os(mut ch, x1, stages, t)
+        let y2 = fa_step_os(mut ch, x2, stages, t)
+        let y3 = fa_step_os(mut ch, x3, stages, t)
+        return ch.dn1.downsample(ch.dn2.downsample(y0, y1), ch.dn2.downsample(y2, y3))
+    }
+    let (a0, a1) = ch.up3.upsample(x0); let (a2, a3) = ch.up3.upsample(x1)
+    let (a4, a5) = ch.up3.upsample(x2); let (a6, a7) = ch.up3.upsample(x3)
+    let y0 = ch.dn3.downsample(fa_step_os(mut ch, a0, stages, t), fa_step_os(mut ch, a1, stages, t))
+    let y1 = ch.dn3.downsample(fa_step_os(mut ch, a2, stages, t), fa_step_os(mut ch, a3, stages, t))
+    let y2 = ch.dn3.downsample(fa_step_os(mut ch, a4, stages, t), fa_step_os(mut ch, a5, stages, t))
+    let y3 = ch.dn3.downsample(fa_step_os(mut ch, a6, stages, t), fa_step_os(mut ch, a7, stages, t))
+    ch.dn1.downsample(ch.dn2.downsample(y0, y1), ch.dn2.downsample(y2, y3))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_step_cab(mut ch: FaChan, x: f32, t: FaTuning) -> f32 {
+    let y = match t.cab_idx {
+        1u8 => ch.cab_bright.step(x)
+        2u8 => ch.cab_dark.step(x)
+        3u8 => ch.cab_bass.step(x)
+        _ => x
+    }
+    y * t.cab_trim
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fa_step_chan(mut ch: FaChan, fac: u64, x_raw: f32, stages: [FaStageProfile; 4], t: FaTuning) -> f32 {
+    let x = if std.f32.is_finite(x_raw) { clamp_f32(x_raw, -8.0, 8.0) } else { 0.0 }
+    // Smart hysteresis noise gate keyed off the pre-gain clean DI.
+    let gg: f32 = if t.gate_on {
+        let ax = x.abs()
+        let da = if ax > ch.det_env { t.det_att } else { t.det_rel }
+        ch.det_env = ch.det_env + da * (ax - ch.det_env)
+        if ch.det_env >= t.gate_open_lin { ch.gate_open = true }
+        else if ch.det_env <= t.gate_close_lin { ch.gate_open = false }
+        let tgt: f32 = if ch.gate_open { 1.0 } else { 0.0 }
+        let ga = if tgt > ch.gate_g { t.gate_att } else { t.gate_rel }
+        ch.gate_g = ch.gate_g + ga * (tgt - ch.gate_g)
+        if ch.gate_g < 1.0e-6 { ch.gate_g = 0.0 }
+        ch.gate_g
+    } else {
+        1.0
+    }
+
+    let pre_in = if t.gate_on && gg == 0.0 { 0.0 } else { x }
+    let amp_y = if t.is_bass {
+        // Phase-coherent parallel bass bi-amp: full-range warm-compressed clean path (zero 220 Hz
+        // crossover cancellation!) blended with a 320 Hz high-passed tube-driven grit branch.
+        let cl = ch.bc_lp.step(pre_in)
+        let cl_db = lin_to_db(cl.abs().to_f64())
+        let over = cl_db - (-14.0)
+        let tgt_gr = if over > 0.0 { 0.55 * over } else { 0.0 }
+        let la = if tgt_gr > ch.lf_env_gr { t.lf_att } else { t.lf_rel }
+        ch.lf_env_gr = ch.lf_env_gr + la * (tgt_gr - ch.lf_env_gr)
+        let cl_comp = cl * db_to_lin(2.5 - ch.lf_env_gr)
+        let cl_warm = fa_power_sat(cl_comp * 1.15)
+        let hf_in = ch.bg_pre.step(pre_in)
+        let hf_drv = ch.bg_post.step(fa_run_oversampled(mut ch, fac, hf_in, stages, t))
+        ch.dc.step(t.lf_gain * cl_warm + t.hf_gain * hf_drv)
+    } else {
+        let drv = fa_run_oversampled(mut ch, fac, pre_in, stages, t)
+        ch.dc.step(drv)
+    }
+
+    let nfb = ch.ot_lp.step(ch.pres.step(ch.reso.step(ch.depth.step(amp_y)))) * gg
+    let out = fa_step_cab(mut ch, nfb, t) * t.out_lin
+    if std.f32.is_finite(out) { out } else { 0.0 }
+}
+
+/// Builds a new [[Amp]] from `spec` (call `prepare` before processing).
+pub fn Amp.new(spec: AmpSpec) -> Amp {
+    let r = SampleRate.studio()
+    let a = Amp {
+        spec, rate: r, os_rate: r, factor: 1,
+        stages: [FaStageProfile {}; 4], tune: FaTuning {}, left: FaChan {}, right: FaChan {},
+    }
+    fa_recalc(mut a)
+    a
+}
+
+/// Updates live [[AmpSpec]] parameters without allocating or clearing filter state.
+@budget(max_heap_allocs: 0)
+pub fn Amp.set_spec(mut a: Amp, spec: AmpSpec) {
+    a.spec = spec
+    fa_recalc(mut a)
+}
+
+/// Returns the active oversampling factor (`8`, `4`, `2`, or `1`).
+@inline
+pub fn Amp.factor(a: Amp) -> u64 { a.factor }
+
+/// Returns the current [[AmpSpec]].
+@inline
+pub fn Amp.spec(a: Amp) -> AmpSpec { a.spec }
+
+impl Module for Amp {
+    fn prepare(mut a: Amp, spec: StreamSpec) {
+        a.rate = spec.rate
+        let (fac, os_r) = if spec.rate.hz_u32() <= 48000u32 {
+            let r8 = spec.rate.scaled(8u32) catch { RateError { .. } => spec.rate }
+            if r8.hz_u32() == spec.rate.hz_u32() * 8u32 { (8u64, r8) } else { sl_pick_lifted_rate(spec.rate, FA_WANT_OS_HZ) }
+        } else {
+            sl_pick_lifted_rate(spec.rate, FA_WANT_OS_HZ)
+        }
+        a.factor = fac
+        a.os_rate = os_r
+        a.left.dc.prepare(spec.rate, FA_DC_HZ)
+        a.right.dc.prepare(spec.rate, FA_DC_HZ)
+        let ir_b = fa_resample_cab_ir(FA_CAB_4X12_BRIGHT, spec.rate)
+        let ir_d = fa_resample_cab_ir(FA_CAB_4X12_DARK, spec.rate)
+        let ir_s = fa_resample_cab_ir(FA_CAB_8X10_BASS, spec.rate)
+        fa_prepare_cabs(mut a.left.cab_bright, mut a.left.cab_dark, mut a.left.cab_bass, ir_b.view_of(), ir_d.view_of(), ir_s.view_of())
+        fa_prepare_cabs(mut a.right.cab_bright, mut a.right.cab_dark, mut a.right.cab_bass, ir_b.view_of(), ir_d.view_of(), ir_s.view_of())
+        fa_recalc(mut a)
+        a.reset(spec.seed)
+    }
+
+    fn reset(mut a: Amp, _seed: u64) {
+        let gon = a.tune.gate_on
+        fa_reset_chan(mut a.left, gon)
+        fa_reset_chan(mut a.right, gon)
+    }
+
+    fn describe(a: Amp, mut rows: Vec<ParamDesc>) {
+        let s = a.spec
+        let vv = match s.voicing { .Crunch => 0.0, .ClassicThrash => 1.0, .ModernHighGain => 2.0, .BassBiAmp => 3.0 }
+        let cv = match s.cab { .Bypass => 0.0, .Closed4x12Bright => 1.0, .Closed4x12Dark => 2.0, .Sealed8x10Bass => 3.0 }
+        rows.push(ParamDesc { key: "voicing", label: "Voicing", lo: 0.0, hi: 3.0, nominal: vv, scale: .Choice, role: .Macro, choices: "Crunch|ClassicThrash|ModernHighGain|BassBiAmp" })
+        rows.push(ParamDesc { key: "cab", label: "Cabinet", lo: 0.0, hi: 3.0, nominal: cv, scale: .Choice, role: .Macro, choices: "Bypass|Closed4x12Bright|Closed4x12Dark|Sealed8x10Bass" })
+        rows.push(ParamDesc { key: "gain", label: "Gain", lo: 0.0, hi: 1.0, nominal: s.gain, role: .Macro })
+        rows.push(ParamDesc { key: "boost", label: "Tight Boost", lo: 0.0, hi: 1.0, nominal: s.boost, role: .Macro })
+        rows.push(ParamDesc { key: "bass", label: "Bass", lo: 0.0, hi: 1.0, nominal: s.bass, role: .Mix })
+        rows.push(ParamDesc { key: "mid", label: "Mid", lo: 0.0, hi: 1.0, nominal: s.mid, role: .Mix })
+        rows.push(ParamDesc { key: "treble", label: "Treble", lo: 0.0, hi: 1.0, nominal: s.treble, role: .Mix })
+        rows.push(ParamDesc { key: "presence", label: "Presence", lo: 0.0, hi: 1.0, nominal: s.presence, role: .Mix })
+        rows.push(ParamDesc { key: "resonance", label: "Resonance", lo: 0.0, hi: 1.0, nominal: s.resonance, role: .Mix })
+        rows.push(ParamDesc { key: "sag", label: "Sag", lo: 0.0, hi: 1.0, nominal: s.sag, role: .Mix })
+        rows.push(ParamDesc { key: "gate_db", label: "Gate", lo: -96.0, hi: 0.0, nominal: s.gate_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "out_db", label: "Output", lo: -36.0, hi: 18.0, nominal: s.out_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "master", label: "Master", lo: 0.0, hi: 1.0, nominal: s.master, role: .Mix })
+    }
+
+    fn configure(mut a: Amp, v: [f32]) {
+        if v.len() < 13 { return }
+        let voicing = if v[0] < 0.5 { AmpVoicing.Crunch }
+            else if v[0] < 1.5 { AmpVoicing.ClassicThrash }
+            else if v[0] < 2.5 { AmpVoicing.ModernHighGain }
+            else { AmpVoicing.BassBiAmp }
+        let cab = if v[1] < 0.5 { CabVoicing.Bypass }
+            else if v[1] < 1.5 { CabVoicing.Closed4x12Bright }
+            else if v[1] < 2.5 { CabVoicing.Closed4x12Dark }
+            else { CabVoicing.Sealed8x10Bass }
+        a.set_spec(AmpSpec {
+            voicing, cab,
+            gain: v[2], boost: v[3], bass: v[4], mid: v[5], treble: v[6],
+            presence: v[7], resonance: v[8], sag: v[9], gate_db: v[10],
+            out_db: v[11], master: v[12],
+        })
+    }
+}
+
+impl Effect for Amp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut a: Amp, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            fa_flush_chan(mut a.left)
+            fa_flush_chan(mut a.right)
+        }
+        let fac = a.factor
+        let stages = a.stages
+        for i in lo..hi {
+            io.l[i] = fa_step_chan(mut a.left, fac, io.l[i], stages, a.tune)
+            io.r[i] = fa_step_chan(mut a.right, fac, io.r[i], stages, a.tune)
+        }
+    }
+
+    fn tail_s(a: Amp) -> f32 {
+        if a.tune.has_cab { 0.055 } else { 0.02 }
+    }
+}
+
+/// Processes `io.l[ctx.lo..ctx.hi]` through channel 0 and mirrors it to `io.r` for dual-mono DI callers.
+@budget(max_heap_allocs: 0)
+priv fn fa_process_mono(mut a: Amp, ctx: ProcessContext, mut io: StereoBlock) {
+    let lo = ctx.lo
+    let hi = std.num.min(ctx.hi, QUANTUM)
+    if lo >= hi { return }
+    if lo == 0 { fa_flush_chan(mut a.left) }
+    let fac = a.factor
+    let stages = a.stages
+    for i in lo..hi {
+        let y = fa_step_chan(mut a.left, fac, io.l[i], stages, a.tune)
+        io.l[i] = y
+        io.r[i] = y
+    }
+}
+
+test "dsp.amp: size, non-finite safety, reset identity, and sub-block bit-identity" {
+    assert std.mem.size_of<AmpSpec>() <= 56
+    assert std.mem.size_of<Fx>() <= 64
+    let rates: [SampleRate; 3] = [SampleRate.cd(), SampleRate.studio(), SampleRate.from_hz(96000u32) ?? SampleRate.studio()]
+    let voicings: [AmpVoicing; 4] = [.Crunch, .ClassicThrash, .ModernHighGain, .BassBiAmp]
+    let cabs: [CabVoicing; 4] = [.Bypass, .Closed4x12Bright, .Closed4x12Dark, .Sealed8x10Bass]
+    let key = StereoBlock {}
+    let m = Meter {}
+    for rate in rates {
+        for vi in 0..4 {
+            let sp = AmpSpec { voicing: voicings[vi], cab: cabs[vi], gain: 0.85, boost: 0.75, gate_db: -55.0 }
+            let a = Amp.new(sp)
+            let b = Amp.new(sp)
+            a.prepare(StreamSpec { rate })
+            b.prepare(StreamSpec { rate })
+            let want_fac: u64 = if rate.hz_u32() <= 48000u32 { 8 } else { 4 }
+            assert a.factor() == want_fac
+            let ba = StereoBlock {}
+            let bb = StereoBlock {}
+            let a0 = std.perf.heap_allocs()
+            let energy: f64 = 0.0
+            for q in 0..40 {
+                for i in 0..QUANTUM {
+                    let ph = (q * QUANTUM + i).to_f32() * rate.dt_f32() * 110.0
+                    let x = if q < 25 { 0.35 * fast_sin01(wrap01(ph)) } else { 0.0 }
+                    ba.l[i] = x; ba.r[i] = x; bb.l[i] = x; bb.r[i] = x
+                }
+                a.process(ProcessContext { frame: q * QUANTUM, lo: 0, hi: QUANTUM }, key, mut ba, mut m)
+                b.process(ProcessContext { frame: q * QUANTUM, lo: 0, hi: 17 }, key, mut bb, mut m)
+                b.process(ProcessContext { frame: q * QUANTUM, lo: 17, hi: 43 }, key, mut bb, mut m)
+                b.process(ProcessContext { frame: q * QUANTUM, lo: 43, hi: QUANTUM }, key, mut bb, mut m)
+                for i in 0..QUANTUM {
+                    assert std.f32.is_finite(ba.l[i]) && std.f32.is_finite(ba.r[i])
+                    assert ba.l[i] == bb.l[i] && ba.r[i] == bb.r[i]
+                    energy += (ba.l[i] * ba.l[i]).to_f64()
+                }
+            }
+            assert std.perf.heap_allocs() == a0
+            assert energy > 0.5
+        }
+    }
+    let sp = AmpSpec { voicing: .ClassicThrash, cab: .Closed4x12Bright, gain: 0.9, gate_db: -60.0 }
+    let dirty = Amp.new(sp)
+    let fresh = Amp.new(sp)
+    let ss = StreamSpec { rate: SampleRate.studio(), seed: 7 }
+    dirty.prepare(ss)
+    fresh.prepare(ss)
+    let z: f32 = 0.0
+    let bad = StereoBlock {}
+    for i in 0..QUANTUM {
+        bad.l[i] = if (i & 1) == 0 { z / z } else { 1.0 / z }
+        bad.r[i] = -1.0 / z
+    }
+    dirty.process(ProcessContext { frame: 0, lo: 0, hi: QUANTUM }, key, mut bad, mut m)
+    for i in 0..QUANTUM {
+        assert std.f32.is_finite(bad.l[i]) && std.f32.is_finite(bad.r[i])
+    }
+    dirty.reset(7)
+    for q in 0..8 {
+        let d_io = StereoBlock {}
+        let f_io = StereoBlock {}
+        for i in 0..QUANTUM {
+            let x = 0.25 * fast_sin01(wrap01((q * QUANTUM + i).to_f32() * (1.0 / 48000.0) * 220.0))
+            d_io.l[i] = x; d_io.r[i] = x; f_io.l[i] = x; f_io.r[i] = x
+        }
+        let ctx = ProcessContext { frame: q * QUANTUM, lo: 0, hi: QUANTUM }
+        dirty.process(ctx, key, mut d_io, mut m)
+        fresh.process(ctx, key, mut f_io, mut m)
+        for i in 0..QUANTUM {
+            assert d_io.l[i] == f_io.l[i] && d_io.r[i] == f_io.r[i]
+        }
+    }
+}

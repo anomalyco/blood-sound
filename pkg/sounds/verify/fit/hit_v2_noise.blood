@@ -1,0 +1,476 @@
+/// Zero-phase 48-band noise-envelope analysis, wire-rattle kurtosis/AM, shimmer estimation, and
+/// multi-layer / multi-round-robin `HitTableV2` encoder (companion to `fit/hit_v2.blood`).
+namespace sounds.verify
+
+priv fn hf2_band_gain(b: u64, hz: f64, rate: sounds.SampleRate) -> f64 {
+    let fc = std.num.min(0.47 * rate.hz(), sounds.hit2_band_hz(b))
+    let x = std.f64.tan(std.f64.PI * hz / rate.hz()) / std.f64.tan(std.f64.PI * fc / rate.hz())
+    let q = sounds.hit2_band_q(b, rate)
+    let d = q * (x - 1.0 / x)
+    let one = 1.0 / (1.0 + d * d)
+    one * one
+}
+
+/// Zero-phase (1 stage forward + 1 stage backward) 48-band power at each of the 16 dense knots.
+/// Forward-backward `H1(f) * H1*(f)` has exact power response `|H1(f)|^4` (matching the 2-stage
+/// cascaded SVF in `Hv2Voice`) with zero group delay, so 0..4 ms attacks are never lagged.
+priv fn hf2_band_power_zp(x: [f32], rate: sounds.SampleRate) -> Vec<f64> {
+    let nb = sounds.HIT2_BANDS; let nk = sounds.HIT2_KNOTS
+    let out: Vec<f64> = Vec.filled(nb * nk, 0.0)
+    let n = x.len()
+    if n < 16 { return out }
+    let sr = rate.hz()
+    let tmp: Vec<f32> = Vec.filled(n, 0.0)
+    let sum: Vec<f64> = Vec.filled(n + 1, 0.0)
+    for b in 0..nb {
+        let fc = sounds.hit2_band_hz(b)
+        if fc >= 0.47 * sr { continue }
+        let bq = sounds.hit2_band_q(b, rate).to_f32()
+        let k2 = 1.0 / (bq * bq)
+        let fwd = sounds.RateSvf.new()
+        fwd.set(rate, fc.to_f32(), bq)
+        for i in 0..n { tmp[i] = fwd.step_bp(x[i]) }
+        let bwd = sounds.RateSvf.new()
+        bwd.set(rate, fc.to_f32(), bq)
+        let i = n
+        while i > 0 {
+            i -= 1
+            tmp[i] = bwd.step_bp(tmp[i]) * k2
+        }
+        for j in 0..n {
+            let y = tmp[j].to_f64()
+            sum[j + 1] = sum[j] + y * y
+        }
+        let min_half = if fc >= 1200.0 { 0.00028 } else if fc >= 400.0 { 0.0006 } else { 0.0014 }
+        for k in 0..nk {
+            let t = sounds.hit2_knot_s(k)
+            let half = std.num.max(min_half, 0.18 * t)
+            let a = std.num.max(0.0, t - half) * sr
+            let z = (t + half) * sr
+            let i0 = std.num.min(n, a.to_u64())
+            let i1 = std.num.min(n, std.num.max(i0 + 1, z.to_u64()))
+            if i1 > i0 + 2 { out[b * nk + k] = (sum[i1] - sum[i0]) / (i1 - i0).to_f64() }
+        }
+    }
+    out
+}
+
+priv fn hf2_valleys(plan: sounds.FftPlan, l: [f32], r: [f32], rate: sounds.SampleRate, from_s: f64) -> (Vec<f64>, Vec<f64>) {
+    let n = plan.n; let nb = sounds.HIT2_BANDS
+    let at = std.num.min(rate.frames(from_s), l.len() - std.num.min(l.len(), n))
+    let re: Vec<f32> = Vec.filled(n, 0.0); let im: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { if at + i < l.len() { re[i] = l[at + i] * plan.win[i]; im[i] = r[at + i] * plan.win[i] } }
+    plan.exec(mut re, mut im)
+    let mean: Vec<f64> = Vec.filled(nb, 0.0); let low: Vec<f64> = Vec.filled(nb, 0.0)
+    for b in 0..nb {
+        let fc = sounds.hit2_band_hz(b)
+        let k0 = (fc * 0.943 * n.to_f64() / rate.hz()).to_u64()
+        let k1 = std.num.min(n / 2, (fc * 1.060 * n.to_f64() / rate.hz()).to_u64())
+        if k1 < k0 + 7 { continue }
+        let p: Vec<f64> = []
+        for k in k0..k1 {
+            let e = 0.5 * (re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+                + re[n - k].to_f64() * re[n - k].to_f64() + im[n - k].to_f64() * im[n - k].to_f64())
+            p.push(e)
+            mean[b] = mean[b] + e / (k1 - k0).to_f64()
+        }
+        p.sort()
+        low[b] = std.num.min(mean[b], p[p.len() / 3] / 0.55)
+    }
+    (mean, low)
+}
+
+priv fn hf2_band_gains(p: [f64], rate: sounds.SampleRate, iters: u64, smooth: f64) -> Vec<f32> {
+    let nb = sounds.HIT2_BANDS; let nk = sounds.HIT2_KNOTS
+    let active: u64 = 0
+    while active < nb && sounds.hit2_band_hz(active) < 0.47 * rate.hz() { active += 1 }
+    let out: Vec<f32> = Vec.filled(nb * nk, -140.0)
+    if active == 0 { return out }
+    let mat: Vec<f64> = Vec.filled(nb * nb, 0.0)
+    let ny = 0.5 * rate.hz()
+    let steps: u64 = 3200
+    for i in 0..steps {
+        let hz = 20.0 * std.f64.pow(ny / 20.0, (i.to_f64() + 0.5) / steps.to_f64())
+        let dw = hz * std.f64.ln(ny / 20.0) / steps.to_f64() / sounds.HIT_REF_NYQUIST_HZ
+        for b in 0..active {
+            let h = hf2_band_gain(b, hz, rate)
+            if h < 1.0e-8 { continue }
+            let c0 = if b > 8 { b - 8 } else { 0u64 }
+            let c1 = std.num.min(active, b + 9)
+            for c in c0..c1 { mat[b * nb + c] = mat[b * nb + c] + h * hf2_band_gain(c, hz, rate) * dw }
+        }
+    }
+    let sm = sounds.clamp_f64(smooth, 0.0, 0.30)
+    let g: Vec<f64> = Vec.filled(active, 0.0)
+    for k in 0..nk {
+        for b in 0..active {
+            g[b] = std.num.max(1.0e-16, p[b * nk + k] / std.num.max(1.0e-30, mat[b * nb + b]))
+        }
+        for _ in 0..std.num.max(2u64, iters) {
+            let next: Vec<f64> = Vec.filled(active, 0.0)
+            let norm: Vec<f64> = Vec.filled(active, 0.0)
+            for b in 0..active {
+                let want = std.num.max(1.0e-16, p[b * nk + k])
+                let have: f64 = 1.0e-18
+                let c0 = if b > 8 { b - 8 } else { 0u64 }
+                let c1 = std.num.min(active, b + 9)
+                for c in c0..c1 { have += mat[b * nb + c] * g[c] }
+                for c in c0..c1 {
+                    let a = mat[b * nb + c] / have
+                    next[c] = next[c] + a * want / have
+                    norm[c] = norm[c] + a
+                }
+            }
+            for c in 0..active {
+                g[c] = std.num.max(1.0e-16, g[c] * std.f64.pow(next[c] / std.num.max(1.0e-30, norm[c]), 0.72))
+            }
+        }
+        for b in 0..active {
+            let a = std.f64.ln(g[if b > 0 { b - 1 } else { b }])
+            let c = std.f64.ln(g[std.num.min(active - 1, b + 1)])
+            let m = std.f64.ln(g[b])
+            out[b * nk + k] = (4.342944819 * (sm * (a + c) + (1.0 - 2.0 * sm) * m)).to_f32()
+        }
+    }
+    out
+}
+
+priv fn hf2_analyze_noise(xl: [f32], xr: [f32], rl: [f32], rr: [f32], mut modes: Vec<HitModeV2>, rate: sounds.SampleRate, spec: HitFitV2Spec) -> (Vec<f32>, Vec<f32>, Vec<f32>, f64) {
+    let nb = sounds.HIT2_BANDS; let nk = sounds.HIT2_KNOTS
+    let pl = hf2_band_power_zp(rl, rate)
+    let pr = hf2_band_power_zp(rr, rate)
+    let pow: Vec<f64> = Vec.filled(nb * nk, 0.0)
+    let c_num: f64 = 0.0; let c_den: f64 = 1.0e-20
+    for b in 0..nb {
+        let fc = sounds.hit2_band_hz(b)
+        for k in 0..nk {
+            let v = 0.5 * (pl[b * nk + k] + pr[b * nk + k])
+            pow[b * nk + k] = v
+            if k < 10 { c_num += fc * v; c_den += v }
+        }
+    }
+    if spec.valley > 0.0 && rl.len() >= 1024 {
+        let short = sounds.FftPlan.new(HF2_SHORT)
+        let long = sounds.FftPlan.new(HF2_LONG)
+        let (lm0, ll0) = hf2_valleys(long, rl, rr, rate, 0.015)
+        for k in 5..nk {
+            let t = sounds.hit2_knot_s(k)
+            let use_long = t > 0.25 && rl.len() >= HF2_LONG
+            let (mean, low) = if use_long {
+                hf2_valleys(long, rl, rr, rate, std.num.max(0.02, t - 0.34))
+            } else {
+                hf2_valleys(short, rl, rr, rate, std.num.max(0.008, t - 0.085))
+            }
+            let sure = spec.valley * sounds.clamp_f64(t / 0.025, 0.0, 1.0)
+            for b in 0..nb {
+                let (mb, lb) = if low[b] > 0.0 && mean[b] > 1.0e-20 { (mean[b], low[b]) }
+                    else if ll0[b] > 0.0 && lm0[b] > 1.0e-20 { (lm0[b], ll0[b]) }
+                    else { (0.0f64, 0.0f64) }
+                if lb > 0.0 && mb > 1.0e-20 {
+                    pow[b * nk + k] = pow[b * nk + k] * std.f64.pow(lb / mb, sure)
+                }
+            }
+        }
+        if spec.valley_boost && !modes.is_empty() {
+            let (all_s, _q) = hf2_valleys(short, xl, xr, rate, 0.015)
+            let (rst_s, low_s) = hf2_valleys(short, rl, rr, rate, 0.015)
+            let (all_l, _ql) = hf2_valleys(long, xl, xr, rate, 0.015)
+            for i in 0..modes.len() {
+                let b = std.num.min(nb - 1, std.f64.round(5.9 * std.f64.log2(std.num.max(80.0, modes[i].hz) / 80.0)).to_u64())
+                let (ab, rb, lb) = if low_s[b] > 0.0 { (all_s[b], rst_s[b], low_s[b]) } else { (all_l[b], lm0[b], ll0[b]) }
+                if !(lb > 0.0 && rb > 1.0e-20 && ab > 1.0e-20) { continue }
+                let left = rb * std.f64.pow(lb / rb, spec.valley)
+                let up = std.f64.sqrt(sounds.clamp_f64((ab - left) / std.num.max(1.0e-3 * ab, ab - rb), 1.0, 2.2))
+                modes[i].amp = modes[i].amp * up
+                modes[i].amp_r = modes[i].amp_r * up
+            }
+        }
+    }
+    let noise_db = hf2_band_gains(pow.view_of(), rate, spec.deconv_iters, spec.noise_smooth)
+    let icc: Vec<f32> = Vec.filled(nb, 1.0)
+    let bal: Vec<f32> = Vec.filled(nb, 0.0)
+    let n = std.num.min(rl.len(), rate.frames(0.45))
+    for b in 0..nb {
+        let fc = sounds.hit2_band_hz(b)
+        if fc >= 0.47 * rate.hz() { continue }
+        let bq = sounds.hit2_band_q(b, rate).to_f32()
+        let f: [sounds.RateSvf; 4] = [sounds.RateSvf.new(); 4]
+        for i in 0..4 { f[i].set(rate, fc.to_f32(), bq) }
+        let ll: f64 = 1.0e-20; let rr_e: f64 = 1.0e-20; let lr: f64 = 0.0
+        for i in 0..n {
+            let l1 = f[0].step_bp(rl[i]); let a = f[1].step_bp(l1).to_f64()
+            let r1 = f[2].step_bp(rr[i]); let c = f[3].step_bp(r1).to_f64()
+            ll += a * a; rr_e += c * c; lr += a * c
+        }
+        icc[b] = sounds.clamp_f64(lr / std.f64.sqrt(ll * rr_e), -0.25, 1.0).to_f32()
+        bal[b] = sounds.clamp_f64(10.0 * std.f64.log10(ll / rr_e), -30.0, 30.0).to_f32()
+    }
+    (noise_db, icc, bal, c_num / c_den)
+}
+
+/// Measures mean within-frame (8 ms) HF (>1.5 kHz) kurtosis over `2..120 ms` (Gaussian = 3.0).
+pub fn hit2_hf_kurtosis(x: [f32], rate: sounds.SampleRate) -> f64 {
+    let i0 = rate.frames(0.002)
+    let i1 = std.num.min(x.len(), rate.frames(0.12))
+    let flen = std.num.max(64u64, rate.frames(0.008))
+    if i1 <= i0 + flen { return 3.0 }
+    let hp = sounds.RateBiquad.highpass(rate, 1500.0, 0.707)
+    let y: Vec<f64> = Vec.filled(i1, 0.0)
+    for i in 0..i1 { y[i] = hp.step(x[i]).to_f64() }
+    let sum_k: f64 = 0.0; let sum_w: f64 = 0.0
+    let p = i0
+    while p + flen <= i1 {
+        let m2: f64 = 0.0; let m4: f64 = 0.0
+        for j in 0..flen {
+            let v = y[p + j]; let v2 = v * v
+            m2 += v2; m4 += v2 * v2
+        }
+        m2 /= flen.to_f64(); m4 /= flen.to_f64()
+        if m2 > 1.0e-10 {
+            let k = sounds.clamp_f64(m4 / (m2 * m2), 1.5, 40.0)
+            let w = std.f64.sqrt(m2)
+            sum_k += k * w; sum_w += w
+        }
+        p += flen
+    }
+    if sum_w > 0.0 { sum_k / sum_w } else { 3.0 }
+}
+
+/// Estimates sparse-velvet snare-wire rattle `(mix, dens)` and shell-coupled AM `(depth, hz)`.
+priv fn hf2_measure_wire(rl: [f32], rr: [f32], rate: sounds.SampleRate) -> (f64, f64, f64, f64) {
+    let k = 0.5 * (hit2_hf_kurtosis(rl, rate) + hit2_hf_kurtosis(rr, rate))
+    let ek = std.num.max(0.0, k - 3.2)
+    let wm = sounds.clamp_f64(ek / (ek + 2.8), 0.0, 0.85)
+    let wd = sounds.clamp_f64(0.42 / (1.0 + 0.55 * ek), 0.035, 0.45)
+    // Measure envelope modulation peak in 120..340 Hz over 5..110 ms.
+    let i0 = rate.frames(0.005); let i1 = std.num.min(rl.len(), rate.frames(0.11))
+    if i1 <= i0 + 512 { return (wm, wd, 0.0, 200.0) }
+    let hp = sounds.RateBiquad.highpass(rate, 1800.0, 0.707)
+    let lp = sounds.RateBiquad.lowpass(rate, 500.0, 0.707)
+    let slow = sounds.RateBiquad.lowpass(rate, 35.0, 0.707)
+    let env: Vec<f64> = []
+    let sr = rate.hz()
+    let dec: u64 = std.num.max(1u64, (sr / 2000.0).to_u64())
+    for i in 0..i1 {
+        let h = hp.step(0.5 * (rl[i] + rr[i])).abs()
+        let e = lp.step(h).to_f64()
+        let s = std.num.max(1.0e-6, slow.step(h).to_f64())
+        if i >= i0 && (i % dec) == 0u64 { env.push(sounds.clamp_f64(e / s - 1.0, -1.0, 2.0)) }
+    }
+    let esr = sr / dec.to_f64()
+    let best_a: f64 = 0.0; let best_f: f64 = 200.0
+    let f: f64 = 120.0
+    while f <= 340.0 {
+        let w = std.f64.TAU * f / esr
+        let cr: f64 = 0.0; let ci: f64 = 0.0
+        for i in 0..env.len() {
+            let (sn, cs) = std.f64.sin_cos(w * i.to_f64())
+            cr += env[i] * cs; ci += env[i] * sn
+        }
+        let a = 2.0 * std.f64.sqrt(cr * cr + ci * ci) / std.num.max(1u64, env.len()).to_f64()
+        if a > best_a { best_a = a; best_f = f }
+        f += 10.0
+    }
+    let am = if best_a > 0.08 { sounds.clamp_f64((best_a - 0.06) * 1.1, 0.0, 0.55) } else { 0.0 }
+    (wm, wd, am, best_f)
+}
+
+/// Estimates subtle low-rate metallic shimmer AM `(amt, hz)` in 6..42 Hz over 30..600 ms.
+priv fn hf2_measure_shimmer(rl: [f32], rr: [f32], rate: sounds.SampleRate) -> (f64, f64) {
+    let i0 = rate.frames(0.03); let i1 = std.num.min(rl.len(), rate.frames(0.60))
+    if i1 <= i0 + 2048 { return (0.0, 16.0) }
+    let hp = sounds.RateBiquad.highpass(rate, 2500.0, 0.707)
+    let lp = sounds.RateBiquad.lowpass(rate, 60.0, 0.707)
+    let slow = sounds.RateBiquad.lowpass(rate, 3.0, 0.707)
+    let sr = rate.hz()
+    let dec: u64 = std.num.max(1u64, (sr / 400.0).to_u64())
+    let env: Vec<f64> = []
+    for i in 0..i1 {
+        let h = hp.step(0.5 * (rl[i] + rr[i])).abs()
+        let e = lp.step(h).to_f64()
+        let s = std.num.max(1.0e-6, slow.step(h).to_f64())
+        if i >= i0 && (i % dec) == 0u64 { env.push(sounds.clamp_f64(e / s - 1.0, -1.0, 1.5)) }
+    }
+    let esr = sr / dec.to_f64()
+    let best_a: f64 = 0.0; let best_f: f64 = 16.0
+    let f: f64 = 6.0
+    while f <= 42.0 {
+        let w = std.f64.TAU * f / esr
+        let cr: f64 = 0.0; let ci: f64 = 0.0
+        for i in 0..env.len() {
+            let (sn, cs) = std.f64.sin_cos(w * i.to_f64())
+            cr += env[i] * cs; ci += env[i] * sn
+        }
+        let a = 2.0 * std.f64.sqrt(cr * cr + ci * ci) / std.num.max(1u64, env.len()).to_f64()
+        if a > best_a { best_a = a; best_f = f }
+        f += 2.0
+    }
+    (sounds.clamp_f64(best_a * 0.85, 0.0, 0.30), best_f)
+}
+
+/// One labeled `train` fit passed to [[hit2_encode_table]].
+pub struct HitFitV2Take {
+    pub vel: f64
+    pub fit: HitFitV2
+}
+
+@inline
+priv fn hf2_deg(rad: f64) -> u16 {
+    let d = (rad * 180.0 / std.f64.PI) % 360.0
+    let p = if d < 0.0 { d + 360.0 } else { d }
+    (std.f64.round(p).to_u64() % 360u64).to_u16()
+}
+
+@inline
+priv fn hf2_u16(x: f64, lo: f64, hi: f64) -> u16 {
+    std.f64.round(sounds.clamp_f64(x, lo, hi)).to_u16()
+}
+
+/// Encodes one or more `train` fits (grouped by velocity within 0.025) into a flat `HitTableV2`
+/// `Vec<u16>`. Noise envelopes are power-averaged across all RRs in each velocity group;
+/// `rr_keep` (1 or 2) controls how many representative RR mode/atom layers are kept per group.
+pub fn hit2_encode_table(takes: [HitFitV2Take], n_modes: u64, n_atoms: u64, rr_keep: u64) -> Vec<u16> {
+    if takes.is_empty() { return [] }
+    let nm = std.num.min(n_modes, sounds.HIT2_MAX_MODES)
+    let na = std.num.min(n_atoms, sounds.HIT2_MAX_ATOMS)
+    let nb = sounds.HIT2_BANDS; let nk = sounds.HIT2_KNOTS
+    // Sort take indices by ascending velocity.
+    let ord: Vec<u64> = []
+    for i in 0..takes.len() { ord.push(i) }
+    for i in 0..ord.len() {
+        for j in (i + 1)..ord.len() {
+            if takes[ord[j]].vel < takes[ord[i]].vel { let t = ord[i]; ord[i] = ord[j]; ord[j] = t }
+        }
+    }
+    // Group into velocity buckets (span <= 0.025).
+    let groups: Vec<Vec<u64>> = []
+    for idx in ord {
+        if groups.is_empty() || (takes[idx].vel - takes[groups[groups.len() - 1][0]].vel).abs() > 0.025 {
+            groups.push([idx])
+        } else {
+            let last = groups.len() - 1
+            groups[last].push(idx)
+        }
+    }
+    // Average stereo ICC and L/R balance across all takes.
+    let icc: Vec<f64> = Vec.filled(nb, 0.0); let bal: Vec<f64> = Vec.filled(nb, 0.0)
+    for tk in takes {
+        for b in 0..nb { icc[b] = icc[b] + tk.fit.icc[b].to_f64(); bal[b] = bal[b] + tk.fit.balance_db[b].to_f64() }
+    }
+    let inv_t = 1.0 / takes.len().to_f64()
+    let keep = std.num.max(1u64, std.num.min(rr_keep, 3u64))
+    let total_layers: u64 = 0
+    for g in groups { total_layers += std.num.min(keep, g.len()) }
+
+    let out: Vec<u16> = [sounds.HIT2_MAGIC, total_layers.to_u16(), nm.to_u16(), na.to_u16()]
+    for b in 0..nb { out.push(hf2_u16((icc[b] * inv_t + 1.0) * 100.0, 0.0, 200.0)) }
+    for b in 0..nb { out.push(hf2_u16(500.0 + bal[b] * inv_t * 10.0, 100.0, 900.0)) }
+
+    for g in groups {
+        let gn = g.len().to_f64()
+        let v_mean: f64 = 0.0; let hz_m: f64 = 0.0; let t_m: f64 = 0.0; let c_m: f64 = 0.0
+        let wm_m: f64 = 0.0; let wd_m: f64 = 0.0; let wa_m: f64 = 0.0; let wf_m: f64 = 0.0
+        let sa_m: f64 = 0.0; let sf_m: f64 = 0.0
+        for idx in g {
+            let f = takes[idx].fit
+            v_mean += takes[idx].vel; hz_m += f.dom_hz; t_m += f.dom_t60_s; c_m += f.centroid_hz
+            wm_m += f.wire_mix; wd_m += f.wire_dens; wa_m += f.wire_am; wf_m += f.wire_am_hz
+            sa_m += f.shimmer_amt; sf_m += f.shimmer_hz
+        }
+        v_mean /= gn; hz_m /= gn; t_m /= gn; c_m /= gn
+        wm_m /= gn; wd_m /= gn; wa_m /= gn; wf_m /= gn; sa_m /= gn; sf_m /= gn
+        // Fitted RR variance (pitch & decay) across the train RRs in this velocity bucket.
+        let hz_v: f64 = 0.0; let t_v: f64 = 0.0
+        for idx in g {
+            let dh = (takes[idx].fit.dom_hz - hz_m) / std.num.max(20.0, hz_m)
+            let dt = (takes[idx].fit.dom_t60_s - t_m) / std.num.max(0.01, t_m)
+            hz_v += dh * dh; t_v += dt * dt
+        }
+        let rr_p = if g.len() > 1 { sounds.clamp_f64(std.f64.sqrt(hz_v / gn), 0.0015, 0.012) } else { 0.003 }
+        let rr_d = if g.len() > 1 { sounds.clamp_f64(std.f64.sqrt(t_v / gn), 0.02, 0.10) } else { 0.04 }
+        // Power-average noise envelopes normalized to each take's loud_db.
+        let avg_rel: Vec<f64> = Vec.filled(nb * nk, 0.0)
+        for idx in g {
+            let f = takes[idx].fit
+            for i in 0..(nb * nk) {
+                let rel_db = f.noise_db[i].to_f64() - f.loud_db
+                avg_rel[i] = avg_rel[i] + std.f64.pow(10.0, sounds.clamp_f64(rel_db, -140.0, 40.0) * 0.1) / gn
+            }
+        }
+        // Order RRs by closeness to mean centroid so the first kept is most representative.
+        let sg = g.clone()
+        for i in 0..sg.len() {
+            for j in (i + 1)..sg.len() {
+                let di = (takes[sg[i]].fit.centroid_hz - c_m).abs()
+                let dj = (takes[sg[j]].fit.centroid_hz - c_m).abs()
+                if dj < di { let tmp = sg[i]; sg[i] = sg[j]; sg[j] = tmp }
+            }
+        }
+        let nk_rr = std.num.min(keep, sg.len())
+        for ri in 0..nk_rr {
+            let f = takes[sg[ri]].fit
+            // Sort modes: chirping modes first (up to HIT2_MAX_CHIRP), then descending T60.
+            let ms = f.modes.clone()
+            for i in 0..ms.len() {
+                for j in (i + 1)..ms.len() {
+                    let ci = ms[i].dp > 0.001; let cj = ms[j].dp > 0.001
+                    let swap = (cj && !ci) || (ci == cj && ms[j].t60_s > ms[i].t60_s)
+                    if swap { let tmp = ms[i].clone(); ms[i] = ms[j].clone(); ms[j] = tmp }
+                }
+            }
+            let nc: u64 = 0
+            for i in 0..std.num.min(nm, ms.len()) { if ms[i].dp > 0.001 && nc < sounds.HIT2_MAX_CHIRP { nc += 1 } }
+            out.push(hf2_u16(v_mean * 1000.0, 0.0, 1000.0))
+            out.push(hf2_u16(-f.loud_db * 10.0, 0.0, 1200.0))
+            out.push(hf2_u16(wm_m * 1000.0, 0.0, 1000.0))
+            out.push(hf2_u16(wd_m * 1000.0, 10.0, 1000.0))
+            out.push(hf2_u16(wa_m * 1000.0, 0.0, 1000.0))
+            out.push(hf2_u16(wf_m * 10.0, 0.0, 6000.0))
+            out.push(hf2_u16(sa_m * 1000.0, 0.0, 1000.0))
+            out.push(hf2_u16(sf_m * 10.0, 10.0, 1200.0))
+            out.push(nc.to_u16())
+            out.push(hf2_u16(rr_p * 1.0e5, 0.0, 4000.0))
+            out.push(24u16) // 0.12 mode contour std
+            out.push(hf2_u16(rr_d * 1000.0, 0.0, 250.0))
+            for m in 0..nm {
+                if m < ms.len() && ms[m].hz > 10.0 && (ms[m].amp > 1.0e-6 || ms[m].amp_r > 1.0e-6) {
+                    let md = ms[m]
+                    let al = std.num.max(1.0e-6, md.amp)
+                    let r_db = 20.0 * std.f64.log10(std.num.max(1.0e-5, md.amp_r / al))
+                    out.push(sounds.hit_hz_code(md.hz))
+                    out.push(hf2_u16((12.0 - 20.0 * std.f64.log10(al)) * 10.0, 0.0, 1600.0))
+                    out.push(sounds.hit2_t60_code(md.t60_s))
+                    out.push(hf2_deg(md.phase))
+                    out.push(hf2_u16((r_db + 50.0) * 10.0, 0.0, 1000.0))
+                    out.push(hf2_deg(md.phase_r - md.phase))
+                    out.push(hf2_u16(md.dp * 1000.0, 0.0, 4000.0))
+                    out.push(hf2_u16(md.tau_p_s * 20000.0, 10.0, 4000.0))
+                    out.push(hf2_u16(md.atk_s * 50000.0, 0.0, 6000.0))
+                } else {
+                    for _ in 0..sounds.HIT2_MODE_WORDS { out.push(0u16) }
+                }
+            }
+            for a in 0..na {
+                if a < f.atoms.len() && f.atoms[a].hz > 40.0 && (f.atoms[a].amp > 1.0e-5 || f.atoms[a].amp_r > 1.0e-5) {
+                    let at = f.atoms[a]
+                    let al = std.num.max(1.0e-6, at.amp)
+                    let r_db = 20.0 * std.f64.log10(std.num.max(1.0e-5, at.amp_r / al))
+                    out.push(hf2_u16(at.t0_s * 1.0e6, 0.0, 12000.0))
+                    out.push(sounds.hit_hz_code(at.hz))
+                    out.push(hf2_u16(at.t60_s * 1.0e5, 10.0, 4000.0))
+                    out.push(hf2_u16((12.0 - 20.0 * std.f64.log10(al)) * 10.0, 0.0, 1600.0))
+                    out.push(hf2_deg(at.phase))
+                    out.push(hf2_u16((r_db + 50.0) * 10.0, 0.0, 1000.0))
+                    out.push(hf2_deg(at.phase_r - at.phase))
+                } else {
+                    for _ in 0..sounds.HIT2_ATOM_WORDS { out.push(0u16) }
+                }
+            }
+            for i in 0..(nb * nk) {
+                let db = f.loud_db + 10.0 * std.f64.log10(std.num.max(1.0e-15, avg_rel[i]))
+                out.push(hf2_u16((20.0 - db) * 4.0, 0.0, 640.0))
+            }
+        }
+    }
+    out
+}

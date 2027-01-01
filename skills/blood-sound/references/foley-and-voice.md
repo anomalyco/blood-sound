@@ -124,5 +124,21 @@ times without an error. For known word times, use `--words-json <file>`.
 In code, run `track_pitch`, then `extract_prosody`, then `align_transcript_text`. `sketch_song` turns a
 melody, a beat or a `ProsodyMap` into an accompaniment in one of 11 moods.
 
+```blood
+pub fn clean_and_read(take_path: str, out_path: str, words: str) -> str
+needs { std.sys.Fs } fails { sounds.SoundError, sounds.VoiceError } {
+    let take = sounds.io.read_wav(take_path)?
+    let cleaned = sounds.clean_voice(take, sounds.CleanPreset.Narrator.spec())?
+    sounds.io.write_wav_mono(out_path, cleaned.audio)?
+
+    let mono = sounds.voice_mono_input(cleaned.audio)
+    let rate = sounds.voice_rate(cleaned.audio)
+    let pitch = sounds.track_pitch(mono.view_of(), rate, sounds.PitchSpec {})
+    let prosody = sounds.extract_prosody(mono.view_of(), rate, pitch, sounds.ProsodySpec {})
+    sounds.align_transcript_text(mut prosody, words)
+    sounds.prosody_summary_table(prosody)
+}
+```
+
 Voice recordings are private. Keep them out of Git, issues and example files, and write output under
 `target/`.
