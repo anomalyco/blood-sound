@@ -1,0 +1,413 @@
+/// Mono preamplifier and transformer output. A single channel accepts the summed
+/// pickup voltage. Neither a cabinet nor an automatic level control is active.
+namespace sounds
+
+@derive(Copy, Eq, Show)
+pub enum DriveCore {
+    Loaded
+    Clean
+    Parallel
+}
+
+priv struct ARED_Valve {
+    coupling: RatePole = RatePole.new()
+    bypass: RatePole = RatePole.new()
+    miller: RatePole = RatePole.new()
+    ceiling: f32 = 0.0
+    bias: f32 = 0.0
+    shift: f32 = 0.0
+    boost: f32 = 0.0
+    gain: f32 = 1.0
+    attack: f32 = 0.0
+    release: f32 = 0.0
+    zero: f32 = 0.0
+    worst: f32 = 0.0
+    failures: u64 = 0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_current(x: f32) -> f32 {
+    let a = 0.5*(x+std.f32.sqrt(x*x+0.058))
+    let i = a*std.f32.sqrt(a+0.000001)
+    i / (1.0+0.49*i)
+}
+
+priv fn ared_valve(rate: SampleRate, gain: f32, bias: f32, hp: f32, lp: f32, boost: f32) -> ARED_Valve {
+    let v = ARED_Valve {
+        gain, bias, boost, ceiling: 1.16-bias*0.31, zero: ared_current(bias)
+        attack: rate.smooth_alpha(3.5,1), release: rate.smooth_alpha(40.0,1)
+    }
+    v.coupling.set_lp(rate,hp)
+    v.bypass.set_lp(rate,240.0)
+    v.miller.set_lp(rate,lp)
+    v
+}
+
+/// Implicit plate to grid connection. For positive excess grid voltage x,
+/// grid current is quadratic and the preceding plate has finite source
+/// resistance. Solve x + R*k*x^2 = u including the current load, then store
+/// coupling-capacitor charge for the next sample. One positive root, no
+/// iteration. Below conduction the junction presents high impedance.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_stage(mut v: ARED_Valve, signal: f32) -> f32 {
+    let c = v.coupling.step_hp(signal)
+    let drive = (c + v.boost*v.bypass.step_hp(c))*v.gain/(1.0+0.25*v.shift) - v.shift
+    let grid = drive
+    let target: f32 = 0.0
+    if drive > v.ceiling {
+        let u = drive - v.ceiling
+        let x = 2.0*u/(1.0+std.f32.sqrt(1.0+5.6*u))
+        let drop = 1.4*x*x
+        let err = (x+drop-u).abs()/(1.0+u)
+        if !(err <= 0.000002) { v.failures += 1 }
+        v.worst = std.num.max(v.worst,err)
+        target = std.num.min(0.21,0.085*drop)
+        grid = (drive - u) + x
+    } else if !std.f32.is_finite(drive) {
+        v.failures += 1
+    }
+    v.shift += (if target > v.shift { v.attack } else { v.release })*(target-v.shift)
+    let i = v.zero - ared_current(grid+v.bias)
+    v.miller.step_lp(i)
+}
+
+/// Linear-phase final decimator. The middle coefficient and the odd arm
+/// suffice for a symmetric half-band. Keep the folded images out of the
+/// output even when the line driver is delivering full bandwidth.
+priv struct ARED_Decimator {
+    buf: [f32; 384] = [0.0;384]
+    taps: [f32; 48] = [0.0;48]
+    half: u64 = 0
+    wr: u64 = 0
+}
+
+priv fn ared_decimator(r: SampleRate) -> ARED_Decimator {
+    // 22 odd-arm taps below 48 kHz, 20 at 48 kHz, and 16 above 48 kHz (wider transition band) keep images below -80 dBc.
+    let count: u64 = if r.hz_u32() < 48000u32 { 22 } else if r.hz_u32() <= 48000u32 { 20 } else { 16 }
+    let d = ARED_Decimator { half: 2*count }
+    let sum = 0.0
+    for i in 0..count {
+        let k = (2*i+1).to_f64()
+        let t = std.f64.PI*k/d.half.to_f64()
+        let w = 0.42 + 0.5*std.f64.cos(t) + 0.08*std.f64.cos(2.0*t)
+        let c = w*std.f64.sin(k*std.f64.PI*0.5)/(std.f64.PI*k)
+        d.taps[i] = c.to_f32()
+        sum += c
+    }
+    for i in 0..count { d.taps[i] *= (0.25/sum).to_f32() }
+    d
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_decimate(mut d: ARED_Decimator, a: f32, b: f32) -> f32 {
+    let n = d.half*2
+    d.buf[d.wr] = a; d.buf[d.wr+n] = a
+    d.buf[d.wr+1] = b; d.buf[d.wr+n+1] = b
+    let center = d.wr+d.half+1
+    let y = 0.5*d.buf[center]
+    for i in 0..(d.half/2) {
+        let k = 2*i+1
+        y += d.taps[i]*(d.buf[center-k]+d.buf[center+k])
+    }
+    d.wr += 2
+    if d.wr >= n { d.wr = 0 }
+    y
+}
+
+pub struct ElectricDrive {
+    priv power_spec: PowerLoad = PowerLoad.resistive()
+    priv secondary: ARED_Output = ARED_Output {}
+    priv boost: PickBoost = PickBoost {}
+    priv pedal: ARED_Pedal = ARED_Pedal {}
+    priv circuit: DriveCore
+    priv gain: f32
+    priv rate: SampleRate = SampleRate.studio()
+    priv os: u64 = 1
+    priv sec_os: u64 = 1
+    priv v: Vec<ARED_Valve>
+    priv up1: HalfbandPoly = HalfbandPoly {}
+    priv up2: HalfbandPoly = HalfbandPoly {}
+    priv up3: HalfbandPoly = HalfbandPoly {}
+    priv up4: HalfbandPoly = HalfbandPoly {}
+    priv down4: HalfbandPoly = HalfbandPoly {}
+    priv down3: HalfbandPoly = HalfbandPoly {}
+    priv down2: HalfbandPoly = HalfbandPoly {}
+    priv down1: ARED_Decimator = ARED_Decimator {}
+    priv input: RateBiquad = RateBiquad.identity()
+    priv edge: RateBiquad = RateBiquad.identity()
+    priv roll: RatePole = RatePole.new()
+    priv split: RatePole = RatePole.new()
+    priv merge: RatePole = RatePole.new()
+    priv plate: RateBiquad = RateBiquad.identity()
+    priv power: RatePole = RatePole.new()
+    priv drive: f32 = 0.0
+    priv dc: RateDc = RateDc.new()
+    priv low: RateBiquad = RateBiquad.identity()
+    priv tone: RateBiquad = RateBiquad.identity()
+    priv sheen: RateBiquad = RateBiquad.identity()
+    priv output: f32 = 0.0
+}
+
+/// Four calibrated amplifier channel voicings spanning clean headroom to tight high-gain.
+@derive(Copy, Eq, Show)
+pub enum DriveChannel {
+    Clean
+    Crunch
+    ClassicHighGain
+    TightThrash
+}
+
+pub fn ElectricDrive.new(circuit: DriveCore, gain: f32) -> ElectricDrive {
+    ElectricDrive { circuit, gain: if std.f32.is_finite(gain) { clamp_f32(gain,0.0,1.0) } else { 0.5 }, v: [] }
+}
+
+/// Construct an `ElectricDrive` pre-configured for one of the four channel voicings.
+/// Call `prepare(rate)` before stepping.
+pub fn ElectricDrive.channel(ch: DriveChannel) -> ElectricDrive {
+    match ch {
+        .Clean => {
+            let e = ElectricDrive.new(.Clean, 0.32)
+            e.power_spec = PowerLoad { presence: 0.28, resonance: 0.24, sag: 0.22, drive: 0.42, core_sat: 0.20 }
+            e.boost = PickBoost { blend: 0.0 }
+            e
+        }
+        .Crunch => {
+            let e = ElectricDrive.new(.Loaded, 0.24)
+            e.power_spec = PowerLoad { presence: 0.34, resonance: 0.42, sag: 0.38, drive: 0.62, core_sat: 0.36 }
+            e.boost = PickBoost { drive: 0.18, tone: 0.52, blend: 0.18 }
+            e
+        }
+        .ClassicHighGain => {
+            let e = ElectricDrive.new(.Loaded, 0.62)
+            e.power_spec = PowerLoad { presence: 0.30, resonance: 0.58, sag: 0.36, drive: 0.72, core_sat: 0.45 }
+            e.boost = PickBoost { drive: 0.28, tone: 0.54, blend: 0.32 }
+            e
+        }
+        .TightThrash => {
+            let e = ElectricDrive.new(.Loaded, 0.78)
+            e.power_spec = PowerLoad { presence: 0.24, resonance: 0.86, sag: 0.24, drive: 0.68, core_sat: 0.38 }
+            e.boost = PickBoost { drive: 0.34, tone: 0.50, blend: 0.48 }
+            e
+        }
+    }
+}
+
+pub fn ElectricDrive.clean() -> ElectricDrive { ElectricDrive.channel(.Clean) }
+pub fn ElectricDrive.crunch() -> ElectricDrive { ElectricDrive.channel(.Crunch) }
+pub fn ElectricDrive.classic_high_gain() -> ElectricDrive { ElectricDrive.channel(.ClassicHighGain) }
+pub fn ElectricDrive.tight_thrash() -> ElectricDrive { ElectricDrive.channel(.TightThrash) }
+
+/// Set before prepare. The passive part of the load and the feedback
+/// filters are rebuilt for the coming sample rate.
+pub fn ElectricDrive.load(mut e: ElectricDrive, s: PowerLoad) {
+    e.power_spec = s
+}
+
+pub fn ElectricDrive.prepare(mut e: ElectricDrive, rate: SampleRate) {
+    e.rate = rate
+    let g = e.gain
+    let up: u32 = if rate.hz_u32() <= 48000u32 { 16 } else if rate.hz_u32() <= 96000u32 { 8 }
+        else if rate.hz_u32() <= 192000u32 { 4 } else if rate.hz_u32() <= 384000u32 { 2 } else { 1 }
+    let lifted = rate.scaled(up) catch { RateError { .. } => rate }
+    e.os = up.to_u64()
+    // Keep the push-pull output stage near 352-384 kHz across sample rates (8x at 44.1/48k, 4x at 96k).
+    let sec_up: u32 = if rate.hz_u32() <= 48000u32 { 8 } else if rate.hz_u32() <= 96000u32 { 4 }
+        else if rate.hz_u32() <= 192000u32 { 2 } else { 1 }
+    e.sec_os = std.num.min(up, sec_up).to_u64()
+    let secondary_rate = rate.scaled(e.sec_os.to_u32()) catch { RateError { .. } => rate }
+    let setting = e.power_spec
+    setting.drive *= 0.7+0.5*g
+    e.secondary = ared_output(secondary_rate,setting)
+    e.down1 = ared_decimator(rate)
+    let boost = e.boost
+    e.set_boost(boost)
+    e.v.clear()
+    // Inter-stage coupling-cap LF phase lead, colder asymmetric V3 bias, and firmer g8 V4 saturation.
+    e.v.push(ared_valve(lifted,2.75+0.95*g,0.85,36.0+18.0*g,9400.0,0.25))
+    e.v.push(ared_valve(lifted,0.46+5.80*g+13.8*g*g,0.76,52.0+52.0*g,9400.0,0.20+0.42*(1.0-g)))
+    e.v.push(ared_valve(lifted,2.45+4.30*g+2.30*g*g,0.32,48.0+16.0*g,6800.0,0.0))
+    e.v.push(ared_valve(lifted,2.25+2.35*g,0.80,38.0,20500.0,0.08))
+    e.drive = 9.0+48.0*g+275.0*g*g
+    e.input = RateBiquad.highpass(rate,138.0,0.64)
+    e.edge = RateBiquad.high_shelf(rate,995.0,0.62,4.2)
+    e.roll.set_lp(lifted,8000.0)
+    e.split.set_lp(lifted,395.0)
+    e.merge.set_lp(lifted,315.0)
+    e.power.set_lp(lifted,23500.0)
+    e.plate = RateBiquad.lowpass(lifted,9950.0,0.68)
+    e.dc.prepare(rate,36.0)
+    e.low = RateBiquad.low_shelf(rate,92.0,0.66,16.5-6.2*g)
+    e.tone = RateBiquad.peak(rate,1050.0,0.72,-3.2)
+    e.sheen = RateBiquad.high_shelf(rate,3050.0,0.65,4.10+1.20*g)
+    e.output = if e.circuit == .Loaded { 0.322-0.022*g } else { 0.229 }
+    if e.circuit == .Clean {
+        e.input = RateBiquad.highpass(rate,91.0,0.70)
+        e.edge = RateBiquad.high_shelf(rate,1500.0,0.70,5.4)
+        e.low = RateBiquad.peak(rate,205.0,1.15,1.9)
+        e.tone = RateBiquad.peak(rate,682.0,0.79,-7.75)
+        e.sheen = RateBiquad.high_shelf(rate,1810.0,0.77,9.75)
+        e.output = 1.62
+    }
+    e.reset()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ElectricDrive.reset(mut e: ElectricDrive) {
+    e.pedal.high.reset(); e.pedal.voice.reset(); e.pedal.dc.reset()
+    ared_reset_output(mut e.secondary)
+    e.up1.reset(); e.up2.reset(); e.up3.reset()
+    e.up4.reset(); e.down4.reset()
+    e.down3.reset(); e.down2.reset()
+    e.down1.wr = 0
+    for i in 0..e.down1.buf.len() { e.down1.buf[i] = 0.0 }
+    for i in 0..e.v.len() {
+        e.v[i].coupling.reset(); e.v[i].bypass.reset(); e.v[i].miller.reset()
+        e.v[i].shift = 0.0; e.v[i].worst = 0.0; e.v[i].failures = 0
+    }
+    e.input.reset(); e.edge.reset(); e.roll.reset()
+    e.plate.reset(); e.split.reset(); e.merge.reset(); e.power.reset()
+    e.dc.reset(); e.low.reset(); e.tone.reset(); e.sheen.reset()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_saturate(x: f32) -> f32 {
+    x/std.f32.sqrt(1.0+x*x)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_os(mut e: ElectricDrive, input: f32) -> f32 {
+    let x = ared_push(mut e.pedal,input)
+    let z: f32 = 0.0
+    if e.circuit == .Loaded {
+        z = x
+        for i in 0..4 {
+            z = ared_stage(mut e.v[i],z)
+            if i == 1 { z = e.plate.step(z) }
+        }
+    } else if e.circuit == .Clean {
+        // Light drive around a quiescent operating point, with the same
+        // transformer and power stage as the cascaded high-gain channel.
+        let u = x*(0.61+0.81*e.gain)
+        z = ared_saturate(u+0.086)-ared_saturate(0.086)
+    } else {
+        // Two parallel Wiener-Hammerstein branches. Separate high-pass
+        // feed, knee and post-filter on the second path keep the low
+        // string from completely blocking higher chord tones.
+        let p = e.roll.step_lp(x)
+        let h = e.split.step_hp(p)
+        let y = ared_saturate((p+0.38*h)*e.drive)
+        let yz = ared_saturate(h*e.drive*0.48+0.21)-ared_saturate(0.21)
+        z = 0.75*y+0.31*e.merge.step_hp(yz)
+    }
+    let line = e.power.step_lp(z)
+    if e.sec_os == e.os && e.os < 4 { ared_push_pull(mut e.secondary,line) } else { line }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_top(mut e: ElectricDrive, x: f32) -> f32 {
+    if e.os < 16 { return ared_os(mut e,x) }
+    let (a,b) = e.up4.upsample(x)
+    let va = ared_os(mut e,a)
+    let vb = ared_os(mut e,b)
+    e.down4.downsample(va,vb)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_pair(mut e: ElectricDrive, x: f32) -> f32 {
+    if e.os < 8 { return ared_os(mut e,x) }
+    let (a,b) = e.up3.upsample(x)
+    let ia = ared_top(mut e,a)
+    let ib = ared_top(mut e,b)
+    let va = if e.sec_os == 8 { ared_push_pull(mut e.secondary,ia) } else { ia }
+    let vb = if e.sec_os == 8 { ared_push_pull(mut e.secondary,ib) } else { ib }
+    e.down3.downsample(va,vb)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_quad(mut e: ElectricDrive, x: f32) -> f32 {
+    if e.os < 4 { return ared_os(mut e,x) }
+    let (a,b) = e.up2.upsample(x)
+    let ia = ared_pair(mut e,a)
+    let ib = ared_pair(mut e,b)
+    let va = if e.sec_os == 4 { ared_push_pull(mut e.secondary,ia) } else { ia }
+    let vb = if e.sec_os == 4 { ared_push_pull(mut e.secondary,ib) } else { ib }
+    e.down2.downsample(va,vb)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ElectricDrive.step(mut e: ElectricDrive, sample: f32) -> f32 {
+    if e.v.len() != 4 { return 0.0 }
+    let x = if std.f32.is_finite(sample) { clamp_f32(sample,-8.0,8.0) } else { 0.0 }
+    let y = e.edge.step(e.input.step(x+1.0e-18))
+    let line = if e.os == 1 { ared_os(mut e,y) } else {
+        let (a,b) = e.up1.upsample(y)
+        let ia = ared_quad(mut e,a)
+        let ib = ared_quad(mut e,b)
+        let va = if e.sec_os == 2 && e.os >= 4 { ared_push_pull(mut e.secondary,ia) } else { ia }
+        let vb = if e.sec_os == 2 && e.os >= 4 { ared_push_pull(mut e.secondary,ib) } else { ib }
+        ared_decimate(mut e.down1,va,vb)
+    }
+    let line = if e.sec_os == 1 && e.os > 1 { ared_push_pull(mut e.secondary,line) } else { line }
+    e.output*e.sheen.step(e.tone.step(e.low.step(e.dc.step(line))))
+}
+
+pub fn ElectricDrive.solver(e: ElectricDrive) -> (u64,f32) {
+    let count: u64 = 0
+    let worst: f32 = 0.0
+    for i in 0..e.v.len() {
+        count += e.v[i].failures
+        worst = std.num.max(worst,e.v[i].worst)
+    }
+    (count,worst)
+}
+
+/// Switchable pre-emphasis ahead of all four stages. The dry bleed keeps the
+/// low string audible; only the high-passed feedback sees the diode pair.
+@derive(Copy)
+pub struct PickBoost {
+    pub drive: f32 = 0.32
+    pub tone: f32 = 0.57
+    pub blend: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct ARED_Pedal {
+    high: RatePole = RatePole.new()
+    voice: RatePole = RatePole.new()
+    dc: RatePole = RatePole.new()
+    drive: f32 = 0.0
+    blend: f32 = 0.0
+}
+
+priv fn ared_unit(x: f32) -> f32 {
+    if std.f32.is_finite(x) { clamp_f32(x,0.0,1.0) } else { 0.0 }
+}
+
+/// Configure before playback. Bypassing the pedal is sample transparent.
+pub fn ElectricDrive.set_boost(mut e: ElectricDrive, boost: PickBoost) {
+    let r = e.rate.scaled(e.os.to_u32()) catch { RateError { .. } => e.rate }
+    e.boost = boost
+    e.pedal.high.set_lp(r,720.0)
+    e.pedal.voice.set_lp(r,2600.0+4700.0*ared_unit(boost.tone))
+    e.pedal.dc.set_lp(r,58.0)
+    e.pedal.drive = 2.6+6.8*ared_unit(boost.drive)
+    e.pedal.blend = ared_unit(boost.blend)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ared_push(mut p: ARED_Pedal, input: f32) -> f32 {
+    if p.blend == 0.0 { return input }
+    let v = p.high.step_hp(input)
+    let clipped = ared_saturate(v*p.drive+0.16)-ared_saturate(0.16)
+    let wet = p.voice.step_lp(p.dc.step_hp(0.22*input+0.70*clipped))
+    input + p.blend*(wet-input)
+}

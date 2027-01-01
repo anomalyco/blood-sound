@@ -1,0 +1,577 @@
+/// Shared zero-allocation, rate-aware, sub-block bit-identical polyphonic H+N+T v4 engine for
+/// research wind keyboards (free-reed accordion, barrel/chamber organ, and pipe organ).
+/// Unlocks full 192-partial SIMD Horner synthesis, 16x20 PCHIP `traj4_db`, 20-band `rel4_mult`,
+/// formant-preserving `h5_row_src_fp`, measured relative phases, Fitz-Haken `beta` sidebands,
+/// `life_*` sustain breathing/shimmer/wander, and a shared 32-band stereo TPT-SVF residual bank
+/// with RMS-preserving pitch-synchronous aperture modulation. Zero raw PCM, zero heap allocs in `run`.
+namespace sounds
+
+priv const ARK_MAX_H: u64 = 192
+priv const ARK_GROUPS: u64 = 48
+priv const ARK_LAYERS: u64 = 4
+priv const ARK_NB: u64 = 32
+priv const ARK_NG: u64 = 8
+priv const ARK_DENORM: f32 = 1.0e-18
+priv const ARK_L2_DB: f32 = 0.16609640474436813
+priv const ARK_INV_SQRT2: f32 = 0.70710678
+priv const ARK_HILB: u64 = 256
+priv const ARK_TN4: u64 = 320 // H4_FRAMES (16) * H4_TBANDS (20)
+priv const ARK_BN: u64 = 32   // 2 * H4_BETA_N (16)
+priv const ARK_NN: u64 = 96   // 3 * H2_NBANDS (32)
+
+/// Per-instrument voicing configuration for [[ArkWindVoice]] and [[ArkNoise32]].
+priv struct ArkWindConfig {
+    is_reed: bool = true
+    fp_interp: bool = true
+    drift: f32 = 0.70
+    shim_scale: f32 = 0.85
+    waver_scale: f32 = 0.65
+    waver_max_c: f32 = 5.0
+    swell_scale: f32 = 0.60
+    beta_scale: f32 = 1.0
+    beta_cap: f32 = 0.80
+    res_trim_db: f32 = 0.0
+    atk_res_trim_db: f32 = 0.0
+    rel_res_trim_db: f32 = 0.0
+    hf_res_tilt_db: f32 = 0.0
+    rel_air_k: f32 = 0.90
+    psync_scale: f32 = 1.0
+    scoop_scale: f32 = 0.75
+    sag_scale: f32 = 0.75
+    traj_scale: f32 = 1.0
+    atk_speed: f32 = 1.0
+    tone_on_ms: f32 = 2.0
+    /// Register- & pressure-dependent pre-speech latency (ms at low MIDI, soft touch; 0 = off).
+    speech_lag_ms: f32 = 0.0
+    /// Extra tone-onset rise time (ms at low MIDI, soft touch; 0 = off).
+    speech_rise_ms: f32 = 0.0
+    /// MIDI pivot below which speech latency/rise grows (default 68).
+    speech_pivot_midi: f32 = 68.0
+    /// Speech law: 0 = flue/pipe curve, 1 = free-reed (crisp mf/ff/treble, S-curve only on low pp).
+    speech_mode: u8 = 0u8
+    /// Extra S-curve bellows swell (ms) on low pp free-reed notes (MIDI < 48, vel < 0.30).
+    pp_swell_ms: f32 = 0.0
+    /// Per-partial active-quad cull floor in dB (relative to normalized steady tone).
+    cull_db: f32 = -72.0
+    /// Secondary/side-reed quad cull floor in dB.
+    side_cull_db: f32 = -58.0
+    /// Upper cap on SIMD harmonic quads (x4 partials; 48 = 192).
+    max_groups: u64 = 48
+    /// Steady-sustain control-rate skip mask (0 = every quantum, 3 = every 4th quantum / 5.3 ms).
+    steady_mask: u8 = 3u8
+    noise_on_frac: f32 = 0.0
+    rel_ms: f32 = 38.0
+    rel_min_mult: f32 = 0.25
+    phase_rand: f32 = 0.30
+    smear: f32 = 0.08
+    rr_db: f32 = 0.45
+    even_db: f32 = 0.0
+    min_midi: f32 = 0.0
+    max_midi: f32 = 127.0
+    hf_noise_cap_db: f32 = -3.0
+    loud_db: f32 = 16.0
+    ref_vel: f32 = 0.75
+    atk_win_s: f32 = 0.040
+    rel_win_s: f32 = 0.028
+}
+
+/// Precomputed harmonic-index lookup tables shared across all voices of one instrument.
+priv struct ArkWindLut {
+    log2_k: [f32; 192] = [0.0; 192]
+    tb16_i: [u64; 192] = [0; 192]
+    tb16_f: [f32; 192] = [0.0; 192]
+    tb20_i: [u64; 192] = [0; 192]
+    tb20_f: [f32; 192] = [0.0; 192]
+    cot: [f32; 128] = [0.0; 128]
+    nb_hf_w: [f32; 32] = [0.0; 32]
+    nb_hz: [f32; 32] = [0.0; 32]
+}
+
+priv fn ark_lut_build() -> ArkWindLut {
+    let lut = ArkWindLut {}
+    for k in 0..ARK_MAX_H {
+        let kf = (k + 1).to_f32()
+        lut.log2_k[k] = std.f32.log2(kf)
+        let p16 = h2_tband_pos(kf)
+        let i16 = std.num.min(H2_TBANDS - 2, p16.to_u64())
+        lut.tb16_i[k] = i16
+        lut.tb16_f[k] = clamp_f32(p16 - i16.to_f32(), 0.0, 1.0)
+        let p20 = h4_tband_pos(kf)
+        let i20 = std.num.min(H4_TBANDS - 2, p20.to_u64())
+        lut.tb20_i[k] = i20
+        lut.tb20_f[k] = clamp_f32(p20 - i20.to_f32(), 0.0, 1.0)
+    }
+    let j: u64 = 1
+    while j < ARK_HILB / 2 {
+        let ang = std.f64.PI * j.to_f64() / ARK_HILB.to_f64()
+        lut.cot[j] = (1.0 / std.f64.tan(ang)).to_f32()
+        j += 2
+    }
+    for b in 0..ARK_NB {
+        let hz = h2_nband_hz(b).to_f32()
+        lut.nb_hz[b] = hz
+        lut.nb_hf_w[b] = clamp_f32(std.f32.log2(std.num.max(1000.0, hz) / 4000.0) / 2.0, 0.0, 1.0)
+    }
+    lut
+}
+
+/// Polishes a decoded `HornV2Table` for wind keyboards: fixes body edges, clamps `rise_ms`,
+/// and gently attenuates sub-fundamental residual rumble below `sub_ratio * f0`.
+priv fn ark_polish_table(mut t: HornV2Table, min_rise_ms: f32, max_rise_ms: f32, sub_ratio: f64, cut_db_oct: f64, max_cut_db: f32) {
+    h5_fix_body_edges(mut t)
+    for i in 0..t.rows {
+        t.rise_ms[i] = clamp_f32(t.rise_ms[i], min_rise_ms, max_rise_ms)
+    }
+    if cut_db_oct <= 0.0 || max_cut_db <= 0.0 { return }
+    for r in 0..t.rows {
+        let f0 = 440.0 * std.f64.pow(2.0, (t.midi[r].to_f64() - 69.0) / 12.0)
+        let fc = sub_ratio * f0
+        for b in 0..ARK_NB {
+            let hz = h2_nband_hz(b)
+            if hz < fc {
+                let d = clamp_f32((-cut_db_oct * std.f64.log2(fc / hz)).to_f32(), -max_cut_db, 0.0)
+                let base = r * ARK_NN + b
+                t.noise_db[base] += d
+                t.noise_db[base + ARK_NB] += d
+                t.noise_db[base + 2 * ARK_NB] += d
+            }
+        }
+    }
+}
+
+/// Shared 32-band stereo 2-stage TPT-SVF residual noise bank (8 `f32x4` groups per ear) with
+/// exact bilinear Jacobian variance normalization and controllable L/R correlation `rho`.
+priv struct ArkNoise32 {
+    nc1: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    nc2: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    nc3: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    ls1: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    ls2: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    rs1: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    rs2: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    cur_l: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    cur_r: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    dl: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    dr: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    n_gain: [f32; 32] = [0.0; 32]
+    ps_w: [f32; 8] = [0.0; 8]
+    rho_c: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(1.0); 8]
+    rho_s: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+    mono_link: bool = true
+    active: bool = false
+    g_mask: u8 = 0u8
+    ps1: [f32; 8] = [0.0; 8]
+    ps2: [f32; 8] = [0.0; 8]
+    psn: [f32; 8] = [1.0; 8]
+    ps_cr: [f32; 8] = [1.0; 8]
+    ps_ci: [f32; 8] = [0.0; 8]
+    ps_on: bool = false
+    ps_mask: u8 = 0u8
+}
+
+priv fn ark_noise32_prepare(mut nb: ArkNoise32, rate: SampleRate, rho_lo: f32, rho_hi: f32) {
+    let sr = rate.hz().to_f32()
+    let step = h2_nband_step_oct().to_f32()
+    let q = 1.15 / step
+    let k = 1.0 / q
+    let density = 2.0 / (3.0 * sr)
+    let rl = clamp_f32(rho_lo, 0.0, 1.0)
+    let rh = clamp_f32(rho_hi, 0.0, 1.0)
+    nb.mono_link = rl > 0.999 && rh > 0.999
+    for g in 0..ARK_NG {
+        let a1: [f32; 4] = [0.0; 4]
+        let a2: [f32; 4] = [0.0; 4]
+        let a3: [f32; 4] = [0.0; 4]
+        let rc: [f32; 4] = [1.0; 4]
+        let rs: [f32; 4] = [0.0; 4]
+        let fc_mid: f32 = 0.0
+        for l in 0..4 {
+            let b = g * 4 + l
+            let fc = h2_nband_hz(b).to_f32()
+            fc_mid += 0.25 * fc
+            let t = std.f32.tan(std.f32.PI * std.num.min(0.44, fc / sr))
+            let d = 1.0 / (1.0 + t * (t + k))
+            a1[l] = d; a2[l] = t * d; a3[l] = t * t * d
+            let u2 = std.f32.TAU * std.num.min(0.44, fc / sr)
+            let warp = if u2 < 1.0e-4 { 1.0 } else { std.num.max(0.12, std.f32.sin(u2) / u2) }
+            let power = density * 0.25 * std.f32.PI * fc * warp / q
+            nb.n_gain[b] = if fc < 0.435 * sr { k * k / std.f32.sqrt(power) } else { 0.0 }
+            let u = b.to_f32() / 31.0
+            let rho = clamp_f32(rl + u * (rh - rl), 0.0, 1.0)
+            rc[l] = rho
+            rs[l] = std.f32.sqrt(std.num.max(0.0, 1.0 - rho * rho))
+        }
+        nb.nc1[g] = std.simd.f32x4.from_array(a1)
+        nb.nc2[g] = std.simd.f32x4.from_array(a2)
+        nb.nc3[g] = std.simd.f32x4.from_array(a3)
+        nb.rho_c[g] = std.simd.f32x4.from_array(rc)
+        nb.rho_s[g] = std.simd.f32x4.from_array(rs)
+        nb.ps_w[g] = clamp_f32(std.f32.log2(std.num.max(120.0, fc_mid) / 300.0) / 2.6, 0.15, 1.0)
+    }
+    ark_noise32_reset(mut nb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ark_noise32_reset(mut nb: ArkNoise32) {
+    let z = std.simd.f32x4.splat(0.0)
+    for i in 0..16 { nb.ls1[i] = z; nb.ls2[i] = z; nb.rs1[i] = z; nb.rs2[i] = z }
+    for g in 0..ARK_NG {
+        nb.cur_l[g] = z; nb.cur_r[g] = z; nb.dl[g] = z; nb.dr[g] = z
+        nb.ps1[g] = 0.0; nb.ps2[g] = 0.0; nb.psn[g] = 1.0; nb.ps_cr[g] = 1.0; nb.ps_ci[g] = 0.0
+    }
+    nb.active = false; nb.g_mask = 0u8; nb.ps_on = false; nb.ps_mask = 0u8
+}
+
+/// Aims the 32-band stereo bank from accumulated per-band RMS-squared power over `span` frames.
+@budget(max_heap_allocs: 0)
+priv fn ark_noise32_aim(mut nb: ArkNoise32, pwr_l: [f32; 32], pwr_r: [f32; 32], span: u64) {
+    let inv = std.simd.f32x4.splat(1.0 / std.num.max(1u64, span).to_f32())
+    let pk_p: f32 = 0.0
+    for b in 0..32 {
+        let m = std.num.max(pwr_l[b], pwr_r[b])
+        if m > pk_p { pk_p = m }
+    }
+    // Prune inaudible residual bands (below -120 dBFS or -50 dB below the loudest active noise band).
+    let gate_p = std.num.max(1.0e-12, pk_p * 1.0e-5)
+    let mask: u8 = 0u8
+    for g in 0..ARK_NG {
+        let tl: [f32; 4] = [0.0; 4]
+        let tr: [f32; 4] = [0.0; 4]
+        let g_on = false
+        for l in 0..4 {
+            let b = g * 4 + l
+            let ng = nb.n_gain[b]
+            if ng > 0.0 {
+                let pl = pwr_l[b]; let pr = pwr_r[b]
+                if pl > gate_p { tl[l] = std.f32.sqrt(pl) * ng; g_on = true }
+                if pr > gate_p { tr[l] = std.f32.sqrt(pr) * ng; g_on = true }
+            }
+        }
+        let vtl = std.simd.f32x4.from_array(tl)
+        let vtr = std.simd.f32x4.from_array(tr)
+        if !g_on {
+            let cl = std.simd.f32x4.reduce_add(nb.cur_l[g] * nb.cur_l[g])
+            let cr = std.simd.f32x4.reduce_add(nb.cur_r[g] * nb.cur_r[g])
+            if cl > 1.0e-12 || cr > 1.0e-12 { g_on = true }
+        }
+        if g_on { mask = mask | (1u8 << g.to_u8()) }
+        nb.dl[g] = (vtl - nb.cur_l[g]) * inv
+        nb.dr[g] = (vtr - nb.cur_r[g]) * inv
+    }
+    nb.g_mask = mask
+    nb.active = mask != 0u8
+}
+
+/// Steps one stereo sample of the shared 32-band residual bank with optional dominant-voice
+/// pitch-synchronous aperture modulation from `(zr, zi)`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_noise32_step(mut nb: ArkNoise32, zr: f32, zi: f32, mut seed: u64) -> (f32, f32) {
+    if !nb.active { return (0.0, 0.0) }
+    let two = std.simd.f32x4.splat(2.0)
+    let den = std.simd.f32x4.splat(ARK_DENORM)
+    let z2r = zr * zr - zi * zi
+    let z2i = 2.0 * zr * zi
+    let acc_l = std.simd.f32x4.splat(0.0)
+    let acc_r = std.simd.f32x4.splat(0.0)
+    let psm = if nb.ps_on { nb.ps_mask } else { 0u8 }
+    let mono = nb.mono_link
+    let mask = nb.g_mask
+    // Two independent 4-lane white-noise draws shared across non-adjacent 4-pole BP groups
+    // (separated by >= 1.5 octaves, so adjacent bands stay strictly uncorrelated).
+    let wl0 = h4_noise4(mut seed)
+    let wl1 = h4_noise4(mut seed)
+    let wi0 = if mono { wl0 } else { h4_noise4(mut seed) }
+    let wi1 = if mono { wl1 } else { h4_noise4(mut seed) }
+    for j in 0..ARK_NG {
+        let bit = 1u8 << j.to_u8()
+        if (mask & bit) == 0u8 { continue }
+        let c1 = nb.nc1[j]; let c2 = nb.nc2[j]; let c3 = nb.nc3[j]
+        let i0 = j * 2; let i1 = i0 + 1
+        let wl = if (j & 1u64) == 0u64 { wl0 } else { wl1 }
+        let a3 = wl - nb.ls2[i0]
+        let a1 = std.simd.f32x4.fma(c1, nb.ls1[i0], c2 * a3)
+        let a2 = nb.ls2[i0] + std.simd.f32x4.fma(c2, nb.ls1[i0], c3 * a3)
+        nb.ls1[i0] = two * a1 - nb.ls1[i0] + den; nb.ls2[i0] = two * a2 - nb.ls2[i0] + den
+        let b3 = a1 - nb.ls2[i1]
+        let yl = std.simd.f32x4.fma(c1, nb.ls1[i1], c2 * b3)
+        let b2 = nb.ls2[i1] + std.simd.f32x4.fma(c2, nb.ls1[i1], c3 * b3)
+        nb.ls1[i1] = two * yl - nb.ls1[i1] + den; nb.ls2[i1] = two * b2 - nb.ls2[i1] + den
+        let cl = nb.cur_l[j] + nb.dl[j]; let cr = nb.cur_r[j] + nb.dr[j]
+        nb.cur_l[j] = cl; nb.cur_r[j] = cr
+        let do_ps = (psm & bit) != 0u8
+        let vg = if do_ps {
+            std.simd.f32x4.splat(h5_psync_gate(zr, zi, z2r, z2i, nb.ps_cr[j], nb.ps_ci[j], nb.ps1[j], nb.ps2[j], nb.psn[j]))
+        } else { std.simd.f32x4.splat(1.0) }
+        let ylg = if do_ps { yl * vg } else { yl }
+        acc_l = std.simd.f32x4.fma(ylg, cl, acc_l)
+        if mono {
+            acc_r = std.simd.f32x4.fma(ylg, cr, acc_r)
+        } else {
+            let wi = if (j & 1u64) == 0u64 { wi0 } else { wi1 }
+            let r0 = std.simd.f32x4.fma(nb.rho_c[j], wl, nb.rho_s[j] * wi)
+            let d3 = r0 - nb.rs2[i0]
+            let d1 = std.simd.f32x4.fma(c1, nb.rs1[i0], c2 * d3)
+            let d2 = nb.rs2[i0] + std.simd.f32x4.fma(c2, nb.rs1[i0], c3 * d3)
+            nb.rs1[i0] = two * d1 - nb.rs1[i0] + den; nb.rs2[i0] = two * d2 - nb.rs2[i0] + den
+            let e3 = d1 - nb.rs2[i1]
+            let yr = std.simd.f32x4.fma(c1, nb.rs1[i1], c2 * e3)
+            let e2 = nb.rs2[i1] + std.simd.f32x4.fma(c2, nb.rs1[i1], c3 * e3)
+            nb.rs1[i1] = two * yr - nb.rs1[i1] + den; nb.rs2[i1] = two * e2 - nb.rs2[i1] + den
+            acc_r = std.simd.f32x4.fma(if do_ps { yr * vg } else { yr }, cr, acc_r)
+        }
+    }
+    (std.simd.f32x4.reduce_add(acc_l), std.simd.f32x4.reduce_add(acc_r))
+}
+
+
+/// Compact rate-aware 6-tap asymmetric stereo early-reflection / case diffuser (zero allocs in `run`).
+priv struct ArkStereoEr {
+    dl: RateDelay = RateDelay.new()
+    dr: RateDelay = RateDelay.new()
+    lp_l: RatePole = RatePole.new()
+    lp_r: RatePole = RatePole.new()
+    hp_l: RatePole = RatePole.new()
+    hp_r: RatePole = RatePole.new()
+    tl: [u64; 6] = [0; 6]
+    tr: [u64; 6] = [0; 6]
+    gl: [f32; 6] = [0.42, -0.34, 0.29, -0.24, 0.19, -0.15]
+    gr: [f32; 6] = [-0.39, 0.35, -0.27, 0.23, -0.18, 0.14]
+}
+
+priv fn ark_er_prepare(mut er: ArkStereoEr, rate: SampleRate, scale_ms: f32, damp_hz: f32, hp_hz: f32) {
+    let sc = clamp_f32(scale_ms, 0.25, 2.5).to_f64()
+    er.dl.prepare(rate, 0.065 * sc + 0.004)
+    er.dr.prepare(rate, 0.065 * sc + 0.004)
+    let ml: [f64; 6] = [0.0047, 0.0113, 0.0191, 0.0283, 0.0397, 0.0521]
+    let mr: [f64; 6] = [0.0061, 0.0139, 0.0227, 0.0317, 0.0439, 0.0577]
+    for k in 0..6 {
+        er.tl[k] = std.num.max(1u64, rate.frames(ml[k] * sc))
+        er.tr[k] = std.num.max(1u64, rate.frames(mr[k] * sc))
+    }
+    er.lp_l.set_lp(rate, clamp_f32(damp_hz, 1200.0, 18000.0))
+    er.lp_r.set_lp(rate, clamp_f32(damp_hz, 1200.0, 18000.0))
+    er.hp_l.set_lp(rate, clamp_f32(hp_hz, 30.0, 400.0))
+    er.hp_r.set_lp(rate, clamp_f32(hp_hz, 30.0, 400.0))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ark_er_reset(mut er: ArkStereoEr) {
+    er.dl.reset(); er.dr.reset(); er.lp_l.reset(); er.lp_r.reset(); er.hp_l.reset(); er.hp_r.reset()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_er_step(mut er: ArkStereoEr, l: f32, r: f32, mix: f32) -> (f32, f32) {
+    if mix <= 1.0e-4 { return (l, r) }
+    er.dl.write(l); er.dr.write(r)
+    let wl: f32 = 0.0; let wr: f32 = 0.0
+    for k in 0..6 {
+        let sl = if (k & 1u64) == 0u64 { er.dl.read_int(er.tl[k]) } else { er.dr.read_int(er.tl[k]) }
+        let sr = if (k & 1u64) == 0u64 { er.dr.read_int(er.tr[k]) } else { er.dl.read_int(er.tr[k]) }
+        wl += er.gl[k] * sl; wr += er.gr[k] * sr
+    }
+    let fl = er.lp_l.step_lp(er.hp_l.step_hp(wl))
+    let fr = er.lp_r.step_lp(er.hp_r.step_hp(wr))
+    let m = clamp_f32(mix, 0.0, 1.35)
+    let dry = std.f32.sqrt(std.num.max(0.18, 1.0 - 0.42 * m * m))
+    // Pure M/S side-only early reflections: 0.5*(L+R) == 0.5*(l+r)*dry (zero mono comb notch).
+    let side_er = 0.72 * (fl - fr) * m
+    (l * dry + side_er, r * dry - side_er)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ark_er_flush(mut er: ArkStereoEr) {
+    er.lp_l.flush(); er.lp_r.flush(); er.hp_l.flush(); er.hp_r.flush()
+}
+/// Free-reed physical speech law (AR9C): fast crisp 8-22 ms speech on mf/ff, treble, and
+/// pressurized/repeated notes; gentle S-curve bellows swell strictly on low pp (MIDI < 48, vel < 0.30).
+/// Returns (lag_s, on_s, atk_scale, use_scurve).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_reed_speech(
+    cfg: ArkWindConfig, midi: f32, vel: f32, rise_ms: f32, base_atk: f32,
+    crisp_amt: f32, rep_u: f32, is_bass_ch: bool,
+) -> (f32, f32, f32, bool) {
+    let low_pp = clamp_f32((48.0 - midi) / 13.0, 0.0, 1.0)
+    let vel_pp = clamp_f32((0.30 - vel) / 0.10, 0.0, 1.0)
+    let pp_w = low_pp * vel_pp * (1.0 - 0.85 * rep_u)
+    if pp_w > 0.001 {
+        let lag_ms = cfg.speech_lag_ms * (0.25 + 0.75 * pp_w)
+        let on_ms = cfg.tone_on_ms + (cfg.speech_rise_ms + cfg.pp_swell_ms) * pp_w
+        return (std.num.max(0.0, lag_ms * 0.001), std.num.max(0.002, on_ms * 0.001), base_atk, true)
+    }
+    let reg_lo = clamp_f32((72.0 - midi) / 38.0, 0.0, 1.0)
+    let soft_u = clamp_f32((0.55 - vel) / 0.35, 0.0, 1.0)
+    // Gentle 0..6 ms inertia only on soft low/mid notes; near-zero lag on mf/ff, treble, or repeats.
+    let lag_cap = std.num.min(cfg.speech_lag_ms, 8.0)
+    let lag_ms = lag_cap * reg_lo * soft_u * soft_u * (1.0 - 0.8 * rep_u)
+    let on_ms = cfg.tone_on_ms + (2.0 + 7.5 * reg_lo) * (0.20 + 0.80 * soft_u) * (1.0 - 0.45 * rep_u)
+    // Crisp 14..24 ms reed startup on brisk f/ff Stradella stabs (vel >= 0.60) and fast same-key
+    // repeats; soft/mf waltz accompaniment and legato ch 0 melodies keep natural measured speech.
+    let stab_u = clamp_f32((vel - 0.58) / 0.18, 0.0, 1.0)
+    let ch_c: f32 = if is_bass_ch { 0.85 * stab_u } else { 0.0 }
+    let rep_c = rep_u * clamp_f32((vel - 0.48) / 0.22, 0.0, 1.0) * 0.75
+    let cu = clamp_f32(std.num.max(ch_c, rep_c), 0.0, 1.0) * clamp_f32(crisp_amt, 0.0, 1.5)
+    let tgt_ms = (24.0 - 9.0 * clamp_f32((midi - 38.0) / 46.0, 0.0, 1.0)) * (1.10 - 0.22 * vel)
+    let src_ms = clamp_f32(std.num.max(rise_ms, 78.0), 12.0, 180.0)
+    let want = clamp_f32(src_ms / std.num.max(6.5, tgt_ms), 1.0, 7.5)
+    let atk = base_atk + clamp_f32(cu, 0.0, 1.0) * (std.num.max(base_atk, want * base_atk) - base_atk)
+    (std.num.max(0.0, lag_ms * 0.001), std.num.max(0.001, on_ms * 0.001), clamp_f32(atk, 0.4, 8.0), false)
+}
+
+/// Applies a finite per-key tuning offset in cents (clamped to +-1200 c) to a frequency in Hz.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_tune_hz(hz: f32, cents: f32) -> f32 {
+    if !std.f32.is_finite(cents) || cents == 0.0 { return hz }
+    hz * fast_exp2(clamp_f32(cents, -1200.0, 1200.0) / 1200.0)
+}
+
+/// Evaluates two secondary detuned reeds (`M+` and `M-`) in one pass over `v`'s ramped harmonics
+/// up to `max_g` groups, halving memory loads and doubling FMA ILP.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_voice_eval_pair(
+    v: ArkWindVoice,
+    xr1: f32, xi1: f32,
+    xr2: f32, xi2: f32,
+    i: u64, max_g: u64,
+) -> (f32, f32) {
+    let groups = std.num.min(std.num.min(v.g_run, v.g_side), max_g)
+    if groups == 0 { return (0.0, 0.0) }
+    let a2r = xr1 * xr1 - xi1 * xi1; let a2i = 2.0 * xr1 * xi1
+    let a3r = a2r * xr1 - a2i * xi1; let a3i = a2r * xi1 + a2i * xr1
+    let a4r = a2r * a2r - a2i * a2i; let a4i = 2.0 * a2r * a2i
+    let b2r = xr2 * xr2 - xi2 * xi2; let b2i = 2.0 * xr2 * xi2
+    let b3r = b2r * xr2 - b2i * xi2; let b3i = b2r * xi2 + b2i * xr2
+    let b4r = b2r * b2r - b2i * b2i; let b4i = 2.0 * b2r * b2i
+    let v1r = std.simd.f32x4.splat(a4r); let v1i = std.simd.f32x4.splat(a4i)
+    let v2r = std.simd.f32x4.splat(b4r); let v2i = std.simd.f32x4.splat(b4i)
+    let z0 = std.simd.f32x4.splat(0.0)
+    let h1r = z0; let h1i = z0; let h2r = z0; let h2i = z0
+    let g = groups
+    if v.flat {
+        while g > 0 {
+            g -= 1
+            let ax = v.ar[g]; let bx = v.ai[g]
+            let n1r = std.simd.f32x4.fma(h1r, v1r, ax) - h1i * v1i
+            h1i = std.simd.f32x4.fma(h1r, v1i, bx) + h1i * v1r; h1r = n1r
+            let n2r = std.simd.f32x4.fma(h2r, v2r, ax) - h2i * v2i
+            h2i = std.simd.f32x4.fma(h2r, v2i, bx) + h2i * v2r; h2r = n2r
+        }
+    } else {
+        let t = std.simd.f32x4.splat((i + 1 - v.q_start).to_f32())
+        while g > 0 {
+            g -= 1
+            let ax = std.simd.f32x4.fma(v.dr[g], t, v.ar[g])
+            let bx = std.simd.f32x4.fma(v.di[g], t, v.ai[g])
+            let n1r = std.simd.f32x4.fma(h1r, v1r, ax) - h1i * v1i
+            h1i = std.simd.f32x4.fma(h1r, v1i, bx) + h1i * v1r; h1r = n1r
+            let n2r = std.simd.f32x4.fma(h2r, v2r, ax) - h2i * v2i
+            h2i = std.simd.f32x4.fma(h2r, v2i, bx) + h2i * v2r; h2r = n2r
+        }
+    }
+    let p1r = std.simd.f32x4.from_array([xr1, a2r, a3r, a4r])
+    let p1i = std.simd.f32x4.from_array([xi1, a2i, a3i, a4i])
+    let p2r = std.simd.f32x4.from_array([xr2, b2r, b3r, b4r])
+    let p2i = std.simd.f32x4.from_array([xi2, b2i, b3i, b4i])
+    (std.simd.f32x4.reduce_add(h1r * p1r - h1i * p1i), std.simd.f32x4.reduce_add(h2r * p2r - h2i * p2i))
+}
+
+/// Zero-ramp 2-way even/odd Horner (stride `z^8`) for steady-sustain quantums (`dr == di == 0`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_horner2_flat(ar: [simd<f32, 4>], ai: [simd<f32, 4>], groups: u64, xr: f32, xi: f32) -> f32 {
+    let r2 = xr * xr - xi * xi; let i2 = 2.0 * xr * xi
+    let r3 = r2 * xr - i2 * xi; let i3 = r2 * xi + i2 * xr
+    let r4 = r2 * r2 - i2 * i2; let i4 = 2.0 * r2 * i2
+    let vr = std.simd.f32x4.splat(r4); let vi = std.simd.f32x4.splat(i4)
+    let v8r = std.simd.f32x4.splat(r4 * r4 - i4 * i4); let v8i = std.simd.f32x4.splat(2.0 * r4 * i4)
+    let z0 = std.simd.f32x4.splat(0.0)
+    let er = z0; let ei = z0; let or_ = z0; let oi = z0
+    let g = groups
+    if (g & 1u64) != 0u64 { g -= 1; er = ar[g]; ei = ai[g] }
+    while g >= 2 {
+        let g1 = g - 1; let g0 = g - 2; g = g0
+        let nor = std.simd.f32x4.fma(or_, v8r, ar[g1]) - oi * v8i
+        oi = std.simd.f32x4.fma(or_, v8i, ai[g1]) + oi * v8r; or_ = nor
+        let ner = std.simd.f32x4.fma(er, v8r, ar[g0]) - ei * v8i
+        ei = std.simd.f32x4.fma(er, v8i, ai[g0]) + ei * v8r; er = ner
+    }
+    let hrr = std.simd.f32x4.fma(or_, vr, er) - oi * vi
+    let hii = std.simd.f32x4.fma(or_, vi, ei) + oi * vr
+    let pr = std.simd.f32x4.from_array([xr, r2, r3, r4])
+    let pi = std.simd.f32x4.from_array([xi, i2, i3, i4])
+    std.simd.f32x4.reduce_add(hrr * pr - hii * pi)
+}
+
+/// Hoisted-knee equivalent of `0.55 * h4_eigen_db` (avoids 3 soft-knee calls per harmonic).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_eigen_fast(em0: f32, em1: f32, em2: f32, l2: f32, k: u64, is_reed: bool) -> f32 {
+    let tilt = clamp_f32((l2 - 3.32) * 0.34, -0.8, 1.4) * em0
+    let d_lo = (l2 - 2.94) * 1.25; let d_mid = (l2 - 4.87) * 1.35; let d_hi = (l2 - 6.06) * 1.15
+    let form = em1 * (0.72 / (1.0 + d_mid * d_mid) - 0.45 / (1.0 + d_lo * d_lo))
+    let oe = if is_reed && k >= 1 && k < 12 { if (k & 1u64) == 0u64 { 0.22 } else { -0.22 } } else { 0.0 }
+    tilt + form + em2 * (0.78 / (1.0 + d_hi * d_hi) + oe)
+}
+
+/// 32-sample Fitz-Haken sideband prep (steps 16-sample OU twice to keep identical bandwidth while
+/// halving the per-quad FMA loop; strictly sub-block bit-identical).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_voice_prep_bw32(mut v: ArkWindVoice, i: u64, groups: u64) {
+    let v16 = std.simd.f32x4.splat(16.0)
+    let c0s: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    let c1s: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    let rem = 32u64 - (i & 31u64)
+    if (i & 31u64) == 0u64 {
+        let rs = v.seed
+        for bg in 0..H4_BW_GROUPS { c0s[bg] = v.life.bw_cur[bg] }
+        h4_life_step_bw(mut v.life, mut rs)
+        for bg in 0..H4_BW_GROUPS { v.life.bw_cur[bg] = std.simd.f32x4.fma(v.life.bw_d[bg], v16, v.life.bw_cur[bg]) }
+        h4_life_step_bw(mut v.life, mut rs)
+        for bg in 0..H4_BW_GROUPS {
+            let end = std.simd.f32x4.fma(v.life.bw_d[bg], v16, v.life.bw_cur[bg])
+            c1s[bg] = end; v.life.bw_cur[bg] = end
+        }
+        v.seed = rs
+    } else {
+        for bg in 0..H4_BW_GROUPS { c0s[bg] = v.life.bw_cur[bg]; c1s[bg] = v.life.bw_cur[bg] }
+    }
+    let vinv = std.simd.f32x4.splat(1.0 / rem.to_f32())
+    let z0 = std.simd.f32x4.splat(0.0)
+    if v.flat {
+        for g in 0..groups {
+            let bi = if g < 16 { g } else { (g * 5 + 3) & 15u64 }
+            let neg = (g & 16u64) != 0u64
+            let bn0 = if neg { z0 - c0s[bi] } else { c0s[bi] }
+            let bn1 = if neg { z0 - c1s[bi] } else { c1s[bi] }
+            let bc = v.bw_c[g]; let bs = v.bw_s[g]
+            let sc0 = std.simd.f32x4.fma(bs, bn0, bc); let sc1 = std.simd.f32x4.fma(bs, bn1, bc)
+            let ar = v.ar[g]; let ai = v.ai[g]
+            let a0 = ar * sc0; let b0 = ai * sc0
+            v.sr_a[g] = a0; v.sr_d[g] = (ar * sc1 - a0) * vinv
+            v.si_a[g] = b0; v.si_d[g] = (ai * sc1 - b0) * vinv
+        }
+    } else {
+        let t0 = std.simd.f32x4.splat((i - v.q_start).to_f32())
+        let t1 = std.simd.f32x4.splat((i + rem - v.q_start).to_f32())
+        for g in 0..groups {
+            let bi = if g < 16 { g } else { (g * 5 + 3) & 15u64 }
+            let neg = (g & 16u64) != 0u64
+            let bn0 = if neg { z0 - c0s[bi] } else { c0s[bi] }
+            let bn1 = if neg { z0 - c1s[bi] } else { c1s[bi] }
+            let sc0 = std.simd.f32x4.fma(std.simd.f32x4.fma(v.bw_ds[g], t0, v.bw_s[g]), bn0, std.simd.f32x4.fma(v.bw_dc[g], t0, v.bw_c[g]))
+            let sc1 = std.simd.f32x4.fma(std.simd.f32x4.fma(v.bw_ds[g], t1, v.bw_s[g]), bn1, std.simd.f32x4.fma(v.bw_dc[g], t1, v.bw_c[g]))
+            let a0 = std.simd.f32x4.fma(v.dr[g], t0, v.ar[g]) * sc0
+            let a1 = std.simd.f32x4.fma(v.dr[g], t1, v.ar[g]) * sc1
+            let b0 = std.simd.f32x4.fma(v.di[g], t0, v.ai[g]) * sc0
+            let b1 = std.simd.f32x4.fma(v.di[g], t1, v.ai[g]) * sc1
+            v.sr_a[g] = a0; v.sr_d[g] = (a1 - a0) * vinv
+            v.si_a[g] = b0; v.si_d[g] = (b1 - b0) * vinv
+        }
+    }
+    v.sub_i0 = i
+}

@@ -1,0 +1,723 @@
+/// Research harpsichord (`ConcertHarpsichord`, AR9): rate-aware, zero-allocation, sub-block
+/// bit-identical 32-voice `SkVoice` engine extending `StruckModel.Harpsichord` with:
+/// - 8-voice x 64-partial (16 `f32x4`) inharmonic upper-partial HF glitter bank (`k > 64` up to
+///   `0.43 * sr`) for bass/tenor notes where the 64-partial table stops below 16 kHz;
+/// - crisp quill-pluck snap and 2-mode wooden key-bed/case knock;
+/// - 8' I, staggered/detuned 8' II, 4' octave, and leather-muted `buff` stop;
+/// - train-calibrated jack-return release (pitched `f0/2f0/3f0` plectrum-slip whisper + 3-mode
+///   wooden jack clack + felt-damper brush noise);
+/// - rate-aware stereo spruce-soundboard radiation (asymmetric modal EQ + allpass phase
+///   decorrelation + `ArkStereoEr` case/lid reflections) and per-key tuning (`set_key_tuning_cents`).
+namespace sounds
+
+priv const ARK_HS_VOICES: u64 = 32
+priv const ARK_HS_GLIT: u64 = 8
+priv const ARK_HS_GQ: u64 = 16 // 16 * 4 = 64 upper partials per bass/tenor voice
+priv const ARK_HS_JACKS: u64 = 8
+priv const ARK_HS_QUEUE: u64 = 128
+priv const ARK_HS_SALT: u64 = 0x4A29_51C0u64
+
+@derive(Eq, Show)
+pub struct ConcertHarpsichordSpec {
+    /// Second unison 8' choir blend (`0..1`).
+    pub couple_8: f32 = 0.34
+    /// Octave 4' choir blend (`0..1`).
+    pub couple_4: f32 = 0.24
+    /// Historical voicing/decay school (`Neutral`, `French`, `Flemish`).
+    pub school: HarpsichordSchool = .Neutral
+    /// Convenience lute/buff-stop toggle (engages at least `buff = 0.75`).
+    pub lute: bool = false
+    /// Leather-muted buff/lute stop (`0` = open, `1` = full buff).
+    pub buff: f32 = 0.0
+    /// String sustain/ring multiplier (`0.5..1.8`, scaled further by `school`).
+    pub ring: f32 = 0.84
+    /// Per-strike partial looseness/variation (`0..1.5`).
+    pub loose: f32 = 0.0
+    /// Upper-partial (`k > 64`) HF glitter amount for bass/tenor strings (`0..1.5`).
+    pub glitter: f32 = 0.45
+    /// Crisp quill-pluck transient snap (`0..1`).
+    pub quill: f32 = 0.10
+    /// Wooden key-bed / bass-case knock (`0..1`).
+    pub knock: f32 = 0.0
+    /// `SkStroke` hit-noise trim in dB.
+    pub noise_db: f32 = -1.0
+    /// `SkStroke` body-thump trim in dB, and taper (dB/semitone) above C4 (MIDI 60, capped at 12 dB).
+    pub thump_db: f32 = 3.5
+    pub thump_taper_db: f32 = 0.35
+    /// Jack-return release transient level in dB (`-60` = silent; calibrated from VCSL train releases).
+    pub jack_db: f32 = -28.0
+    /// Narrow acoustic dynamic span across velocity (dB).
+    pub loud_db: f32 = 7.5
+    /// Spectral tilt around 500 Hz (dB/octave).
+    pub tilt_db: f32 = 0.0
+    /// Output high-pass (Hz), low-shelf (115 Hz), mid1/mid2 peaks, high-shelf (6.5 kHz), LP (Hz).
+    pub hp_hz: f32 = 28.0
+    pub low_db: f32 = -1.0
+    pub mid1_hz: f32 = 650.0
+    pub mid1_db: f32 = -2.0
+    pub mid2_db: f32 = 0.4
+    pub high_db: f32 = 1.5
+    pub lp_hz: f32 = 18500.0
+    /// Gentle soundboard/bus glue compressor amount (`0` = off, `1` = 1.6:1 at -8 dB).
+    pub comp: f32 = 0.0
+    /// Damper release time (ms at 200 Hz).
+    pub release_ms: f32 = 165.0
+    /// Keyboard stereo pan spread (`0..1`; kept moderate while soundboard provides diffuse width).
+    pub width: f32 = 0.18
+    /// Stereo spruce-soundboard allpass decorrelation blend (`0..1`).
+    pub board_wide: f32 = 0.0
+    /// Case/lid early-reflection diffuser mix (`0..1.35`).
+    pub er_mix: f32 = 0.95
+    /// Early-reflection time scale (`0.4..1.8`).
+    pub er_scale: f32 = 1.05
+    /// Chamber room reverb mix when `!dry` (`0..0.75`).
+    pub room_mix: f32 = 0.34
+    /// Output gain in dB.
+    pub gain_db: f32 = 1.5
+    /// When true, omits the chamber room tail (keeps stereo soundboard/case radiation).
+    pub dry: bool = false
+}
+
+priv struct ArkHsSlot {
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 0u8 }
+    rank: u8 = 0u8
+    base_hz: f32 = 220.0
+    base_ratio: f32 = 1.0
+    bend: RdRamp = RdRamp {}
+    palm: RdRamp = RdRamp {}
+    bright: RdRamp = RdRamp {}
+    bright_0: f32 = 0.5
+    pan_l: f32 = 0.7071
+    pan_r: f32 = 0.7071
+    gain: f32 = 1.0
+    last_y: f32 = 0.0
+    env: f32 = 0.0
+    started: u64 = 0
+}
+
+@derive(Copy)
+priv struct ArkHsEv {
+    frame: u64 = 0
+    note: NoteRef = NoteRef { key: 0u8 }
+    rank: u8 = 0u8
+    hz: f32 = 220.0
+    vel: f32 = 0.7
+    gain: f32 = 1.0
+    tilt: f32 = 0.0
+    bright_0: f32 = 0.5
+    bright: RdRamp = RdRamp {}
+    sustained: bool = false
+}
+
+/// 64-partial damped complex-mode upper-harmonic glitter voice (`k > 64`).
+priv struct ArkHsGlit {
+    live: bool = false
+    note: NoteRef = NoteRef { key: 0u8 }
+    quads: u64 = 0
+    age: u32 = 0u32
+    max_n: u32 = 0u32
+    pan_l: f32 = 0.7071
+    pan_r: f32 = 0.7071
+    damp: f32 = 1.0
+    zr: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    zi: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    cr: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+    ci: [simd<f32, 4>; 16] = [std.simd.f32x4.splat(0.0); 16]
+}
+
+/// Train-calibrated jack-return release voice: 3 pitched plectrum-slip modes + 3 wood-clack modes + noise.
+priv struct ArkHsJack {
+    live: bool = false
+    age: u32 = 0u32
+    max_n: u32 = 0u32
+    zr: [f32; 6] = [0.0; 6]
+    zi: [f32; 6] = [0.0; 6]
+    cr: [f32; 6] = [0.0; 6]
+    ci: [f32; 6] = [0.0; 6]
+    n_fast: f32 = 0.0
+    n_fdec: f32 = 0.99
+    n_slow: f32 = 0.0
+    n_sdec: f32 = 0.999
+    n_lp: f32 = 0.0
+    pan_l: f32 = 0.7071
+    pan_r: f32 = 0.7071
+}
+
+pub struct ConcertHarpsichord {
+    priv spec: ConcertHarpsichordSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch: f64 = 1.0
+    priv key_cents: [f32; 128] = [0.0; 128]
+    priv bank: HvBank = HvBank {}
+    priv tables: Vec<StruckTable> = []
+    priv voices: Vec<SkVoice> = []
+    priv slots: Vec<ArkHsSlot> = []
+    priv glits: Vec<ArkHsGlit> = []
+    priv glit_next: u64 = 0
+    priv jacks: Vec<ArkHsJack> = []
+    priv jack_next: u64 = 0
+    priv queue: Vec<ArkHsEv> = []
+    priv steal_l: f32 = 0.0
+    priv steal_r: f32 = 0.0
+    priv steal_dec: f32 = 0.99
+    priv env_dec: f32 = 0.999
+    priv jack_ramp_n: f32 = 36.0
+    priv jack_lp_a: f32 = 0.30
+    priv glit_ramp_n: f32 = 48.0
+    // Wooden key-bed knock (2 damped modes) + crisp quill snap noise.
+    priv kn_r0: f32 = 0.0
+    priv kn_i0: f32 = 0.0
+    priv kn_cr0: f32 = 0.0
+    priv kn_ci0: f32 = 0.0
+    priv kn_r1: f32 = 0.0
+    priv kn_i1: f32 = 0.0
+    priv kn_cr1: f32 = 0.0
+    priv kn_ci1: f32 = 0.0
+    priv q_env: f32 = 0.0
+    priv q_fall: f32 = 0.98
+    priv q_bp: RateSvf = RateSvf.new()
+    // Rate-aware stereo spruce soundboard (asymmetric modal EQ + allpass decorrelator + ER).
+    priv sb_l: [RateBiquad; 3] = [RateBiquad.identity(); 3]
+    priv sb_r: [RateBiquad; 3] = [RateBiquad.identity(); 3]
+    priv ap_l: [RateAllpass1; 4] = [RateAllpass1.new(0.0); 4]
+    priv ap_r: [RateAllpass1; 4] = [RateAllpass1.new(0.0); 4]
+    priv ap_dl_l: RateDelay = RateDelay.new()
+    priv ap_dl_r: RateDelay = RateDelay.new()
+    priv ap_t_l: u64 = 1
+    priv ap_t_r: u64 = 1
+    priv split_l: RatePole = RatePole.new()
+    priv split_r: RatePole = RatePole.new()
+    priv buff_l: RatePole = RatePole.new()
+    priv buff_r: RatePole = RatePole.new()
+    priv er: ArkStereoEr = ArkStereoEr {}
+    priv eq: Chain
+    priv room: Chain
+    priv bright: RdRamp = RdRamp { val: 0.5, to: 0.5 }
+    priv sustain: bool = false
+    priv seed: u64 = 1
+}
+
+pub fn ConcertHarpsichord.new(spec: ConcertHarpsichordSpec) -> ConcertHarpsichord {
+    let eq = ark_hs_build_eq(spec)
+    let room = ChainSpec.new()
+    if !spec.dry && spec.room_mix > 0.001 {
+        room.blend(.Room(RoomSpec {
+            t60_s: 1.25, predelay_ms: 9.0, damp: 0.40, size: 0.86, width: 1.0, hp_hz: 75.0,
+        }), clamp_f32(spec.room_mix, 0.0, 0.80), .DryUnity)
+    }
+    ConcertHarpsichord {
+        spec: spec.clone(),
+        eq: Chain.from_spec(eq),
+        room: Chain.from_spec(room),
+    }
+}
+
+pub fn ConcertHarpsichord.set_pitch(mut h: ConcertHarpsichord, ratio: f64) {
+    h.pitch = clamp_f64(ratio, 0.5, 2.0)
+}
+
+/// Sets an immediate per-key tuning offset in cents (zero-alloc, snapped at note start;
+/// supports historical temperaments such as meantone or well-temperament).
+@budget(max_heap_allocs: 0)
+pub fn ConcertHarpsichord.set_key_tuning_cents(mut h: ConcertHarpsichord, midi: u8, cents: f32) {
+    if midi < 128u8 {
+        h.key_cents[midi.to_u64()] = if std.f32.is_finite(cents) { clamp_f32(cents, -1200.0, 1200.0) } else { 0.0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ark_hs_pick(h: ConcertHarpsichord, note: NoteRef, rank: u8) -> u64 {
+    let nv = h.voices.len()
+    for i in 0..nv { if !h.voices[i].live { return i } }
+    let best: u64 = 0; let best_sc: f32 = 1.0e9
+    for i in 0..nv {
+        let same = h.slots[i].note == note && h.slots[i].rank == rank
+        let tier: f32 = if same { 0.0 } else if !h.slots[i].held && !h.slots[i].sustained { 1.0 } else if !h.slots[i].held { 2.0 } else { 4.0 }
+        let sc = tier + h.slots[i].env * 2.0
+        if sc < best_sc { best_sc = sc; best = i }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ark_hs_start_glitter(mut h: ConcertHarpsichord, note: NoteRef, f0: f32, vel: f32, gain: f32, pl: f32, pr: f32) {
+    let amt = clamp_f32(h.spec.glitter, 0.0, 2.0) * (1.0 - 0.85 * ark_hs_eff_buff(h.spec))
+    if amt <= 0.001 || f0 >= 250.0 || h.glits.is_empty() { return }
+    let sr = h.rate.hz()
+    let ceil = std.num.min(18200.0, 0.42 * sr)
+    if (65.0 * f0.to_f64()) >= ceil { return }
+    let gi = h.glit_next % h.glits.len()
+    h.glit_next += 1
+    let stride: u64 = if f0 < 110.0 { 2u64 } else { 1u64 }
+    let b_inh: f64 = 1.1e-5 * std.f64.pow(f0.to_f64() / 80.0, 0.6)
+    let pluck_pos: f64 = 0.112 + 0.015 * rng_bipolar(mut h.seed).to_f64()
+    let base_a = 0.022 * amt * gain * (0.65 + 0.35 * vel) * (if stride == 2u64 { 1.25 } else { 1.0 })
+    let nq: u64 = 0
+    for q in 0..ARK_HS_GQ {
+        let zra: [f32; 4] = [0.0; 4]; let zia: [f32; 4] = [0.0; 4]
+        let cra: [f32; 4] = [0.0; 4]; let cia: [f32; 4] = [0.0; 4]
+        let any = false
+        for l in 0..4 {
+            let k = 65u64 + (q * 4 + l) * stride
+            let kf = k.to_f64()
+            let fk = kf * f0.to_f64() * std.f64.sqrt(1.0 + b_inh * kf * kf)
+            if fk >= ceil { continue }
+            let comb = std.f64.sin(std.f64.PI * kf * pluck_pos).abs()
+            let roll = std.f64.pow(64.0 / kf, 1.35) * std.f64.pow(4500.0 / std.num.max(2500.0, fk), 0.55)
+            let top = clamp_f64((ceil - fk) / 1800.0, 0.0, 1.0)
+            let a = (base_a.to_f64() * (0.20 + 0.80 * comb) * roll * top).to_f32()
+            if a < 1.0e-6 { continue }
+            // Stiff-wire HF T60 tapers from ~0.55 s at 4 kHz down to ~0.11 s at 16 kHz.
+            let t60 = clamp_f64(0.55 * std.f64.pow(4000.0 / std.num.max(2500.0, fk), 1.15), 0.08, 0.70)
+            let rad = fast_exp((-6.907755 / (t60 * sr)).to_f32())
+            let (sn, cs) = std.f64.sin_cos(std.f64.TAU * fk / sr)
+            let ph = rng_u01(mut h.seed) * std.f32.TAU
+            zra[l] = a * std.f32.cos(ph); zia[l] = a * std.f32.sin(ph)
+            cra[l] = rad * cs.to_f32(); cia[l] = rad * sn.to_f32()
+            any = true
+        }
+        h.glits[gi].zr[q] = std.simd.f32x4.from_array(zra)
+        h.glits[gi].zi[q] = std.simd.f32x4.from_array(zia)
+        h.glits[gi].cr[q] = std.simd.f32x4.from_array(cra)
+        h.glits[gi].ci[q] = std.simd.f32x4.from_array(cia)
+        if any { nq = q + 1 }
+    }
+    h.glits[gi].live = nq > 0
+    h.glits[gi].note = note; h.glits[gi].quads = nq
+    h.glits[gi].age = 0u32; h.glits[gi].max_n = (0.72 * sr).to_u32()
+    h.glits[gi].pan_l = pl; h.glits[gi].pan_r = pr; h.glits[gi].damp = 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ark_hs_strike(mut h: ConcertHarpsichord, ev: ArkHsEv, now: u64) {
+    if h.tables.is_empty() || h.voices.is_empty() { return }
+    let f = clamp_f32(ev.hz, 20.0, 0.4 * h.rate.hz_f32())
+    for i in 0..h.voices.len() {
+        if h.voices[i].live && h.slots[i].note == ev.note && h.slots[i].rank == ev.rank {
+            sk_stop(mut h.voices[i], h.bank, 0.028)
+            h.slots[i].held = false; h.slots[i].sustained = false
+        }
+    }
+    let vi = ark_hs_pick(h, ev.note, ev.rank)
+    if h.voices[vi].live {
+        let ly = h.slots[vi].last_y
+        h.steal_l += ly * h.slots[vi].pan_l; h.steal_r += ly * h.slots[vi].pan_r
+    }
+    let midi = 69.0 + 12.0 * std.f32.log2(f / 440.0)
+    let pick = ks_pick(h.tables, midi)
+    let (pl, pr) = plk_hs_pan(ev.note.key, h.spec.width)
+    let v = clamp_f32(ev.vel, 0.05, 1.0)
+    let buff = ark_hs_eff_buff(h.spec)
+    let v_tilt = 1.6 * (v - 0.70) - 3.2 * buff
+    let ring = clamp_f32(h.spec.ring * ark_hs_school_ring(h.spec.school), 0.35, 2.2) * (1.0 - 0.62 * buff)
+    sk_strike(mut h.voices[vi], h.bank, h.tables[pick], SkStroke {
+        vel: v, seed: splitmix64_next(mut h.seed), hz: f,
+        dyn_db: h.spec.loud_db,
+        thump_db: h.spec.thump_db - std.num.min(12.0, clamp_f32(h.spec.thump_taper_db, 0.0, 1.2) * std.num.max(midi - 60.0, 0.0)),
+        noise_db: h.spec.noise_db,
+        tilt: h.spec.tilt_db + ev.tilt + v_tilt,
+        ring, loose: clamp_f32(h.spec.loose, 0.0, 1.8), fixed_hit: true,
+    })
+    if ev.rank > 0u8 {
+        // Primary 8' I carries the full keybed/pluck hit bank; coupled choirs share its transient.
+        h.voices[vi].hit.live = false; h.voices[vi].hit.quads = 0
+        let qcap: u64 = if ev.rank == 1u8 { 8u64 } else { 6u64 }
+        if h.voices[vi].quads > qcap { h.voices[vi].quads = qcap }
+    }
+    h.slots[vi] = ArkHsSlot {
+        held: !ev.sustained, sustained: ev.sustained, note: ev.note, rank: ev.rank,
+        base_hz: f, base_ratio: h.voices[vi].ratio,
+        bright: ev.bright, bright_0: ev.bright_0,
+        pan_l: pl, pan_r: pr, gain: ev.gain, started: now,
+    }
+    if ev.rank == 0u8 {
+        ark_hs_start_glitter(mut h, ev.note, f, v, ev.gain, pl, pr)
+        // Subtle wooden key-bed knock (78 & 162 Hz) + crisp quill-release snap.
+        let kn = clamp_f32(h.spec.knock, 0.0, 1.5) * (0.65 + 0.35 * v)
+        if kn > 0.001 {
+            let sgn = if rng_bipolar(mut h.seed) >= 0.0 { 1.0 } else { -1.0 }
+            h.kn_r0 += sgn * 0.014 * kn
+            h.kn_r1 -= sgn * 0.007 * kn
+        }
+        let ql = clamp_f32(h.spec.quill, 0.0, 1.5) * (0.6 + 0.4 * v) * (1.0 - 0.6 * buff)
+        if ql > 0.001 {
+            h.q_bp.set(h.rate, clamp_f32(2600.0 + f * 3.5, 2200.0, 9500.0), 1.4)
+            h.q_env = std.num.min(0.06, h.q_env + 0.018 * ql)
+        }
+    }
+}
+
+/// Triggers a train-calibrated jack-return release: 3 pitched plectrum-slip modes (`f0, 2f0, 3f0`)
+/// plus 3 wooden jack/guide clack modes and a dual-decay felt-damper brush.
+@budget(max_heap_allocs: 0)
+priv fn ark_hs_trigger_jack(mut h: ConcertHarpsichord, key: u8, rel_vel: f32) {
+    if h.spec.jack_db <= -59.5 || h.jacks.is_empty() { return }
+    let sr = h.rate.hz()
+    let lvl = db_to_lin(h.spec.jack_db) * (0.72 + 0.35 * clamp_f32(rel_vel, 0.0, 1.0)) * 0.20
+    let f0 = ark_tune_hz((midi_to_hz(key.to_f32()).to_f64() * h.pitch).to_f32(), h.key_cents[std.num.min(127u64, key.to_u64())]).to_f64()
+    let k_sc = 0.85 + 0.35 * clamp_f64((key.to_f64() - 36.0) / 52.0, 0.0, 1.0)
+    // Slight +14 c slip pull observed in VCSL train releases where 2*f0 and f0 brush past the quill.
+    let freqs: [f64; 6] = [
+        f0 * 1.008, f0 * 2.012, f0 * 3.018,
+        185.0 * k_sc * (1.0 + 0.07 * rng_bipolar(mut h.seed).to_f64()),
+        540.0 * k_sc * (1.0 + 0.07 * rng_bipolar(mut h.seed).to_f64()),
+        1520.0 * k_sc * (1.0 + 0.06 * rng_bipolar(mut h.seed).to_f64()),
+    ]
+    let taus: [f64; 6] = [0.065, 0.048, 0.028, 0.011, 0.0055, 0.0030]
+    let amps: [f32; 6] = [0.28, 0.36, 0.14, 0.38, 0.32, 0.22]
+    let jk = ArkHsJack {}
+    for m in 0..6 {
+        if freqs[m] < 0.40 * sr {
+            let rad = fast_exp((-1.0 / (taus[m] * sr)).to_f32())
+            let (sn, cs) = std.f64.sin_cos(std.f64.TAU * freqs[m] / sr)
+            jk.cr[m] = rad * cs.to_f32(); jk.ci[m] = rad * sn.to_f32()
+            jk.zr[m] = lvl * amps[m]
+        }
+    }
+    let (pl, pr) = plk_hs_pan(key, h.spec.width)
+    jk.live = true; jk.max_n = std.num.max(128u32, (0.24 * sr).to_u32())
+    jk.n_fast = lvl * 0.48; jk.n_fdec = fast_exp((-1.0 / (0.0038 * sr)).to_f32())
+    jk.n_slow = lvl * 0.12; jk.n_sdec = fast_exp((-1.0 / (0.028 * sr)).to_f32())
+    jk.pan_l = pl; jk.pan_r = pr
+    let ji = h.jack_next % h.jacks.len(); h.jack_next += 1
+    h.jacks[ji] = jk
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ark_hs_push(mut h: ConcertHarpsichord, ev: ArkHsEv) {
+    if h.queue.len() >= ARK_HS_QUEUE { return }
+    h.queue.push(ev)
+    let i = h.queue.len() - 1
+    while i > 0 && h.queue[i - 1].frame <= ev.frame {
+        h.queue[i] = h.queue[i - 1]; i -= 1
+    }
+    h.queue[i] = ev
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ark_hs_release(mut h: ConcertHarpsichord, note: NoteRef, vel: f32) {
+    if h.sustain {
+        for i in 0..h.queue.len() { if h.queue[i].note == note { h.queue[i].sustained = true } }
+        for i in 0..h.voices.len() {
+            if h.voices[i].live && h.slots[i].held && h.slots[i].note == note {
+                h.slots[i].held = false; h.slots[i].sustained = true
+            }
+        }
+        return
+    }
+    let rel_s = clamp_f32(h.spec.release_ms, 20.0, 1200.0) * 0.001
+    let had = false
+    for i in 0..h.voices.len() {
+        if h.voices[i].live && (h.slots[i].held || h.slots[i].sustained) && h.slots[i].note == note {
+            sk_stop(mut h.voices[i], h.bank, rel_s)
+            h.slots[i].held = false; h.slots[i].sustained = false
+            had = true
+        }
+    }
+    let gd = h.rate.radius(0.045)
+    for g in 0..h.glits.len() {
+        if h.glits[g].live && h.glits[g].note == note { h.glits[g].damp = gd }
+    }
+    // Cancel pending un-struck coupled ranks for this note.
+    let w: u64 = 0
+    for r in 0..h.queue.len() {
+        if h.queue[r].note != note { h.queue[w] = h.queue[r]; w += 1 }
+    }
+    h.queue.truncate(w)
+    if had { ark_hs_trigger_jack(mut h, note.key, vel) }
+}
+
+impl Playable for ConcertHarpsichord {
+    fn prepare(mut h: Self, spec: StreamSpec) {
+        h.rate = spec.rate
+        let sr = spec.rate.hz()
+        let srf = sr.to_f32()
+        h.jack_ramp_n = std.num.max(1.0, 0.0008 * srf)
+        h.glit_ramp_n = std.num.max(1.0, 0.0012 * srf)
+        h.jack_lp_a = clamp_f32(1.0 - fast_exp(-std.f32.TAU * 2800.0 / srf), 0.02, 0.95)
+        h.steal_dec = spec.rate.radius(0.0035)
+        h.env_dec = spec.rate.radius(0.030)
+        hv_prepare(mut h.bank, spec.rate)
+        h.tables = struck_tables(.Harpsichord)
+        h.voices.clear(); h.slots.clear()
+        for _ in 0..ARK_HS_VOICES {
+            let v = SkVoice {}; sk_prepare(mut v)
+            h.voices.push(v); h.slots.push(ArkHsSlot {})
+        }
+        h.glits.clear()
+        for _ in 0..ARK_HS_GLIT { h.glits.push(ArkHsGlit {}) }
+        h.jacks.clear()
+        for _ in 0..ARK_HS_JACKS { h.jacks.push(ArkHsJack {}) }
+        h.queue = Vec.with_capacity(ARK_HS_QUEUE + 1)
+        let r0 = fast_exp((-1.0 / (0.026 * sr)).to_f32())
+        let (s0, c0) = std.f64.sin_cos(std.f64.TAU * 78.0 / sr)
+        h.kn_cr0 = r0 * c0.to_f32(); h.kn_ci0 = r0 * s0.to_f32()
+        let r1 = fast_exp((-1.0 / (0.015 * sr)).to_f32())
+        let (s1, c1) = std.f64.sin_cos(std.f64.TAU * 162.0 / sr)
+        h.kn_cr1 = r1 * c1.to_f32(); h.kn_ci1 = r1 * s1.to_f32()
+        h.q_fall = spec.rate.radius(0.008)
+        h.q_bp.set(spec.rate, 3800.0, 1.4)
+        // Asymmetric spruce-plate modal peaks (gentle +-1.1 dB for realistic stereo timbre).
+        h.sb_l[0] = RateBiquad.peak(spec.rate, 96.0, 1.4, 1.1)
+        h.sb_l[1] = RateBiquad.peak(spec.rate, 260.0, 1.3, -0.8)
+        h.sb_l[2] = RateBiquad.peak(spec.rate, 1280.0, 1.1, 0.9)
+        h.sb_r[0] = RateBiquad.peak(spec.rate, 108.0, 1.4, -0.8)
+        h.sb_r[1] = RateBiquad.peak(spec.rate, 295.0, 1.3, 1.0)
+        h.sb_r[2] = RateBiquad.peak(spec.rate, 1520.0, 1.1, -0.7)
+        // Rate-scaled 1st-order allpass phase-decorrelator coefficients (flat magnitude!).
+        let fl: [f32; 4] = [340.0, 920.0, 2450.0, 6100.0]
+        let fr: [f32; 4] = [510.0, 1480.0, 3850.0, 8900.0]
+        for k in 0..4 {
+            let tl = std.f32.tan(std.f32.PI * std.num.min(0.42, fl[k] / srf))
+            let tr = std.f32.tan(std.f32.PI * std.num.min(0.42, fr[k] / srf))
+            h.ap_l[k].set((tl - 1.0) / (tl + 1.0))
+            h.ap_r[k].set((tr - 1.0) / (tr + 1.0))
+        }
+        h.ap_dl_l.prepare(spec.rate, 0.008); h.ap_dl_r.prepare(spec.rate, 0.008)
+        h.ap_t_l = std.num.max(1u64, spec.rate.frames(0.0017))
+        h.ap_t_r = std.num.max(1u64, spec.rate.frames(0.0029))
+        h.split_l.set_lp(spec.rate, 240.0); h.split_r.set_lp(spec.rate, 240.0)
+        let bfc = 18500.0 - 14500.0 * ark_hs_eff_buff(h.spec)
+        h.buff_l.set_lp(spec.rate, bfc); h.buff_r.set_lp(spec.rate, bfc)
+        ark_er_prepare(mut h.er, spec.rate, h.spec.er_scale, 17800.0, 160.0)
+        h.eq.prepare(spec); h.room.prepare(spec)
+        h.reset(spec.seed)
+    }
+
+    fn reset(mut h: Self, seed: u64) {
+        h.seed = (if seed == 0 { 1u64 } else { seed }) ^ ARK_HS_SALT
+        h.queue.clear()
+        for i in 0..h.voices.len() { h.voices[i].live = false; h.slots[i] = ArkHsSlot {} }
+        for gi in 0..h.glits.len() { h.glits[gi].live = false }
+        for j in 0..h.jacks.len() { h.jacks[j] = ArkHsJack {} }
+        h.glit_next = 0; h.jack_next = 0; h.steal_l = 0.0; h.steal_r = 0.0
+        h.kn_r0 = 0.0; h.kn_i0 = 0.0; h.kn_r1 = 0.0; h.kn_i1 = 0.0; h.q_env = 0.0
+        h.q_bp.reset()
+        for k in 0..3 { h.sb_l[k].reset(); h.sb_r[k].reset() }
+        for k in 0..4 { h.ap_l[k].reset(); h.ap_r[k].reset() }
+        h.ap_dl_l.reset(); h.ap_dl_r.reset()
+        h.split_l.reset(); h.split_r.reset(); h.buff_l.reset(); h.buff_r.reset()
+        ark_er_reset(mut h.er)
+        h.sustain = false; rd_ramp_set(mut h.bright, 0.5)
+        h.eq.reset(h.seed); h.room.reset(h.seed)
+    }
+
+    fn send(mut h: Self, g: Gesture, frame: u64) {
+        let srf = h.rate.hz_f32()
+        match g {
+            .NoteOn { note, vel } => {
+                let v = vel.raw()
+                if !std.f32.is_finite(v) || v <= 0.0 { ark_hs_release(mut h, note, 0.2); return }
+                let hz0 = (midi_to_hz(note.key.to_f32()).to_f64() * h.pitch).to_f32()
+                let hz = ark_tune_hz(hz0, h.key_cents[std.num.min(127u64, note.key.to_u64())])
+                let b0 = h.bright.val
+                let c8 = clamp_f32(std.num.max(h.spec.couple_8, clamp_f32((b0 - 0.55) / 0.30, 0.0, 0.75)), 0.0, 1.0)
+                let c4 = clamp_f32(std.num.max(h.spec.couple_4, clamp_f32((b0 - 0.70) / 0.28, 0.0, 0.55)), 0.0, 1.0)
+                let bt = 2.0 * (b0 - 0.5)
+                let norm = 1.0 / std.f32.sqrt(1.0 + 0.55 * c8 * c8 + 0.35 * c4 * c4)
+                ark_hs_push(mut h, ArkHsEv { frame, note, rank: 0u8, hz, vel: v, gain: norm, tilt: bt, bright_0: b0, bright: h.bright })
+                let sr = h.rate.hz()
+                if c8 > 0.02 {
+                    let d8 = ((0.0032 + 0.0020 * (1.0 - v).to_f64()) * sr + 0.5).to_u64()
+                    ark_hs_push(mut h, ArkHsEv { frame: frame + d8, note, rank: 1u8, hz: hz * 1.0018, vel: v, gain: norm * c8 * 0.74, tilt: bt + 0.8, bright_0: b0, bright: h.bright })
+                }
+                if c4 > 0.02 && hz * 2.0 < 0.38 * srf {
+                    let d4 = ((0.0052 + 0.0025 * (1.0 - v).to_f64()) * sr + 0.5).to_u64()
+                    ark_hs_push(mut h, ArkHsEv { frame: frame + d4, note, rank: 2u8, hz: hz * 1.9972, vel: v, gain: norm * c4 * 0.56, tilt: bt + 0.4, bright_0: b0, bright: h.bright })
+                }
+            }
+            .NoteOff { note, vel } => ark_hs_release(mut h, note, vel.raw())
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let on = to.raw() >= 0.5; h.sustain = on
+                    if !on {
+                        let rel_s = clamp_f32(h.spec.release_ms, 20.0, 1200.0) * 0.001
+                        for i in 0..h.voices.len() {
+                            if h.voices[i].live && h.slots[i].sustained {
+                                sk_stop(mut h.voices[i], h.bank, rel_s)
+                                h.slots[i].sustained = false
+                                if h.slots[i].rank == 0u8 { ark_hs_trigger_jack(mut h, h.slots[i].note.key, 0.35) }
+                            }
+                        }
+                    }
+                }
+            }
+            .Touch { note, axis, to, over_ms } => {
+                let u = clamp_f32(to.raw(), 0.0, 1.0)
+                let ms = if frame == 0 { 0.0 } else { over_ms }
+                if axis is .Bright {
+                    if note is .None { let _ = plk_hs_ramp_aim(mut h.bright, u, ms, srf) }
+                    for i in 0..h.voices.len() {
+                        let hit = match note { .Some(nr) => h.slots[i].note == nr, .None => true }
+                        if h.voices[i].live && hit && plk_hs_ramp_aim(mut h.slots[i].bright, u, ms, srf) {
+                            sk_touch(mut h.voices[i], h.slots[i].palm.val * 0.5, clamp_f32(2.0 * (h.slots[i].bright.val - h.slots[i].bright_0), -1.0, 1.0))
+                        }
+                    }
+                } else if axis is .Pressure {
+                    for i in 0..h.voices.len() {
+                        let hit = match note { .Some(nr) => h.slots[i].note == nr, .None => true }
+                        if h.voices[i].live && hit && plk_hs_ramp_aim(mut h.slots[i].palm, u, ms, srf) {
+                            sk_touch(mut h.voices[i], h.slots[i].palm.val * 0.5, clamp_f32(2.0 * (h.slots[i].bright.val - h.slots[i].bright_0), -1.0, 1.0))
+                        }
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                let st = clamp_f32(if std.f32.is_finite(semitones) { semitones } else { 0.0 }, -12.0, 12.0)
+                let ms = if frame == 0 { 0.0 } else { over_ms }
+                for i in 0..h.voices.len() {
+                    let hit = match note { .Some(nr) => h.slots[i].note == nr, .None => true }
+                    if h.voices[i].live && hit && plk_hs_ramp_aim(mut h.slots[i].bend, st, ms, srf) {
+                        h.voices[i].ratio = h.slots[i].base_ratio * fast_exp2(h.slots[i].bend.val / 12.0)
+                    }
+                }
+            }
+            .AllNotesOff => {
+                h.queue.clear(); h.sustain = false
+                for i in 0..h.voices.len() {
+                    h.slots[i].held = false; h.slots[i].sustained = false
+                    if h.voices[i].live { sk_stop(mut h.voices[i], h.bank, 0.04) }
+                }
+                for gi in 0..h.glits.len() { h.glits[gi].live = false }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut h: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 {
+            if !(h.steal_l.abs() > ARK_DENORM) { h.steal_l = 0.0 }
+            if !(h.steal_r.abs() > ARK_DENORM) { h.steal_r = 0.0 }
+            if h.kn_r0.abs() < ARK_DENORM && h.kn_i0.abs() < ARK_DENORM { h.kn_r0 = 0.0; h.kn_i0 = 0.0 }
+            if h.kn_r1.abs() < ARK_DENORM && h.kn_i1.abs() < ARK_DENORM { h.kn_r1 = 0.0; h.kn_i1 = 0.0 }
+            if h.q_env < ARK_DENORM { h.q_env = 0.0 }
+            h.q_bp.flush(); ark_er_flush(mut h.er)
+            for k in 0..3 { h.sb_l[k].flush(); h.sb_r[k].flush() }
+            for k in 0..4 { h.ap_l[k].flush(); h.ap_r[k].flush() }
+            h.split_l.flush(); h.split_r.flush(); h.buff_l.flush(); h.buff_r.flush()
+            let _ = plk_hs_ramp_step(mut h.bright)
+            for i in 0..h.voices.len() {
+                if !h.voices[i].live { continue }
+                if plk_hs_ramp_step(mut h.slots[i].bend) {
+                    h.voices[i].ratio = h.slots[i].base_ratio * fast_exp2(h.slots[i].bend.val / 12.0)
+                }
+                let cb = plk_hs_ramp_step(mut h.slots[i].bright)
+                let cp = plk_hs_ramp_step(mut h.slots[i].palm)
+                if cb || cp {
+                    sk_touch(mut h.voices[i], h.slots[i].palm.val * 0.5, clamp_f32(2.0 * (h.slots[i].bright.val - h.slots[i].bright_0), -1.0, 1.0))
+                }
+            }
+        }
+        let nv = h.voices.len(); let ng = h.glits.len(); let nj = h.jacks.len()
+        let den = std.simd.f32x4.splat(ARK_DENORM)
+        let bw = clamp_f32(h.spec.board_wide, 0.0, 1.0)
+        let er_m = clamp_f32(h.spec.er_mix, 0.0, 1.35)
+        let use_buff = ark_hs_eff_buff(h.spec) > 0.001
+        let e_dec = h.env_dec; let jr = h.jack_ramp_n; let gr_n = h.glit_ramp_n; let jlpa = h.jack_lp_a
+        let sl_b: [f32; 64] = [0.0; 64]; let sr_b: [f32; 64] = [0.0; 64]
+        let s0 = ctx.lo
+        while s0 < hi {
+            let now0 = ctx.frame + s0
+            while !h.queue.is_empty() && h.queue[h.queue.len() - 1].frame <= now0 {
+                let ev = h.queue.pop() catch { std.NotFound { .. } => break }
+                ark_hs_strike(mut h, ev, now0)
+            }
+            let s1 = if !h.queue.is_empty() {
+                let nf = h.queue[h.queue.len() - 1].frame
+                if nf < ctx.frame + hi { nf - ctx.frame } else { hi }
+            } else { hi }
+            for i in s0..s1 {
+                sl_b[i] = h.steal_l; sr_b[i] = h.steal_r
+                h.steal_l *= h.steal_dec; h.steal_r *= h.steal_dec
+            }
+            // Voice-outer, sample-inner inside each event-free segment (L1-hot, exact sum order).
+            for vi in 0..nv {
+                if !h.voices[vi].live { h.slots[vi].last_y = 0.0; h.slots[vi].env = 0.0; continue }
+                let vg = h.slots[vi].gain; let pl = h.slots[vi].pan_l; let pr = h.slots[vi].pan_r
+                let ly = h.slots[vi].last_y; let ev_ = h.slots[vi].env
+                for i in s0..s1 {
+                    if !h.voices[vi].live { ly = 0.0; ev_ = 0.0; break }
+                    let y = sk_step(mut h.voices[vi], h.bank) * vg
+                    ly = y; let ay = y.abs(); let ed = ev_ * e_dec
+                    ev_ = if ay > ed { ay } else { ed }
+                    sl_b[i] += y * pl; sr_b[i] += y * pr
+                }
+                h.slots[vi].last_y = ly; h.slots[vi].env = ev_
+            }
+            for gi in 0..ng {
+                if !h.glits[gi].live { continue }
+                ark_hs_glit_seg(mut h.glits[gi], s0, s1, gr_n, den, mut sl_b, mut sr_b)
+            }
+            for i in s0..s1 {
+            let sl = sl_b[i]; let sr_s = sr_b[i]
+            for ji in 0..nj {
+                if !h.jacks[ji].live { continue }
+                let ramp = std.num.min(1.0, (h.jacks[ji].age + 1u32).to_f32() / jr)
+                let jy: f32 = 0.0
+                for m in 0..6 {
+                    let (nr, ni) = rd_step_phasor(h.jacks[ji].zr[m], h.jacks[ji].zi[m], h.jacks[ji].cr[m], h.jacks[ji].ci[m])
+                    h.jacks[ji].zr[m] = nr; h.jacks[ji].zi[m] = ni
+                    jy += nr
+                }
+                let wn = rng_bipolar(mut h.seed)
+                let nlp = h.jacks[ji].n_lp + jlpa * (wn - h.jacks[ji].n_lp)
+                h.jacks[ji].n_lp = nlp
+                jy += (wn - nlp) * h.jacks[ji].n_fast + wn * 0.45 * h.jacks[ji].n_slow
+                h.jacks[ji].n_fast *= h.jacks[ji].n_fdec; h.jacks[ji].n_slow *= h.jacks[ji].n_sdec
+                h.jacks[ji].age += 1u32
+                if h.jacks[ji].age >= h.jacks[ji].max_n { h.jacks[ji].live = false }
+                let js = jy * ramp
+                sl += js * h.jacks[ji].pan_l; sr_s += js * h.jacks[ji].pan_r
+            }
+            let (nr0, ni0) = rd_step_phasor(h.kn_r0, h.kn_i0, h.kn_cr0, h.kn_ci0)
+            h.kn_r0 = nr0; h.kn_i0 = ni0
+            let (nr1, ni1) = rd_step_phasor(h.kn_r1, h.kn_i1, h.kn_cr1, h.kn_ci1)
+            h.kn_r1 = nr1; h.kn_i1 = ni1
+            let tr = nr0 + nr1
+            if h.q_env > 1.0e-6 {
+                tr += h.q_bp.step_bp(rng_bipolar(mut h.seed)) * h.q_env
+                h.q_env *= h.q_fall
+            }
+            let xl = sl + tr * 0.7071; let xr = sr_s + tr * 0.7071
+            if use_buff { xl = h.buff_l.step_lp(xl); xr = h.buff_r.step_lp(xr) }
+            // Asymmetric stereo spruce-soundboard radiation + flat-magnitude allpass decorrelation.
+            if bw > 0.001 {
+                for k in 0..3 { xl = h.sb_l[k].step(xl); xr = h.sb_r[k].step(xr) }
+                let lol = h.split_l.step_lp(xl); let lor = h.split_r.step_lp(xr)
+                let hil = xl - lol; let hir = xr - lor
+                let dl = hil; let dr = hir
+                for k in 0..4 { dl = h.ap_l[k].step(dl); dr = h.ap_r[k].step(dr) }
+                // True Schroeder delay-allpass (|H(w)| == 1.0, zero comb notch, crisp transient!).
+                let gl_ap: f32 = 0.52; let gr_ap: f32 = -0.52
+                let bl = h.ap_dl_l.read_int(h.ap_t_l); let br = h.ap_dl_r.read_int(h.ap_t_r)
+                let wl = bl - gl_ap * dl; let wr = br - gr_ap * dr
+                h.ap_dl_l.write(dl + gl_ap * wl); h.ap_dl_r.write(dr + gr_ap * wr)
+                let cw = std.f32.sqrt(1.0 - bw); let sw = std.f32.sqrt(bw)
+                xl = lol + hil * cw + wl * sw
+                xr = lor + hir * cw + wr * sw
+            }
+            let (el, er_) = ark_er_step(mut h.er, xl, xr, er_m)
+            out.l[i] = el; out.r[i] = er_
+            }
+            s0 = s1
+        }
+        let quiet = StereoBlock {}
+        h.eq.process(ctx, quiet, mut out)
+        if !h.spec.dry && h.spec.room_mix > 0.001 {
+            h.room.process(ctx, quiet, mut out)
+        }
+        let gain = db_to_lin(h.spec.gain_db)
+        for i in ctx.lo..hi {
+            out.l[i] = rd_soft_guard(out.l[i] * gain)
+            out.r[i] = rd_soft_guard(out.r[i] * gain)
+        }
+    }
+
+    fn latency(h: Self) -> u32 { h.eq.latency() + h.room.latency() }
+    fn tail_s(h: Self) -> f32 { h.room.tail_s() + 0.001 * h.spec.release_ms * 1.625 + 0.25 }
+}
