@@ -1,0 +1,357 @@
+/// Real-time zero-allocation stereo granular cloud and texture delay (`GranularDelay`,
+/// `GranularDelaySpec`). Operates strictly on the live incoming audio ring buffer with
+/// up to 24 pre-allocated overlapping Hann-windowed grains, pitch shift and jitter,
+/// position jitter, reverse probability, damped soft-limited feedback, stereo spread,
+/// and live freeze (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const GRD_MAX_GRAINS: u64 = 24
+priv const GRD_MAX_BUF_S: f64 = 3.2
+priv const GRD_WIN_LEN: u64 = 512
+priv const GRD_WIN_MASK: u64 = 511
+
+/// Configuration for [[GranularDelay]] (48 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct GranularDelaySpec {
+    /// Base delay offset behind the live write head in ms (`10..=1200`).
+    pub delay_ms: f32 = 250.0
+    /// Grain duration in ms (`15..=350`).
+    pub grain_ms: f32 = 90.0
+    /// Grain spawn rate in grains per second (`2..=50`).
+    pub density_hz: f32 = 14.0
+    /// Base grain pitch shift in semitones (`-24..=24`).
+    pub pitch_st: f32 = 0.0
+    /// Random bipolar per-grain pitch jitter in semitones (`0..=12`).
+    pub pitch_jitter_st: f32 = 0.0
+    /// Random read-position scatter in ms (`0..=400`).
+    pub pos_jitter_ms: f32 = 30.0
+    /// Probability that a spawned grain plays backward (`0..=1`).
+    pub reverse_prob: f32 = 0.0
+    /// Soft-limited feedback amount in `0..=0.92`.
+    pub feedback: f32 = 0.35
+    /// Feedback and wet damping lowpass cutoff in Hz (`500..=18000`).
+    pub damp_hz: f32 = 8000.0
+    /// Random stereo pan spread in `0..=1`.
+    pub stereo_spread: f32 = 0.7
+    /// Dry/wet blend in `0..=1`.
+    pub mix: f32 = 0.45
+    /// Holds the live ring buffer without overwriting new input.
+    pub freeze: bool = false
+    /// When true, outputs the dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Octave-up diffuse shimmer cloud preset.
+pub fn GranularDelaySpec.shimmer_cloud() -> GranularDelaySpec {
+    GranularDelaySpec {
+        delay_ms: 320.0, grain_ms: 140.0, density_hz: 22.0, pitch_st: 12.0,
+        pitch_jitter_st: 0.15, pos_jitter_ms: 90.0, reverse_prob: 0.25,
+        feedback: 0.55, damp_hz: 6800.0, stereo_spread: 0.95, mix: 0.5,
+    }
+}
+
+/// Reversed rhythmic grain-echo preset.
+pub fn GranularDelaySpec.reverse_echo() -> GranularDelaySpec {
+    GranularDelaySpec {
+        delay_ms: 280.0, grain_ms: 180.0, density_hz: 8.0, pitch_st: 0.0,
+        pitch_jitter_st: 0.0, pos_jitter_ms: 15.0, reverse_prob: 1.0,
+        feedback: 0.42, damp_hz: 7200.0, stereo_spread: 0.65, mix: 0.5,
+    }
+}
+
+/// Subtle stereo micro-texture preset.
+pub fn GranularDelaySpec.subtle_texture() -> GranularDelaySpec {
+    GranularDelaySpec {
+        delay_ms: 110.0, grain_ms: 65.0, density_hz: 16.0, pitch_st: 0.0,
+        pitch_jitter_st: 0.08, pos_jitter_ms: 45.0, reverse_prob: 0.1,
+        feedback: 0.22, damp_hz: 9500.0, stereo_spread: 0.85, mix: 0.28,
+    }
+}
+
+@derive(Copy)
+priv struct GrdGrain {
+    pos: f64 = 0.0
+    step: f64 = 1.0
+    ph: f32 = 0.0
+    dph: f32 = 0.001
+    gl: f32 = 0.707
+    gr: f32 = 0.707
+}
+
+/// Real-time stereo granular cloud and texture delay (`Module` + `Effect`).
+pub struct GranularDelay {
+    priv spec: GranularDelaySpec
+    priv rate: SampleRate
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv win: Vec<f32>
+    priv cap: u64
+    priv mask: u64
+    priv head: u64
+    priv grains: [GrdGrain; 24]
+    priv active: u64
+    priv spawn_ph: f64
+    priv spawn_inc: f64
+    priv lp_l: RatePole
+    priv lp_r: RatePole
+    priv fb_l: f32
+    priv fb_r: f32
+    priv delay_samp: f64
+    priv grain_samp: f64
+    priv jit_samp: f64
+    priv pitch_st: f32
+    priv pitch_jit: f32
+    priv rev_prob: f32
+    priv fb: f32
+    priv spread: f32
+    priv norm_g: f32
+    priv mix: f32
+    priv rng: u64
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn grd_recalc(mut e: GranularDelay) {
+    let sr = e.rate.hz()
+    let d_ms = peq_san_f32(e.spec.delay_ms, 250.0, 10.0, 1200.0)
+    let g_ms = peq_san_f32(e.spec.grain_ms, 90.0, 15.0, 350.0)
+    let dens = peq_san_f32(e.spec.density_hz, 14.0, 2.0, 50.0)
+    let pj_ms = peq_san_f32(e.spec.pos_jitter_ms, 30.0, 0.0, 400.0)
+    e.delay_samp = d_ms.to_f64() * 0.001 * sr
+    e.grain_samp = std.f64.max(g_ms.to_f64() * 0.001 * sr, 16.0)
+    e.jit_samp = pj_ms.to_f64() * 0.001 * sr
+    e.spawn_inc = dens.to_f64() / sr
+    e.pitch_st = peq_san_f32(e.spec.pitch_st, 0.0, -24.0, 24.0)
+    e.pitch_jit = peq_san_f32(e.spec.pitch_jitter_st, 0.0, 0.0, 12.0)
+    e.rev_prob = peq_san_f32(e.spec.reverse_prob, 0.0, 0.0, 1.0)
+    e.fb = peq_san_f32(e.spec.feedback, 0.35, 0.0, 0.92)
+    e.spread = peq_san_f32(e.spec.stereo_spread, 0.7, 0.0, 1.0)
+    e.mix = peq_san_f32(e.spec.mix, 0.45, 0.0, 1.0)
+
+    let overlap = std.f32.max(1.0, dens * g_ms * 0.001 * 0.65)
+    e.norm_g = 1.0 / std.f32.sqrt(overlap)
+
+    let nyq = std.f32.max(e.rate.hz_f32() * 0.45, 500.0)
+    let damp = peq_san_f32(e.spec.damp_hz, 8000.0, 500.0, std.f32.min(18000.0, nyq))
+    e.lp_l.set_lp(e.rate, damp)
+    e.lp_r.set_lp(e.rate, damp)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn grd_spawn(mut e: GranularDelay) {
+    if e.active >= GRD_MAX_GRAINS || e.cap < 64 { return }
+    let st = e.pitch_st + rng_bipolar(mut e.rng) * e.pitch_jit
+    let ratio = clamp_f32(fast_exp2(st * (1.0 / 12.0)), 0.25, 4.0).to_f64()
+    let rev = rng_u01(mut e.rng) < e.rev_prob
+    let glen = e.grain_samp
+    let cap_f = e.cap.to_f64()
+    let jit = rng_u01(mut e.rng).to_f64() * e.jit_samp
+    let back = e.delay_samp + jit
+    if rev {
+        let max_back = std.f64.max(16.0, cap_f - (ratio + 1.0) * glen - 16.0)
+        back = clamp_f64(back, 8.0, max_back)
+    } else {
+        let min_back = if ratio > 1.0 { (ratio - 1.0) * glen + 12.0 } else { 8.0 }
+        let max_back = std.f64.max(min_back + 1.0, cap_f - glen - 16.0)
+        back = clamp_f64(back, min_back, max_back)
+    }
+    let start = e.head.to_f64() - back
+    if start < 0.0 { start += cap_f }
+    if start >= cap_f { start -= cap_f }
+
+    let pan = rng_bipolar(mut e.rng) * e.spread
+    let ang = (pan + 1.0) * 0.125
+    let gl = fast_sin01(ang + 0.25)
+    let gr = fast_sin01(ang)
+    e.grains[e.active] = GrdGrain {
+        pos: start,
+        step: if rev { -ratio } else { ratio },
+        ph: 0.0,
+        dph: (1.0 / glen).to_f32(),
+        gl,
+        gr,
+    }
+    e.active += 1
+}
+
+/// Creates a new [[GranularDelay]] instance; call `prepare` before processing.
+pub fn GranularDelay.new(spec: GranularDelaySpec) -> GranularDelay {
+    let e = GranularDelay {
+        spec, rate: SampleRate.studio(),
+        buf_l: [], buf_r: [], win: [],
+        cap: 0, mask: 0, head: 0,
+        grains: [GrdGrain {}; 24], active: 0,
+        spawn_ph: 0.99, spawn_inc: 0.0003,
+        lp_l: RatePole.new(), lp_r: RatePole.new(),
+        fb_l: 0.0, fb_r: 0.0,
+        delay_samp: 12000.0, grain_samp: 4320.0, jit_samp: 1440.0,
+        pitch_st: 0.0, pitch_jit: 0.0, rev_prob: 0.0,
+        fb: 0.35, spread: 0.7, norm_g: 1.0, mix: 0.45,
+        rng: 0x6741_D31Au64, ready: false,
+    }
+    grd_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn GranularDelay.set_spec(mut e: GranularDelay, spec: GranularDelaySpec) {
+    e.spec = spec
+    grd_recalc(mut e)
+}
+
+impl Module for GranularDelay {
+    fn prepare(mut e: GranularDelay, spec: StreamSpec) {
+        e.rate = spec.rate
+        let need = std.num.max(spec.rate.frames(GRD_MAX_BUF_S), 1024)
+        let cap = fft_next_pow2(need)
+        e.cap = cap
+        e.mask = cap - 1
+        e.buf_l = Vec.filled(cap, 0.0)
+        e.buf_r = Vec.filled(cap, 0.0)
+        e.win = Vec.filled(GRD_WIN_LEN, 0.0)
+        let inv = std.f64.TAU / GRD_WIN_LEN.to_f64()
+        for i in 0..GRD_WIN_LEN {
+            e.win[i] = (0.5 - 0.5 * std.f64.cos(i.to_f64() * inv)).to_f32()
+        }
+        e.ready = true
+        grd_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: GranularDelay, seed: u64) {
+        for v in mut e.buf_l { v = 0.0 }
+        for v in mut e.buf_r { v = 0.0 }
+        e.head = 0
+        e.active = 0
+        e.spawn_ph = 0.99
+        e.lp_l.reset()
+        e.lp_r.reset()
+        e.fb_l = 0.0
+        e.fb_r = 0.0
+        e.rng = seed ^ 0x6741_D31A_9E37_79B9u64
+    }
+
+    fn describe(e: GranularDelay, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "delay_ms", label: "Delay", lo: 10.0, hi: 1200.0, nominal: e.spec.delay_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "grain_ms", label: "Grain Size", lo: 15.0, hi: 350.0, nominal: e.spec.grain_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "density_hz", label: "Density", lo: 2.0, hi: 50.0, nominal: e.spec.density_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "pitch_st", label: "Pitch", lo: -24.0, hi: 24.0, nominal: e.spec.pitch_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "pitch_jitter_st", label: "Pitch Jitter", lo: 0.0, hi: 12.0, nominal: e.spec.pitch_jitter_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "pos_jitter_ms", label: "Pos Jitter", lo: 0.0, hi: 400.0, nominal: e.spec.pos_jitter_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "reverse_prob", label: "Reverse", lo: 0.0, hi: 1.0, nominal: e.spec.reverse_prob, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: 0.0, hi: 0.92, nominal: e.spec.feedback, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "Damp", lo: 500.0, hi: 18000.0, nominal: e.spec.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_spread", label: "Spread", lo: 0.0, hi: 1.0, nominal: e.spec.stereo_spread, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "freeze", label: "Freeze", lo: 0.0, hi: 1.0, nominal: if e.spec.freeze { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: GranularDelay, v: [f32]) {
+        if v.len() < 13 { return }
+        let s = e.spec
+        s.delay_ms = v[0]; s.grain_ms = v[1]; s.density_hz = v[2]
+        s.pitch_st = v[3]; s.pitch_jitter_st = v[4]; s.pos_jitter_ms = v[5]
+        s.reverse_prob = v[6]; s.feedback = v[7]; s.damp_hz = v[8]
+        s.stereo_spread = v[9]; s.mix = v[10]
+        s.freeze = v[11] >= 0.5; s.bypass = v[12] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for GranularDelay {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: GranularDelay, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.lp_l.flush(); e.lp_r.flush()
+            e.fb_l = denorm_guard(e.fb_l)
+            e.fb_r = denorm_guard(e.fb_r)
+        }
+        let mask = e.mask
+        let cap_f = e.cap.to_f64()
+        let win_f = GRD_WIN_LEN.to_f32()
+        let freeze = e.spec.freeze
+        let bypass = e.spec.bypass
+        let fb = e.fb
+        let norm_g = e.norm_g
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let sinc = e.spawn_inc
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            if !freeze {
+                let h = e.head
+                e.buf_l[h] = tanh7(xl + e.fb_l)
+                e.buf_r[h] = tanh7(xr + e.fb_r)
+                e.head = (h + 1) & mask
+            }
+
+            e.spawn_ph += sinc
+            if e.spawn_ph >= 1.0 {
+                e.spawn_ph -= 1.0
+                grd_spawn(mut e)
+            }
+
+            let sum_l: f32 = 0.0
+            let sum_r: f32 = 0.0
+            let k: u64 = 0
+            while k < e.active {
+                let g = e.grains[k]
+                let wi = (g.ph * win_f).to_u64() & GRD_WIN_MASK
+                let w = e.win[wi]
+                let fl = std.f64.floor(g.pos)
+                let i0 = fl.to_u64() & mask
+                let i1 = (i0 + 1) & mask
+                let f = (g.pos - fl).to_f32()
+                let sl = e.buf_l[i0] + f * (e.buf_l[i1] - e.buf_l[i0])
+                let sr = e.buf_r[i0] + f * (e.buf_r[i1] - e.buf_r[i0])
+                let sm = 0.5 * (sl + sr)
+                sum_l += (0.5 * sl + 0.5 * sm) * w * g.gl
+                sum_r += (0.5 * sr + 0.5 * sm) * w * g.gr
+
+                let nph = g.ph + g.dph
+                if nph >= 1.0 {
+                    e.active -= 1
+                    if k < e.active {
+                        e.grains[k] = e.grains[e.active]
+                    }
+                } else {
+                    let np = g.pos + g.step
+                    if np >= cap_f { np -= cap_f } else if np < 0.0 { np += cap_f }
+                    g.pos = np
+                    g.ph = nph
+                    e.grains[k] = g
+                    k += 1
+                }
+            }
+
+            let wl = e.lp_l.step_lp(sum_l * norm_g * SQRT2_F32)
+            let wr = e.lp_r.step_lp(sum_r * norm_g * SQRT2_F32)
+            e.fb_l = tanh7(wl * fb)
+            e.fb_r = tanh7(wr * fb)
+
+            if bypass || mix <= 0.0 {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                io.l[i] = denorm_guard(xl * dry_g + tanh7(wl) * mix)
+                io.r[i] = denorm_guard(xr * dry_g + tanh7(wr) * mix)
+            }
+        }
+    }
+
+    fn latency(_e: GranularDelay) -> u32 { 0u32 }
+    fn tail_s(e: GranularDelay) -> f32 {
+        let base = (peq_san_f32(e.spec.delay_ms, 250.0, 10.0, 1200.0)
+            + peq_san_f32(e.spec.grain_ms, 90.0, 15.0, 350.0)) * 0.001
+        let fb = peq_san_f32(e.spec.feedback, 0.35, 0.0, 0.92)
+        clamp_f32(base / std.f32.max(0.08, 1.0 - fb), 0.1, 8.0)
+    }
+}
