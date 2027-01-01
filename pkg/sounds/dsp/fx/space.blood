@@ -7,9 +7,6 @@ priv const FS_LN_1000: f64 = 6.907755278982137
 priv const FS_MAX_SIZE: f32 = 1.8
 priv const FS_MIN_SIZE: f32 = 0.35
 priv const FS_MAX_PRE_S: f64 = 0.16
-priv const FS_MAX_ECHO_S: f64 = 2.05
-priv const FS_MAX_PASS_S: f64 = 0.045
-priv const FS_SPEED_OF_SOUND: f64 = 343.0
 priv const FS_HP_Q: f32 = 0.70710678
 priv const FS_REF_HZ: f64 = 6000.0
 
@@ -179,30 +176,216 @@ pub fn FdnReverb.set_hall(mut r: FdnReverb, spec: HallSpec) {
     fs_recalc(mut r)
 }
 
-@inline
-priv fn fs_diff_step(mut d: RateDelay, dly: u64, g: f32, x: f32) -> f32 {
-    let rd = d.read_int(dly)
-    let v = x - g * rd
-    d.write(denorm_guard(v))
-    rd + g * v
-}
-
-@inline
+@inline(always)
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn fs_read_hermite(ring: [f32], base: u64, mask: u64, head: u64, delay_f: f32) -> f32 {
-    let max_d = (mask - 3).to_f32()
+    let max_d = (mask - 3).to_i64().to_f32()
     let dc = clamp_f32(delay_f, 1.0, max_d)
-    let di = std.f32.floor(dc).to_u64()
-    let t = dc - di.to_f32()
-    let ym1 = ring[base + ((head + 1 - di) & mask)]
-    let y0 = ring[base + ((head - di) & mask)]
-    let y1 = ring[base + ((head - di - 1) & mask)]
-    let y2 = ring[base + ((head - di - 2) & mask)]
+    let df = std.f32.floor(dc)
+    let di = df.to_i64().to_u64()
+    let t = dc - df
+    let h = head - di
+    let ym1 = ring[base + ((h + 1) & mask)]
+    let y0 = ring[base + (h & mask)]
+    let y1 = ring[base + ((h - 1) & mask)]
+    let y2 = ring[base + ((h - 2) & mask)]
     let c1 = 0.5 * (y1 - ym1)
     let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
     let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1)
     ((c3 * t + c2) * t + c1) * t + y0
+}
+
+/// 4-line SIMD Catmull-Rom Hermite read with exact unfused per-lane IEEE-754 order
+/// matching [[fs_read_hermite]] (for `mask < 2^24` and finite `delay_v`).
+@inline(always)
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fs_read_hermite4(
+    ring: [f32], base0: u64, cap: u64, mask: u64, head: u64,
+    delay_v: simd<f32, 4>, max_d_v: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0)
+    let dc = std.simd.f32x4.min(std.simd.f32x4.max(delay_v, one), max_d_v)
+    let di_v = std.simd.f32x4.to_i32(dc)
+    let t = dc - std.simd.i32x4.to_f32(di_v)
+    let da = std.simd.i32x4.to_array(di_v)
+    let b1 = base0 + cap
+    let b2 = b1 + cap
+    let b3 = b2 + cap
+    let h0 = head - da[0].to_u64()
+    let h1 = head - da[1].to_u64()
+    let h2 = head - da[2].to_u64()
+    let h3 = head - da[3].to_u64()
+    let ym1 = std.simd.f32x4.from_array([
+        ring[base0 + ((h0 + 1) & mask)], ring[b1 + ((h1 + 1) & mask)],
+        ring[b2 + ((h2 + 1) & mask)], ring[b3 + ((h3 + 1) & mask)],
+    ])
+    let y0 = std.simd.f32x4.from_array([
+        ring[base0 + (h0 & mask)], ring[b1 + (h1 & mask)],
+        ring[b2 + (h2 & mask)], ring[b3 + (h3 & mask)],
+    ])
+    let y1 = std.simd.f32x4.from_array([
+        ring[base0 + ((h0 - 1) & mask)], ring[b1 + ((h1 - 1) & mask)],
+        ring[b2 + ((h2 - 1) & mask)], ring[b3 + ((h3 - 1) & mask)],
+    ])
+    let y2 = std.simd.f32x4.from_array([
+        ring[base0 + ((h0 - 2) & mask)], ring[b1 + ((h1 - 2) & mask)],
+        ring[b2 + ((h2 - 2) & mask)], ring[b3 + ((h3 - 2) & mask)],
+    ])
+    let half = std.simd.f32x4.splat(0.5)
+    let c1 = half * (y1 - ym1)
+    let c2 = ym1 - std.simd.f32x4.splat(2.5) * y0 + std.simd.f32x4.splat(2.0) * y1 - half * y2
+    let c3 = half * (y2 - ym1) + std.simd.f32x4.splat(1.5) * (y0 - y1)
+    ((c3 * t + c2) * t + c1) * t + y0
+}
+
+/// Runs one channel's input HPF, pre-delay write/read, and 6 early-reflection taps over `lo..hi`
+/// with a single CoW check on `buf`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fs_pre_pass(
+    mut hp: RateBiquad, mut buf: [f32], mask: u64, mut head: u64,
+    pre_s: u64, er: [u64; 6], lo: u64, hi: u64,
+    mut sig: [f32; 64], mut er_out: [f32; 64],
+) {
+    if buf.len() <= mask { return }
+    let pk = if pre_s > mask { mask } else { pre_s }
+    let e0 = if er[0] > mask { mask } else { er[0] }
+    let e1 = if er[1] > mask { mask } else { er[1] }
+    let e2 = if er[2] > mask { mask } else { er[2] }
+    let e3 = if er[3] > mask { mask } else { er[3] }
+    let e4 = if er[4] > mask { mask } else { er[4] }
+    let e5 = if er[5] > mask { mask } else { er[5] }
+    let h = head
+    for i in lo..hi {
+        let x = hp.step(sig[i])
+        h = (h + 1) & mask
+        buf[h] = x
+        sig[i] = buf[(h - pk) & mask]
+        let s: f32 = 0.0
+        s += buf[(h - e0) & mask] * FS_ER_GAIN[0]
+        s += buf[(h - e1) & mask] * FS_ER_GAIN[1]
+        s += buf[(h - e2) & mask] * FS_ER_GAIN[2]
+        s += buf[(h - e3) & mask] * FS_ER_GAIN[3]
+        s += buf[(h - e4) & mask] * FS_ER_GAIN[4]
+        s += buf[(h - e5) & mask] * FS_ER_GAIN[5]
+        er_out[i] = s
+    }
+    head = h
+}
+
+/// Runs one allpass diffuser stage in place over `sig[lo..hi]` with a single CoW check on `buf`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fs_diff_pass(
+    mut buf: [f32], mask: u64, mut head: u64, dly: u64, g: f32,
+    lo: u64, hi: u64, mut sig: [f32; 64],
+) {
+    if buf.len() <= mask { return }
+    let k = if dly > mask { mask } else { dly }
+    let h = head
+    for i in lo..hi {
+        let rd = buf[(h - k) & mask]
+        let v = sig[i] - g * rd
+        h = (h + 1) & mask
+        buf[h] = denorm_guard(v)
+        sig[i] = rd + g * v
+    }
+    head = h
+}
+
+priv struct FsFdnParams {
+    cap: u64
+    mask: u64
+    inc_a: f64
+    inc_b: f64
+    mod_samp: f32
+    width: f32
+    len_a: simd<f32, 4>
+    len_b: simd<f32, 4>
+    gain_a: simd<f32, 4>
+    gain_b: simd<f32, 4>
+    pole_a: simd<f32, 4>
+    pole_b: simd<f32, 4>
+}
+
+@derive(Copy)
+priv struct FsFdnState {
+    head: u64
+    lfo_a: f64
+    lfo_b: f64
+    lp_a: simd<f32, 4>
+    lp_b: simd<f32, 4>
+}
+
+/// 8-line Householder FDN core over `lo..hi` with a single CoW check on `ring`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn fs_fdn_core(
+    mut ring: [f32], p: FsFdnParams, mut st: FsFdnState,
+    lo: u64, hi: u64, er_l: [f32; 64], er_r: [f32; 64], mut io: StereoBlock,
+) {
+    let cap = p.cap
+    let mask = p.mask
+    if ring.len() < 8 * cap { return }
+    let one = std.simd.f32x4.splat(1.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    let om_a = one - p.pole_a
+    let om_b = one - p.pole_b
+    let max_d_v = std.simd.f32x4.splat((mask - 3).to_i64().to_f32())
+    let quad = std.simd.f32x4.from_array([0.0, 0.25, 0.5, 0.75])
+    let depth = std.simd.f32x4.splat(p.mod_samp)
+    let wl_a = std.simd.f32x4.from_array([0.3628, -0.4815, 0.3100, 0.1517])
+    let wl_b = std.simd.f32x4.from_array([-0.5343, 0.2573, -0.4288, 0.3628])
+    let wr_a = std.simd.f32x4.from_array([0.5293, 0.1435, -0.5453, -0.4708])
+    let wr_b = std.simd.f32x4.from_array([-0.1911, 0.5023, 0.1586, -0.1265])
+    let c2 = 2 * cap; let c3 = 3 * cap; let c4 = 4 * cap
+    let c5 = 5 * cap; let c6 = 6 * cap; let c7 = 7 * cap
+    let h = st.head
+    let lfo_a = st.lfo_a
+    let lfo_b = st.lfo_b
+    let lp_a = st.lp_a
+    let lp_b = st.lp_b
+    for i in lo..hi {
+        let df_l = io.l[i]
+        let df_r = io.r[i]
+        let na = lfo_a + p.inc_a
+        let nb = lfo_b + p.inc_b
+        lfo_a = if na >= 1.0 { na - 1.0 } else { na }
+        lfo_b = if nb >= 1.0 { nb - 1.0 } else { nb }
+        let ma = fast_sin01_x4(std.simd.f32x4.splat(lfo_a.to_f32()) + quad) * depth
+        let mb = fast_sin01_x4(std.simd.f32x4.splat(lfo_b.to_f32()) + quad) * depth
+        let tap_a = fs_read_hermite4(ring, 0, cap, mask, h, p.len_a + ma, max_d_v)
+        let tap_b = fs_read_hermite4(ring, c4, cap, mask, h, p.len_b + mb, max_d_v)
+        let bias = if i == 0 { denorm_bias4() } else { zero }
+        lp_a = ft_mul_add4(om_a, tap_a, p.pole_a * lp_a) + bias
+        lp_b = ft_mul_add4(om_b, tap_b, p.pole_b * lp_b) + bias
+        let ab_a = lp_a * p.gain_a
+        let ab_b = lp_b * p.gain_b
+        let hh = std.simd.f32x4.splat(std.simd.f32x4.reduce_add(ab_a + ab_b) * 0.25)
+        let in_a = std.simd.f32x4.from_array([df_l * 0.42, df_r * 0.42, -df_l * 0.38, -df_r * 0.38])
+        let in_b = std.simd.f32x4.from_array([df_r * 0.34, -df_r * 0.38, df_l * 0.34, -df_l * 0.38])
+        let wa = std.simd.f32x4.to_array(ab_a - hh + in_a)
+        let wb = std.simd.f32x4.to_array(ab_b - hh + in_b)
+        let w_off = h & mask
+        ring[w_off] = wa[0]; ring[cap + w_off] = wa[1]
+        ring[c2 + w_off] = wa[2]; ring[c3 + w_off] = wa[3]
+        ring[c4 + w_off] = wb[0]; ring[c5 + w_off] = wb[1]
+        ring[c6 + w_off] = wb[2]; ring[c7 + w_off] = wb[3]
+        h += 1
+        let ol = std.simd.f32x4.reduce_add(lp_a * wl_a + lp_b * wl_b) * 0.72 + er_l[i] * 0.35
+        let or = std.simd.f32x4.reduce_add(lp_a * wr_a + lp_b * wr_b) * 0.72 + er_r[i] * 0.35
+        let mid = 0.5 * (ol + or)
+        let side = 0.5 * (ol - or) * p.width
+        io.l[i] = mid + side
+        io.r[i] = mid - side
+    }
+    st.head = h
+    st.lfo_a = lfo_a
+    st.lfo_b = lfo_b
+    st.lp_a = lp_a
+    st.lp_b = lp_b
 }
 
 impl Module for FdnReverb {
@@ -288,320 +471,40 @@ impl Effect for FdnReverb {
             rev.hp_l.flush()
             rev.hp_r.flush()
         }
+        let er_l: [f32; 64] = [0.0; 64]
+        let er_r: [f32; 64] = [0.0; 64]
+        let pm_l = rev.pre_l.mask; let pm_r = rev.pre_r.mask
+        fs_pre_pass(mut rev.hp_l, mut rev.pre_l.buf, pm_l, mut rev.pre_l.head, rev.pre_samples, rev.er_l, lo, hi, mut io.l, mut er_l)
+        fs_pre_pass(mut rev.hp_r, mut rev.pre_r.buf, pm_r, mut rev.pre_r.head, rev.pre_samples, rev.er_r, lo, hi, mut io.r, mut er_r)
+        let dm0 = rev.diff1_l.mask; let dm1 = rev.diff2_l.mask
+        let dm2 = rev.diff1_r.mask; let dm3 = rev.diff2_r.mask
+        fs_diff_pass(mut rev.diff1_l.buf, dm0, mut rev.diff1_l.head, rev.dlen[0], 0.65, lo, hi, mut io.l)
+        fs_diff_pass(mut rev.diff2_l.buf, dm1, mut rev.diff2_l.head, rev.dlen[1], 0.62, lo, hi, mut io.l)
+        fs_diff_pass(mut rev.diff1_r.buf, dm2, mut rev.diff1_r.head, rev.dlen[2], 0.65, lo, hi, mut io.r)
+        fs_diff_pass(mut rev.diff2_r.buf, dm3, mut rev.diff2_r.head, rev.dlen[3], 0.62, lo, hi, mut io.r)
         let dt = rev.rate.dt()
-        let inc_a = 0.31 * dt
-        let inc_b = 0.47 * dt
-        let cap = rev.line_cap
-        let mask = rev.line_mask
-        let one = std.simd.f32x4.splat(1.0)
-        let zero = std.simd.f32x4.splat(0.0)
-        let quad = std.simd.f32x4.from_array([0.0, 0.25, 0.5, 0.75])
-        let depth = std.simd.f32x4.splat(rev.mod_samp)
-        let wl_a = std.simd.f32x4.from_array([0.3628, -0.4815, 0.3100, 0.1517])
-        let wl_b = std.simd.f32x4.from_array([-0.5343, 0.2573, -0.4288, 0.3628])
-        let wr_a = std.simd.f32x4.from_array([0.5293, 0.1435, -0.5453, -0.4708])
-        let wr_b = std.simd.f32x4.from_array([-0.1911, 0.5023, 0.1586, -0.1265])
-        let width = rev.width
-        for i in lo..hi {
-            let h = rev.head
-            let hl = rev.hp_l.step(io.l[i])
-            let hr = rev.hp_r.step(io.r[i])
-            rev.pre_l.write(hl)
-            rev.pre_r.write(hr)
-            let pd_l = rev.pre_l.read_int(rev.pre_samples)
-            let pd_r = rev.pre_r.read_int(rev.pre_samples)
-            let er_sum_l: f32 = 0.0
-            let er_sum_r: f32 = 0.0
-            for k in 0..6 {
-                er_sum_l += rev.pre_l.read_int(rev.er_l[k]) * FS_ER_GAIN[k]
-                er_sum_r += rev.pre_r.read_int(rev.er_r[k]) * FS_ER_GAIN[k]
-            }
-            let df_l = fs_diff_step(mut rev.diff2_l, rev.dlen[1], 0.62, fs_diff_step(mut rev.diff1_l, rev.dlen[0], 0.65, pd_l))
-            let df_r = fs_diff_step(mut rev.diff2_r, rev.dlen[3], 0.62, fs_diff_step(mut rev.diff1_r, rev.dlen[2], 0.65, pd_r))
-            let na = rev.lfo_a + inc_a
-            let nb = rev.lfo_b + inc_b
-            rev.lfo_a = if na >= 1.0 { na - 1.0 } else { na }
-            rev.lfo_b = if nb >= 1.0 { nb - 1.0 } else { nb }
-            let ma = std.simd.f32x4.to_array(fast_sin01_x4(std.simd.f32x4.splat(rev.lfo_a.to_f32()) + quad) * depth)
-            let mb = std.simd.f32x4.to_array(fast_sin01_x4(std.simd.f32x4.splat(rev.lfo_b.to_f32()) + quad) * depth)
-            let rv = rev.ring.view_of()
-            let tap_a = std.simd.f32x4.from_array([
-                fs_read_hermite(rv, 0, mask, h, rev.len_a[0] + ma[0]),
-                fs_read_hermite(rv, cap, mask, h, rev.len_a[1] + ma[1]),
-                fs_read_hermite(rv, 2 * cap, mask, h, rev.len_a[2] + ma[2]),
-                fs_read_hermite(rv, 3 * cap, mask, h, rev.len_a[3] + ma[3]),
-            ])
-            let tap_b = std.simd.f32x4.from_array([
-                fs_read_hermite(rv, 4 * cap, mask, h, rev.len_b[0] + mb[0]),
-                fs_read_hermite(rv, 5 * cap, mask, h, rev.len_b[1] + mb[1]),
-                fs_read_hermite(rv, 6 * cap, mask, h, rev.len_b[2] + mb[2]),
-                fs_read_hermite(rv, 7 * cap, mask, h, rev.len_b[3] + mb[3]),
-            ])
-            let bias = if i == 0 { denorm_bias4() } else { zero }
-            let lp_a = ft_mul_add4(one - rev.pole_a, tap_a, rev.pole_a * rev.lp_a) + bias
-            let lp_b = ft_mul_add4(one - rev.pole_b, tap_b, rev.pole_b * rev.lp_b) + bias
-            rev.lp_a = lp_a
-            rev.lp_b = lp_b
-            let ab_a = lp_a * rev.gain_a
-            let ab_b = lp_b * rev.gain_b
-            let hh = std.simd.f32x4.splat(std.simd.f32x4.reduce_add(ab_a + ab_b) * 0.25)
-            let in_a = std.simd.f32x4.from_array([df_l * 0.42, df_r * 0.42, -df_l * 0.38, -df_r * 0.38])
-            let in_b = std.simd.f32x4.from_array([df_r * 0.34, -df_r * 0.38, df_l * 0.34, -df_l * 0.38])
-            let wa = std.simd.f32x4.to_array(ab_a - hh + in_a)
-            let wb = std.simd.f32x4.to_array(ab_b - hh + in_b)
-            let w_off = h & mask
-            for k in 0..4 {
-                rev.ring[k * cap + w_off] = wa[k]
-                rev.ring[(k + 4) * cap + w_off] = wb[k]
-            }
-            rev.head = h + 1
-            let ol = std.simd.f32x4.reduce_add(lp_a * wl_a + lp_b * wl_b) * 0.72 + er_sum_l * 0.35
-            let or = std.simd.f32x4.reduce_add(lp_a * wr_a + lp_b * wr_b) * 0.72 + er_sum_r * 0.35
-            let mid = 0.5 * (ol + or)
-            let side = 0.5 * (ol - or) * width
-            io.l[i] = mid + side
-            io.r[i] = mid - side
+        let params = FsFdnParams {
+            cap: rev.line_cap, mask: rev.line_mask,
+            inc_a: 0.31 * dt, inc_b: 0.47 * dt,
+            mod_samp: rev.mod_samp, width: rev.width,
+            len_a: std.simd.f32x4.from_array(rev.len_a),
+            len_b: std.simd.f32x4.from_array(rev.len_b),
+            gain_a: rev.gain_a, gain_b: rev.gain_b,
+            pole_a: rev.pole_a, pole_b: rev.pole_b,
         }
+        let st = FsFdnState {
+            head: rev.head, lfo_a: rev.lfo_a, lfo_b: rev.lfo_b,
+            lp_a: rev.lp_a, lp_b: rev.lp_b,
+        }
+        fs_fdn_core(mut rev.ring, params, mut st, lo, hi, er_l, er_r, mut io)
+        rev.head = st.head
+        rev.lfo_a = st.lfo_a
+        rev.lfo_b = st.lfo_b
+        rev.lp_a = st.lp_a
+        rev.lp_b = st.lp_b
     }
 
     fn tail_s(rev: FdnReverb) -> f32 { rev.t60_s }
-}
-
-/// Tape echo specification (20 bytes, `Copy`).
-@derive(Copy, Eq, Show)
-pub struct EchoSpec {
-    pub delay_ms: f32 = 320.0
-    pub feedback: f32 = 0.35
-    pub damp_hz: f32 = 4200.0
-    pub ping_pong: f32 = 0.6
-    pub wow: f32 = 0.08
-}
-
-/// 100%-wet rate-aware stereo tape echo with `tanh7` feedback saturation and wow LFO.
-pub struct Echo {
-    priv spec: EchoSpec
-    priv rate: SampleRate
-    priv dl: RateDelay
-    priv dr: RateDelay
-    priv lp_l: RatePole
-    priv lp_r: RatePole
-    priv phase: f64
-}
-
-priv fn fs_echo_recalc(mut e: Echo) {
-    let fc = clamp_f32(e.spec.damp_hz, 200.0, 20000.0)
-    e.lp_l.set_lp(e.rate, fc)
-    e.lp_r.set_lp(e.rate, fc)
-}
-
-pub fn Echo.new(spec: EchoSpec) -> Echo {
-    let e = Echo {
-        spec, rate: SampleRate.studio(),
-        dl: RateDelay.new(), dr: RateDelay.new(),
-        lp_l: RatePole.new(), lp_r: RatePole.new(),
-        phase: 0.0,
-    }
-    fs_echo_recalc(mut e)
-    e
-}
-
-pub fn Echo.set_spec(mut e: Echo, spec: EchoSpec) {
-    e.spec = spec
-    fs_echo_recalc(mut e)
-}
-
-impl Module for Echo {
-    fn prepare(mut e: Echo, spec: StreamSpec) {
-        e.rate = spec.rate
-        e.dl.prepare(spec.rate, FS_MAX_ECHO_S)
-        e.dr.prepare(spec.rate, FS_MAX_ECHO_S)
-        e.lp_l.reset()
-        e.lp_r.reset()
-        e.phase = 0.0
-        fs_echo_recalc(mut e)
-    }
-
-    fn reset(mut e: Echo, _seed: u64) {
-        e.dl.reset()
-        e.dr.reset()
-        e.lp_l.reset()
-        e.lp_r.reset()
-        e.phase = 0.0
-    }
-
-    fn describe(e: Echo, mut rows: Vec<ParamDesc>) {
-        let s = e.spec
-        rows.push(ParamDesc { key: "delay_ms", label: "Delay", lo: 5.0, hi: 2000.0, nominal: s.delay_ms, scale: .Log, unit: .Ms, role: .Mix })
-        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: 0.0, hi: 0.95, nominal: s.feedback, scale: .Linear, unit: .Percent, role: .Mix })
-        rows.push(ParamDesc { key: "damp_hz", label: "Damp Hz", lo: 300.0, hi: 18000.0, nominal: s.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
-        rows.push(ParamDesc { key: "ping_pong", label: "Ping-Pong", lo: 0.0, hi: 1.0, nominal: s.ping_pong, scale: .Linear, unit: .Percent, role: .Mix })
-        rows.push(ParamDesc { key: "wow", label: "Wow", lo: 0.0, hi: 1.0, nominal: s.wow, scale: .Linear, unit: .Percent, role: .Mix })
-    }
-
-    fn configure(mut e: Echo, v: [f32]) {
-        if v.len() < 5 { return }
-        e.set_spec(EchoSpec { delay_ms: v[0], feedback: v[1], damp_hz: v[2], ping_pong: v[3], wow: v[4] })
-    }
-}
-
-impl Effect for Echo {
-    @budget(max_heap_allocs: 0)
-    fn process(mut e: Echo, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
-        let lo = ctx.lo
-        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
-        if lo >= hi { return }
-        if lo == 0 {
-            e.lp_l.flush()
-            e.lp_r.flush()
-        }
-        let sr_ms = e.rate.hz_f32() * 0.001
-        let base_s = clamp_f32(e.spec.delay_ms, 1.0, 2000.0) * sr_ms
-        let wow_s = clamp_f32(e.spec.wow, 0.0, 1.0) * 3.0 * sr_ms
-        let fb = clamp_f32(e.spec.feedback, 0.0, 0.96)
-        let pp = clamp_f32(e.spec.ping_pong, 0.0, 1.0)
-        let inc = 0.63 * e.rate.dt()
-        for i in lo..hi {
-            let p = e.phase.to_f32()
-            let mod_l = fast_sin01(p) * wow_s
-            let mod_r = fast_sin01(wrap01(p + 0.37)) * wow_s
-            let dl_s = std.f32.max(1.0, base_s + mod_l - 1.0)
-            let dr_s = std.f32.max(1.0, base_s + mod_r - 1.0)
-            let yl = e.dl.read_hermite(dl_s)
-            let yr = e.dr.read_hermite(dr_s)
-            let fl = tanh7(e.lp_l.step_lp(yl) * fb)
-            let fr = tanh7(e.lp_r.step_lp(yr) * fb)
-            let fb_l = fl * (1.0 - pp) + fr * pp
-            let fb_r = fr * (1.0 - pp) + fl * pp
-            e.dl.write(denorm_guard(io.l[i] + fb_l))
-            e.dr.write(denorm_guard(io.r[i] + fb_r))
-            io.l[i] = yl
-            io.r[i] = yr
-            let np = e.phase + inc
-            e.phase = if np >= 1.0 { np - 1.0 } else { np }
-        }
-    }
-
-    fn tail_s(e: Echo) -> f32 {
-        let d_s = clamp_f32(e.spec.delay_ms, 1.0, 2000.0) * 0.001
-        let fb = clamp_f32(e.spec.feedback, 0.0, 0.96)
-        if fb <= 0.001 { return d_s }
-        let reps = (-3.0 / std.f64.log10(fb.to_f64())).to_f32()
-        clamp_f32(d_s * reps, d_s, 30.0)
-    }
-}
-
-/// 3D pass-by spatializer specification (20 bytes, `Copy`).
-@derive(Copy, Eq, Show)
-pub struct PassSpec {
-    pub pan_from: f32 = -0.8
-    pub pan_to: f32 = 0.8
-    pub dur_s: f32 = 1.0
-    pub dist_m: f32 = 1.5
-    pub air_damp: f32 = 0.5
-}
-
-/// Rate-aware 3D pass-by: equal-power ILD, `0..0.46 ms` fractional ITD, subtle Doppler delay,
-/// and distance-scaled `RatePole` air absorption.
-pub struct Pass {
-    priv spec: PassSpec
-    priv rate: SampleRate
-    priv dl: RateDelay
-    priv dr: RateDelay
-    priv air_l: RatePole
-    priv air_r: RatePole
-    priv elapsed: f64
-}
-
-pub fn Pass.new(spec: PassSpec) -> Pass {
-    Pass {
-        spec, rate: SampleRate.studio(),
-        dl: RateDelay.new(), dr: RateDelay.new(),
-        air_l: RatePole.new(), air_r: RatePole.new(),
-        elapsed: 0.0,
-    }
-}
-
-pub fn Pass.set_spec(mut p: Pass, spec: PassSpec) {
-    p.spec = spec
-}
-
-impl Module for Pass {
-    fn prepare(mut p: Pass, spec: StreamSpec) {
-        p.rate = spec.rate
-        p.dl.prepare(spec.rate, FS_MAX_PASS_S)
-        p.dr.prepare(spec.rate, FS_MAX_PASS_S)
-        p.air_l.set_lp(spec.rate, 20000.0)
-        p.air_r.set_lp(spec.rate, 20000.0)
-        p.air_l.reset()
-        p.air_r.reset()
-        p.elapsed = 0.0
-    }
-
-    fn reset(mut p: Pass, _seed: u64) {
-        p.dl.reset()
-        p.dr.reset()
-        p.air_l.reset()
-        p.air_r.reset()
-        p.elapsed = 0.0
-    }
-
-    fn describe(p: Pass, mut rows: Vec<ParamDesc>) {
-        let s = p.spec
-        rows.push(ParamDesc { key: "pan_from", label: "From", lo: -1.0, hi: 1.0, nominal: s.pan_from, scale: .Linear, unit: .Pan, role: .Mix })
-        rows.push(ParamDesc { key: "pan_to", label: "To", lo: -1.0, hi: 1.0, nominal: s.pan_to, scale: .Linear, unit: .Pan, role: .Mix })
-        rows.push(ParamDesc { key: "dur_s", label: "Duration", lo: 0.05, hi: 10.0, nominal: s.dur_s, scale: .Log, unit: .Sec, role: .Mix })
-        rows.push(ParamDesc { key: "dist_m", label: "Distance", lo: 0.2, hi: 20.0, nominal: s.dist_m, scale: .Log, role: .Mix })
-        rows.push(ParamDesc { key: "air_damp", label: "Air Damp", lo: 0.0, hi: 1.0, nominal: s.air_damp, scale: .Linear, unit: .Percent, role: .Mix })
-    }
-
-    fn configure(mut p: Pass, v: [f32]) {
-        if v.len() < 5 { return }
-        p.set_spec(PassSpec { pan_from: v[0], pan_to: v[1], dur_s: v[2], dist_m: v[3], air_damp: v[4] })
-    }
-}
-
-impl Effect for Pass {
-    @budget(max_heap_allocs: 0)
-    fn process(mut p: Pass, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
-        let lo = ctx.lo
-        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
-        if lo >= hi { return }
-        let dur = clamp_f32(p.spec.dur_s, 0.01, 60.0).to_f64()
-        let p0 = clamp_f32(p.spec.pan_from, -1.0, 1.0)
-        let p1 = clamp_f32(p.spec.pan_to, -1.0, 1.0)
-        let d_min = clamp_f32(p.spec.dist_m, 0.2, 50.0).to_f64()
-        let air = clamp_f32(p.spec.air_damp, 0.0, 1.0).to_f64()
-        if lo == 0 {
-            p.air_l.flush()
-            p.air_r.flush()
-            let u0 = clamp_f64(p.elapsed / dur, 0.0, 1.0).to_f32()
-            let pan0 = p0 + (p1 - p0) * u0
-            let x0 = pan0.to_f64() * 4.0
-            let extra0 = std.f64.sqrt(x0 * x0 + d_min * d_min) - d_min
-            let fc = clamp_f64(20000.0 / (1.0 + air * 0.45 * extra0), 1200.0, 20000.0).to_f32()
-            p.air_l.set_lp(p.rate, fc)
-            p.air_r.set_lp(p.rate, fc)
-        }
-        let sr = p.rate.hz()
-        let dt = p.rate.dt()
-        for i in lo..hi {
-            let u = clamp_f64(p.elapsed / dur, 0.0, 1.0).to_f32()
-            let pan = p0 + (p1 - p0) * u
-            let x = pan.to_f64() * 4.0
-            let dist = std.f64.sqrt(x * x + d_min * d_min)
-            let dop_s = clamp_f64((dist - d_min) / FS_SPEED_OF_SOUND, 0.0, 0.035)
-            let itd_s = 0.00046 * pan.abs().to_f64()
-            let dl_s = ((dop_s + (if pan > 0.0 { itd_s } else { 0.0 })) * sr).to_f32() + 1.0
-            let dr_s = ((dop_s + (if pan < 0.0 { itd_s } else { 0.0 })) * sr).to_f32() + 1.0
-            p.dl.write(io.l[i])
-            p.dr.write(io.r[i])
-            let (gl, gr) = equal_power_pan(pan)
-            let att = clamp_f64(d_min / dist, 0.15, 1.0).to_f32()
-            io.l[i] = p.air_l.step_lp(p.dl.read_hermite(dl_s)) * gl * att
-            io.r[i] = p.air_r.step_lp(p.dr.read_hermite(dr_s)) * gr * att
-            p.elapsed += dt
-        }
-    }
 }
 
 priv fn fs_measure_t60(rate: SampleRate, target_t60: f32) -> f64 {
