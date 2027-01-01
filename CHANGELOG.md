@@ -5,6 +5,7 @@ All notable changes to `blood-sound` are documented in this file.
 ## [Unreleased]
 
 ### Added
+
 - **Tanpura catalog wiring and expression (#164, thanks `@nrynss`, closes #77):** wired `tanpura`
   (four-string drone with a physically modeled flat jawari bridge and cotton thread) into the main
   catalog (209 to 210 instruments, 200 playable in `Piece`) with a stage seat and an original
@@ -17,6 +18,11 @@ All notable changes to `blood-sound` are documented in this file.
   `orchestral` kit, is refitted from seven recorded strengths, so its deep notes ring on longer, closer
   to the real drum. A `zone` above 0.55 strikes it with a wooden snare stick instead of the soft beater: a hard
   click on the head, then the same drum.
+- **Concert snare drum and closed rolls:** `Snare`, `SnareGhost` and `Rimshot` of the `orchestral` kit
+  now play a concert snare with its wires on, fitted from CC0 recordings, instead of the field drum
+  `RopeSnare`, which keeps its own piece. `DrumPartBuilder.roll` and `push_closed_roll` play a closed
+  roll that swells, and a held note 25 (the General MIDI 2 "Snare Roll") does in a MIDI file, with
+  aftertouch for its strength.
 
 ### Changed
 - **One breath over slurs and trills:** on `concert_flute`, `clarinet`, `oboe`, and `piccolo`, a
