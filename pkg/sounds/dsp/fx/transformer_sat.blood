@@ -1,0 +1,439 @@
+/// Real-time zero-allocation physically inspired audio-transformer core-flux
+/// saturator (`TransformerSat`, `TransformerSatSpec`, `CoreAlloy`). Models
+/// magnetic flux via a 2x-oversampled (`ArrHb10`) `f64` leaky integrator,
+/// gentle hysteresis memory feedback, 1st-order `f64` ADAA asymmetric `tanh`
+/// saturation, and inverse-integrator flux-deficit differentiation so low
+/// frequencies (`60..120 Hz`) exhibit markedly higher THD and warm harmonic
+/// bloom than high frequencies (`2..4 kHz`) at equal input amplitude. Includes
+/// inductance low-end bump, winding HF rolloff, DC blocker, and `auto_gain`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const TFS_IN_CLAMP: f64 = 8.0
+priv const TFS_BW_Q: f32 = 0.70710678
+
+/// Transformer core-alloy voicing for [[TransformerSat]].
+@derive(Copy, Eq, Show)
+pub enum CoreAlloy {
+    /// Silky, subtle, open core with restrained low-end saturation.
+    Nickel
+    /// Warm, punchy core with balanced 2nd and 3rd harmonics.
+    Iron
+    /// Thick, weighty core with pronounced low-frequency harmonic bloom.
+    Steel
+}
+
+/// Configuration for [[TransformerSat]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TransformerSatSpec {
+    /// Core saturation drive in dB (`0..=28`).
+    pub drive_db: f32 = 8.0
+    /// Asymmetric flux bias controlling even/odd harmonic balance (`-1..=1`).
+    pub bias: f32 = 0.2
+    /// Primary-inductance low-end resonance bump in dB (`0..=6`).
+    pub low_bump_db: f32 = 1.5
+    /// Center frequency of the low-end resonance bump in Hz (`40..=90`).
+    pub low_bump_hz: f32 = 62.0
+    /// Winding capacitance high-frequency rolloff in Hz (`4000..=22000`).
+    pub hf_roll_hz: f32 = 16000.0
+    /// Output trim in dB (`-24..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Core alloy character.
+    pub alloy: CoreAlloy = .Iron
+    /// When true, gently compensates perceived level rise/drop from drive.
+    pub auto_gain: bool = true
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Open, refined nickel-core sheen for vocals, strings, and stereo buses.
+pub fn TransformerSatSpec.silky_nickel() -> TransformerSatSpec {
+    TransformerSatSpec {
+        drive_db: 6.0, bias: 0.12, low_bump_db: 0.8, low_bump_hz: 55.0,
+        hf_roll_hz: 19000.0, alloy: .Nickel, auto_gain: true, mix: 1.0,
+    }
+}
+
+/// Warm, punchy iron-core weight for drum buses and mix glue.
+pub fn TransformerSatSpec.warm_iron_bus() -> TransformerSatSpec {
+    TransformerSatSpec {
+        drive_db: 11.0, bias: 0.25, low_bump_db: 1.8, low_bump_hz: 62.0,
+        hf_roll_hz: 15500.0, alloy: .Iron, auto_gain: true, mix: 1.0,
+    }
+}
+
+/// Thick, gritty steel-core saturation for bass, kicks, and synths.
+pub fn TransformerSatSpec.heavy_steel_lows() -> TransformerSatSpec {
+    TransformerSatSpec {
+        drive_db: 18.0, bias: 0.35, low_bump_db: 3.2, low_bump_hz: 68.0,
+        hf_roll_hz: 12000.0, alloy: .Steel, auto_gain: true, mix: 1.0,
+    }
+}
+
+/// Subtle parallel-friendly transformer color for clean mastering chains.
+pub fn TransformerSatSpec.subtle_console_glue() -> TransformerSatSpec {
+    TransformerSatSpec {
+        drive_db: 4.5, bias: 0.15, low_bump_db: 1.0, low_bump_hz: 58.0,
+        hf_roll_hz: 18000.0, alloy: .Iron, auto_gain: true, mix: 0.75,
+    }
+}
+
+@derive(Copy)
+priv struct TfsCore {
+    flux: f64 = 0.0
+    prev_m: f64 = 0.0
+    prev_err: f64 = 0.0
+    x1: f64 = 0.0
+    f1: f64 = 0.0
+}
+
+/// Zero-latency (2x halfband oversampled) transformer core-flux saturator (`Module` + `Effect`).
+pub struct TransformerSat {
+    priv spec: TransformerSatSpec
+    priv rate: SampleRate
+    priv up_l: ArrHb10
+    priv dn_l: ArrHb10
+    priv up_r: ArrHb10
+    priv dn_r: ArrHb10
+    priv core_l: TfsCore
+    priv core_r: TfsCore
+    priv bump_l: RateBiquad64
+    priv bump_r: RateBiquad64
+    priv hf_l: RateBiquad64
+    priv hf_r: RateBiquad64
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv a_int: f64
+    priv inv_a: f64
+    priv core_k: f64
+    priv hyst_k: f64
+    priv hf_k: f64
+    priv bias_v: f64
+    priv bias_off: f64
+    priv inv_slope: f64
+    priv drv_tgt: f64
+    priv drv_cur: f64
+    priv out_tgt: f64
+    priv out_cur: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f64
+    priv has_bump: bool
+    priv has_hf: bool
+    priv active: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tfs_alloy_to_f32(a: CoreAlloy) -> f32 {
+    match a { .Nickel => 0.0, .Iron => 1.0, .Steel => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tfs_alloy_from_f32(v: f32) -> CoreAlloy {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 1.0, 0.0, 2.0).to_u64()
+    if idx == 0 { .Nickel } else if idx == 2 { .Steel } else { .Iron }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tfs_alloy_params(a: CoreAlloy) -> (f64, f64, f64, f64, f64) {
+    // (f_core_hz, core_k, hyst_k, hf_k, bias_base)
+    match a {
+        .Nickel => (95.0, 0.55, 0.03, 0.025, 0.05)
+        .Iron => (125.0, 1.00, 0.07, 0.045, 0.12)
+        .Steel => (155.0, 1.55, 0.11, 0.065, 0.18)
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tfs_step_core(
+    mut c: TfsCore,
+    v_in: f64,
+    a_int: f64,
+    inv_a: f64,
+    k_drv: f64,
+    hyst_k: f64,
+    hf_drv: f64,
+    bias_v: f64,
+    bias_off: f64,
+    inv_slope: f64,
+) -> f64 {
+    let v = clamp_f64(v_in, -TFS_IN_CLAMP, TFS_IN_CLAMP)
+    // Leaky flux integrator: B[n] = B[n-1] + a * (V[n] - B[n-1]).
+    let fl = c.flux + a_int * (v - c.flux)
+    c.flux = fl
+
+    // Asymmetric 1st-order ADAA tanh with gentle hysteresis memory; unit small-signal slope.
+    let u = (fl + hyst_k * c.prev_err) * k_drv
+    let sat = (arr_adaa_tanh(u + bias_v, mut c.x1, mut c.f1) - bias_off) * inv_slope
+    let m = sat / k_drv
+    c.prev_m = m
+
+    // Differentiate only the nonlinear flux deficit (Faraday's law) to preserve flat linear HF.
+    let err = m - fl
+    let d_err = (err - c.prev_err) * inv_a + c.prev_err
+    c.prev_err = err
+    let d_lim = arr_tanh_fast(d_err * 0.5) * 2.0
+    let y = v + d_lim
+
+    // Subtle broadband winding/eddy-current sheen, far gentler than LF core flux.
+    if hf_drv > 1.0e-4 {
+        arr_tanh_fast(y * hf_drv) / hf_drv
+    } else {
+        y
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tfs_recalc(mut e: TransformerSat) {
+    let r = e.rate
+    let sr = r.hz()
+    let sr2 = sr * 2.0
+    let sp = e.spec
+    let (f_core, ck, hk, hfk, b_base) = tfs_alloy_params(sp.alloy)
+    let a = 1.0 - std.f64.exp(-std.f64.TAU * f_core / sr2)
+    e.a_int = clamp_f64(a, 1.0e-4, 0.5)
+    e.inv_a = 1.0 / e.a_int
+    e.core_k = ck
+    e.hyst_k = hk
+    e.hf_k = hfk
+
+    let b_user = peq_san_f32(sp.bias, 0.2, -1.0, 1.0).to_f64()
+    let bv = clamp_f64(b_base + 0.30 * b_user, -0.60, 0.60)
+    let tb = arr_tanh_fast(bv)
+    e.bias_v = bv
+    e.bias_off = tb
+    let sech2 = std.f64.max(1.0 - tb * tb, 0.2)
+    e.inv_slope = 1.0 / sech2
+
+    let ddb = peq_san_f32(sp.drive_db, 8.0, 0.0, 28.0)
+    e.active = ddb > 0.001
+    let drv = if e.active { db_to_lin(ddb).to_f64() } else { 1.0 }
+    e.drv_tgt = drv
+
+    // Because tfs_step_core normalizes by 1/k_drv, peak level stays close to unity;
+    // when auto_gain is false, apply a modest forward gain scaling with drive.
+    let odb = peq_san_f32(sp.output_db, 0.0, -24.0, 12.0)
+    let out_lin = if odb.abs() < 1.0e-6 { 1.0 } else { db_to_lin(odb).to_f64() }
+    let comp = if sp.auto_gain {
+        1.0 + 0.06 * std.f64.log2(std.f64.max(drv, 1.0))
+    } else {
+        std.f64.sqrt(drv)
+    }
+    e.out_tgt = out_lin * comp
+
+    let bdb = peq_san_f32(sp.low_bump_db, 1.5, 0.0, 6.0)
+    let bhz = peq_san_f32(sp.low_bump_hz, 62.0, 40.0, 90.0)
+    e.has_bump = bdb > 0.01
+    if e.has_bump {
+        let bp = RateBiquad64.peak(r, bhz, 0.9, bdb)
+        e.bump_l.set_coeffs(bp); e.bump_r.set_coeffs(bp)
+    } else {
+        let id = RateBiquad64.identity()
+        e.bump_l.set_coeffs(id); e.bump_r.set_coeffs(id)
+    }
+
+    let nyq = (sr * 0.46).to_f32()
+    let hfz = peq_san_f32(sp.hf_roll_hz, 16000.0, 4000.0, 22000.0)
+    e.has_hf = hfz < std.f32.min(21000.0, nyq)
+    if e.has_hf {
+        let lp = RateBiquad64.lowpass(r, hfz, TFS_BW_Q)
+        e.hf_l.set_coeffs(lp); e.hf_r.set_coeffs(lp)
+    } else {
+        let id = RateBiquad64.identity()
+        e.hf_l.set_coeffs(id); e.hf_r.set_coeffs(id)
+    }
+
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1).to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tfs_snap(mut e: TransformerSat) {
+    e.drv_cur = e.drv_tgt
+    e.out_cur = e.out_tgt
+    e.mix_cur = e.mix_tgt
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tfs_flush_core(mut c: TfsCore) {
+    c.flux = cl_flush_f64(c.flux)
+    c.prev_m = cl_flush_f64(c.prev_m)
+    c.prev_err = cl_flush_f64(c.prev_err)
+    c.x1 = cl_flush_f64(c.x1)
+    c.f1 = cl_flush_f64(c.f1)
+}
+
+/// Creates a new [[TransformerSat]]; call `prepare` before `process`.
+pub fn TransformerSat.new(spec: TransformerSatSpec) -> TransformerSat {
+    let id = RateBiquad64.identity()
+    let e = TransformerSat {
+        spec,
+        rate: SampleRate.studio(),
+        up_l: arr_hb10_new(), dn_l: arr_hb10_new(),
+        up_r: arr_hb10_new(), dn_r: arr_hb10_new(),
+        core_l: TfsCore {}, core_r: TfsCore {},
+        bump_l: id, bump_r: id, hf_l: id, hf_r: id,
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        a_int: 0.01, inv_a: 100.0,
+        core_k: 1.0, hyst_k: 0.07, hf_k: 0.1,
+        bias_v: 0.2, bias_off: 0.2, inv_slope: 1.04,
+        drv_tgt: 2.0, drv_cur: 2.0,
+        out_tgt: 1.0, out_cur: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, sm_a: 0.002,
+        has_bump: true, has_hf: true, active: true,
+    }
+    tfs_recalc(mut e)
+    tfs_snap(mut e)
+    e
+}
+
+/// Updates transformer parameters live without allocating or clearing state.
+@budget(max_heap_allocs: 0)
+pub fn TransformerSat.set_spec(mut e: TransformerSat, spec: TransformerSatSpec) {
+    e.spec = spec
+    tfs_recalc(mut e)
+}
+
+/// Returns the current [[TransformerSatSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TransformerSat.spec(e: TransformerSat) -> TransformerSatSpec {
+    e.spec
+}
+
+impl Module for TransformerSat {
+    fn prepare(mut e: TransformerSat, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dc_l.prepare(spec.rate, 12.0)
+        e.dc_r.prepare(spec.rate, 12.0)
+        tfs_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: TransformerSat, _seed: u64) {
+        arr_hb10_reset(mut e.up_l); arr_hb10_reset(mut e.dn_l)
+        arr_hb10_reset(mut e.up_r); arr_hb10_reset(mut e.dn_r)
+        let bv = e.bias_v
+        let fv = arr_ln_cosh(bv)
+        e.core_l = TfsCore { x1: bv, f1: fv }
+        e.core_r = TfsCore { x1: bv, f1: fv }
+        e.bump_l.reset(); e.bump_r.reset()
+        e.hf_l.reset(); e.hf_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        tfs_snap(mut e)
+    }
+
+    fn describe(e: TransformerSat, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "drive_db", label: "Drive", lo: 0.0, hi: 28.0, nominal: s.drive_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "bias", label: "Bias", lo: -1.0, hi: 1.0, nominal: s.bias, role: .Mix })
+        rows.push(ParamDesc { key: "low_bump_db", label: "Low Bump", lo: 0.0, hi: 6.0, nominal: s.low_bump_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "low_bump_hz", label: "Bump Hz", lo: 40.0, hi: 90.0, nominal: s.low_bump_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "hf_roll_hz", label: "HF Roll", lo: 4000.0, hi: 22000.0, nominal: s.hf_roll_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -24.0, hi: 12.0, nominal: s.output_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "alloy", label: "Alloy", lo: 0.0, hi: 2.0, nominal: tfs_alloy_to_f32(s.alloy), scale: .Choice, choices: "Nickel|Iron|Steel", role: .Mix })
+        rows.push(ParamDesc { key: "auto_gain", label: "Auto Gain", lo: 0.0, hi: 1.0, nominal: if s.auto_gain { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: TransformerSat, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.drive_db = v[0]; s.bias = v[1]
+        s.low_bump_db = v[2]; s.low_bump_hz = v[3]
+        s.hf_roll_hz = v[4]; s.output_db = v[5]
+        s.mix = v[6]; s.alloy = tfs_alloy_from_f32(v[7])
+        s.auto_gain = v[8] >= 0.5; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for TransformerSat {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: TransformerSat, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            arr_hb10_flush(mut e.up_l); arr_hb10_flush(mut e.dn_l)
+            arr_hb10_flush(mut e.up_r); arr_hb10_flush(mut e.dn_r)
+            tfs_flush_core(mut e.core_l); tfs_flush_core(mut e.core_r)
+            e.bump_l.flush(); e.bump_r.flush()
+            e.hf_l.flush(); e.hf_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+        }
+
+        let sa = e.sm_a
+        let sa32 = sa.to_f32()
+        let a_int = e.a_int; let inv_a = e.inv_a
+        let ck = e.core_k; let hk = e.hyst_k; let hfk = e.hf_k
+        let bv = e.bias_v; let bo = e.bias_off; let islp = e.inv_slope
+        let has_bump = e.has_bump; let has_hf = e.has_hf
+        let active = e.active
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            e.drv_cur = e.drv_cur + sa * (e.drv_tgt - e.drv_cur)
+            e.out_cur = e.out_cur + sa * (e.out_tgt - e.out_cur)
+            e.mix_cur = e.mix_cur + sa32 * (mtgt - e.mix_cur)
+
+            let yl = clamp_f64(xl.to_f64(), -TFS_IN_CLAMP, TFS_IN_CLAMP)
+            let yr = clamp_f64(xr.to_f64(), -TFS_IN_CLAMP, TFS_IN_CLAMP)
+            if has_bump {
+                yl = e.bump_l.step_f64(yl)
+                yr = e.bump_r.step_f64(yr)
+            }
+
+            if active || e.drv_cur > 1.001 {
+                let k_drv = std.f64.max(0.05, (e.drv_cur - 0.85) * ck)
+                let hf_drv = clamp_f64((e.drv_cur - 1.0) * hfk * 0.25, 0.0, 0.85)
+                let (l0, l1) = arr_hb10_up(mut e.up_l, yl)
+                let (r0, r1) = arr_hb10_up(mut e.up_r, yr)
+                let sl0 = tfs_step_core(mut e.core_l, l0, a_int, inv_a, k_drv, hk, hf_drv, bv, bo, islp)
+                let sl1 = tfs_step_core(mut e.core_l, l1, a_int, inv_a, k_drv, hk, hf_drv, bv, bo, islp)
+                let sr0 = tfs_step_core(mut e.core_r, r0, a_int, inv_a, k_drv, hk, hf_drv, bv, bo, islp)
+                let sr1 = tfs_step_core(mut e.core_r, r1, a_int, inv_a, k_drv, hk, hf_drv, bv, bo, islp)
+                yl = arr_hb10_dn(mut e.dn_l, sl0, sl1)
+                yr = arr_hb10_dn(mut e.dn_r, sr0, sr1)
+            }
+
+            if has_hf {
+                yl = e.hf_l.step_f64(yl)
+                yr = e.hf_r.step_f64(yr)
+            }
+
+            let wl = e.dc_l.step((yl * e.out_cur).to_f32())
+            let wr = e.dc_r.step((yr * e.out_cur).to_f32())
+
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: TransformerSat) -> u32 { 0u32 }
+    fn tail_s(_e: TransformerSat) -> f32 { 0.02 }
+}

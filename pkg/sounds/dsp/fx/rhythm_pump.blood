@@ -1,0 +1,356 @@
+/// Real-time zero-allocation shaped cyclic sidechain-style volume pumper
+/// (`RhythmPump`, `RhythmPumpSpec`, `PumpCurve`). Provides 6 smooth cyclic
+/// gain curves with bipolar `tension` bending, `phase` offset, click-free
+/// `smooth_ms` gain smoothing, and an optional phase-coherent `f64` LR4
+/// `split_hz` low-band-only mode so highs remain untouched and flat-magnitude
+/// when `depth == 0` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RHP_IN_CLAMP: f32 = 32.0
+priv const RHP_EXP_NORM: f32 = 1.0112339
+
+/// Cyclic pumping envelope shape for [[RhythmPump]].
+@derive(Copy, Eq, Show)
+pub enum PumpCurve {
+    /// Fast downbeat dip with smooth three-quarter recovery and brief hold.
+    KickDuck
+    /// Snappy, short downbeat dip leaving most of the beat open.
+    Tight
+    /// Fast-recovering exponential release with a brief wrap fade.
+    Exponential
+    /// Symmetric raised-cosine dip and crest.
+    Cosine
+    /// Primary dip on the downbeat plus a lighter secondary dip at mid-cycle.
+    DoublePump
+    /// Slow rising quadratic swell dropping smoothly right before the wrap.
+    Swell
+}
+
+/// Configuration for [[RhythmPump]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RhythmPumpSpec {
+    /// Cycle rate in Hz (`0.25..=16.0`; `2.0` = 120 BPM quarter notes).
+    pub rate_hz: f32 = 2.0
+    /// Ducking depth in `0..=1` (`0` = no attenuation).
+    pub depth: f32 = 0.85
+    /// Bipolar curve bend in `-1..=1` (negative = faster rise, positive = deeper scoop).
+    pub tension: f32 = 0.0
+    /// Cycle phase offset in `0..=1`.
+    pub phase: f32 = 0.0
+    /// One-pole gain smoothing time in ms (`1..=30`) for click-free wraps.
+    pub smooth_ms: f32 = 5.0
+    /// Optional LR4 low-band-only split in Hz (`0` = full-band, `60..=1200` = lows only).
+    pub split_hz: f32 = 0.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Envelope curve shape.
+    pub curve: PumpCurve = .KickDuck
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Classic 120 BPM quarter-note full-band pump.
+pub fn RhythmPumpSpec.four_on_floor() -> RhythmPumpSpec {
+    RhythmPumpSpec { rate_hz: 2.0, depth: 0.9, tension: 0.15, smooth_ms: 4.0, curve: .KickDuck, mix: 1.0 }
+}
+
+/// Pumps only the low band below 220 Hz while leaving mids and highs steady.
+pub fn RhythmPumpSpec.tight_sub_duck() -> RhythmPumpSpec {
+    RhythmPumpSpec {
+        rate_hz: 2.0, depth: 0.95, tension: -0.1, smooth_ms: 3.5,
+        split_hz: 220.0, curve: .Tight, mix: 1.0,
+    }
+}
+
+/// Syncopated double-dip groove for synth chords and percussion loops.
+pub fn RhythmPumpSpec.double_bounce() -> RhythmPumpSpec {
+    RhythmPumpSpec { rate_hz: 1.0, depth: 0.78, tension: 0.0, smooth_ms: 6.0, curve: .DoublePump, mix: 1.0 }
+}
+
+/// Slow breathing swell for ambient pads and drones.
+pub fn RhythmPumpSpec.ambient_swell() -> RhythmPumpSpec {
+    RhythmPumpSpec { rate_hz: 0.5, depth: 0.85, tension: 0.25, smooth_ms: 14.0, curve: .Swell, mix: 1.0 }
+}
+
+/// Zero-latency cyclic volume pumper (`Module` + `Effect`).
+pub struct RhythmPump {
+    priv spec: RhythmPumpSpec
+    priv rate: SampleRate
+    priv xo_l: MbcLr4
+    priv xo_r: MbcLr4
+    priv has_split: bool
+    priv ph: f64
+    priv ph_inc: f64
+    priv ph_off: f64
+    priv bend_k: f32
+    priv depth_tgt: f32
+    priv depth_cur: f32
+    priv g_cur: f32
+    priv g_a: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rhp_curve_to_f32(c: PumpCurve) -> f32 {
+    match c {
+        .KickDuck => 0.0
+        .Tight => 1.0
+        .Exponential => 2.0
+        .Cosine => 3.0
+        .DoublePump => 4.0
+        .Swell => 5.0
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rhp_curve_from_f32(v: f32) -> PumpCurve {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 0.0, 0.0, 5.0).to_u64()
+    if idx == 1 { .Tight }
+    else if idx == 2 { .Exponential }
+    else if idx == 3 { .Cosine }
+    else if idx == 4 { .DoublePump }
+    else if idx == 5 { .Swell }
+    else { .KickDuck }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rhp_smooth01(t: f32) -> f32 {
+    let u = clamp_f32(t, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rhp_bend(t: f32, k: f32) -> f32 {
+    let u = clamp_f32(t, 0.0, 1.0)
+    u / (u + k * (1.0 - u) + 1.0e-12)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rhp_eval_curve(u: f32, curve: PumpCurve, bend_k: f32) -> f32 {
+    let raw = match curve {
+        .KickDuck => {
+            if u < 0.04 { 1.0 - rhp_smooth01(u / 0.04) }
+            else if u < 0.76 { rhp_smooth01((u - 0.04) / 0.72) }
+            else { 1.0 }
+        }
+        .Tight => {
+            if u < 0.03 { 1.0 - rhp_smooth01(u / 0.03) }
+            else if u < 0.38 { rhp_smooth01((u - 0.03) / 0.35) }
+            else { 1.0 }
+        }
+        .Exponential => {
+            let rise = (1.0 - fast_exp(-4.5 * u)) * RHP_EXP_NORM
+            let tail = if u > 0.96 { 1.0 - rhp_smooth01((u - 0.96) / 0.04) } else { 1.0 }
+            clamp_f32(rise, 0.0, 1.0) * tail
+        }
+        .Cosine => {
+            0.5 * (1.0 - fast_sin01(u + 0.25))
+        }
+        .DoublePump => {
+            if u < 0.5 {
+                let v = u * 2.0
+                if v < 0.06 { 1.0 - rhp_smooth01(v / 0.06) }
+                else { rhp_smooth01((v - 0.06) / 0.94) }
+            } else {
+                let v = (u - 0.5) * 2.0
+                let dip = if v < 0.08 { 1.0 - rhp_smooth01(v / 0.08) } else { rhp_smooth01((v - 0.08) / 0.92) }
+                0.35 + 0.65 * dip
+            }
+        }
+        .Swell => {
+            if u < 0.92 {
+                let v = u / 0.92
+                v * v
+            } else {
+                1.0 - rhp_smooth01((u - 0.92) / 0.08)
+            }
+        }
+    }
+    rhp_bend(raw, bend_k)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rhp_recalc(mut e: RhythmPump) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let hz = peq_san_f32(sp.rate_hz, 2.0, 0.25, 16.0).to_f64()
+    e.ph_inc = hz / sr
+    e.ph_off = peq_san_f32(sp.phase, 0.0, 0.0, 1.0).to_f64()
+    let ten = peq_san_f32(sp.tension, 0.0, -1.0, 1.0)
+    e.bend_k = fast_exp(ten * 1.6)
+    e.depth_tgt = peq_san_f32(sp.depth, 0.85, 0.0, 1.0)
+    let sm_ms = peq_san_f32(sp.smooth_ms, 5.0, 1.0, 30.0)
+    e.g_a = r.smooth_alpha(sm_ms, 1)
+
+    let split_raw = peq_san_f32(sp.split_hz, 0.0, 0.0, 1200.0)
+    if split_raw >= 30.0 {
+        let nyq = (sr * 0.4).to_f32()
+        let sf = clamp_f32(split_raw, 60.0, std.f32.min(1200.0, nyq))
+        mbc_lr4_set(mut e.xo_l, r, sf)
+        mbc_lr4_set(mut e.xo_r, r, sf)
+        e.has_split = true
+    } else {
+        e.has_split = false
+    }
+
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rhp_snap(mut e: RhythmPump) {
+    e.depth_cur = e.depth_tgt
+    e.mix_cur = e.mix_tgt
+    let u0 = (e.ph_off - std.f64.floor(e.ph_off)).to_f32()
+    let env0 = rhp_eval_curve(u0, e.spec.curve, e.bend_k)
+    e.g_cur = 1.0 - e.depth_cur * (1.0 - env0)
+}
+
+/// Creates a new [[RhythmPump]]; call `prepare` before `process`.
+pub fn RhythmPump.new(spec: RhythmPumpSpec) -> RhythmPump {
+    let e = RhythmPump {
+        spec,
+        rate: SampleRate.studio(),
+        xo_l: mbc_lr4_new(), xo_r: mbc_lr4_new(),
+        has_split: false,
+        ph: 0.0, ph_inc: 2.0 / 48000.0, ph_off: 0.0,
+        bend_k: 1.0,
+        depth_tgt: 0.85, depth_cur: 0.85,
+        g_cur: 1.0, g_a: 0.004,
+        mix_tgt: 1.0, mix_cur: 1.0, sm_a: 0.002,
+    }
+    rhp_recalc(mut e)
+    rhp_snap(mut e)
+    e
+}
+
+/// Updates pump parameters live without allocating or resetting cycle phase.
+@budget(max_heap_allocs: 0)
+pub fn RhythmPump.set_spec(mut e: RhythmPump, spec: RhythmPumpSpec) {
+    e.spec = spec
+    rhp_recalc(mut e)
+}
+
+/// Returns the current [[RhythmPumpSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RhythmPump.spec(e: RhythmPump) -> RhythmPumpSpec {
+    e.spec
+}
+
+impl Module for RhythmPump {
+    fn prepare(mut e: RhythmPump, spec: StreamSpec) {
+        e.rate = spec.rate
+        rhp_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: RhythmPump, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_l)
+        mbc_lr4_reset(mut e.xo_r)
+        e.ph = 0.0
+        rhp_snap(mut e)
+    }
+
+    fn describe(e: RhythmPump, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "rate_hz", label: "Rate", lo: 0.25, hi: 16.0, nominal: s.rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "depth", label: "Depth", lo: 0.0, hi: 1.0, nominal: s.depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tension", label: "Tension", lo: -1.0, hi: 1.0, nominal: s.tension, role: .Mix })
+        rows.push(ParamDesc { key: "phase", label: "Phase", lo: 0.0, hi: 1.0, nominal: s.phase, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_ms", label: "Smooth", lo: 1.0, hi: 30.0, nominal: s.smooth_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "split_hz", label: "Low Split", lo: 0.0, hi: 1200.0, nominal: s.split_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "curve", label: "Curve", lo: 0.0, hi: 5.0, nominal: rhp_curve_to_f32(s.curve), scale: .Choice, choices: "KickDuck|Tight|Exponential|Cosine|DoublePump|Swell", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: RhythmPump, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.rate_hz = v[0]; s.depth = v[1]; s.tension = v[2]
+        s.phase = v[3]; s.smooth_ms = v[4]; s.split_hz = v[5]
+        s.mix = v[6]; s.curve = rhp_curve_from_f32(v[7])
+        s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RhythmPump {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RhythmPump, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 && e.has_split {
+            mbc_lr4_flush(mut e.xo_l)
+            mbc_lr4_flush(mut e.xo_r)
+        }
+
+        let inc = e.ph_inc
+        let off = e.ph_off
+        let curve = e.spec.curve
+        let bk = e.bend_k
+        let ga = e.g_a
+        let sa = e.sm_a
+        let dtgt = e.depth_tgt
+        let mtgt = e.mix_tgt
+        let split = e.has_split
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            e.depth_cur = e.depth_cur + sa * (dtgt - e.depth_cur)
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+
+            let up = e.ph + off
+            let u = (if up >= 1.0 { up - 1.0 } else { up }).to_f32()
+            let env = rhp_eval_curve(u, curve, bk)
+            let g_tgt = 1.0 - e.depth_cur * (1.0 - env)
+            e.g_cur = e.g_cur + ga * (g_tgt - e.g_cur)
+
+            let nph = e.ph + inc
+            e.ph = if nph >= 1.0 { nph - 1.0 } else { nph }
+
+            let is_dry = bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7)
+            if split {
+                let cl = clamp_f32(xl, -RHP_IN_CLAMP, RHP_IN_CLAMP).to_f64()
+                let cr = clamp_f32(xr, -RHP_IN_CLAMP, RHP_IN_CLAMP).to_f64()
+                let (ll, hl) = mbc_lr4_step(mut e.xo_l, cl)
+                let (lr, hr) = mbc_lr4_step(mut e.xo_r, cr)
+                if is_dry {
+                    if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                    io.l[i] = xl
+                    io.r[i] = xr
+                } else {
+                    let mx = e.mix_cur
+                    let gl = (1.0 - mx + mx * e.g_cur).to_f64()
+                    io.l[i] = arr_flush_out((ll * gl + hl).to_f32())
+                    io.r[i] = arr_flush_out((lr * gl + hr).to_f32())
+                }
+            } else if is_dry {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                let g = 1.0 - mx + mx * e.g_cur
+                io.l[i] = arr_flush_out(xl * g)
+                io.r[i] = arr_flush_out(xr * g)
+            }
+        }
+    }
+
+    fn latency(_e: RhythmPump) -> u32 { 0u32 }
+    fn tail_s(_e: RhythmPump) -> f32 { 0.005 }
+}
