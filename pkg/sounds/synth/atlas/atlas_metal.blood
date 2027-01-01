@@ -1,0 +1,612 @@
+/// Physically modeled Balinese/Javanese paired-beating bronze metallophone (`GamelanSpec`,
+/// `Gamelan`, *gender* / *gangsa* / *saron*, `C3..C7`, playable across the full MIDI range).
+///
+/// Models 16 polyphonic voices, each with 12 `simd<f32, 4>` damped-rotor modes (explicit `*` and
+/// `+`, no `fma`, `+1.0e-18` denormal bias, `fast_exp`) pairing a lower *pengumbang* bar and a
+/// higher *pengisep* bar separated by a constant-Hz *ombak* acoustic beat (default `5.4 Hz`),
+/// thick hammered bronze-bar inharmonic transverse overtones, a per-voice tuned bamboo-tube
+/// Helmholtz resonator underneath, crisp wooden/padded-mallet (*panggul*) strike noise, natural
+/// hand-damping on `NoteOff` (held open by `PedalKind.Sustain`), a shared 6-mode carved-teak
+/// trough resonator, and an optional open-pavilion [[FdnReverb]] room.
+/// Zero heap allocations in `run`, `send`, `set_spec`, and `set_pitch`.
+namespace sounds
+
+priv const ATG_VOICES: u64 = 16
+priv const ATG_QUADS: u64 = 3
+priv const ATG_FRAME_MODES: u64 = 6
+priv const ATG_DENORM: f32 = 1.0e-18
+priv const ATG_SALT: u64 = 0x4741_4D45_4C41_4E31u64
+
+/// 12 thick hammered bronze-bar modal ratios (paired pengumbang/pengisep fundamental and key
+/// inharmonic bronze-bar transverse partials fitted to CC0 train demung/saron recordings:
+/// 1.00, 2.00, 2.78/2.81, 4.65, 5.36/5.44, 7.04, 8.65, 10.38, 13.37).
+priv const ATG_RATIO: [f32; 12] = [
+    1.00, 1.00, 2.00, 2.78,
+    2.81, 4.65, 5.36, 5.44,
+    7.04, 8.65, 10.38, 13.37,
+]
+/// Constant-Hz ombak multiplier per mode (negative = pengumbang, positive = pengisep).
+priv const ATG_OMBAK_K: [f32; 12] = [
+    -0.5, 0.5, 0.0, -1.1,
+    1.1, 0.3, -1.6, 1.6,
+    -0.8, 0.9, -1.2, 0.6,
+]
+/// Base modal amplitudes (strong shimmering fundamental pair + crisp bronze-bar 2.74/5.36 clang).
+priv const ATG_AMP: [f32; 12] = [
+    0.56, 0.42, 0.08, 0.52,
+    0.38, 0.34, 0.36, 0.26,
+    0.22, 0.32, 0.18, 0.12,
+]
+/// Relative T60 decay multipliers per mode (crisp bronze-bar attack clang settling to shimmering f0).
+priv const ATG_T60_MUL: [f32; 12] = [
+    1.00, 0.90, 0.18, 0.20,
+    0.17, 0.065, 0.075, 0.065,
+    0.045, 0.055, 0.030, 0.022,
+]
+/// Velocity and mallet-hardness brightness weight per mode.
+priv const ATG_VEL_WT: [f32; 12] = [
+    0.0, 0.0, 0.25, 0.55,
+    0.55, 0.65, 0.80, 0.80,
+    0.95, 1.05, 1.15, 1.25,
+]
+
+/// Shared 6-mode carved-teak trough/frame resonator.
+priv const ATG_FR_HZ: [f32; 6] = [320.0, 560.0, 940.0, 1520.0, 2480.0, 4100.0]
+priv const ATG_FR_Q: [f32; 6] = [3.8, 4.4, 5.0, 5.2, 4.6, 4.0]
+priv const ATG_FR_G: [f32; 6] = [0.42, 0.48, 0.38, 0.30, 0.22, 0.14]
+priv const ATG_FR_PAN: [f32; 6] = [-0.14, 0.14, -0.18, 0.18, -0.20, 0.18]
+priv const ATG_FR_POL: [f32; 6] = [1.0, 1.0, -1.0, 1.0, -1.0, 1.0]
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn atg_fin(x: f32, def: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_finite(x) { clamp_f32(x, lo, hi) } else { def }
+}
+
+/// Declarative recipe for [[Gamelan]] (`Copy`, `<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct GamelanSpec {
+    /// Constant-Hz *ombak* acoustic beating rate between *pengumbang* and *pengisep* (`0..12` Hz).
+    pub ombak_hz: f32 = 5.2
+    /// Paired-bar *pengisep* blend in `[0, 1]` (`0` = single bar, `1` = full shimmering pair).
+    pub pair_mix: f32 = 0.72
+    /// Tuned bamboo-tube Helmholtz resonator warmth underneath each bar in `[0, 1]`.
+    pub bamboo: f32 = 0.44
+    /// Mallet (*panggul*) hardness in `[0, 1]` (`0` = soft padded *gender*, `1` = crisp wood *saron*).
+    pub mallet: f32 = 0.84
+    /// Artisan tuning character in `[0, 1]` (`0` = strict 12-TET; higher adds gentle stretched-octave
+    /// and per-key microtonal variance).
+    pub tuning_char: f32 = 0.24
+    /// Bronze-bar decay-time multiplier in `[0.25, 2.5]`.
+    pub ring: f32 = 0.48
+    /// Global brightness tilt in `[0, 1]` (`0.5` = neutral).
+    pub bright: f32 = 0.50
+    /// Internal open-pavilion reverb send in `[0, 0.8]` (ignored when `dry` is true).
+    pub room_mix: f32 = 0.30
+    /// Output gain in dB (`-24..12`).
+    pub gain_db: f32 = 2.2
+    /// When true, bypasses the internal room reverb while keeping bamboo tubes and teak frame.
+    pub dry: bool = false
+}
+
+/// Returns the default [[GamelanSpec]] with `dry` configured.
+pub fn GamelanSpec.standard(dry: bool) -> GamelanSpec {
+    GamelanSpec { dry }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atg_clean(s: GamelanSpec) -> GamelanSpec {
+    GamelanSpec {
+        ombak_hz: atg_fin(s.ombak_hz, 5.4, 0.0, 12.0),
+        pair_mix: atg_fin(s.pair_mix, 0.88, 0.0, 1.0),
+        bamboo: atg_fin(s.bamboo, 0.62, 0.0, 1.0),
+        mallet: atg_fin(s.mallet, 0.54, 0.0, 1.0),
+        tuning_char: atg_fin(s.tuning_char, 0.12, 0.0, 1.0),
+        ring: atg_fin(s.ring, 1.0, 0.25, 2.5),
+        bright: atg_fin(s.bright, 0.50, 0.0, 1.0),
+        room_mix: atg_fin(s.room_mix, 0.24, 0.0, 0.8),
+        gain_db: atg_fin(s.gain_db, 4.5, -24.0, 12.0),
+        dry: s.dry,
+    }
+}
+
+priv fn atg_param_descs(s: GamelanSpec) -> Vec<ParamDesc> {
+    [
+        ParamDesc { key: "gamelan.ombak_hz", label: "Ombak Beat Hz", lo: 0.0, hi: 12.0, nominal: s.ombak_hz, role: .Macro, smooth_ms: 25.0 },
+        ParamDesc { key: "gamelan.pair_mix", label: "Paired Key", lo: 0.0, hi: 1.0, nominal: s.pair_mix, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "gamelan.bamboo", label: "Bamboo Tube", lo: 0.0, hi: 1.0, nominal: s.bamboo, role: .Physics, smooth_ms: 20.0 },
+        ParamDesc { key: "gamelan.mallet", label: "Mallet Hardness", lo: 0.0, hi: 1.0, nominal: s.mallet, role: .Macro, smooth_ms: 15.0 },
+        ParamDesc { key: "gamelan.tuning_char", label: "Tuning Character", lo: 0.0, hi: 1.0, nominal: s.tuning_char, role: .Physics, smooth_ms: 20.0 },
+        ParamDesc { key: "gamelan.ring", label: "Decay Ring", lo: 0.25, hi: 2.5, nominal: s.ring, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "gamelan.bright", label: "Brightness", lo: 0.0, hi: 1.0, nominal: s.bright, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "gamelan.room_mix", label: "Room Mix", lo: 0.0, hi: 0.8, nominal: s.room_mix, role: .Mix, smooth_ms: 25.0 },
+        ParamDesc { key: "gamelan.gain_db", label: "Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db, unit: .Db, role: .Mix, smooth_ms: 15.0 },
+    ]
+}
+
+priv struct AtgVoice {
+    live: bool = false
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 60u8, channel: 0u8 }
+    seq: u64 = 0
+    base_hz: [f32; 12] = [0.0; 12]
+    base_t60: [f32; 12] = [0.2; 12]
+    zr: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(0.0); 3]
+    zi: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(0.0); 3]
+    cr: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(1.0); 3]
+    ci: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(0.0); 3]
+    wt: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(1.0); 3]
+    tube: RateSvf = RateSvf.new()
+    atk: f32 = 1.0
+    atk_step: f32 = 0.2
+    damp_gain: f32 = 1.0
+    damp_mul: f32 = 1.0
+    touch_damp: f32 = 0.0
+    last_damp: f32 = 0.0
+    touch_bright: f32 = 0.0
+    last_bright: f32 = 0.0
+    bend_st: f32 = 0.0
+    bend_to: f32 = 0.0
+    bend_step: f32 = 0.0
+    last_bend: f32 = 0.0
+    gl: f32 = 0.707
+    gr: f32 = 0.707
+    energy: f32 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn atg_matches(v: AtgVoice, target: Option<NoteRef>) -> bool {
+    if !v.live { return false }
+    match target {
+        .None => true
+        .Some(nr) => v.note.key == nr.key && v.note.channel == nr.channel
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atg_set_rotors(mut v: AtgVoice, rate: SampleRate, pitch_mul: f32, damp: f32) {
+    let sr = rate.hz()
+    let nyq = 0.46 * sr.to_f32()
+    let d_scale = clamp_f32(1.0 - 0.85 * damp, 0.08, 1.0)
+    for q in 0..ATG_QUADS {
+        let cra: [f32; 4] = [0.0; 4]
+        let cia: [f32; 4] = [0.0; 4]
+        for ln in 0..4 {
+            let idx = q * 4 + ln
+            let hz = v.base_hz[idx] * pitch_mul
+            if hz > 20.0 && hz < nyq {
+                let t60 = std.num.max(0.015, v.base_t60[idx] * d_scale)
+                let rad = fast_exp((-6.9077553 / (t60.to_f64() * sr)).to_f32())
+                let (sn, cs) = std.f64.sin_cos(std.f64.TAU * hz.to_f64() / sr)
+                cra[ln] = rad * cs.to_f32()
+                cia[ln] = rad * sn.to_f32()
+            }
+        }
+        v.cr[q] = std.simd.f32x4.from_array(cra)
+        v.ci[q] = std.simd.f32x4.from_array(cia)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atg_pick_voice(voices: [AtgVoice], note: NoteRef) -> u64 {
+    for i in 0..voices.len() {
+        if !voices[i].live { return i }
+    }
+    for i in 0..voices.len() {
+        if voices[i].note.key == note.key && voices[i].note.channel == note.channel { return i }
+    }
+    let best: u64 = 0
+    let best_e = voices[0].energy
+    for i in 1..voices.len() {
+        if voices[i].energy < best_e { best_e = voices[i].energy; best = i }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atg_tuning_offset_cents(key: u8, ch: f32) -> f32 {
+    if ch <= 0.0005 { return 0.0 }
+    let ks = hash_event_seed(ATG_SALT, 31u32, key.to_u32())
+    let jitter = rng_bipolar(mut ks) * 14.0 * ch
+    // Gentle stretched octave (real Balinese/Javanese gamelan octaves stretch ~10-20 ct).
+    let stretch = clamp_f32((key.to_f32() - 64.0) * 1.1, -24.0, 24.0) * ch
+    jitter + stretch
+}
+
+priv fn atg_room_spec() -> RoomSpec {
+    RoomSpec { t60_s: 1.25, predelay_ms: 11.0, damp: 0.46, size: 0.86, width: 0.94, hp_hz: 110.0 }
+}
+
+/// Shimmering Balinese/Javanese paired-beating bronze metallophone (`C3..C7`, playable wider).
+///
+/// Touch lanes: `Pressure` = progressive hand damping, `Bright` = spectral tilt, `Speed` = extra
+/// mallet hardness. `NoteOff` applies natural hand-damping unless `PedalKind.Sustain` is held.
+pub struct Gamelan {
+    priv spec: GamelanSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv voices: Vec<AtgVoice> = []
+    priv frame_bp: [RateBiquad; 6] = [RateBiquad.identity(); 6]
+    priv wood_bp: RateSvf = RateSvf.new()
+    priv pad_bp: RateSvf = RateSvf.new()
+    priv tilt_l: RateBiquad = RateBiquad.identity()
+    priv tilt_r: RateBiquad = RateBiquad.identity()
+    priv lp_l: RateBiquad = RateBiquad.identity()
+    priv lp_r: RateBiquad = RateBiquad.identity()
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv room: FdnReverb
+    priv pitch: f64 = 1.0
+    priv sustain: bool = false
+    priv touch_speed: f32 = 0.5
+    priv seq: u64 = 0
+    priv seed: u64 = 1u64
+    priv wood_env: f32 = 0.0
+    priv wood_dec: f32 = 0.98
+    priv pad_env: f32 = 0.0
+    priv pad_dec: f32 = 0.992
+    priv rel_mul: f32 = 0.999
+    priv stop_mul: f32 = 0.998
+    priv dirty_eq: bool = true
+}
+
+/// Creates a new [[Gamelan]] with `spec`.
+pub fn Gamelan.new(spec: GamelanSpec) -> Gamelan {
+    Gamelan {
+        spec: atg_clean(spec),
+        room: FdnReverb.from_room(atg_room_spec()),
+    }
+}
+
+/// Updates [[GamelanSpec]] live with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn Gamelan.set_spec(mut g: Gamelan, spec: GamelanSpec) {
+    g.spec = atg_clean(spec)
+    g.dirty_eq = true
+}
+
+/// Sets global tuning as a frequency ratio (e.g. `2^(cents / 1200)`).
+@budget(max_heap_allocs: 0)
+pub fn Gamelan.set_pitch(mut g: Gamelan, ratio: f64) {
+    g.pitch = if std.f64.is_finite(ratio) { clamp_f64(ratio, 0.5, 2.0) } else { 1.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atg_update_eq(mut g: Gamelan) {
+    let r = g.rate
+    let br = g.spec.bright - 0.5
+    let sh = RateBiquad.high_shelf(r, 1800.0, 0.7, clamp_f32(2.6 + br * 10.0, -9.0, 10.0))
+    let lp = RateBiquad.lowpass(r, clamp_f32(15800.0 + br * 3200.0, 7000.0, 19500.0), 0.68)
+    g.tilt_l.set_coeffs(sh); g.tilt_r.set_coeffs(sh)
+    g.lp_l.set_coeffs(lp); g.lp_r.set_coeffs(lp)
+    g.dirty_eq = false
+}
+
+priv fn atg_prepare(mut g: Gamelan, spec: StreamSpec) {
+    g.rate = spec.rate
+    if g.voices.len() != ATG_VOICES {
+        g.voices = []
+        for _ in 0..ATG_VOICES { g.voices.push(AtgVoice {}) }
+    }
+    for i in 0..ATG_FRAME_MODES {
+        g.frame_bp[i] = RateBiquad.bandpass(spec.rate, ATG_FR_HZ[i], ATG_FR_Q[i])
+    }
+    g.wood_bp.set(spec.rate, 2400.0, 1.05)
+    g.pad_bp.set(spec.rate, 680.0, 1.35)
+    g.dc_l.prepare(spec.rate, 28.0)
+    g.dc_r.prepare(spec.rate, 28.0)
+    let sr = spec.rate.hz()
+    g.wood_dec = fast_exp((-1.0 / (0.0042 * sr)).to_f32())
+    g.pad_dec = fast_exp((-1.0 / (0.0110 * sr)).to_f32())
+    // Natural thumb/finger hand-damp (patet) on NoteOff (~0.18 s T60).
+    g.rel_mul = spec.rate.radius(0.18)
+    g.stop_mul = spec.rate.radius(0.05)
+    g.room.prepare(spec)
+    atg_update_eq(mut g)
+    atg_reset(mut g, spec.seed)
+}
+
+priv fn atg_reset(mut g: Gamelan, seed: u64) {
+    let sd = if seed == 0 { 1u64 } else { seed }
+    g.seed = sd ^ ATG_SALT
+    g.seq = 0; g.sustain = false; g.touch_speed = 0.5
+    for i in 0..g.voices.len() { g.voices[i] = AtgVoice {} }
+    for i in 0..ATG_FRAME_MODES { g.frame_bp[i].reset() }
+    g.wood_bp.reset(); g.pad_bp.reset()
+    g.tilt_l.reset(); g.tilt_r.reset(); g.lp_l.reset(); g.lp_r.reset()
+    g.dc_l.reset(); g.dc_r.reset()
+    g.wood_env = 0.0; g.pad_env = 0.0
+    g.room.reset(sd ^ 0x9Bu64)
+    g.dirty_eq = true
+    atg_update_eq(mut g)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atg_note_on(mut g: Gamelan, note: NoteRef, vel: f32) {
+    if g.voices.is_empty() { return }
+    let vr = clamp_f32(vel, 0.02, 1.0)
+    let vi = atg_pick_voice(g.voices.view_of(), note)
+    g.seq += 1
+    let ns = hash_event_seed(g.seed, g.seq.to_u32(), note.key.to_u32())
+    let det_c = atg_tuning_offset_cents(note.key, g.spec.tuning_char)
+    let f0 = midi_to_hz(note.key.to_f32() + det_c * 0.01) * g.pitch.to_f32()
+    let reg = clamp_f32((note.key.to_f32() - 60.0) / 30.0, -0.6, 1.2)
+    let base_t60 = clamp_f32((3.6 - 1.55 * reg) * g.spec.ring, 0.35, 7.5)
+    let hard = clamp_f32(g.spec.mallet + 0.35 * (g.touch_speed - 0.5), 0.0, 1.0)
+    let amp_scale = 0.20 * (0.16 + 0.84 * vr * vr)
+    let omb = g.spec.ombak_hz
+    let pm = g.spec.pair_mix
+    let nyq = 0.46 * g.rate.hz_f32()
+
+    let v = AtgVoice {}
+    v.live = true; v.held = true; v.sustained = false
+    v.note = note; v.seq = g.seq
+    v.atk = 0.0
+    let atk_s = clamp_f32(0.0014 - 0.0009 * hard - 0.0003 * vr, 0.0003, 0.002)
+    v.atk_step = clamp_f32(g.rate.dt_f32() / atk_s, 0.005, 1.0)
+    let pan = clamp_f32((note.key.to_f32() - 67.0) / 28.0, -0.34, 0.34)
+    let sp = if g.spec.dry { pan * 0.30 } else { pan }
+    v.gl = 0.707 - 0.30 * sp
+    v.gr = 0.707 + 0.30 * sp
+    // Tuned bamboo-tube Helmholtz resonator centered on the bar fundamental.
+    let tube_hz = clamp_f32(f0, 65.0, nyq * 0.8)
+    v.tube.set(g.rate, tube_hz, 16.0)
+    v.tube.reset()
+
+    for q in 0..ATG_QUADS {
+        let zra: [f32; 4] = [0.0; 4]
+        let zia: [f32; 4] = [0.0; 4]
+        for ln in 0..4 {
+            let idx = q * 4 + ln
+            let is_pair = idx == 1 || idx == 4 || idx == 7
+            let r_jit = if idx >= 2 { 1.0 + rng_bipolar(mut ns) * (0.003 + 0.006 * g.spec.tuning_char) } else { 1.0 }
+            let hz = f0 * ATG_RATIO[idx] * r_jit + omb * ATG_OMBAK_K[idx]
+            v.base_hz[idx] = hz
+            v.base_t60[idx] = base_t60 * ATG_T60_MUL[idx] * (0.90 + 0.20 * rng_u01(mut ns))
+            if hz > 20.0 && hz < nyq {
+                let pk = if is_pair { pm } else { 1.0 }
+                let drive = (0.45 * vr + 0.55 * hard) - 0.55
+                let vk = fast_exp2(drive * 1.9 * ATG_VEL_WT[idx])
+                let hf_roll = 1.0 / (1.0 + (hz / (11500.0 + 6500.0 * hard)) * (hz / (11500.0 + 6500.0 * hard)))
+                let a = amp_scale * ATG_AMP[idx] * pk * vk * hf_roll * (0.92 + 0.16 * rng_u01(mut ns))
+                // Keep paired fundamentals slightly phase-aligned for an immediate resonant bloom.
+                let ph = if idx < 2 { 0.02 * idx.to_f32() } else { rng_u01(mut ns) }
+                zra[ln] = a * fast_sin01(ph)
+                zia[ln] = a * fast_sin01(wrap01(ph + 0.25))
+            }
+        }
+        v.zr[q] = std.simd.f32x4.from_array(zra)
+        v.zi[q] = std.simd.f32x4.from_array(zia)
+    }
+    atg_set_rotors(mut v, g.rate, 1.0, 0.0)
+    v.energy = amp_scale * amp_scale
+    g.voices[vi] = move v
+
+    // Crisp hardwood/horn panggul click + woody contact knock.
+    g.wood_env = std.num.max(g.wood_env, 0.68 * (0.25 + 0.75 * hard) * (0.35 + 0.65 * vr))
+    g.pad_env = std.num.max(g.pad_env, 0.56 * (1.10 - 0.30 * hard) * (0.35 + 0.65 * vr))
+}
+
+impl Module for Gamelan {
+    fn prepare(mut m: Self, spec: StreamSpec) { atg_prepare(mut m, spec) }
+    fn reset(mut m: Self, seed: u64) { atg_reset(mut m, seed) }
+    fn describe(m: Self, mut rows: Vec<ParamDesc>) {
+        for d in atg_param_descs(m.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut m: Self, v: [f32]) {
+        let sp = m.spec
+        if v.len() > 0 { sp.ombak_hz = v[0] }
+        if v.len() > 1 { sp.pair_mix = v[1] }
+        if v.len() > 2 { sp.bamboo = v[2] }
+        if v.len() > 3 { sp.mallet = v[3] }
+        if v.len() > 4 { sp.tuning_char = v[4] }
+        if v.len() > 5 { sp.ring = v[5] }
+        if v.len() > 6 { sp.bright = v[6] }
+        if v.len() > 7 { sp.room_mix = v[7] }
+        if v.len() > 8 { sp.gain_db = v[8] }
+        m.set_spec(sp)
+    }
+}
+
+impl Playable for Gamelan {
+    fn prepare(mut g: Self, spec: StreamSpec) { atg_prepare(mut g, spec) }
+    fn reset(mut g: Self, seed: u64) { atg_reset(mut g, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut g: Self, ev: Gesture, _frame: u64) {
+        match ev {
+            .NoteOn { note, vel } => {
+                if vel.raw() > 0.0 {
+                    atg_note_on(mut g, note, vel.raw())
+                } else {
+                    for i in 0..g.voices.len() {
+                        if g.voices[i].live && g.voices[i].held && g.voices[i].note == note {
+                            g.voices[i].held = false
+                            if g.sustain { g.voices[i].sustained = true }
+                            else { g.voices[i].damp_mul = g.rel_mul }
+                        }
+                    }
+                }
+            }
+            .NoteOff { note, .. } => {
+                for i in 0..g.voices.len() {
+                    if g.voices[i].live && g.voices[i].held && g.voices[i].note == note {
+                        g.voices[i].held = false
+                        if g.sustain { g.voices[i].sustained = true }
+                        else { g.voices[i].damp_mul = g.rel_mul }
+                    }
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let on = to.raw() >= 0.5
+                    g.sustain = on
+                    if !on {
+                        for i in 0..g.voices.len() {
+                            if g.voices[i].live && g.voices[i].sustained {
+                                g.voices[i].sustained = false
+                                g.voices[i].damp_mul = g.rel_mul
+                            }
+                        }
+                    }
+                }
+            }
+            .Touch { note, axis, to, .. } => {
+                let u = to.raw()
+                if axis is .Speed { g.touch_speed = u; return }
+                for i in 0..g.voices.len() {
+                    if !atg_matches(g.voices[i], note) { continue }
+                    match axis {
+                        .Bright => g.voices[i].touch_bright = 2.0 * u - 1.0
+                        .Pressure => g.voices[i].touch_damp = u
+                        _ => {}
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                let st = atg_fin(semitones, 0.0, -24.0, 24.0)
+                let ms = if std.f32.is_finite(over_ms) && over_ms > 0.0 { over_ms } else { 0.0 }
+                let frames = ms * 0.001 * g.rate.hz_f32()
+                for i in 0..g.voices.len() {
+                    if !atg_matches(g.voices[i], note) { continue }
+                    g.voices[i].bend_to = st
+                    if frames <= 1.0 { g.voices[i].bend_st = st; g.voices[i].bend_step = 0.0 }
+                    else { g.voices[i].bend_step = (st - g.voices[i].bend_st) / frames }
+                }
+            }
+            .AllNotesOff => {
+                g.sustain = false
+                for i in 0..g.voices.len() {
+                    if g.voices[i].live {
+                        g.voices[i].held = false; g.voices[i].sustained = false
+                        g.voices[i].damp_mul = g.stop_mul
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut g: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 {
+            if g.dirty_eq { atg_update_eq(mut g) }
+            let rate = g.rate
+            for vi in 0..g.voices.len() {
+                if !g.voices[vi].live { continue }
+                let bs = g.voices[vi].bend_st
+                let td = g.voices[vi].touch_damp
+                if (bs - g.voices[vi].last_bend).abs() > 1.0e-4 || (td - g.voices[vi].last_damp).abs() > 1.0e-4 {
+                    atg_set_rotors(mut g.voices[vi], rate, fast_exp2(bs / 12.0), td)
+                    g.voices[vi].last_bend = bs; g.voices[vi].last_damp = td
+                }
+                let tb = g.voices[vi].touch_bright
+                if (tb - g.voices[vi].last_bright).abs() > 1.0e-4 {
+                    let wm = fast_exp2(0.85 * tb)
+                    let wh = fast_exp2(1.40 * tb)
+                    g.voices[vi].wt[0] = std.simd.f32x4.from_array([1.0, 1.0, wm, wm])
+                    g.voices[vi].wt[1] = std.simd.f32x4.from_array([wm, wm, wh, wh])
+                    g.voices[vi].wt[2] = std.simd.f32x4.splat(wh)
+                    g.voices[vi].last_bright = tb
+                }
+                let e0 = std.simd.f32x4.reduce_add(g.voices[vi].zr[0] * g.voices[vi].zr[0] + g.voices[vi].zi[0] * g.voices[vi].zi[0])
+                let e1 = std.simd.f32x4.reduce_add(g.voices[vi].zr[1] * g.voices[vi].zr[1] + g.voices[vi].zi[1] * g.voices[vi].zi[1])
+                let dg = g.voices[vi].damp_gain
+                let en = (e0 + e1) * dg * dg
+                g.voices[vi].energy = en
+                if en < 1.0e-11 && !g.voices[vi].held { g.voices[vi].live = false }
+            }
+        }
+        let bias = std.simd.f32x4.splat(ATG_DENORM)
+        let bamb = g.spec.bamboo * 0.65
+        let nv = g.voices.len()
+        let gain = db_to_lin(g.spec.gain_db)
+        for i in ctx.lo..hi {
+            let dl: f32 = 0.0
+            let dr: f32 = 0.0
+            let bsum: f32 = 0.0
+            for vi in 0..nv {
+                if !g.voices[vi].live { continue }
+                if g.voices[vi].bend_step != 0.0 {
+                    g.voices[vi].bend_st = g.voices[vi].bend_st + g.voices[vi].bend_step
+                    if (g.voices[vi].bend_step > 0.0) == (g.voices[vi].bend_st >= g.voices[vi].bend_to) {
+                        g.voices[vi].bend_st = g.voices[vi].bend_to
+                        g.voices[vi].bend_step = 0.0
+                    }
+                }
+                let acc = std.simd.f32x4.splat(0.0)
+                for q in 0..ATG_QUADS {
+                    let r0 = g.voices[vi].zr[q]
+                    let i0 = g.voices[vi].zi[q]
+                    let cr = g.voices[vi].cr[q]
+                    let ci = g.voices[vi].ci[q]
+                    acc = acc + r0 * g.voices[vi].wt[q]
+                    g.voices[vi].zr[q] = r0 * cr - i0 * ci + bias - bias
+                    g.voices[vi].zi[q] = r0 * ci + i0 * cr + bias - bias
+                }
+                if g.voices[vi].atk < 1.0 {
+                    g.voices[vi].atk = std.num.min(1.0, g.voices[vi].atk + g.voices[vi].atk_step)
+                }
+                if g.voices[vi].damp_mul < 1.0 {
+                    g.voices[vi].damp_gain = g.voices[vi].damp_gain * g.voices[vi].damp_mul
+                }
+                let bar = std.simd.f32x4.reduce_add(acc) * g.voices[vi].atk * g.voices[vi].damp_gain
+                let tb = g.voices[vi].tube.step_bp(bar) * bamb
+                let y = bar + tb
+                dl = dl + y * g.voices[vi].gl
+                dr = dr + y * g.voices[vi].gr
+                bsum = bsum + y
+            }
+            let wn = rng_bipolar(mut g.seed)
+            let wd = g.wood_bp.step_bp(wn) * g.wood_env
+            let pd = g.pad_bp.step_bp(wn) * g.pad_env
+            g.wood_env = g.wood_env * g.wood_dec
+            g.pad_env = g.pad_env * g.pad_dec
+            let fin = bsum * 0.55 + 1.6 * pd + 0.55 * wd
+            let fl: f32 = 0.0
+            let fr: f32 = 0.0
+            for fi in 0..ATG_FRAME_MODES {
+                let m = g.frame_bp[fi].step(fin) * ATG_FR_G[fi] * ATG_FR_POL[fi]
+                let pn = ATG_FR_PAN[fi]
+                fl = fl + m * (0.5 - pn)
+                fr = fr + m * (0.5 + pn)
+            }
+            let yl = g.lp_l.step(g.tilt_l.step(dl + fl * 0.52 + wd * 0.85 + pd * 0.65))
+            let yr = g.lp_r.step(g.tilt_r.step(dr + fr * 0.52 + wd * 0.85 + pd * 0.65))
+            out.l[i] = g.dc_l.step(tanh7(yl * 0.90) * 1.05)
+            out.r[i] = g.dc_r.step(tanh7(yr * 0.90) * 1.05)
+        }
+        if !g.spec.dry && g.spec.room_mix > 0.0005 {
+            let wet = StereoBlock {}
+            let quiet = StereoBlock {}
+            let meter = Meter {}
+            wet.copy_range(out, ctx.lo, hi)
+            g.room.process(ctx, quiet, mut wet, mut meter)
+            let rm = g.spec.room_mix
+            for i in ctx.lo..hi {
+                out.l[i] = out.l[i] + wet.l[i] * rm
+                out.r[i] = out.r[i] + wet.r[i] * rm
+            }
+        }
+        for i in ctx.lo..hi {
+            out.l[i] = out.l[i] * gain
+            out.r[i] = out.r[i] * gain
+        }
+        if hi == QUANTUM {
+            for vi in 0..g.voices.len() {
+                if g.voices[vi].live { g.voices[vi].tube.flush() }
+            }
+            for fi in 0..ATG_FRAME_MODES { g.frame_bp[fi].flush() }
+            g.wood_bp.flush(); g.pad_bp.flush()
+            g.tilt_l.flush(); g.tilt_r.flush(); g.lp_l.flush(); g.lp_r.flush()
+            g.dc_l.flush(); g.dc_r.flush()
+            if g.wood_env < ATG_DENORM { g.wood_env = 0.0 }
+            if g.pad_env < ATG_DENORM { g.pad_env = 0.0 }
+        }
+    }
+
+    fn tail_s(g: Self) -> f32 { if g.spec.dry { 0.85 } else { 1.95 } }
+}

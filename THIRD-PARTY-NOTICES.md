@@ -190,6 +190,7 @@ raw audio, PCM, samples, or residual fragments are retained or redistributed in 
 | Folk and orchestral pack C (horns, winds, reeds, toy piano, shamisen) | `pkg/sounds/synth/folk/*.blood` | Freesound CC0 1.0 and University of Iowa MIS 2014 (unrestricted, soprano sax, alto flute, bassoon) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
 | Studio basses and specialty keyboards | `pkg/sounds/synth/studio_keys/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Heritage, world, and orchestral pack D (reeds, glass, flutes, plucks, metal) | `pkg/sounds/synth/heritage/*.blood` | Freesound CC0 1.0 and University of Iowa MIS (unrestricted, tam-tam and crotales) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
+| Atlas world, early-music, and orchestral pack E (plucks, keyed fiddle, low brass, bronze, reed) | `pkg/sounds/synth/atlas/*.blood` | Freesound CC0 1.0, Wikimedia Commons CC0 1.0 (nyckelharpa), and University of Iowa MIS (unrestricted) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
 
 ### 1.5 Offline Parametric Tuning References (CC BY 3.0 / 4.0)
 
@@ -237,6 +238,10 @@ synthesized output).
 | [Freesound 115393](https://freesound.org/s/115393/) ("bouzouki.wav") | xserra | `bouzouki` (`pkg/sounds/synth/heritage/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 704988](https://freesound.org/s/704988/) ("Modal improvisation in A.wav") | impossibilityofsilence | `bouzouki` (`pkg/sounds/synth/heritage/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 564910](https://freesound.org/s/564910/) ("tale_of_bouzouki.wav") | X3nus | `bouzouki` (`pkg/sounds/synth/heritage/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 320220](https://freesound.org/s/320220/) ("NACTA-6.wav") | xserra | `pipa` (`pkg/sounds/synth/atlas/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 546977](https://freesound.org/s/546977/) ("chinese_music_pipa_voice.wav") | mmiron | `pipa` (`pkg/sounds/synth/atlas/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 198852](https://freesound.org/s/198852/) ("Euphonium Fanfare") | bone666138 | `euphonium` (`pkg/sounds/synth/atlas/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 398954](https://freesound.org/s/398954/) ("EpicTrombone.wav") | nozefian | `bass_trombone` (`pkg/sounds/synth/atlas/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
 
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
