@@ -117,9 +117,14 @@ int main(int argc, char **argv) {
         }
         d->activate(h);
         float peak = 0.0f;
-        for (int b = 0; b < 8; ++b) {
+        int nblocks = 8;
+        for (int b = 0; b < nblocks; ++b) {
             if (inst && b == 1) d->connect_port(h, 0, &empty_seq);
             d->run(h, 256);
+            if (b == 0 && has_lat && !inst && isfinite(lat_val) && lat_val > 0.0f) {
+                int need = (lat_val >= 16384.0f) ? 64 : ((int)(((uint32_t)lat_val + 255u) / 256u) + 2);
+                if (need > nblocks) nblocks = (need < 64) ? need : 64;
+            }
             for (int s = 0; s < 256; ++s) {
                 if (!isfinite(out_l[s]) || !isfinite(out_r[s])) {
                     fprintf(stderr, "lv2_smoke: non-finite output in %s\n", d->URI);
