@@ -1,0 +1,610 @@
+/// Two zero-latency, zero-allocation vintage analog echo processors:
+/// [[BbdDelay]] (bucket-brigade analog delay with 4-pole anti-aliasing and
+/// reconstruction filters, 2:1/1:2 compander, slew-limited pitch-warping time,
+/// modulation, and bounded self-oscillation) and [[DrumEcho]] (rotating
+/// magnetic-disk 4-head echo with selectable head bitmask, `Echo`/`Repeat`/`Swell`
+/// modes, mechanical spacing wear, flutter, and bounded feedback).
+/// Both default `noise_db` to `-160.0` (strictly silent). (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const BBK_MAX_BUF_S: f64 = 1.28
+priv const BBK_IN_CLAMP: f32 = 32.0
+priv const BBK_BW4_Q0: f32 = 0.54119610
+priv const BBK_BW4_Q1: f32 = 1.30656296
+priv const BBK_DC_HZ: f32 = 15.0
+priv const BBK_COMP_REF: f32 = 0.25
+priv const BBK_MAX_TAIL_S: f32 = 16.0
+priv const BBK_RT60_LOG2: f64 = -9.965784284662087
+
+/// Configuration for [[BbdDelay]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BbdDelaySpec {
+    /// Delay time in ms (`20..=1200`), smoothly slew-limited for pitch-warping glides.
+    pub time_ms: f32 = 320.0
+    /// Feedback gain in `0..=1.15` (soft-clipped, strictly bounded self-oscillation).
+    pub feedback: f32 = 0.45
+    /// 4-pole anti-aliasing and reconstruction filter cutoff in Hz (`600..=12000`).
+    pub tone_hz: f32 = 3200.0
+    /// 2:1 / 1:2 analog compander encode/decode amount in `0..=1`.
+    pub compand: f32 = 0.6
+    /// Delay-time modulation LFO rate in Hz (`0.05..=8.0`).
+    pub mod_rate_hz: f32 = 0.8
+    /// Delay-time modulation depth in `0..=1`.
+    pub mod_depth: f32 = 0.25
+    /// Rate-scaled discrete-stage warmth, darkening, and subtle clock hold in `0..=1`.
+    pub clock_grit: f32 = 0.25
+    /// Optional internal analog noise floor in dBFS (`-160..=-40`; `<= -150` is strictly silent).
+    pub noise_db: f32 = -160.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 0.4
+    /// Enables alternating left/right ping-pong feedback.
+    pub ping_pong: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Short, warm analog slapback preset.
+pub fn BbdDelaySpec.warm_slap() -> BbdDelaySpec {
+    BbdDelaySpec { time_ms: 115.0, feedback: 0.22, tone_hz: 3800.0, compand: 0.5, mod_rate_hz: 0.6, mod_depth: 0.12, clock_grit: 0.2, mix: 0.35 }
+}
+
+/// Lush modulated bucket-brigade echo preset.
+pub fn BbdDelaySpec.chorus_echo() -> BbdDelaySpec {
+    BbdDelaySpec { time_ms: 360.0, feedback: 0.52, tone_hz: 3400.0, compand: 0.65, mod_rate_hz: 0.9, mod_depth: 0.55, clock_grit: 0.25, mix: 0.42, ping_pong: true }
+}
+
+/// Deep, dark, heavily filtered dub-repeat preset.
+pub fn BbdDelaySpec.dark_dub() -> BbdDelaySpec {
+    BbdDelaySpec { time_ms: 520.0, feedback: 0.72, tone_hz: 1900.0, compand: 0.8, mod_rate_hz: 0.45, mod_depth: 0.3, clock_grit: 0.55, mix: 0.45 }
+}
+
+/// Musical bounded self-oscillating feedback wash preset.
+pub fn BbdDelaySpec.self_osc_wash() -> BbdDelaySpec {
+    BbdDelaySpec { time_ms: 280.0, feedback: 1.08, tone_hz: 2400.0, compand: 0.7, mod_rate_hz: 0.7, mod_depth: 0.4, clock_grit: 0.45, mix: 0.38 }
+}
+
+/// Zero-latency bucket-brigade analog delay (`Module` + `Effect`).
+pub struct BbdDelay {
+    priv spec: BbdDelaySpec
+    priv rate: SampleRate
+    priv dl: RateDelay
+    priv dr: RateDelay
+    priv aa_l0: RateBiquad
+    priv aa_l1: RateBiquad
+    priv aa_r0: RateBiquad
+    priv aa_r1: RateBiquad
+    priv rc_l0: RateBiquad
+    priv rc_l1: RateBiquad
+    priv rc_r0: RateBiquad
+    priv rc_r1: RateBiquad
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv d_tgt: f64
+    priv d_cur: f64
+    priv d_sm_a: f64
+    priv d_max_slew: f64
+    priv d_max_smp: f32
+    priv fb: f32
+    priv comp: f32
+    priv grit: f32
+    priv mod_inc: f32
+    priv mod_amp: f32
+    priv mod_ph: f32
+    priv clk_inc: f32
+    priv clk_ph: f32
+    priv hold_l: f32
+    priv hold_r: f32
+    priv enc_l: f32
+    priv enc_r: f32
+    priv dec_l: f32
+    priv dec_r: f32
+    priv env_att: f32
+    priv env_rel: f32
+    priv noise_g: f32
+    priv rng: u64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bbk_soft_lim(x: f32, ceil: f32) -> f32 {
+    if x == 0.0 { 0.0 } else { ceil * tanh7(x / ceil) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bbk_recalc(mut e: BbdDelay) {
+    let s = e.spec
+    let sr = e.rate.hz()
+    let t_ms = peq_san_f32(s.time_ms, 320.0, 20.0, 1200.0)
+    let fb = peq_san_f32(s.feedback, 0.45, 0.0, 1.15)
+    let tone = peq_san_f32(s.tone_hz, 3200.0, 600.0, 12000.0)
+    let grit = peq_san_f32(s.clock_grit, 0.25, 0.0, 1.0)
+    let mrate = peq_san_f32(s.mod_rate_hz, 0.8, 0.05, 8.0)
+    let mdep = peq_san_f32(s.mod_depth, 0.25, 0.0, 1.0)
+    let ndb = peq_san_f32(s.noise_db, -160.0, -160.0, -40.0)
+    // Longer BBD delay lowers the effective clock, darkening the 4-pole filter slightly.
+    let time_norm = (t_ms - 20.0) / 1180.0
+    let dark = 1.0 - grit * (0.20 + 0.30 * time_norm)
+    let nyq = (sr * 0.44).to_f32()
+    let fc = clamp_f32(tone * dark, 400.0, nyq)
+    let lp0 = RateBiquad.lowpass(e.rate, fc, BBK_BW4_Q0)
+    let lp1 = RateBiquad.lowpass(e.rate, fc, BBK_BW4_Q1)
+    e.aa_l0.set_coeffs(lp0); e.aa_l1.set_coeffs(lp1); e.aa_r0.set_coeffs(lp0); e.aa_r1.set_coeffs(lp1)
+    e.rc_l0.set_coeffs(lp0); e.rc_l1.set_coeffs(lp1); e.rc_r0.set_coeffs(lp0); e.rc_r1.set_coeffs(lp1)
+    e.d_tgt = t_ms.to_f64() * 0.001 * sr
+    e.d_sm_a = e.rate.smooth_alpha(35.0, 1).to_f64()
+    e.d_max_slew = 0.75
+    e.d_max_smp = ((BBK_MAX_BUF_S * sr) - 8.0).to_f32()
+    e.fb = fb
+    e.comp = peq_san_f32(s.compand, 0.6, 0.0, 1.0)
+    e.grit = grit
+    e.mod_inc = (mrate.to_f64() / sr).to_f32()
+    e.mod_amp = (mdep * 0.0025 * sr.to_f32())
+    let clk_hz = clamp_f32(4096.0 / (2.0 * t_ms * 0.001), 3200.0, sr.to_f32())
+    e.clk_inc = clamp_f32(clk_hz / sr.to_f32(), 0.02, 1.0)
+    e.env_att = e.rate.smooth_alpha(10.0, 1)
+    e.env_rel = e.rate.smooth_alpha(65.0, 1)
+    e.noise_g = if ndb <= -150.0 { 0.0 } else { db_to_lin(ndb) }
+    e.mix_tgt = peq_san_f32(s.mix, 0.4, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bbk_flush(mut e: BbdDelay) {
+    e.aa_l0.flush(); e.aa_l1.flush(); e.aa_r0.flush(); e.aa_r1.flush()
+    e.rc_l0.flush(); e.rc_l1.flush(); e.rc_r0.flush(); e.rc_r1.flush()
+    e.dc_l.flush(); e.dc_r.flush()
+    e.enc_l = denorm_guard(e.enc_l); e.enc_r = denorm_guard(e.enc_r)
+    e.dec_l = denorm_guard(e.dec_l); e.dec_r = denorm_guard(e.dec_r)
+}
+
+/// Creates a new [[BbdDelay]]; call `prepare` before `process`.
+pub fn BbdDelay.new(spec: BbdDelaySpec) -> BbdDelay {
+    let id = RateBiquad.identity()
+    let e = BbdDelay {
+        spec, rate: SampleRate.studio(), dl: RateDelay.new(), dr: RateDelay.new(),
+        aa_l0: id, aa_l1: id, aa_r0: id, aa_r1: id,
+        rc_l0: id, rc_l1: id, rc_r0: id, rc_r1: id,
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        d_tgt: 15360.0, d_cur: 15360.0, d_sm_a: 0.0006, d_max_slew: 0.75, d_max_smp: 60000.0,
+        fb: 0.45, comp: 0.6, grit: 0.25, mod_inc: 0.000016, mod_amp: 30.0, mod_ph: 0.0,
+        clk_inc: 0.2, clk_ph: 0.0, hold_l: 0.0, hold_r: 0.0,
+        enc_l: 0.0, enc_r: 0.0, dec_l: 0.0, dec_r: 0.0, env_att: 0.002, env_rel: 0.0003,
+        noise_g: 0.0, rng: 0xBBD1_2027u64, mix_tgt: 0.4, mix_cur: 0.4, mix_a: 0.004, ready: false,
+    }
+    bbk_recalc(mut e); e.d_cur = e.d_tgt; e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates BBD delay parameters live without allocating or clearing the buffer.
+@budget(max_heap_allocs: 0)
+pub fn BbdDelay.set_spec(mut e: BbdDelay, spec: BbdDelaySpec) { e.spec = spec; bbk_recalc(mut e) }
+
+/// Returns the current [[BbdDelaySpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn BbdDelay.spec(e: BbdDelay) -> BbdDelaySpec { e.spec }
+
+impl Module for BbdDelay {
+    fn prepare(mut e: BbdDelay, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dl.prepare(spec.rate, BBK_MAX_BUF_S); e.dr.prepare(spec.rate, BBK_MAX_BUF_S)
+        e.dc_l.prepare(spec.rate, BBK_DC_HZ); e.dc_r.prepare(spec.rate, BBK_DC_HZ)
+        e.ready = true; bbk_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: BbdDelay, seed: u64) {
+        e.dl.reset(); e.dr.reset()
+        e.aa_l0.reset(); e.aa_l1.reset(); e.aa_r0.reset(); e.aa_r1.reset()
+        e.rc_l0.reset(); e.rc_l1.reset(); e.rc_r0.reset(); e.rc_r1.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.d_cur = e.d_tgt; e.mod_ph = 0.0; e.clk_ph = 0.0; e.hold_l = 0.0; e.hold_r = 0.0
+        e.enc_l = 0.0; e.enc_r = 0.0; e.dec_l = 0.0; e.dec_r = 0.0
+        e.rng = seed ^ 0x51F2_A903_17C4_8D2Bu64; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: BbdDelay, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "time_ms", label: "Time", lo: 20.0, hi: 1200.0, nominal: s.time_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: 0.0, hi: 1.15, nominal: s.feedback, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Tone", lo: 600.0, hi: 12000.0, nominal: s.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "compand", label: "Compand", lo: 0.0, hi: 1.0, nominal: s.compand, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mod_rate_hz", label: "Mod Rate", lo: 0.05, hi: 8.0, nominal: s.mod_rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mod_depth", label: "Mod Depth", lo: 0.0, hi: 1.0, nominal: s.mod_depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "clock_grit", label: "Clock Grit", lo: 0.0, hi: 1.0, nominal: s.clock_grit, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "noise_db", label: "Noise", lo: -160.0, hi: -40.0, nominal: s.noise_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "ping_pong", label: "Ping Pong", lo: 0.0, hi: 1.0, nominal: if s.ping_pong { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: BbdDelay, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.time_ms = v[0]; s.feedback = v[1]; s.tone_hz = v[2]; s.compand = v[3]
+        s.mod_rate_hz = v[4]; s.mod_depth = v[5]; s.clock_grit = v[6]; s.noise_db = v[7]
+        s.mix = v[8]; s.ping_pong = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for BbdDelay {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: BbdDelay, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 { bbk_flush(mut e) }
+        let d_tgt = e.d_tgt; let da = e.d_sm_a; let slew = e.d_max_slew; let dmax = e.d_max_smp
+        let fb = e.fb; let comp = e.comp; let grit = e.grit; let ng = e.noise_g
+        let minc = e.mod_inc; let mamp = e.mod_amp; let cinc = e.clk_inc
+        let ea = e.env_att; let er = e.env_rel; let pp = e.spec.ping_pong
+        let mtgt = e.mix_tgt; let ma = e.mix_a; let bypass = e.spec.bypass
+        let sh_mix = grit * 0.30
+        let sat_g = 1.0 + grit * 1.4
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let xcl = clamp_f32(xl, -BBK_IN_CLAMP, BBK_IN_CLAMP)
+            let xcr = clamp_f32(xr, -BBK_IN_CLAMP, BBK_IN_CLAMP)
+            let step = clamp_f64(da * (d_tgt - e.d_cur), -slew, slew)
+            e.d_cur = e.d_cur + step
+            e.mod_ph = wrap01(e.mod_ph + minc)
+            let ang = e.mod_ph * TAU_F32
+            let base_d = (e.d_cur - 1.0).to_f32()
+            let rdl = clamp_f32(base_d + std.f32.sin(ang) * mamp, 2.0, dmax)
+            let rdr = clamp_f32(base_d + std.f32.cos(ang) * mamp, 2.0, dmax)
+            let raw_l = e.dl.read_hermite(rdl)
+            let raw_r = e.dr.read_hermite(rdr)
+            let (nl, nr): (f32, f32) = if ng > 0.0 { (rng_bipolar(mut e.rng) * ng, rng_bipolar(mut e.rng) * ng) } else { (0.0, 0.0) }
+            // 4-pole reconstruction + 1:2 expander decode.
+            let rl = e.rc_l1.step(e.rc_l0.step(raw_l + nl))
+            let rr = e.rc_r1.step(e.rc_r0.step(raw_r + nr))
+            e.dec_l = e.dec_l + (if rl.abs() > e.dec_l { ea } else { er }) * (rl.abs() - e.dec_l)
+            e.dec_r = e.dec_r + (if rr.abs() > e.dec_r { ea } else { er }) * (rr.abs() - e.dec_r)
+            let dgl = 1.0 + comp * (clamp_f32(std.f32.max(e.dec_l, 1.0e-4) / BBK_COMP_REF, 0.125, 4.0) - 1.0)
+            let dgr = 1.0 + comp * (clamp_f32(std.f32.max(e.dec_r, 1.0e-4) / BBK_COMP_REF, 0.125, 4.0) - 1.0)
+            let wl = e.dc_l.step(bbk_soft_lim(rl * dgl, 1.8))
+            let wr = e.dc_r.step(bbk_soft_lim(rr * dgr, 1.8))
+            let (in_l, in_r) = if pp {
+                (0.5 * (xcl + xcr) + bbk_soft_lim(wr * fb, 1.15), bbk_soft_lim(wl * fb, 1.15))
+            } else {
+                (xcl + bbk_soft_lim(wl * fb, 1.15), xcr + bbk_soft_lim(wr * fb, 1.15))
+            }
+            // 2:1 compressor encode + 4-pole anti-aliasing + subtle discrete-stage hold/warmth.
+            e.enc_l = e.enc_l + (if in_l.abs() > e.enc_l { ea } else { er }) * (in_l.abs() - e.enc_l)
+            e.enc_r = e.enc_r + (if in_r.abs() > e.enc_r { ea } else { er }) * (in_r.abs() - e.enc_r)
+            let egl = 1.0 + comp * (clamp_f32(std.f32.sqrt(BBK_COMP_REF / std.f32.max(e.enc_l, 1.0e-4)), 0.25, 8.0) - 1.0)
+            let egr = 1.0 + comp * (clamp_f32(std.f32.sqrt(BBK_COMP_REF / std.f32.max(e.enc_r, 1.0e-4)), 0.25, 8.0) - 1.0)
+            let al = e.aa_l1.step(e.aa_l0.step(bbk_soft_lim(in_l * egl * sat_g, 1.6) / sat_g))
+            let ar = e.aa_r1.step(e.aa_r0.step(bbk_soft_lim(in_r * egr * sat_g, 1.6) / sat_g))
+            e.clk_ph = e.clk_ph + cinc
+            if e.clk_ph >= 1.0 { e.clk_ph = e.clk_ph - std.f32.floor(e.clk_ph); e.hold_l = al; e.hold_r = ar }
+            let wr_l = al + sh_mix * (e.hold_l - al)
+            let wr_r = ar + sh_mix * (e.hold_r - ar)
+            e.dl.write(denorm_guard(wr_l)); e.dr.write(denorm_guard(wr_r))
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: BbdDelay) -> u32 { 0u32 }
+    fn tail_s(e: BbdDelay) -> f32 {
+        let ds = (peq_san_f32(e.spec.time_ms, 320.0, 20.0, 1200.0) * 0.001).to_f64()
+        let r = e.fb.to_f64()
+        if r >= 0.98 { return BBK_MAX_TAIL_S }
+        if r <= 0.001 { return clamp_f32(ds.to_f32(), 0.0, BBK_MAX_TAIL_S) }
+        clamp_f32((ds * (1.0 + BBK_RT60_LOG2 / std.f64.log2(r))).to_f32(), 0.0, BBK_MAX_TAIL_S)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DrumEcho: vintage rotating magnetic-disk 4-head echo
+// ---------------------------------------------------------------------------
+
+priv const DRE_MAX_BUF_S: f64 = 1.30
+priv const DRE_IN_CLAMP: f32 = 32.0
+priv const DRE_DC_HZ: f32 = 18.0
+priv const DRE_HEAD_FRAC: [f32; 4] = [0.25, 0.50, 0.75, 1.00]
+priv const DRE_HEAD_WEAR: [f32; 4] = [-0.011, 0.008, -0.006, 0.013]
+priv const DRE_HEAD_PAN: [f32; 4] = [-0.85, 0.35, -0.35, 0.85]
+priv const DRE_AP0_S: f64 = 0.0053
+priv const DRE_AP1_S: f64 = 0.0117
+priv const DRE_MAX_TAIL_S: f32 = 16.0
+
+/// Operating mode for [[DrumEcho]].
+@derive(Copy, Eq, Show)
+pub enum DrumEchoMode {
+    /// Single-pass playback of selected heads with zero feedback.
+    Echo
+    /// Multi-repeat feedback routed from the selected heads.
+    Repeat
+    /// All-head diffuse reverb-like bloom fed by the selected heads.
+    Swell
+}
+
+/// Configuration for [[DrumEcho]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DrumEchoSpec {
+    /// Full magnetic-disk revolution time in ms (`80..=1200`; heads at 1/4..4/4).
+    pub time_ms: f32 = 400.0
+    /// Feedback amount in `0..=1.12` (bounded soft-clipped self-oscillation).
+    pub feedback: f32 = 0.45
+    /// Dark-to-bright magnetic-head tone tilt in `0..=1`.
+    pub tone: f32 = 0.5
+    /// Subtle mechanical head-spacing and level wear in `0..=1`.
+    pub wear: f32 = 0.15
+    /// Disk rotational flutter depth in `0..=1`.
+    pub flutter: f32 = 0.2
+    /// Magnetic-head saturation drive in `0..=1`.
+    pub drive: f32 = 0.25
+    /// Stereo panning spread across the 4 playback heads in `0..=1`.
+    pub spread: f32 = 0.7
+    /// Optional disk-surface noise in dBFS (`-160..=-40`; `<= -150` is strictly silent).
+    pub noise_db: f32 = -160.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 0.4
+    /// Active playback-head bitmask (`1..=15`, bits 0..3; `0` maps to `1`).
+    pub head_mask: u8 = 15u8
+    /// `Echo`, `Repeat`, or `Swell`.
+    pub mode: DrumEchoMode = .Repeat
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Classic four-head cascading magnetic-disk repeat preset.
+pub fn DrumEchoSpec.classic_four_head() -> DrumEchoSpec {
+    DrumEchoSpec { time_ms: 420.0, feedback: 0.48, tone: 0.55, wear: 0.18, flutter: 0.2, drive: 0.28, spread: 0.75, head_mask: 15u8, mode: .Repeat, mix: 0.4 }
+}
+
+/// Syncopated heads 2 and 4 rhythmic echo preset.
+pub fn DrumEchoSpec.rhythmic_syncopation() -> DrumEchoSpec {
+    DrumEchoSpec { time_ms: 480.0, feedback: 0.52, tone: 0.6, wear: 0.12, flutter: 0.15, drive: 0.22, spread: 0.85, head_mask: 11u8, mode: .Repeat, mix: 0.38 }
+}
+
+/// Tight single-pass multi-tap slap preset (zero feedback).
+pub fn DrumEchoSpec.single_pass_slap() -> DrumEchoSpec {
+    DrumEchoSpec { time_ms: 220.0, feedback: 0.0, tone: 0.5, wear: 0.1, flutter: 0.1, drive: 0.2, spread: 0.6, head_mask: 5u8, mode: .Echo, mix: 0.35 }
+}
+
+/// Lush all-head ambient swell preset.
+pub fn DrumEchoSpec.ambient_swell() -> DrumEchoSpec {
+    DrumEchoSpec { time_ms: 600.0, feedback: 0.68, tone: 0.45, wear: 0.25, flutter: 0.3, drive: 0.35, spread: 0.9, head_mask: 15u8, mode: .Swell, mix: 0.48 }
+}
+
+/// Zero-latency rotating magnetic-disk 4-head echo (`Module` + `Effect`).
+pub struct DrumEcho {
+    priv spec: DrumEchoSpec
+    priv rate: SampleRate
+    priv disk: RateDelay
+    priv ap_l0: RateDelay
+    priv ap_l1: RateDelay
+    priv ap_r0: RateDelay
+    priv ap_r1: RateDelay
+    priv ap_d0: u64
+    priv ap_d1: u64
+    priv hp: RateBiquad
+    priv lp: RateBiquad
+    priv dc: RateDc
+    priv rev_tgt: f64
+    priv rev_cur: f64
+    priv rev_a: f64
+    priv d_max: f32
+    priv head_ratio: [f32; 4]
+    priv head_gl: [f32; 4]
+    priv head_gr: [f32; 4]
+    priv head_fb: [f32; 4]
+    priv fb: f32
+    priv drv_g: f32
+    priv fl_inc0: f32
+    priv fl_inc1: f32
+    priv fl_amp: f32
+    priv fl_ph0: f32
+    priv fl_ph1: f32
+    priv noise_g: f32
+    priv rng: u64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dre_ap_step(mut d: RateDelay, len: u64, g: f32, x: f32) -> f32 {
+    let buf = d.read_int(len)
+    let v = x - g * buf
+    d.write(denorm_guard(v))
+    buf + g * v
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dre_mode_to_f32(m: DrumEchoMode) -> f32 {
+    match m { .Echo => 0.0, .Repeat => 1.0, .Swell => 2.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dre_recalc(mut e: DrumEcho) {
+    let s = e.spec
+    let sr = e.rate.hz()
+    let t_ms = peq_san_f32(s.time_ms, 400.0, 80.0, 1200.0)
+    let tone = peq_san_f32(s.tone, 0.5, 0.0, 1.0)
+    let wear = peq_san_f32(s.wear, 0.15, 0.0, 1.0)
+    let fl = peq_san_f32(s.flutter, 0.2, 0.0, 1.0)
+    let drv = peq_san_f32(s.drive, 0.25, 0.0, 1.0)
+    let spr = peq_san_f32(s.spread, 0.7, 0.0, 1.0)
+    let ndb = peq_san_f32(s.noise_db, -160.0, -160.0, -40.0)
+    let hm_raw = s.head_mask & 15u8
+    let hm = if hm_raw == 0u8 { 1u8 } else { hm_raw }
+    let is_swell = s.mode is .Swell
+    let is_echo = s.mode is .Echo
+    let sel_cnt: f32 = 0.0
+    for h in 0..4 {
+        if (hm & (1u8 << h.to_u8())) != 0u8 { sel_cnt += 1.0 }
+    }
+    let out_norm = if is_swell { 0.5 } else { 1.0 / std.f32.sqrt(std.f32.max(sel_cnt, 1.0)) }
+    let fb_norm = 1.0 / std.f32.max(sel_cnt, 1.0)
+    for h in 0..4 {
+        let on = (hm & (1u8 << h.to_u8())) != 0u8
+        e.head_ratio[h] = clamp_f32(DRE_HEAD_FRAC[h] + wear * DRE_HEAD_WEAR[h], 0.1, 1.04)
+        let w_gain = 1.0 - wear * 0.12 * (if (h & 1) == 0 { 0.6 } else { 1.0 })
+        let pan = DRE_HEAD_PAN[h] * spr
+        let gl = 0.5 * (1.0 - pan) + 0.25
+        let gr = 0.5 * (1.0 + pan) + 0.25
+        let pnorm = 1.0 / std.f32.sqrt(gl * gl + gr * gr)
+        let out_on = if is_swell { if on { 1.0 } else { 0.75 } } else if on { 1.0 } else { 0.0 }
+        e.head_gl[h] = out_on * out_norm * w_gain * gl * pnorm
+        e.head_gr[h] = out_on * out_norm * w_gain * gr * pnorm
+        e.head_fb[h] = if on { fb_norm * w_gain } else { 0.0 }
+    }
+    e.rev_tgt = t_ms.to_f64() * 0.001 * sr
+    e.rev_a = e.rate.smooth_alpha(40.0, 1).to_f64()
+    e.d_max = ((DRE_MAX_BUF_S * sr) - 8.0).to_f32()
+    e.fb = if is_echo { 0.0 } else { peq_san_f32(s.feedback, 0.45, 0.0, 1.12) }
+    e.drv_g = 1.0 + drv * 2.4
+    let hp_hz = 85.0 + (1.0 - tone) * 60.0 + tone * 90.0
+    let lp_hz = clamp_f32(2200.0 + tone * 8800.0, 800.0, (sr * 0.44).to_f32())
+    e.hp.set_coeffs(RateBiquad.highpass(e.rate, hp_hz, 0.70710678))
+    e.lp.set_coeffs(RateBiquad.lowpass(e.rate, lp_hz, 0.70710678))
+    e.fl_inc0 = (1.9 / sr).to_f32()
+    e.fl_inc1 = (5.7 / sr).to_f32()
+    e.fl_amp = fl * 0.0008 * sr.to_f32()
+    e.noise_g = if ndb <= -150.0 { 0.0 } else { db_to_lin(ndb) }
+    e.mix_tgt = peq_san_f32(s.mix, 0.4, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[DrumEcho]]; call `prepare` before `process`.
+pub fn DrumEcho.new(spec: DrumEchoSpec) -> DrumEcho {
+    let id = RateBiquad.identity()
+    let e = DrumEcho {
+        spec, rate: SampleRate.studio(), disk: RateDelay.new(),
+        ap_l0: RateDelay.new(), ap_l1: RateDelay.new(), ap_r0: RateDelay.new(), ap_r1: RateDelay.new(),
+        ap_d0: 254, ap_d1: 561, hp: id, lp: id, dc: RateDc.new(),
+        rev_tgt: 19200.0, rev_cur: 19200.0, rev_a: 0.0005, d_max: 60000.0,
+        head_ratio: DRE_HEAD_FRAC, head_gl: [0.35; 4], head_gr: [0.35; 4], head_fb: [0.25; 4],
+        fb: 0.45, drv_g: 1.6, fl_inc0: 0.00004, fl_inc1: 0.00012, fl_amp: 7.0, fl_ph0: 0.0, fl_ph1: 0.0,
+        noise_g: 0.0, rng: 0xD4E0_2027u64, mix_tgt: 0.4, mix_cur: 0.4, mix_a: 0.004, ready: false,
+    }
+    dre_recalc(mut e); e.rev_cur = e.rev_tgt; e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates drum-echo parameters live without allocating or clearing the disk.
+@budget(max_heap_allocs: 0)
+pub fn DrumEcho.set_spec(mut e: DrumEcho, spec: DrumEchoSpec) { e.spec = spec; dre_recalc(mut e) }
+
+/// Returns the current [[DrumEchoSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn DrumEcho.spec(e: DrumEcho) -> DrumEchoSpec { e.spec }
+
+impl Module for DrumEcho {
+    fn prepare(mut e: DrumEcho, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.disk.prepare(spec.rate, DRE_MAX_BUF_S)
+        e.ap_l0.prepare(spec.rate, 0.015); e.ap_r0.prepare(spec.rate, 0.015)
+        e.ap_l1.prepare(spec.rate, 0.020); e.ap_r1.prepare(spec.rate, 0.020)
+        e.ap_d0 = std.num.max(8u64, spec.rate.frames(DRE_AP0_S))
+        e.ap_d1 = std.num.max(16u64, spec.rate.frames(DRE_AP1_S))
+        e.dc.prepare(spec.rate, DRE_DC_HZ)
+        e.ready = true; dre_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: DrumEcho, seed: u64) {
+        e.disk.reset(); e.ap_l0.reset(); e.ap_l1.reset(); e.ap_r0.reset(); e.ap_r1.reset()
+        e.hp.reset(); e.lp.reset(); e.dc.reset()
+        e.rev_cur = e.rev_tgt; e.fl_ph0 = 0.0; e.fl_ph1 = 0.0
+        e.rng = seed ^ 0x9C37_4E1B_82A5_60F1u64; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: DrumEcho, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "time_ms", label: "Rev Time", lo: 80.0, hi: 1200.0, nominal: s.time_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: 0.0, hi: 1.12, nominal: s.feedback, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tone", label: "Tone", lo: 0.0, hi: 1.0, nominal: s.tone, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "wear", label: "Wear", lo: 0.0, hi: 1.0, nominal: s.wear, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "flutter", label: "Flutter", lo: 0.0, hi: 1.0, nominal: s.flutter, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "spread", label: "Spread", lo: 0.0, hi: 1.0, nominal: s.spread, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "noise_db", label: "Noise", lo: -160.0, hi: -40.0, nominal: s.noise_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "head_mask", label: "Heads", lo: 1.0, hi: 15.0, nominal: clamp_f32(s.head_mask.to_f32(), 1.0, 15.0), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 2.0, nominal: dre_mode_to_f32(s.mode), scale: .Choice, role: .Mix, choices: "Echo|Repeat|Swell" })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: DrumEcho, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.time_ms = v[0]; s.feedback = v[1]; s.tone = v[2]; s.wear = v[3]
+        s.flutter = v[4]; s.drive = v[5]; s.spread = v[6]; s.noise_db = v[7]; s.mix = v[8]
+        s.head_mask = clamp_f32(std.f32.floor(v[9] + 0.5), 1.0, 15.0).to_u8()
+        s.mode = if v[10] < 0.5 { .Echo } else if v[10] < 1.5 { .Repeat } else { .Swell }
+        s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for DrumEcho {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: DrumEcho, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 { e.hp.flush(); e.lp.flush(); e.dc.flush() }
+        let rtgt = e.rev_tgt; let ra = e.rev_a; let dmax = e.d_max
+        let fb = e.fb; let dg_sat = e.drv_g; let inv_dg = 1.0 / dg_sat
+        let fi0 = e.fl_inc0; let fi1 = e.fl_inc1; let famp = e.fl_amp
+        let ng = e.noise_g; let is_swell = e.spec.mode is .Swell
+        let ad0 = e.ap_d0; let ad1 = e.ap_d1
+        let mtgt = e.mix_tgt; let ma = e.mix_a; let bypass = e.spec.bypass
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let mono = 0.5 * (clamp_f32(xl, -DRE_IN_CLAMP, DRE_IN_CLAMP) + clamp_f32(xr, -DRE_IN_CLAMP, DRE_IN_CLAMP))
+            e.rev_cur = e.rev_cur + ra * (rtgt - e.rev_cur)
+            e.fl_ph0 = wrap01(e.fl_ph0 + fi0); e.fl_ph1 = wrap01(e.fl_ph1 + fi1)
+            let wob = if famp > 0.0 {
+                (0.65 * std.f32.sin(e.fl_ph0 * TAU_F32) + 0.35 * std.f32.sin(e.fl_ph1 * TAU_F32)) * famp
+            } else { 0.0 }
+            let rev = e.rev_cur.to_f32()
+            let sl: f32 = 0.0; let sr: f32 = 0.0; let sfb: f32 = 0.0
+            for h in 0..4 {
+                let gl = e.head_gl[h]; let gr = e.head_gr[h]; let gf = e.head_fb[h]
+                if gl > 0.0 || gr > 0.0 || gf > 0.0 {
+                    let d = clamp_f32(rev * e.head_ratio[h] + wob * e.head_ratio[h] - 1.0, 2.0, dmax)
+                    let t = e.disk.read_hermite(d)
+                    sl += t * gl; sr += t * gr; sfb += t * gf
+                }
+            }
+            let (wl, wr) = if is_swell {
+                let al = dre_ap_step(mut e.ap_l1, ad1, 0.52, dre_ap_step(mut e.ap_l0, ad0, 0.55, sl))
+                let ar = dre_ap_step(mut e.ap_r1, ad1 + 19, 0.52, dre_ap_step(mut e.ap_r0, ad0 + 11, 0.55, sr))
+                (al, ar)
+            } else { (sl, sr) }
+            let ns = if ng > 0.0 { rng_bipolar(mut e.rng) * ng } else { 0.0 }
+            let rec_raw = mono + bbk_soft_lim(sfb * fb, 1.12) + ns
+            let rec_sat = if rec_raw == 0.0 { 0.0 } else { tanh7(rec_raw * dg_sat) * inv_dg * 1.15 }
+            let rec_f = e.dc.step(e.lp.step(e.hp.step(bbk_soft_lim(rec_sat, 1.4))))
+            e.disk.write(denorm_guard(rec_f))
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: DrumEcho) -> u32 { 0u32 }
+    fn tail_s(e: DrumEcho) -> f32 {
+        let ds = (peq_san_f32(e.spec.time_ms, 400.0, 80.0, 1200.0) * 0.001).to_f64()
+        let r = e.fb.to_f64()
+        if r >= 0.98 { return DRE_MAX_TAIL_S }
+        if r <= 0.001 { return clamp_f32(ds.to_f32(), 0.0, DRE_MAX_TAIL_S) }
+        clamp_f32((ds * (1.0 + BBK_RT60_LOG2 / std.f64.log2(r))).to_f32(), 0.0, DRE_MAX_TAIL_S)
+    }
+}

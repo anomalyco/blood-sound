@@ -1,0 +1,244 @@
+/// Zero-latency, zero-allocation dual-triode variable-mu tube bus/mastering
+/// compressor ([[VariMuComp]], [[VariMuCompSpec]]) with continuously steepening
+/// smooth-knee ratio, optional dual-RC auto-release, and independent Mid/Side
+/// mode (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// VariMuComp: dual-triode variable-mu tube bus/mastering compressor
+// ---------------------------------------------------------------------------
+
+priv const VMC_IN_CLAMP: f32 = 32.0
+priv const VMC_KNEE_DB: f32 = 8.0
+priv const VMC_FLOOR_U: f32 = -24.0
+priv const VMC_FLOOR_OFF: f32 = 0.64911064
+priv const VMC_DC_HZ: f32 = 12.0
+
+/// Configuration for [[VariMuComp]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct VariMuCompSpec {
+    /// Nominal onset threshold in dBFS (`-48..=0`).
+    pub threshold_db: f32 = -18.0
+    /// Input gain in dB (`-24..=24`).
+    pub input_db: f32 = 0.0
+    /// Output gain in dB (`-24..=24`).
+    pub output_db: f32 = 0.0
+    /// Attack time in ms (`0.5..=100`).
+    pub attack_ms: f32 = 15.0
+    /// Release time in ms (`40..=2500`).
+    pub release_ms: f32 = 250.0
+    /// Sidechain highpass cutoff in Hz (`0..=300`; `<= 10` disables).
+    pub sc_hp_hz: f32 = 60.0
+    /// Dual-triode even/odd harmonic balance and bias in `0..=1`.
+    pub tube_bias: f32 = 0.35
+    /// Parallel dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Enables program-dependent dual-RC auto-release.
+    pub auto_release: bool = true
+    /// When true, compresses Mid and Side independently; otherwise linked stereo.
+    pub ms_mode: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Cohesive stereo mix-bus glue preset.
+pub fn VariMuCompSpec.mix_bus_glue() -> VariMuCompSpec {
+    VariMuCompSpec { threshold_db: -18.0, input_db: 2.0, output_db: 1.0, attack_ms: 20.0, release_ms: 280.0, sc_hp_hz: 80.0, tube_bias: 0.3, auto_release: true }
+}
+
+/// Independent Mid/Side mastering preset.
+pub fn VariMuCompSpec.master_ms() -> VariMuCompSpec {
+    VariMuCompSpec { threshold_db: -16.0, attack_ms: 25.0, release_ms: 350.0, sc_hp_hz: 90.0, tube_bias: 0.2, auto_release: true, ms_mode: true }
+}
+
+/// Heavily driven, dense tube-bus preset.
+pub fn VariMuCompSpec.warm_crush() -> VariMuCompSpec {
+    VariMuCompSpec { threshold_db: -24.0, input_db: 10.0, output_db: -3.0, attack_ms: 5.0, release_ms: 180.0, sc_hp_hz: 60.0, tube_bias: 0.75, auto_release: true }
+}
+
+/// Subtle, slow program-leveling preset.
+pub fn VariMuCompSpec.gentle_program() -> VariMuCompSpec {
+    VariMuCompSpec { threshold_db: -14.0, attack_ms: 35.0, release_ms: 450.0, sc_hp_hz: 50.0, tube_bias: 0.15, auto_release: false }
+}
+
+/// Zero-latency dual-triode variable-mu compressor (`Module` + `Effect`).
+pub struct VariMuComp {
+    priv spec: VariMuCompSpec
+    priv rate: SampleRate
+    priv hp_a: RateBiquad
+    priv hp_b: RateBiquad
+    priv dc_a: RateDc
+    priv dc_b: RateDc
+    priv thr_db: f32
+    priv in_g: f32
+    priv out_g: f32
+    priv rms_a: f32
+    priv att_a: f32
+    priv rel_f_a: f32
+    priv rel_s_a: f32
+    priv slow_chg_a: f32
+    priv bias: f32
+    priv sq_a: f32
+    priv sq_b: f32
+    priv grf_a: f32
+    priv grf_b: f32
+    priv grs_a: f32
+    priv grs_b: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv use_hp: bool
+    priv ready: bool
+}
+
+/// Strictly monotonic smooth-knee curve whose effective ratio climbs from ~1.5:1
+/// at gentle overdrive toward ~9.5:1 under heavy drive.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vmc_curve_gr(u: f32) -> f32 {
+    if u <= VMC_FLOOR_U { return 0.0 }
+    let over = std.f32.max(0.0, 0.5 * (u + std.f32.sqrt(u * u + VMC_KNEE_DB * VMC_KNEE_DB)) - VMC_FLOOR_OFF)
+    let r_eff = 1.5 + 8.0 * (over / (over + 14.0))
+    clamp_f32(over * (1.0 - 1.0 / r_eff), 0.0, 48.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vmc_recalc(mut e: VariMuComp) {
+    let s = e.spec
+    e.thr_db = peq_san_f32(s.threshold_db, -18.0, -48.0, 0.0)
+    e.in_g = db_to_lin(peq_san_f32(s.input_db, 0.0, -24.0, 24.0))
+    e.out_g = db_to_lin(peq_san_f32(s.output_db, 0.0, -24.0, 24.0))
+    let att = peq_san_f32(s.attack_ms, 15.0, 0.5, 100.0)
+    let rel = peq_san_f32(s.release_ms, 250.0, 40.0, 2500.0)
+    let hp_hz = peq_san_f32(s.sc_hp_hz, 60.0, 0.0, 300.0)
+    e.bias = peq_san_f32(s.tube_bias, 0.35, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+    e.rms_a = e.rate.smooth_alpha(3.0, 1)
+    e.att_a = e.rate.smooth_alpha(att, 1)
+    e.rel_f_a = e.rate.smooth_alpha(if s.auto_release { rel * 0.35 } else { rel }, 1)
+    e.rel_s_a = e.rate.smooth_alpha(rel * 3.2, 1)
+    e.slow_chg_a = e.rate.smooth_alpha(std.f32.max(att * 8.0, 180.0), 1)
+    e.use_hp = hp_hz > 10.0
+    if e.use_hp {
+        let hp = RateBiquad.highpass(e.rate, hp_hz, FTC_BW_Q)
+        e.hp_a.set_coeffs(hp); e.hp_b.set_coeffs(hp)
+    }
+}
+
+/// Creates a new [[VariMuComp]]; call `prepare` before `process`.
+pub fn VariMuComp.new(spec: VariMuCompSpec) -> VariMuComp {
+    let id = RateBiquad.identity()
+    let e = VariMuComp {
+        spec, rate: SampleRate.studio(),
+        hp_a: id, hp_b: id, dc_a: RateDc.new(), dc_b: RateDc.new(),
+        thr_db: -18.0, in_g: 1.0, out_g: 1.0, rms_a: 0.006, att_a: 0.001,
+        rel_f_a: 0.0002, rel_s_a: 0.00002, slow_chg_a: 0.0001, bias: 0.35,
+        sq_a: 0.0, sq_b: 0.0, grf_a: 0.0, grf_b: 0.0, grs_a: 0.0, grs_b: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, use_hp: true, ready: false,
+    }
+    vmc_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates variable-mu parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn VariMuComp.set_spec(mut e: VariMuComp, spec: VariMuCompSpec) { e.spec = spec; vmc_recalc(mut e) }
+
+/// Returns the current [[VariMuCompSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn VariMuComp.spec(e: VariMuComp) -> VariMuCompSpec { e.spec }
+
+impl Module for VariMuComp {
+    fn prepare(mut e: VariMuComp, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dc_a.prepare(spec.rate, VMC_DC_HZ); e.dc_b.prepare(spec.rate, VMC_DC_HZ)
+        e.ready = true; vmc_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: VariMuComp, _seed: u64) {
+        e.hp_a.reset(); e.hp_b.reset(); e.dc_a.reset(); e.dc_b.reset()
+        e.sq_a = 0.0; e.sq_b = 0.0; e.grf_a = 0.0; e.grf_b = 0.0; e.grs_a = 0.0; e.grs_b = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: VariMuComp, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -48.0, hi: 0.0, nominal: s.threshold_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "input_db", label: "Input", lo: -24.0, hi: 24.0, nominal: s.input_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -24.0, hi: 24.0, nominal: s.output_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.5, hi: 100.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 40.0, hi: 2500.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "sc_hp_hz", label: "SC HP", lo: 0.0, hi: 300.0, nominal: s.sc_hp_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "tube_bias", label: "Tube Bias", lo: 0.0, hi: 1.0, nominal: s.tube_bias, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "auto_release", label: "Auto Rel", lo: 0.0, hi: 1.0, nominal: if s.auto_release { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "ms_mode", label: "M/S Mode", lo: 0.0, hi: 1.0, nominal: if s.ms_mode { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: VariMuComp, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.threshold_db = v[0]; s.input_db = v[1]; s.output_db = v[2]; s.attack_ms = v[3]
+        s.release_ms = v[4]; s.sc_hp_hz = v[5]; s.tube_bias = v[6]; s.mix = v[7]
+        s.auto_release = v[8] >= 0.5; s.ms_mode = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for VariMuComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: VariMuComp, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_a.flush(); e.hp_b.flush(); e.dc_a.flush(); e.dc_b.flush()
+            e.sq_a = denorm_guard(e.sq_a); e.sq_b = denorm_guard(e.sq_b)
+            e.grf_a = denorm_guard(e.grf_a); e.grf_b = denorm_guard(e.grf_b)
+            e.grs_a = denorm_guard(e.grs_a); e.grs_b = denorm_guard(e.grs_b)
+        }
+        let thr = e.thr_db; let in_g = e.in_g; let out_g = e.out_g
+        let rms_a = e.rms_a; let att_a = e.att_a; let rf_a = e.rel_f_a; let rs_a = e.rel_s_a
+        let sc_a = e.slow_chg_a; let bias = e.bias; let use_hp = e.use_hp
+        let auto_r = e.spec.auto_release; let ms = e.spec.ms_mode; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -VMC_IN_CLAMP, VMC_IN_CLAMP) * in_g
+            let ir = clamp_f32(xr, -VMC_IN_CLAMP, VMC_IN_CLAMP) * in_g
+            let (ca, cb) = if ms { (0.5 * (il + ir), 0.5 * (il - ir)) } else { (il, ir) }
+            let sa = if use_hp { e.hp_a.step(ca) } else { ca }
+            let sb = if use_hp { e.hp_b.step(cb) } else { cb }
+            e.sq_a = e.sq_a + rms_a * (sa * sa - e.sq_a)
+            e.sq_b = e.sq_b + rms_a * (sb * sb - e.sq_b)
+            let (pa, pb) = if ms { (e.sq_a, e.sq_b) } else { let pm = std.f32.max(e.sq_a, e.sq_b); (pm, pm) }
+            let ta = if pa > 1.0e-12 { vmc_curve_gr(0.5 * fast_log2(pa) * FTC_LOG2_TO_DB - thr) } else { 0.0 }
+            let tb = if pb > 1.0e-12 { vmc_curve_gr(0.5 * fast_log2(pb) * FTC_LOG2_TO_DB - thr) } else { 0.0 }
+            e.grf_a = e.grf_a + (if ta > e.grf_a { att_a } else { rf_a }) * (ta - e.grf_a)
+            e.grf_b = e.grf_b + (if tb > e.grf_b { att_a } else { rf_a }) * (tb - e.grf_b)
+            let (ga_db, gb_db) = if auto_r {
+                e.grs_a = e.grs_a + (if ta > e.grs_a { sc_a } else { rs_a }) * (ta - e.grs_a)
+                e.grs_b = e.grs_b + (if tb > e.grs_b { sc_a } else { rs_a }) * (tb - e.grs_b)
+                (std.f32.max(e.grf_a, 0.55 * e.grf_a + 0.45 * e.grs_a), std.f32.max(e.grf_b, 0.55 * e.grf_b + 0.45 * e.grs_b))
+            } else { (e.grf_a, e.grf_b) }
+            let ga = if ga_db <= 1.0e-5 { 1.0 } else { fast_exp2(-ga_db * FTC_DB_TO_LOG2) }
+            let gb = if gb_db <= 1.0e-5 { 1.0 } else { fast_exp2(-gb_db * FTC_DB_TO_LOG2) }
+            let sat_amt = 0.12 + 0.38 * bias
+            let ya = e.dc_a.step(ftc_sat(ca * ga, sat_amt, 0.32 * bias))
+            let yb = e.dc_b.step(ftc_sat(cb * gb, sat_amt, 0.32 * bias))
+            let (wl, wr) = if ms { ((ya + yb) * out_g, (ya - yb) * out_g) } else { (ya * out_g, yb * out_g) }
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                let mg = std.f32.max(ga_db, gb_db)
+                if mg > 0.01 { m.record(i, mg * mx) }
+            }
+        }
+    }
+    fn latency(_e: VariMuComp) -> u32 { 0u32 }
+    fn tail_s(_e: VariMuComp) -> f32 { 0.0 }
+}

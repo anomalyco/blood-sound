@@ -1,0 +1,489 @@
+/// Real-time zero-allocation audio dropout, micro-gap, and brief-mute repair
+/// ([[LiveDeDropout]], [[LiveDeDropoutSpec]]). Detects sudden `0.5..35 ms`
+/// dead-zero or collapsed-level (`<= -min_drop_db`) dropouts flanked by active
+/// audio on both sides and bridges them using bidirectional phase-aligned
+/// pitch-matched extrapolation (for periodic/harmonic content) backed by
+/// order-16 `f64` Levinson-Durbin LPC with strictly clamped reflection
+/// coefficients (`|k| <= 0.98`) and a raised-cosine crossfade. Passes intact
+/// audio and natural pauses/silence through bit-identically at a constant
+/// `55 ms` lookahead latency (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const DDO_LAT_MS: f32 = 55.0
+priv const DDO_HIST_MS: f32 = 42.0
+priv const DDO_MAX_GAP_CAP_MS: f32 = 35.0
+priv const DDO_MIN_GAP_MS: f32 = 0.5
+priv const DDO_LPC_ORDER: u64 = 16
+priv const DDO_K_CLAMP: f64 = 0.98
+priv const DDO_IN_CLAMP: f32 = 32.0
+priv const DDO_ACTIVE_FLOOR: f32 = 0.005
+
+/// Configuration for [[LiveDeDropout]] (20 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeDropoutSpec {
+    /// Detection sensitivity in `0..=1` (`0` disables repair).
+    pub sensitivity: f32 = 0.65
+    /// Maximum repairable dropout duration in ms (`1..=35`).
+    pub max_gap_ms: f32 = 25.0
+    /// Minimum level drop relative to surrounding audio in dB (`18..=60`).
+    pub min_drop_db: f32 = 30.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, the wet path outputs only the synthesized repair difference.
+    pub audition_delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced analog-tape dropout rescue preset.
+pub fn LiveDeDropoutSpec.tape_dropout_fix() -> LiveDeDropoutSpec {
+    LiveDeDropoutSpec { sensitivity: 0.65, max_gap_ms: 25.0, min_drop_db: 30.0 }
+}
+
+/// Tight preset for brief digital buffer underruns and micro-mutes.
+pub fn LiveDeDropoutSpec.digital_micro_gap() -> LiveDeDropoutSpec {
+    LiveDeDropoutSpec { sensitivity: 0.7, max_gap_ms: 12.0, min_drop_db: 36.0 }
+}
+
+/// Conservative preset targeting only deep, obvious dropouts.
+pub fn LiveDeDropoutSpec.gentle_rescue() -> LiveDeDropoutSpec {
+    LiveDeDropoutSpec { sensitivity: 0.45, max_gap_ms: 18.0, min_drop_db: 40.0 }
+}
+
+/// Maximum-span preset bridging gaps up to 35 ms.
+pub fn LiveDeDropoutSpec.max_bridge() -> LiveDeDropoutSpec {
+    LiveDeDropoutSpec { sensitivity: 0.85, max_gap_ms: 35.0, min_drop_db: 26.0 }
+}
+
+priv struct DdoChan {
+    priv ring: Vec<f32>
+    priv rep: Vec<f32>
+    priv fwd: Vec<f32>
+    priv bwd: Vec<f32>
+    priv mask: u64
+    priv wr: u64
+    priv total: u64
+    priv rep_pos: u64
+    priv rep_len: u64
+    priv cooldown: u64
+    priv pre_sq: f32
+}
+
+priv fn ddo_chan_new() -> DdoChan {
+    DdoChan {
+        ring: [], rep: [], fwd: [], bwd: [],
+        mask: 0, wr: 0, total: 0, rep_pos: 0, rep_len: 0, cooldown: 0, pre_sq: 0.0,
+    }
+}
+
+priv fn ddo_chan_prepare(mut c: DdoChan, cap: u64, max_rep: u64) {
+    c.ring = Vec.filled(cap, 0.0)
+    c.rep = Vec.filled(max_rep, 0.0)
+    c.fwd = Vec.filled(max_rep, 0.0)
+    c.bwd = Vec.filled(max_rep, 0.0)
+    c.mask = cap - 1
+    ddo_chan_reset(mut c)
+}
+
+priv fn ddo_chan_reset(mut c: DdoChan) {
+    for v in mut c.ring { v = 0.0 }
+    for v in mut c.rep { v = 0.0 }
+    c.wr = 0; c.total = 0; c.rep_pos = 0; c.rep_len = 0; c.cooldown = 0; c.pre_sq = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ddo_rms_range(ring: [f32], mask: u64, start: u64, len: u64) -> f32 {
+    if len == 0 { return 0.0 }
+    let s: f64 = 0.0
+    for i in 0..len {
+        let v = ring[(start + i) & mask].to_f64()
+        s += v * v
+    }
+    std.f64.sqrt(s / len.to_f64()).to_f32()
+}
+
+/// Normalized autocorrelation at lag `lag` on a window of length `win` ending at `end_idx`
+/// (when `backward == false`) or starting at `end_idx` (when `backward == true`).
+@budget(max_heap_allocs: 0)
+priv fn ddo_norm_corr(ring: [f32], mask: u64, anchor: u64, win: u64, lag: u64, step: u64, backward: bool) -> f64 {
+    let cap = mask + 1
+    let num: f64 = 0.0; let e0: f64 = 0.0; let e1: f64 = 0.0
+    let i: u64 = 0
+    while i < win {
+        let (a, b) = if backward {
+            (ring[(anchor + i) & mask].to_f64(), ring[(anchor + i + lag) & mask].to_f64())
+        } else {
+            let p0 = anchor + cap - 1 - i
+            (ring[p0 & mask].to_f64(), ring[(p0 + cap - lag) & mask].to_f64())
+        }
+        num += a * b; e0 += a * a; e1 += b * b
+        i += step
+    }
+    let den = std.f64.sqrt(e0 * e1)
+    if den <= 1.0e-12 { 0.0 } else { num / den }
+}
+
+/// Coarse-to-fine pitch-period search in `[lag_lo..=lag_hi]`.
+@budget(max_heap_allocs: 0)
+priv fn ddo_find_period(ring: [f32], mask: u64, anchor: u64, win: u64, lag_lo: u64, lag_hi: u64, backward: bool) -> (u64, f64) {
+    if lag_hi <= lag_lo || win < 16 { return (0, 0.0) }
+    let best_lag = lag_lo; let best_c: f64 = -1.0
+    let stride: u64 = 4
+    let lag = lag_lo
+    while lag <= lag_hi {
+        let c = ddo_norm_corr(ring, mask, anchor, win, lag, 2, backward)
+        if c > best_c { best_c = c; best_lag = lag }
+        lag += stride
+    }
+    let f_lo = if best_lag > lag_lo + stride { best_lag - stride } else { lag_lo }
+    let f_hi = std.num.min(lag_hi, best_lag + stride)
+    let fine_lag = best_lag; let fine_c: f64 = -1.0
+    for l in f_lo..(f_hi + 1) {
+        let c = ddo_norm_corr(ring, mask, anchor, win, l, 1, backward)
+        if c > fine_c { fine_c = c; fine_lag = l }
+    }
+    (fine_lag, fine_c)
+}
+
+/// Order-16 `f64` Levinson-Durbin LPC with strictly clamped reflection coefficients `|k| <= 0.98`.
+@budget(max_heap_allocs: 0)
+priv fn ddo_lpc_predict(ring: [f32], mask: u64, anchor: u64, ctx_len: u64, gap: u64,
+    cap_amp: f64, backward: bool, mut out: Vec<f32>) {
+    let cap = mask + 1
+    let p = DDO_LPC_ORDER
+    let r: [f64; 17] = [0.0; 17]
+    let n = std.num.max(ctx_len, p + 4)
+    for lag in 0..(p + 1) {
+        let acc: f64 = 0.0
+        for i in lag..n {
+            let (x0, x1) = if backward {
+                (ring[(anchor + i) & mask].to_f64(), ring[(anchor + i - lag) & mask].to_f64())
+            } else {
+                let b = anchor + cap - n
+                (ring[(b + i) & mask].to_f64(), ring[(b + i - lag) & mask].to_f64())
+            }
+            acc += x0 * x1
+        }
+        r[lag] = acc
+    }
+    if r[0] <= 1.0e-12 {
+        for m in 0..gap { out[m] = 0.0 }
+        return
+    }
+    r[0] = r[0] * 1.0001
+    let a: [f64; 17] = [0.0; 17]
+    let tmp: [f64; 17] = [0.0; 17]
+    let err = r[0]
+    for m in 1..(p + 1) {
+        let acc = r[m]
+        for j in 1..m { acc += a[j] * r[m - j] }
+        let k = clamp_f64(-acc / std.f64.max(err, 1.0e-18), -DDO_K_CLAMP, DDO_K_CLAMP)
+        for j in 1..m { tmp[j] = a[j] + k * a[m - j] }
+        for j in 1..m { a[j] = tmp[j] }
+        a[m] = k
+        err = err * (1.0 - k * k)
+        if err <= 1.0e-18 { break }
+    }
+    let hist: [f64; 16] = [0.0; 16]
+    for j in 0..p {
+        hist[j] = if backward {
+            ring[(anchor + j) & mask].to_f64()
+        } else {
+            ring[(anchor + cap - 1 - j) & mask].to_f64()
+        }
+    }
+    for m in 0..gap {
+        let pred: f64 = 0.0
+        for j in 0..p { pred -= a[j + 1] * hist[j] }
+        let y = clamp_f64(pred, -cap_amp, cap_amp)
+        let idx = if backward { gap - 1 - m } else { m }
+        out[idx] = y.to_f32()
+        let j = p - 1
+        while j > 0 { hist[j] = hist[j - 1]; j -= 1 }
+        hist[0] = y
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ddo_build_repair(mut c: DdoChan, rd: u64, gap: u64, pre_avail: u64, post_avail: u64,
+    lag_lo: u64, lag_hi_pre: u64, lag_hi_post: u64, lpc_win: u64, cap_amp: f64) {
+    let mask = c.mask; let cap = mask + 1
+    let b = (rd + gap) & mask
+    let win_pre = std.num.min(pre_avail / 2, lpc_win)
+    let hi_pre = std.num.min(lag_hi_pre, if pre_avail > win_pre + 4 { pre_avail - win_pre - 2 } else { 0 })
+    let (tp, cp) = ddo_find_period(c.ring.view_of(), mask, rd, win_pre, lag_lo, hi_pre, false)
+    if tp > 0 && cp >= 0.72 {
+        let seam = c.ring[(rd + cap - 1) & mask] - c.ring[(rd + cap - 1 - tp) & mask]
+        for m in 0..gap {
+            let src = c.ring[(rd + cap - tp + (m % tp)) & mask]
+            let w = if m < 12 { 1.0 - (m.to_f32() / 12.0) } else { 0.0 }
+            c.fwd[m] = src + seam * w
+        }
+    } else {
+        ddo_lpc_predict(c.ring.view_of(), mask, rd, std.num.min(pre_avail, lpc_win), gap, cap_amp, false, mut c.fwd)
+    }
+    let win_post = std.num.min(post_avail / 2, lpc_win)
+    let hi_post = std.num.min(lag_hi_post, if post_avail > win_post + 4 { post_avail - win_post - 2 } else { 0 })
+    let (tq, cq) = ddo_find_period(c.ring.view_of(), mask, b, win_post, lag_lo, hi_post, true)
+    let use_bwd_pitch = tq > 0 && cq >= 0.72
+    if use_bwd_pitch {
+        let seam = c.ring[b] - c.ring[(b + tq) & mask]
+        for m in 0..gap {
+            let k = gap - 1 - m
+            let src = c.ring[(b + tq - 1 - (k % tq)) & mask]
+            let w = if k < 12 { 1.0 - (k.to_f32() / 12.0) } else { 0.0 }
+            c.bwd[m] = src + seam * w
+        }
+    } else if tp > 0 && cp >= 0.85 && post_avail > tp + 4 {
+        // Reuse the strong pre-gap pitch period for backward continuation when post window is short.
+        let seam = c.ring[b] - c.ring[(b + tp) & mask]
+        for m in 0..gap {
+            let k = gap - 1 - m
+            let src = c.ring[(b + tp - 1 - (k % tp)) & mask]
+            let w = if k < 12 { 1.0 - (k.to_f32() / 12.0) } else { 0.0 }
+            c.bwd[m] = src + seam * w
+        }
+    } else {
+        ddo_lpc_predict(c.ring.view_of(), mask, b, std.num.min(post_avail, lpc_win), gap, cap_amp, true, mut c.bwd)
+    }
+    let inv_g = std.f32.PI / (gap + 1).to_f32()
+    for m in 0..gap {
+        let w = 0.5 * (1.0 - std.f32.cos((m + 1).to_f32() * inv_g))
+        let y = c.fwd[m] * (1.0 - w) + c.bwd[m] * w
+        c.rep[m] = clamp_f32(y, -cap_amp.to_f32(), cap_amp.to_f32())
+    }
+    c.rep_pos = 0; c.rep_len = gap
+}
+
+/// Real-time audio dropout and micro-gap repair (`Module` + `Effect`).
+pub struct LiveDeDropout {
+    priv spec: LiveDeDropoutSpec
+    priv rate: SampleRate
+    priv ch_l: DdoChan
+    priv ch_r: DdoChan
+    priv dry: DryLine
+    priv lat: u64
+    priv hist_smp: u64
+    priv min_gap: u64
+    priv max_gap: u64
+    priv post_chk: u64
+    priv pre_near: u64
+    priv lag_lo: u64
+    priv lag_hi_pre: u64
+    priv lag_hi_post: u64
+    priv lpc_win: u64
+    priv drop_ratio: f32
+    priv post_ratio: f32
+    priv env_a: f32
+    priv active: bool
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ddo_recalc(mut e: LiveDeDropout) {
+    let s = e.spec
+    let sens = peq_san_f32(s.sensitivity, 0.65, 0.0, 1.0)
+    let mg_ms = peq_san_f32(s.max_gap_ms, 25.0, 1.0, DDO_MAX_GAP_CAP_MS)
+    let md_db = peq_san_f32(s.min_drop_db, 30.0, 18.0, 60.0)
+    e.active = sens > 1.0e-4
+    e.min_gap = std.num.max(8u64, e.rate.frames_ms(DDO_MIN_GAP_MS))
+    let cap_gap = std.num.max(e.min_gap, e.rate.frames_ms(DDO_MAX_GAP_CAP_MS))
+    e.max_gap = std.num.max(e.min_gap, std.num.min(cap_gap, e.rate.frames_ms(mg_ms)))
+    e.post_chk = std.num.max(16u64, e.rate.frames_ms(6.0))
+    e.pre_near = std.num.max(16u64, e.rate.frames_ms(6.0))
+    e.lag_lo = std.num.max(16u64, e.rate.frames_ms(1.0))
+    e.lag_hi_pre = std.num.max(e.lag_lo + 8, e.rate.frames_ms(19.0))
+    e.lag_hi_post = std.num.max(e.lag_lo + 8, e.rate.frames_ms(11.0))
+    e.lpc_win = std.num.max(64u64, e.rate.frames_ms(10.0))
+    // Higher sensitivity slightly relaxes the flanking recovery and drop threshold.
+    let eff_db = std.f32.max(16.0, md_db - (sens - 0.5) * 6.0)
+    e.drop_ratio = db_to_lin(-eff_db)
+    e.post_ratio = 0.35 - 0.18 * sens
+    e.env_a = e.rate.smooth_alpha(12.0, 1)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+priv struct DdoConfig {
+    priv lat: u64
+    priv hist_smp: u64
+    priv min_gap: u64
+    priv max_gap: u64
+    priv pre_near: u64
+    priv post_chk: u64
+    priv lag_lo: u64
+    priv lag_hi_pre: u64
+    priv lag_hi_post: u64
+    priv lpc_win: u64
+    priv drop_ratio: f32
+    priv post_ratio: f32
+    priv env_a: f32
+    priv active: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ddo_step_chan(mut c: DdoChan, x_in: f32, cfg: DdoConfig) -> (f32, bool) {
+    let lat = cfg.lat; let hist_smp = cfg.hist_smp; let min_gap = cfg.min_gap; let max_gap = cfg.max_gap
+    let pre_near = cfg.pre_near; let post_chk = cfg.post_chk; let lag_lo = cfg.lag_lo
+    let lag_hi_pre = cfg.lag_hi_pre; let lag_hi_post = cfg.lag_hi_post; let lpc_win = cfg.lpc_win
+    let drop_ratio = cfg.drop_ratio; let post_ratio = cfg.post_ratio; let env_a = cfg.env_a; let active = cfg.active
+    let mask = c.mask; let cap = mask + 1
+    c.ring[c.wr] = x_in
+    let rd = (c.wr + cap - lat) & mask
+    c.wr = (c.wr + 1) & mask
+    c.total += 1
+    if c.total <= lat { return (0.0, false) }
+    let raw = c.ring[rd]
+    if c.rep_pos < c.rep_len {
+        let y = c.rep[c.rep_pos]
+        c.rep_pos += 1
+        return (y, true)
+    }
+    if c.cooldown > 0 {
+        c.cooldown -= 1
+        c.pre_sq = c.pre_sq + env_a * (raw * raw - c.pre_sq)
+        return (raw, false)
+    }
+    let past_avail = std.num.min(c.total - lat - 1, hist_smp)
+    let pre_rms = std.f32.sqrt(std.f32.max(c.pre_sq, 0.0))
+    if active && past_avail >= pre_near && pre_rms > DDO_ACTIVE_FLOOR {
+        let thr = pre_rms * drop_ratio
+        // Fast 3-point rejection avoids scanning on ordinary low-frequency zero crossings.
+        if raw.abs() <= thr
+            && c.ring[(rd + (min_gap >> 1)) & mask].abs() <= thr
+            && c.ring[(rd + min_gap - 1) & mask].abs() <= thr {
+            let run: u64 = 0
+            let lim = std.num.min(max_gap + 1, if lat > post_chk { lat - post_chk } else { 0 })
+            while run < lim && c.ring[(rd + run) & mask].abs() <= thr { run += 1 }
+            if run > max_gap {
+                // Natural pause or extended silence: skip without repairing.
+                c.cooldown = run - 1
+            } else if run >= min_gap && run + post_chk <= lat {
+                let near_rms = ddo_rms_range(c.ring.view_of(), mask, rd + cap - pre_near, pre_near)
+                let post_rms = ddo_rms_range(c.ring.view_of(), mask, rd + run, post_chk)
+                let ref_rms = std.f32.min(near_rms, post_rms)
+                if near_rms >= pre_rms * 0.45 && post_rms >= pre_rms * post_ratio && ref_rms > DDO_ACTIVE_FLOOR {
+                    let gap_rms = ddo_rms_range(c.ring.view_of(), mask, rd, run)
+                    if gap_rms <= ref_rms * drop_ratio * 1.25 {
+                        let post_avail = lat - run
+                        let cap_amp = (std.f32.max(near_rms, post_rms) * 3.5).to_f64()
+                        ddo_build_repair(mut c, rd, run, past_avail, post_avail, lag_lo, lag_hi_pre, lag_hi_post, lpc_win, cap_amp)
+                        let y = c.rep[0]
+                        c.rep_pos = 1
+                        return (y, true)
+                    }
+                }
+            }
+        }
+    }
+    c.pre_sq = c.pre_sq + env_a * (raw * raw - c.pre_sq)
+    (raw, false)
+}
+
+/// Creates a new [[LiveDeDropout]]; call `prepare` before `process`.
+pub fn LiveDeDropout.new(spec: LiveDeDropoutSpec) -> LiveDeDropout {
+    let rate = SampleRate.studio()
+    let lat = rate.frames_ms(DDO_LAT_MS)
+    let e = LiveDeDropout {
+        spec, rate, ch_l: ddo_chan_new(), ch_r: ddo_chan_new(), dry: DryLine.new(),
+        lat, hist_smp: rate.frames_ms(DDO_HIST_MS),
+        min_gap: 24, max_gap: 1200, post_chk: 288, pre_near: 288,
+        lag_lo: 48, lag_hi_pre: 912, lag_hi_post: 528, lpc_win: 480,
+        drop_ratio: 0.0316, post_ratio: 0.23, env_a: 0.0017, active: true,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    ddo_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates dropout-repair parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeDropout.set_spec(mut e: LiveDeDropout, spec: LiveDeDropoutSpec) { e.spec = spec; ddo_recalc(mut e) }
+
+/// Returns the current [[LiveDeDropoutSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeDropout.spec(e: LiveDeDropout) -> LiveDeDropoutSpec { e.spec }
+
+impl Module for LiveDeDropout {
+    fn prepare(mut e: LiveDeDropout, spec: StreamSpec) {
+        e.rate = spec.rate
+        let lat = spec.rate.frames_ms(DDO_LAT_MS)
+        let hist = spec.rate.frames_ms(DDO_HIST_MS)
+        let cap = fft_next_pow2(lat + hist + 128)
+        let max_rep = spec.rate.frames_ms(DDO_MAX_GAP_CAP_MS) + 16
+        e.lat = lat; e.hist_smp = hist
+        ddo_chan_prepare(mut e.ch_l, cap, max_rep)
+        ddo_chan_prepare(mut e.ch_r, cap, max_rep)
+        e.dry.prepare(lat.to_u32())
+        e.ready = true; ddo_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: LiveDeDropout, _seed: u64) {
+        ddo_chan_reset(mut e.ch_l); ddo_chan_reset(mut e.ch_r)
+        e.dry.reset(); e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: LiveDeDropout, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "max_gap_ms", label: "Max Gap", lo: 1.0, hi: 35.0, nominal: s.max_gap_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "min_drop_db", label: "Min Drop", lo: 18.0, hi: 60.0, nominal: s.min_drop_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "audition_delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.audition_delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: LiveDeDropout, v: [f32]) {
+        if v.len() < 6 { return }
+        let s = e.spec
+        s.sensitivity = v[0]; s.max_gap_ms = v[1]; s.min_drop_db = v[2]; s.mix = v[3]
+        s.audition_delta = v[4] >= 0.5; s.bypass = v[5] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeDropout {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeDropout, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.ch_l.pre_sq = denorm_guard(e.ch_l.pre_sq)
+            e.ch_r.pre_sq = denorm_guard(e.ch_r.pre_sq)
+        }
+        let cfg = DdoConfig {
+            lat: e.lat, hist_smp: e.hist_smp, min_gap: e.min_gap, max_gap: e.max_gap,
+            pre_near: e.pre_near, post_chk: e.post_chk, lag_lo: e.lag_lo,
+            lag_hi_pre: e.lag_hi_pre, lag_hi_post: e.lag_hi_post, lpc_win: e.lpc_win,
+            drop_ratio: e.drop_ratio, post_ratio: e.post_ratio, env_a: e.env_a, active: e.active,
+        }
+        let mtgt = e.mix_tgt; let ma = e.mix_a; let bypass = e.spec.bypass; let delta = e.spec.audition_delta
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let (wl, rl) = ddo_step_chan(mut e.ch_l, clamp_f32(xl, -DDO_IN_CLAMP, DDO_IN_CLAMP), cfg)
+            let (wr, rr) = ddo_step_chan(mut e.ch_r, clamp_f32(xr, -DDO_IN_CLAMP, DDO_IN_CLAMP), cfg)
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl; io.r[i] = dr
+            } else {
+                let yl = if delta { if rl { wl - clamp_f32(dl, -DDO_IN_CLAMP, DDO_IN_CLAMP) } else { 0.0 } } else if rl { wl } else { dl }
+                let yr = if delta { if rr { wr - clamp_f32(dr, -DDO_IN_CLAMP, DDO_IN_CLAMP) } else { 0.0 } } else if rr { wr } else { dr }
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = if rl || delta { arr_flush_out(yl) } else { dl }
+                    io.r[i] = if rr || delta { arr_flush_out(yr) } else { dr }
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + yl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + yr * mx)
+                }
+            }
+        }
+    }
+    fn latency(e: LiveDeDropout) -> u32 { e.lat.to_u32() }
+    fn tail_s(e: LiveDeDropout) -> f32 { (e.lat.to_f64() / e.rate.hz()).to_f32() }
+}

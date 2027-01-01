@@ -1,0 +1,526 @@
+/// Two zero-latency, zero-allocation analog-inspired dynamics processors:
+/// [[FetComp]] (ultra-fast discrete-FET feedback compressor/limiter with `Slam`)
+/// and [[OptoComp]] (electro-optical leveling amplifier with dual-stage
+/// photoresistor memory release).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const FTC_IN_CLAMP: f32 = 32.0
+priv const FTC_DB_TO_LOG2: f32 = 0.16609640
+priv const FTC_LOG2_TO_DB: f32 = 6.02059991
+priv const FTC_BW_Q: f32 = 0.70710678
+priv const FTC_DC_HZ: f32 = 12.0
+
+/// Ratio selector for [[FetComp]].
+@derive(Copy, Eq, Show)
+pub enum FetRatio {
+    /// 4:1 general tracking compression.
+    R4
+    /// 8:1 firm transient control.
+    R8
+    /// 12:1 aggressive peak clamping.
+    R12
+    /// 20:1 hard FET limiting.
+    R20
+    /// Shifted-bias all-in mode with transient overshoot and punchy sustain grit.
+    Slam
+}
+
+/// Configuration for [[FetComp]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct FetCompSpec {
+    /// Input drive gain in dB (`-24..=36`) pushing into the fixed FET threshold.
+    pub input_db: f32 = 12.0
+    /// Output makeup/trim gain in dB (`-36..=24`).
+    pub output_db: f32 = -6.0
+    /// Attack time in ms (`0.02..=0.8`, i.e. `20..800 us`).
+    pub attack_ms: f32 = 0.2
+    /// Release time in ms (`50..=1100`).
+    pub release_ms: f32 = 180.0
+    /// Sidechain highpass cutoff in Hz (`0..=400`; `<= 10` disables).
+    pub sc_hp_hz: f32 = 0.0
+    /// Discrete-stage 2nd/3rd-harmonic saturation in `0..=1`.
+    pub drive: f32 = 0.2
+    /// Stereo detector linking in `0..=1` (`0` = dual-mono, `1` = linked).
+    pub stereo_link: f32 = 1.0
+    /// Parallel dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Compression ratio or `Slam` mode.
+    pub ratio: FetRatio = .R4
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Forward, punchy vocal tracking preset.
+pub fn FetCompSpec.vocal_punch() -> FetCompSpec {
+    FetCompSpec { input_db: 14.0, output_db: -6.0, attack_ms: 0.35, release_ms: 140.0, sc_hp_hz: 90.0, drive: 0.22, ratio: .R4 }
+}
+
+/// Snappy snare preset letting the initial stick hit poke through.
+pub fn FetCompSpec.snare_crack() -> FetCompSpec {
+    FetCompSpec { input_db: 18.0, output_db: -8.0, attack_ms: 0.65, release_ms: 95.0, sc_hp_hz: 110.0, drive: 0.35, ratio: .R8 }
+}
+
+/// Tight, fast bass-locking preset.
+pub fn FetCompSpec.bass_lock() -> FetCompSpec {
+    FetCompSpec { input_db: 16.0, output_db: -7.0, attack_ms: 0.12, release_ms: 220.0, sc_hp_hz: 45.0, drive: 0.28, ratio: .R12 }
+}
+
+/// Aggressive shifted-bias parallel drum-room preset.
+pub fn FetCompSpec.parallel_slam() -> FetCompSpec {
+    FetCompSpec { input_db: 22.0, output_db: -10.0, attack_ms: 0.04, release_ms: 110.0, sc_hp_hz: 70.0, drive: 0.55, mix: 0.45, ratio: .Slam }
+}
+
+/// Zero-latency discrete-FET feedback compressor/limiter (`Module` + `Effect`).
+pub struct FetComp {
+    priv spec: FetCompSpec
+    priv rate: SampleRate
+    priv sc_hp_l: RateBiquad
+    priv sc_hp_r: RateBiquad
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv in_g: f32
+    priv out_g: f32
+    priv thr_db: f32
+    priv slope: f32
+    priv knee_db: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv lag_a: f32
+    priv drive: f32
+    priv link: f32
+    priv gr_l: f32
+    priv gr_r: f32
+    priv lag_l: f32
+    priv lag_r: f32
+    priv g_prev_l: f32
+    priv g_prev_r: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv use_hp: bool
+    priv slam: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ftc_soft_over(u: f32, knee: f32) -> f32 {
+    let hk = 0.5 * knee
+    if u <= -hk { 0.0 } else if u >= hk { u } else { let t = u + hk; t * t / (2.0 * knee + 1.0e-6) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ftc_ratio_to_f32(r: FetRatio) -> f32 {
+    match r { .R4 => 0.0, .R8 => 1.0, .R12 => 2.0, .R20 => 3.0, .Slam => 4.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ftc_ratio_from_f32(v: f32) -> FetRatio {
+    if v < 0.5 { .R4 } else if v < 1.5 { .R8 } else if v < 2.5 { .R12 } else if v < 3.5 { .R20 } else { .Slam }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ftc_sat(x: f32, amt: f32, bias: f32) -> f32 {
+    if x == 0.0 || amt <= 1.0e-5 { return x }
+    let g = 1.0 + amt * 2.2
+    let b = bias * amt
+    let y = tanh7(x * g + b) - tanh7(b)
+    y / g
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ftc_recalc(mut e: FetComp) {
+    let s = e.spec
+    let in_db = peq_san_f32(s.input_db, 12.0, -24.0, 36.0)
+    let out_db = peq_san_f32(s.output_db, -6.0, -36.0, 24.0)
+    let att_ms = peq_san_f32(s.attack_ms, 0.2, 0.02, 0.8)
+    let rel_ms = peq_san_f32(s.release_ms, 180.0, 50.0, 1100.0)
+    let hp_hz = peq_san_f32(s.sc_hp_hz, 0.0, 0.0, 400.0)
+    e.in_g = db_to_lin(in_db)
+    e.out_g = db_to_lin(out_db)
+    e.drive = peq_san_f32(s.drive, 0.2, 0.0, 1.0)
+    e.link = peq_san_f32(s.stereo_link, 1.0, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+    let (thr, r_val, knee, is_slam): (f32, f32, f32, bool) = match s.ratio {
+        .R4 => (-18.0, 4.0, 2.5, false)
+        .R8 => (-16.0, 8.0, 2.0, false)
+        .R12 => (-14.5, 12.0, 1.5, false)
+        .R20 => (-13.0, 20.0, 1.0, false)
+        .Slam => (-24.0, 20.0, 1.5, true)
+    }
+    e.thr_db = thr
+    e.slope = 1.0 - 1.0 / r_val
+    e.knee_db = knee
+    e.slam = is_slam
+    let sr = e.rate.hz_f32()
+    e.att_a = clamp_f32(1.0 - fast_exp(-1.0 / std.f32.max(att_ms * 0.001 * sr, 0.05)), 1.0e-5, 1.0)
+    let rel_eff = if is_slam { rel_ms * 0.75 } else { rel_ms }
+    e.rel_a = clamp_f32(1.0 - fast_exp(-1.0 / std.f32.max(rel_eff * 0.001 * sr, 1.0)), 1.0e-6, 1.0)
+    e.lag_a = clamp_f32(1.0 - fast_exp(-1.0 / std.f32.max(0.00045 * sr, 1.0)), 1.0e-4, 1.0)
+    e.use_hp = hp_hz > 10.0
+    if e.use_hp {
+        let hp = RateBiquad.highpass(e.rate, hp_hz, FTC_BW_Q)
+        e.sc_hp_l.set_coeffs(hp)
+        e.sc_hp_r.set_coeffs(hp)
+    }
+}
+
+/// Creates a new [[FetComp]]; call `prepare` before `process`.
+pub fn FetComp.new(spec: FetCompSpec) -> FetComp {
+    let id = RateBiquad.identity()
+    let e = FetComp {
+        spec, rate: SampleRate.studio(),
+        sc_hp_l: id, sc_hp_r: id, dc_l: RateDc.new(), dc_r: RateDc.new(),
+        in_g: 4.0, out_g: 0.5, thr_db: -18.0, slope: 0.75, knee_db: 2.5,
+        att_a: 0.1, rel_a: 0.0001, lag_a: 0.04, drive: 0.2, link: 1.0,
+        gr_l: 0.0, gr_r: 0.0, lag_l: 0.0, lag_r: 0.0, g_prev_l: 1.0, g_prev_r: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, use_hp: false, slam: false, ready: false,
+    }
+    ftc_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates FET compressor parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn FetComp.set_spec(mut e: FetComp, spec: FetCompSpec) { e.spec = spec; ftc_recalc(mut e) }
+
+/// Returns the current [[FetCompSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn FetComp.spec(e: FetComp) -> FetCompSpec { e.spec }
+
+impl Module for FetComp {
+    fn prepare(mut e: FetComp, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dc_l.prepare(spec.rate, FTC_DC_HZ); e.dc_r.prepare(spec.rate, FTC_DC_HZ)
+        e.ready = true
+        ftc_recalc(mut e)
+        e.reset(spec.seed)
+    }
+    fn reset(mut e: FetComp, _seed: u64) {
+        e.sc_hp_l.reset(); e.sc_hp_r.reset(); e.dc_l.reset(); e.dc_r.reset()
+        e.gr_l = 0.0; e.gr_r = 0.0; e.lag_l = 0.0; e.lag_r = 0.0
+        e.g_prev_l = 1.0; e.g_prev_r = 1.0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: FetComp, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "input_db", label: "Input", lo: -24.0, hi: 36.0, nominal: s.input_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -36.0, hi: 24.0, nominal: s.output_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.02, hi: 0.8, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 50.0, hi: 1100.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "sc_hp_hz", label: "SC HP", lo: 0.0, hi: 400.0, nominal: s.sc_hp_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_link", label: "Link", lo: 0.0, hi: 1.0, nominal: s.stereo_link, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 0.0, hi: 4.0, nominal: ftc_ratio_to_f32(s.ratio), scale: .Choice, role: .Mix, choices: "4:1|8:1|12:1|20:1|Slam" })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: FetComp, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.input_db = v[0]; s.output_db = v[1]; s.attack_ms = v[2]; s.release_ms = v[3]
+        s.sc_hp_hz = v[4]; s.drive = v[5]; s.stereo_link = v[6]; s.mix = v[7]
+        s.ratio = ftc_ratio_from_f32(v[8]); s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for FetComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: FetComp, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.sc_hp_l.flush(); e.sc_hp_r.flush(); e.dc_l.flush(); e.dc_r.flush()
+            e.gr_l = denorm_guard(e.gr_l); e.gr_r = denorm_guard(e.gr_r)
+            e.lag_l = denorm_guard(e.lag_l); e.lag_r = denorm_guard(e.lag_r)
+        }
+        let in_g = e.in_g; let out_g = e.out_g; let thr = e.thr_db
+        let slope = e.slope; let knee = e.knee_db; let att_a = e.att_a; let rel_a = e.rel_a
+        let lag_a = e.lag_a; let drv = e.drive; let link = e.link
+        let use_hp = e.use_hp; let slam = e.slam; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -FTC_IN_CLAMP, FTC_IN_CLAMP) * in_g
+            let ir = clamp_f32(xr, -FTC_IN_CLAMP, FTC_IN_CLAMP) * in_g
+            // Feedback sidechain senses the attenuated signal; implicit closed-loop update
+            // preserves exact R:1 steady state with zero oscillation even at 20 us attack.
+            let fbl = il * e.g_prev_l; let fbr = ir * e.g_prev_r
+            let scl = if use_hp { e.sc_hp_l.step(fbl) } else { fbl }
+            let scr = if use_hp { e.sc_hp_r.step(fbr) } else { fbr }
+            let dbl = if scl.abs() > 1.0e-6 { fast_log2(scl.abs()) * FTC_LOG2_TO_DB + e.gr_l } else { -120.0 }
+            let dbr = if scr.abs() > 1.0e-6 { fast_log2(scr.abs()) * FTC_LOG2_TO_DB + e.gr_r } else { -120.0 }
+            let dbm = std.f32.max(dbl, dbr)
+            let dl = dbl + link * (dbm - dbl); let dr = dbr + link * (dbm - dbr)
+            let tl = clamp_f32(ftc_soft_over(dl - thr, knee) * slope, 0.0, 48.0)
+            let tr = clamp_f32(ftc_soft_over(dr - thr, knee) * slope, 0.0, 48.0)
+            let al = if tl > e.gr_l { att_a } else { rel_a }
+            let ar = if tr > e.gr_r { att_a } else { rel_a }
+            e.gr_l = e.gr_l + al * (tl - e.gr_l)
+            e.gr_r = e.gr_r + ar * (tr - e.gr_r)
+            let (gl_db, gr_db) = if slam {
+                // Shifted-bias lag lets the leading transient spike before clamping harder.
+                let la_l = if e.gr_l > e.lag_l { lag_a } else { rel_a * 0.5 }
+                let la_r = if e.gr_r > e.lag_r { lag_a } else { rel_a * 0.5 }
+                e.lag_l = e.lag_l + la_l * (e.gr_l - e.lag_l)
+                e.lag_r = e.lag_r + la_r * (e.gr_r - e.lag_r)
+                (0.55 * e.gr_l + 0.55 * e.lag_l, 0.55 * e.gr_r + 0.55 * e.lag_r)
+            } else { (e.gr_l, e.gr_r) }
+            let gl = if gl_db <= 1.0e-5 { 1.0 } else { fast_exp2(-gl_db * FTC_DB_TO_LOG2) }
+            let gr = if gr_db <= 1.0e-5 { 1.0 } else { fast_exp2(-gr_db * FTC_DB_TO_LOG2) }
+            e.g_prev_l = gl; e.g_prev_r = gr
+            let grit_l = clamp_f32(drv + (if slam { 0.30 } else { 0.08 }) * (gl_db * 0.04), 0.0, 1.0)
+            let grit_r = clamp_f32(drv + (if slam { 0.30 } else { 0.08 }) * (gr_db * 0.04), 0.0, 1.0)
+            let bias = if slam { 0.22 } else { 0.11 }
+            let wl = e.dc_l.step(ftc_sat(il * gl, grit_l, bias)) * out_g
+            let wr = e.dc_r.step(ftc_sat(ir * gr, grit_r, bias)) * out_g
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                let mg = std.f32.max(gl_db, gr_db)
+                if mg > 0.01 { m.record(i, mg * mx) }
+            }
+        }
+    }
+    fn latency(_e: FetComp) -> u32 { 0u32 }
+    fn tail_s(_e: FetComp) -> f32 { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// OptoComp: electro-optical dual-time-constant leveling amplifier
+// ---------------------------------------------------------------------------
+
+priv const OPC_IN_CLAMP: f32 = 32.0
+priv const OPC_HF_HZ: f32 = 2500.0
+priv const OPC_DC_HZ: f32 = 12.0
+
+/// Operating mode for [[OptoComp]].
+@derive(Copy, Eq, Show)
+pub enum OptoMode {
+    /// Smooth ~3:1 wide soft-knee leveling.
+    Compress
+    /// Firmer ~10:1 optical peak limiting.
+    Limit
+}
+
+/// Configuration for [[OptoComp]] (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct OptoCompSpec {
+    /// Peak-reduction sensitivity in `0..=1` (`0` = no gain reduction).
+    pub peak_reduction: f32 = 0.5
+    /// Output makeup gain in dB (`-24..=30`).
+    pub gain_db: f32 = 0.0
+    /// Sidechain high-shelf sensitivity in `0..=1` (`0..+12 dB` at `2.5 kHz`).
+    pub hf_emphasis: f32 = 0.25
+    /// Gentle even-harmonic tube makeup warmth in `0..=1`.
+    pub warmth: f32 = 0.2
+    /// Parallel dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// `Compress` (~3:1) or `Limit` (~10:1).
+    pub mode: OptoMode = .Compress
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Smooth vocal-leveling preset with gentle presence emphasis.
+pub fn OptoCompSpec.vocal_leveler() -> OptoCompSpec {
+    OptoCompSpec { peak_reduction: 0.55, gain_db: 4.0, hf_emphasis: 0.35, warmth: 0.25, mode: .Compress }
+}
+
+/// Round, even bass-guitar leveling preset.
+pub fn OptoCompSpec.warm_bass() -> OptoCompSpec {
+    OptoCompSpec { peak_reduction: 0.62, gain_db: 5.0, hf_emphasis: 0.1, warmth: 0.4, mode: .Compress }
+}
+
+/// Firm optical peak-limiting preset.
+pub fn OptoCompSpec.gentle_limit() -> OptoCompSpec {
+    OptoCompSpec { peak_reduction: 0.5, gain_db: 3.0, hf_emphasis: 0.3, warmth: 0.2, mode: .Limit }
+}
+
+/// Subtle program-leveling preset for narration and acoustic buses.
+pub fn OptoCompSpec.broadcast_glue() -> OptoCompSpec {
+    OptoCompSpec { peak_reduction: 0.45, gain_db: 2.5, hf_emphasis: 0.2, warmth: 0.15, mode: .Compress }
+}
+
+/// Zero-latency electro-optical leveling amplifier (`Module` + `Effect`).
+pub struct OptoComp {
+    priv spec: OptoCompSpec
+    priv rate: SampleRate
+    priv hs_l: RateBiquad
+    priv hs_r: RateBiquad
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv pr: f32
+    priv thr_db: f32
+    priv slope: f32
+    priv knee_db: f32
+    priv out_g: f32
+    priv warmth: f32
+    priv rms_a: f32
+    priv att_a: f32
+    priv rel_fast_a: f32
+    priv slow_chg_a: f32
+    priv rel_slow_a: f32
+    priv mem_chg_a: f32
+    priv mem_rel_a: f32
+    priv rms_sq: f32
+    priv gr_fast: f32
+    priv gr_slow: f32
+    priv mem: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn opc_recalc(mut e: OptoComp) {
+    let s = e.spec
+    let pr = peq_san_f32(s.peak_reduction, 0.5, 0.0, 1.0)
+    let hf = peq_san_f32(s.hf_emphasis, 0.25, 0.0, 1.0)
+    e.pr = pr
+    e.thr_db = 2.0 - pr * 46.0
+    let (r_val, knee): (f32, f32) = match s.mode { .Compress => (3.0, 12.0), .Limit => (10.0, 4.0) }
+    e.slope = 1.0 - 1.0 / r_val
+    e.knee_db = knee
+    e.out_g = db_to_lin(peq_san_f32(s.gain_db, 0.0, -24.0, 30.0))
+    e.warmth = peq_san_f32(s.warmth, 0.2, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+    let hs = RateBiquad.high_shelf(e.rate, OPC_HF_HZ, FTC_BW_Q, hf * 12.0)
+    e.hs_l.set_coeffs(hs); e.hs_r.set_coeffs(hs)
+    e.rms_a = e.rate.smooth_alpha(4.0, 1)
+    e.att_a = e.rate.smooth_alpha(8.0, 1)
+    e.rel_fast_a = e.rate.smooth_alpha(60.0, 1)
+    e.slow_chg_a = e.rate.smooth_alpha(300.0, 1)
+    e.mem_chg_a = e.rate.smooth_alpha(550.0, 1)
+    e.mem_rel_a = e.rate.smooth_alpha(3000.0, 1)
+    e.rel_slow_a = e.rate.smooth_alpha(500.0 + 4000.0 * e.mem, 1)
+}
+
+/// Creates a new [[OptoComp]]; call `prepare` before `process`.
+pub fn OptoComp.new(spec: OptoCompSpec) -> OptoComp {
+    let id = RateBiquad.identity()
+    let e = OptoComp {
+        spec, rate: SampleRate.studio(),
+        hs_l: id, hs_r: id, dc_l: RateDc.new(), dc_r: RateDc.new(),
+        pr: 0.5, thr_db: -21.0, slope: 0.6667, knee_db: 12.0, out_g: 1.0, warmth: 0.2,
+        rms_a: 0.005, att_a: 0.002, rel_fast_a: 0.0003, slow_chg_a: 0.00007,
+        rel_slow_a: 0.00004, mem_chg_a: 0.00004, mem_rel_a: 0.000007,
+        rms_sq: 0.0, gr_fast: 0.0, gr_slow: 0.0, mem: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    opc_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates optical compressor parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn OptoComp.set_spec(mut e: OptoComp, spec: OptoCompSpec) { e.spec = spec; opc_recalc(mut e) }
+
+/// Returns the current [[OptoCompSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn OptoComp.spec(e: OptoComp) -> OptoCompSpec { e.spec }
+
+impl Module for OptoComp {
+    fn prepare(mut e: OptoComp, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dc_l.prepare(spec.rate, OPC_DC_HZ); e.dc_r.prepare(spec.rate, OPC_DC_HZ)
+        e.ready = true; opc_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: OptoComp, _seed: u64) {
+        e.hs_l.reset(); e.hs_r.reset(); e.dc_l.reset(); e.dc_r.reset()
+        e.rms_sq = 0.0; e.gr_fast = 0.0; e.gr_slow = 0.0; e.mem = 0.0
+        e.rel_slow_a = e.rate.smooth_alpha(500.0, 1); e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: OptoComp, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "peak_reduction", label: "Peak Red", lo: 0.0, hi: 1.0, nominal: s.peak_reduction, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "gain_db", label: "Gain", lo: -24.0, hi: 30.0, nominal: s.gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "hf_emphasis", label: "HF Emph", lo: 0.0, hi: 1.0, nominal: s.hf_emphasis, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "warmth", label: "Warmth", lo: 0.0, hi: 1.0, nominal: s.warmth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: if s.mode is .Limit { 1.0 } else { 0.0 }, scale: .Choice, role: .Mix, choices: "Compress|Limit" })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: OptoComp, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = e.spec
+        s.peak_reduction = v[0]; s.gain_db = v[1]; s.hf_emphasis = v[2]; s.warmth = v[3]; s.mix = v[4]
+        s.mode = if v[5] >= 0.5 { .Limit } else { .Compress }; s.bypass = v[6] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for OptoComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: OptoComp, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hs_l.flush(); e.hs_r.flush(); e.dc_l.flush(); e.dc_r.flush()
+            e.rms_sq = denorm_guard(e.rms_sq); e.gr_fast = denorm_guard(e.gr_fast)
+            e.gr_slow = denorm_guard(e.gr_slow); e.mem = clamp_f32(denorm_guard(e.mem), 0.0, 1.0)
+            // History-weighted slow photoresistor tail: 0.5 s (brief) up to 4.5 s (sustained).
+            let tau_s = 0.5 + 4.0 * e.mem
+            e.rel_slow_a = clamp_f32(1.0 - fast_exp(-1.0 / (tau_s * e.rate.hz_f32())), 1.0e-7, 0.1)
+        }
+        let pr = e.pr; let thr = e.thr_db; let slope = e.slope; let knee = e.knee_db
+        let out_g = e.out_g; let warm = e.warmth; let rms_a = e.rms_a
+        let att_a = e.att_a; let rf_a = e.rel_fast_a; let sc_a = e.slow_chg_a; let rs_a = e.rel_slow_a
+        let mc_a = e.mem_chg_a; let mr_a = e.mem_rel_a
+        let mtgt = e.mix_tgt; let ma = e.mix_a; let bypass = e.spec.bypass
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let xcl = clamp_f32(xl, -OPC_IN_CLAMP, OPC_IN_CLAMP)
+            let xcr = clamp_f32(xr, -OPC_IN_CLAMP, OPC_IN_CLAMP)
+            let sl = e.hs_l.step(xcl); let sr = e.hs_r.step(xcr)
+            let p = 0.5 * (sl * sl + sr * sr)
+            e.rms_sq = e.rms_sq + rms_a * (p - e.rms_sq)
+            let tgt = if pr <= 1.0e-5 || e.rms_sq <= 1.0e-12 {
+                0.0
+            } else {
+                let db = 0.5 * fast_log2(e.rms_sq) * FTC_LOG2_TO_DB
+                clamp_f32(ftc_soft_over(db - thr, knee) * slope, 0.0, 40.0)
+            }
+            let fa = if tgt > e.gr_fast { att_a } else { rf_a }
+            e.gr_fast = e.gr_fast + fa * (tgt - e.gr_fast)
+            let sa = if tgt > e.gr_slow { sc_a } else { rs_a }
+            e.gr_slow = e.gr_slow + sa * (tgt - e.gr_slow)
+            let mt = clamp_f32(tgt * (1.0 / 12.0), 0.0, 1.0)
+            e.mem = e.mem + (if mt > e.mem { mc_a } else { mr_a }) * (mt - e.mem)
+            // Fast ~60 ms first-half recovery, then slow history-weighted tail.
+            let gr_db = std.f32.max(e.gr_fast, 0.5 * (e.gr_fast + e.gr_slow))
+            let g = if gr_db <= 1.0e-5 { 1.0 } else { fast_exp2(-gr_db * FTC_DB_TO_LOG2) }
+            let wl = e.dc_l.step(ftc_sat(xcl * g, warm * 0.55, 0.28)) * out_g
+            let wr = e.dc_r.step(ftc_sat(xcr * g, warm * 0.55, 0.28)) * out_g
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                if gr_db > 0.01 { m.record(i, gr_db * mx) }
+            }
+        }
+    }
+    fn latency(_e: OptoComp) -> u32 { 0u32 }
+    fn tail_s(_e: OptoComp) -> f32 { 0.0 }
+}
+
