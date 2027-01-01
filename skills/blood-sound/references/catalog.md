@@ -46,9 +46,15 @@ Pieces, written as `DrumPiece` variants:
 ./scripts/sounds drums --style jazz_brush --out target/brushes.wav
 ```
 
-## Foley: 3 engines
+## Foley and SFX: 143 catalog presets + `MechKeyboard`
 
-- **`SwitchPreset` (10):** `BlackInk` `Cream` `HolyPanda` `BoxNavy` `Topre` `MxBrown` `Alpaca` `MxBlue`
+Run `./scripts/sounds sfx --list` (or `--json`) to list all 143 named presets in `sfx_catalog`
+across 14 categories: 115 rate-aware presets from 12 engines (`ExplosionSynth`, `ImpactSynth`,
+`ShatterSynth`, `LiquidSynth`, `FootstepSynth`, `ClothSynth`, `MechSfxSynth`, `AmbienceSynth`,
+`FartSynth`, `BodyFoley`, `FireFoley`, `RainThunderFoley`) plus the 18 `tactile` and 10 `whoosh`
+48 kHz presets. See [sfx-pack.md](sfx-pack.md) for every rate-aware preset ID and CLI flag.
+
+- **`SwitchPreset` (10, `MechKeyboard`):** `BlackInk` `Cream` `HolyPanda` `BoxNavy` `Topre` `MxBrown` `Alpaca` `MxBlue`
   `SfxKit` `LaptopScissor`
 - **`TactilePreset` (18):** `UiClick` `Detent` `ToggleOn` `ToggleOff` `LockLatch` `Shutter` `PopBubble`
   `PopIn` `PopOut` `WoodTap` `GlassTap` `MetalTap` `SoftThud` `PaperSlide` `SubDrop` `MicroRiser`
@@ -74,8 +80,10 @@ Pieces, written as `DrumPiece` variants:
 `maida_vale` is a modeled room. `maida_vale_5` is the recorded impulse response. The live piano calls
 that same impulse response `maida_vale`.
 
-The measured rooms are licensed CC BY. If you publish a program that embeds them, include the credits
-in [THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md).
+Many fitted instrument tables (including `jazz_grand`), speaker-cabinet IRs and all four measured
+rooms carry CC BY attribution requirements. Ship
+[THIRD-PARTY-NOTICES.md](../../../THIRD-PARTY-NOTICES.md) whenever you redistribute the WebAssembly
+module, the piano app or anything else that embeds these tables, cabinet IRs or measured rooms.
 
 ## Charts: 28
 

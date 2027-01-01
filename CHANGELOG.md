@@ -4,12 +4,96 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
+Targets Blood `0.0.29`. Expands the catalog to 88 instruments across 11 families (78 in `Piece` and
+10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
+notes.
+
 ### Added
 
-- **`close_grand` (`CloseGrand`):** a seven-foot grand measured from right above its strings, for
-  quiet playing and for pianos that are filtered or muffled afterwards. Fitted from the CC0 Steinway
-  B of the Versilian Community Sample Library. It plays in `Piece` and `catalog_render`, but not yet
-  in the live engine.
+- **Physically modeled voice synthesis and choirs (#6):** glottal source, vocal tract, phoneme
+  talker (`lab speak` / `./scripts/sounds speak`), and 10 new `Voices` catalog instruments
+  (`choir_soprano`, `choir_alto`, `choir_tenor`, `choir_bass`, `choir_satb`, `choir_cathedral`,
+  `choir_whisper`, `solo_singer`, `throat_singer`, `vocal_tract`), plus `choir_and_voice` and
+  `sfx_talker` examples.
+- **High-gain guitar, picked bass, tube amp, and metal drums (#3):** 8x-oversampled `Fx.Amp` with
+  3 short 2048-tap speaker-cabinet IRs, `high_gain_guitar`, `lead_guitar`, and `picked_bass` catalog
+  instruments, `HitTableV2` drum engine and fitter with `DrumKitStyle.Metal`, and the `bloodfall`
+  and `metal_demo` example scores.
+- **Close-miked grand piano (#7, thanks `@santissimoo`):** `close_grand` (`CloseGrand`), a
+  seven-foot grand fitted from CC0 1.0 VCSL recordings (34 of 42 keys, parametric modal tables
+  only). Playable in `Piece` and `catalog_render` (not yet in the `live/` C ABI engine).
+- **Studio-grade pianos, keys, organs, guitars, bass, and amps (#11):** additive engines alongside
+  the existing `0.1.0` catalog defaults: `StudioFeltUpright`, `StudioModalGrand`,
+  `StudioWaveguideGrand`, `FeltGrand`, opt-in `FastJazzGrand`, `TinePiano`, `ReedPiano`,
+  `ConcertAccordion`, `StreetBarrelOrgan`, `ConcertPipeOrgan`, `ConcertHarpsichord`,
+  `DrawbarOrgan`, `RotaryCabinet`, `AcousticGuitar` (and `AcousticStudio`), `ElectricStrings`,
+  `ElectricRig`, `ElectricDrive`, `CabinetMic` (6 phase-aligned 4x12 speaker-cabinet IR blends, 9
+  cabinet IRs total), `BassBiAmp`, `ElectricBus`, `ElectricBass`, and `DoubleBass`.
+- **Studio bus FX, hybrid room, and stage capture (#5):** `biquad64`, `analog_tape`, `bus_dynamics`,
+  `console_bus`, `master_bus`, `plate_chamber`, `spring_tank`, hybrid modal/IR room engine, and
+  multi-mic stage capture presets.
+- **Procedural SFX pack, catalog, and `lab sfx` CLI (#12):** 8 rate-aware `FoleyModel` synths
+  (explosion, impact, shatter, liquid, footstep, cloth, mechanical, ambience; 84 presets),
+  `render_ambience_loop`, `schedule_footsteps`, `schedule_bounces`, `sfx_catalog()`,
+  `render_sfx_by_id()`, `./scripts/sounds sfx`, and the `sfx_pack` example.
+- **Procedural fire, weather, close-mic foley, texture synths, and voice repair (#14):** rate-aware
+  `FireFoley` (5 presets), `RainThunderFoley` (4 surfaces plus rolling thunder), close-mic keyboard,
+  tactile, and whoosh foley engines, 18 cinema/modal/friction texture synths, harmonic de-clicker,
+  adaptive spectral de-esser, and unified spoken-word voice repair chain.
+- **Flatulence and body foley synths (#15):** rate-aware `FartSynth` (12 presets, 5 coupling
+  surfaces, optional `target_hz`) and `BodyFoley` (10 presets plus `schedule_heartbeat`), with the
+  `sfx_farts` showcase example.
+- **Unified 143-preset SFX catalog:** wired `FartSynth` (12, with `FartPreset.Underwater` exposed as
+  `fart_underwater` to avoid colliding with `ExplosionPreset.Underwater`), `BodyFoley` (10),
+  `FireFoley` (5, loopable), and `RainThunderFoley` (4, loopable) into `sfx_catalog()`,
+  `render_sfx_by_id()`, and `./scripts/sounds sfx`.
+- **Solo-piano repertoire (#4):** seven original solo-piano pieces under `sounds.stage` (*Latent*,
+  *Tented Arch*, *Whorl*, *Undertone*, *Second Touch*, *Afterimage*, *Cold Ivory*) with hand,
+  finger, and pedal cue JSON export, plus `piano_prints` and `piano_prints_v2`.
+- **QA failure explanations (#13, fixes #9, thanks `@mohak34`):** `QaFailure` and
+  `QaReport.failed_checks` with stable check codes in JSON and per-check limits in text tables,
+  plus distinct wrap-click reporting in `lab loop-verify`.
+
+### Fixed
+
+- **Clean stdout on automatic workspace load (#10, fixes #8, thanks `@mohak34`):** routed
+  `sc_ensure_loaded` output to stderr so first-run `--json` commands keep stdout clean.
+- **Exact exit-code propagation in `sounds_ctl`:** `sc_cmd_studio` and `sc_build_if_needed*` now
+  return and propagate the exact `u8` exit code from `sc_ensure_loaded` and `blood build`.
+- **No repeated rebuilds after unrelated edits (fixes #18, thanks `@coygeek`):** scoped
+  `sounds_ctl` freshness checks to `workspace.blood`, `pkg/`, and the target's own leaf directory,
+  recorded a pre-build source fingerprint in `target/<bin>.stamp` so cached no-op builds settle, and
+  touched `target/sounds-ctl` after rebuilding it in `scripts/sounds`.
+- **Sub-block piano mode retirement:** gated `PianoCore`'s `pv_rest` on 512 elapsed frames
+  (`8 * QUANTUM`) instead of `pg_render` call count (keeping 64-frame renders bit-identical), and
+  added `CloseGrand` to all `piano_contract_tests.blood` checks.
+- **SFX loop loudness leveling (fixes #21, thanks `@coygeek`):** `lab sfx --loop` now levels loops
+  to `-18.0 LUFS` (capped at `-2.0 dBTP`) via uniform gain instead of `-18.5 dBFS` RMS, keeping wrap
+  seams intact so `loop-verify --lufs -18.0 --lufs-tol 4.0` passes consistently.
+- **Skill and reference docs (fixes #23, #24, #25, #26, thanks `@coygeek`):** aligned `SKILL.md`
+  step 6 `spec` with `--lufs -16.5` (noting `inspect`/`spec`'s `-18.0 LUFS` default), linked
+  `sfx-pack.md` and updated foley engine counts across `SKILL.md`, `foley-and-voice.md`, and
+  `catalog.md`, clarified that `voice-clean --removed` writes only `breaths.wav`, `clicks.wav`, and
+  `ess.wav`, and noted that `THIRD-PARTY-NOTICES.md` must accompany redistributed builds embedding
+  fitted instrument tables (such as `jazz_grand`), speaker-cabinet IRs, or measured rooms.
+- **Short-buffer loop check (#13):** fixed a `u64` underflow in `stitched_wrap_clicks` on 2- and
+  3-frame buffers.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- **Drop Studio FFI and trim README (#2):** owned linear `std.os.Fd` handles in `sounds_studio`
+  HTTP connections and removed `std.os.Libc` / `ffi: Ffi {}`, shared the sidecar document loader in
+  `studio/web/js/doc_cache.js`, and trimmed `README.md` by moving detailed snippets into
+  `live/README.md` and `skills/blood-sound/references/foley-and-voice.md`.
+
+### Fixed
+
+- **Xcode 16.4 build (#1):** split the `Deck` subview array build in `Blood Piano.app`.
+- **Guard lexer and `AudioWorklet` timer (#2):** scanned `${...}` string interpolations in
+  `tools/sounds_ctl/lex.blood` and fell back to `Date.now()` in `live/web/piano_worklet.js` when
+  `globalThis.performance.now` is absent.
 
 ## [0.1.0] - 2026-12-31
 

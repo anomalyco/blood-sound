@@ -8,28 +8,33 @@
 </div>
 
 > [!WARNING]
-> **blood-sound is early (`0.1.0`) and will change a lot, with no backward compatibility before `1.0`.**
+> **blood-sound is early (`0.1.1`) and will change a lot, with no backward compatibility before `1.0`.**
 > It targets Blood `0.0.29`.
 
-Write music, foley and room sound in code. blood-sound synthesizes every note with no audio files
-and no sampled notes, alongside 4 measured room impulse responses, a voice repair and prosody suite,
-and a playable MIDI piano for macOS and WebAssembly (1.93 MB). The same source and seed render the
-same WAV offline, and built-in checks measure the result and draw it as a PNG without playing it.
+Physically modeled instruments, pianos, horns, guitars, synths, keyboard clicks, whooshes, foley,
+vocal repair, and effects. blood-sound synthesizes every note in code with no audio files and
+no sampled notes, alongside 4 measured room impulse responses, 9 short speaker-cabinet impulse
+responses, a voice synthesis, repair and prosody suite, and a playable MIDI piano for macOS and
+WebAssembly. The same source and seed render the same WAV offline, and built-in checks measure the
+result and draw it as a PNG without playing it.
 
 ## What's inside
 
-- **Instruments.** 78 total (7 pianos, 19 strings, 10 horns, 8 woodwinds, 10 mallets, 6 keys and
-  organs, 10 synths, 8 hybrids, plates and found objects), plus 41 drum pieces in 9 styles.
-- **Foley.** `MechKeyboard` (10 switch presets), `TactileSynth` (18 clicks, taps and latches), and
-  `WhooshSynth` (10 whooshes, including spring-timed sweeps).
-- **Rooms.** `Room3d` places sources and mics in 3D with early reflections, a 32-line reverb,
-  4 measured impulse responses, preamps and tape.
-- **Voice.** 8 repair presets, 10 voice effects, melody and beat transcription, and prosody
-  extraction with word alignment.
-- **Composition.** `Piece` for beat-based songs, `Score` for cues, loops and trailers, and 28
-  finished charts.
-- **Checks.** Loudness, true peak, clicks, stereo and loop seams in `QaReport`, plus `1440x900`
-  PNG sheets.
+- **Instruments.** 88 catalog entries in 11 families (7 pianos, 19 strings, 10 horns, 10 voices,
+  8 woodwinds, 10 mallets, 6 keys and organs, 10 synths, 8 hybrids, plates and found objects), plus
+  standalone studio-grade piano, key, organ, guitar, bass and texture engines, and 41 drum pieces in
+  10 styles.
+- **Foley and SFX.** 143 named presets in `sfx_catalog` (explosions, impacts, shatter, liquids,
+  footsteps, cloth, mechanical, ambience, farts, body foley, fire, weather, tactile UI and
+  whooshes), plus `MechKeyboard` (10 switch presets) and close-mic foley engines.
+- **Rooms and FX.** `Room3d` and hybrid room capture with 3D early reflections, a 32-line reverb,
+  4 measured room IRs, 9 short speaker-cabinet IRs, tube amps, studio bus FX, preamps and tape.
+- **Voice.** Physically modeled speech (`speak`) and choirs, 8 repair presets plus harmonic
+  de-click and adaptive de-ess, 10 voice effects, transcription, and prosody with word alignment.
+- **Composition.** `Piece` for beat-based songs, `Score` for cues, loops and trailers, 28 finished
+  `band` charts, and 7 solo-piano pieces with hand, finger and pedal cues.
+- **Checks.** Loudness, true peak, clicks, stereo, loop seams and per-check failure reasons in
+  `QaReport`, plus `1440x900` PNG sheets.
 
 ## Requirements
 
@@ -52,9 +57,12 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 78 instruments and 9 kits
+./scripts/sounds instruments                                     # 88 instruments and 10 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
-./scripts/sounds drums --list                                    # 41 pieces, 9 styles
+./scripts/sounds drums --list                                    # 41 pieces, 10 styles
+./scripts/sounds sfx --list                                      # 143 procedural SFX presets
+./scripts/sounds sfx cinematic_boom target/boom.wav --seed 42
+./scripts/sounds speak "hello from blood" target/hello.wav
 ./scripts/sounds band list                                       # 28 charts
 ./scripts/sounds band still_brass target/still_brass.wav
 ./scripts/sounds qa target/combo.wav --lufs -16.5 --json
@@ -73,11 +81,11 @@ Package {
     deps: [
         Dep {
             name: "sounds"
-            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.1.0", path: "pkg/sounds" }
+            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.1.1", path: "pkg/sounds" }
         }
         Dep {
             name: "sounds.io"
-            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.1.0", path: "pkg/sounds/io" }
+            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.1.1", path: "pkg/sounds/io" }
             caps: [.Fs]
         }
     ]
@@ -112,8 +120,9 @@ See [first-piece.md](skills/blood-sound/references/first-piece.md) for a walkthr
 ./scripts/sounds prosody target/clean.wav --text "the words you said" --sheet target/prosody.png
 ```
 
-Blood examples, presets and flags for `SfxTimeline` foley (typing, UI clicks, spring-timed whooshes)
-and the voice suite are in [foley-and-voice.md](skills/blood-sound/references/foley-and-voice.md).
+Blood examples, presets and flags for `SfxTimeline` foley, the 143-preset SFX catalog, and the
+voice suite are in [foley-and-voice.md](skills/blood-sound/references/foley-and-voice.md) and
+[sfx-pack.md](skills/blood-sound/references/sfx-pack.md).
 
 ## Live piano and Studio
 
@@ -158,10 +167,11 @@ and `sounds.live` keep `caps: []`, `sounds.io` declares `caps: [.Fs]`, and `soun
 
 Instrument tables were fitted from openly licensed recordings (not included). Thanks to the
 University of Iowa Electronic Music Studios, Alexander Holm (Salamander Grand), Jeff Learman
-(jRhodes3d), Greg Sullivan, Versilian Studios, Karoryfer Samples, the TinySOL authors and IRCAM, the
-Music Technology Group at Universitat Pompeu Fabra, Virtuosity Drums, FreePats, Meta Open Sound and
-Neil Bickford. Measured rooms come from the BBC Maida Vale dataset and OpenAIR at the University of
-York.
+(jRhodes3d), Greg Sullivan, Versilian Studios (VCSL and VSCO 2 CE), Karoryfer Samples and
+D. Smolken, the TinySOL authors and IRCAM, the Music Technology Group at Universitat Pompeu Fabra,
+Virtuosity Drums, Wilkinson Audio (Naked Drums), Guitar-TECHS, the EG-IPT authors, FreePats,
+Meta Open Sound and Neil Bickford. Measured rooms come from the BBC Maida Vale dataset and OpenAIR
+at the University of York; speaker-cabinet IRs come from Jester Dyne Productions and Darwin's Cat.
 
 Released under [MIT](LICENSE). [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists every source,
 license and change; ship it whenever you redistribute the WebAssembly module, the piano app or

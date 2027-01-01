@@ -2,7 +2,10 @@
 
 ## Foley
 
-There are three engines. Each one renders an `SfxTimeline`.
+There are 13 cue-triggered `FoleyModel` engines that render an `SfxTimeline` (the three 48 kHz
+keyboard, tactile and whoosh engines below, plus 10 rate-aware SFX/body engines) alongside the
+continuous rate-aware `FireFoley` and `RainThunderFoley` engines. See [sfx-pack.md](sfx-pack.md) for
+all 12 rate-aware engines, the 143-preset `sfx_catalog`, and `./scripts/sounds sfx`.
 
 | Engine | Makes | How to schedule it |
 | --- | --- | --- |
@@ -79,8 +82,11 @@ start pan, end pan and tag. `WhooshPreset.<Name>.to_u16()` gives the preset numb
 ./scripts/sounds voice-clean in.wav target/clean.wav --preset room_rescue --removed target/removed
 ```
 
-`--removed` writes what each stage took out. If you can see words in those files, the preset is too
-strong. Other flags are `--dehum <hz>`, `--deplosive <0-10>`, `--dereverb <db>`, `--lufs <n>` and
+`--removed` writes residual WAVs for three stages only: breath control (`breaths.wav`), de-click
+(`clicks.wav`) and de-ess (`ess.wav`). If you can see words in those files, those stages are too
+strong. Other stages (hum, plosive, noise and reverb removal, plus the rumble filter, compressor,
+narrator tone and soft sibilance pass) do not write separate `--removed` files, so compare the
+cleaned file directly against the original to check them. Other flags are `--dehum <hz>`, `--deplosive <0-10>`, `--dereverb <db>`, `--lufs <n>` and
 `--single-channel`.
 
 | Preset | Use for |
