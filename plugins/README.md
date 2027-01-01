@@ -6,7 +6,9 @@ No third-party plugin SDK is vendored in this repository. CMake fetches permissi
 
 ## Quick Start: Build and Install
 
-Requirements: Blood `0.0.29`, CMake `>= 3.21`, a C11/C++17 compiler (`clang` or `gcc`, or MSVC on Windows), and `git`.
+Supported platforms: **macOS arm64** (15.0+) and **Linux** (x86_64 and arm64). Windows x86_64 and Intel macOS are waiting on upstream Blood `--emit staticlib` support (see Notes and Limitations below).
+
+Requirements: Blood `0.0.29`, CMake `>= 3.21`, a C11/C++17 compiler (`clang` or `gcc`), and `git`.
 
 ```bash
 # Build CLAP + VST3 + AUv2 (macOS) or CLAP + VST3 + LV2 (Linux)
@@ -33,12 +35,12 @@ Useful `plugins-build` flags:
 
 Unzip the archive for your OS and drop each bundle into the matching user folder, then rescan plugins in your DAW:
 
-| Format | macOS | Linux | Windows |
-| --- | --- | --- | --- |
-| CLAP (`BloodSound.clap`) | `~/Library/Audio/Plug-Ins/CLAP/` | `~/.clap/` | `%LOCALAPPDATA%\Programs\Common\CLAP\` |
-| VST3 (`BloodSound.vst3`) | `~/Library/Audio/Plug-Ins/VST3/` | `~/.vst3/` | `%LOCALAPPDATA%\Programs\Common\VST3\` (or `C:\Program Files\Common Files\VST3\`) |
-| AUv2 (`BloodSound.component`) | `~/Library/Audio/Plug-Ins/Components/` | N/A | N/A |
-| LV2 (`BloodSound.lv2`) | `~/Library/Audio/Plug-Ins/LV2/` (optional) | `~/.lv2/` | N/A |
+| Format | macOS (arm64, 15.0+) | Linux |
+| --- | --- | --- |
+| CLAP (`BloodSound.clap`) | `~/Library/Audio/Plug-Ins/CLAP/` | `~/.clap/` |
+| VST3 (`BloodSound.vst3`) | `~/Library/Audio/Plug-Ins/VST3/` | `~/.vst3/` |
+| AUv2 (`BloodSound.component`) | `~/Library/Audio/Plug-Ins/Components/` | N/A |
+| LV2 (`BloodSound.lv2`) | `~/Library/Audio/Plug-Ins/LV2/` (optional) | `~/.lv2/` |
 
 On macOS, if Logic Pro or GarageBand does not show a newly copied AUv2 bundle right away, restart the DAW (or run `killall -KILL AudioComponentRegistrar` and reopen it).
 
@@ -50,7 +52,7 @@ On macOS, if Logic Pro or GarageBand does not show a newly copied AUv2 bundle ri
 | REAPER | CLAP or VST3 | Also supports AUv2 (macOS) and LV2 (Linux) |
 | Logic Pro / GarageBand | AUv2 | All 25 plugins appear under `Anomaly` |
 | Ableton Live | VST3 (or AUv2 on macOS) | Rescan in Settings > Plug-Ins |
-| FL Studio | CLAP or VST3 | Windows and macOS |
+| FL Studio | CLAP or VST3 | macOS (Windows pending `staticlib`) |
 | Cubase / Nuendo / Studio One | VST3 | Full plugin delay compensation (PDC) |
 | Ardour / Carla / Qtractor | LV2 or CLAP (or VST3) | Linux and macOS |
 | Pro Tools | Not supported natively | See AAX note below |
@@ -80,7 +82,7 @@ All plugins share vendor `Anomaly`, AU manufacturer code `Anml`, CLAP ID prefix 
 | Blood Linear EQ | `linear-eq` | `BsLq` | 256 | 4-band 513-tap linear-phase FIR EQ, stereo or mid-side |
 | Blood Comp | `comp` | `BsCp` | 0 | VCA, Opto, FET, and Vari-Mu styles, smash, sidechain HPF/LPF, mix |
 | Blood Multiband Comp | `mb-comp` | `BsMc` | 0 | 4-band Linkwitz-Riley multiband compressor with parallel mix |
-| Blood Multiband Sat | `mb-sat` | `BsMs` | 0 | 3-band saturator (Soft, Tape, Tube, Fold, Rectify) |
+| Blood Multiband Sat | `mb-sat` | `BsMs` | 19 | 4x-oversampled 3-band saturator (Soft, Tape, Tube, Fold, Rectify) |
 | Blood Gate | `gate` | `BsGt` | 0 | Hysteresis gate, expander, and ducker with hold and sidechain filters |
 | Blood Transient | `transient` | `BsTr` | 0 | Dual-envelope attack/sustain shaper with focus filter and soft clip |
 | Blood Clipper | `clipper` | `BsCl` | 19 | 4x-oversampled clipper (Hard, Soft, Cubic, Tanh, Asymmetric) |
@@ -94,7 +96,7 @@ All plugins share vendor `Anomaly`, AU manufacturer code `Anml`, CLAP ID prefix 
 | Blood Color | `color` | `BsCo` | 192 | Wavefolder, Vinyl Lo-Fi, and Harmonic Exciter (latency-aligned across modes) |
 | Blood Utility | `utility` | `BsUt` | 0 | Gain, pan, pan law, width, mono sum, polarity, DC block, and mute |
 
-All effects include a `Bypass` parameter (latency-compensated on `Blood Linear EQ`, `Blood Clipper`, and `Blood Color`) and sanitize NaN, Inf, and subnormal samples on both input and output.
+All effects include a `Bypass` parameter (latency-compensated on `Blood Linear EQ`, `Blood Multiband Sat`, `Blood Clipper`, and `Blood Color`) and sanitize NaN, Inf, and subnormal samples on both input and output.
 
 ## Adding a New Plugin
 
@@ -102,7 +104,7 @@ All effects include a `Bypass` parameter (latency-compensated on `Blood Linear E
 2. Wire its `new`, `apply`, `reset`, `process`/`render`, `latency`, and `tail_s` in `plugins/inst_synth.blood`, `plugins/fx_mix.blood`, or `plugins/fx_creative.blood`, and dispatch it in `plugins/instance.blood`. Keep `process` and `apply` strictly `@budget(max_heap_allocs: 0)`.
 3. Rebuild with `./scripts/sounds plugins-build`. CLAP, VST3, AUv2 (via `clap.plugin-factory-info-as-auv2.draft0`), and LV2 (including generated `.ttl` files from `bs_lv2_gen_ttl`) pick up the new entry automatically. If the new plugin has non-zero latency, also add its slug to `lv2_slug_has_latency` in `plugins/lv2/bs_lv2.c` and `slug_has_latency` in `plugins/lv2/bs_lv2_gen_ttl.c`.
 
-## Honest Notes and Limitations
+## Notes and Limitations
 
 - **Host-drawn generic UI:** These plugins do not ship a custom graphical editor yet. Your DAW draws clean, native sliders, menus, and grouped parameter sections from the parameter metadata, with full automation and formatted units (`Hz`, `kHz`, `dB`, `ms`, `s`, `%`, `:1`, `st`).
 - **macOS Gatekeeper / signing:** CI builds are ad-hoc signed (`codesign -s -`), not yet Apple-notarized. If macOS quarantines a downloaded bundle, clear the quarantine attribute before scanning:
@@ -111,6 +113,7 @@ All effects include a `Bypass` parameter (latency-compensated on `Blood Linear E
     ~/Library/Audio/Plug-Ins/VST3/BloodSound.vst3 \
     ~/Library/Audio/Plug-Ins/Components/BloodSound.component
   ```
+- **Windows and Intel macOS:** Blood `0.0.29` supports `--emit staticlib` on arm64 Apple and Linux/Android ELF targets only (`x86_64-pc-windows-msvc` and `x86_64-apple-darwin` are not supported yet). CMake already carries the MSVC link/compile rules so Windows CLAP and VST3 builds can be enabled once Blood adds Windows `staticlib` output.
 - **No AAX (Pro Tools):** Avid's AAX SDK is proprietary and requires a signed developer agreement plus PACE/iLok signing for distribution, so AAX is not included.
 - **Reverb Chamber and Spring modes:** `Plate`, `Shimmer`, and `Gated` respond to all parameters live. `Chamber` and `Spring` currently use their fixed factory voicings (with live `Mix`, `Output`, and `Bypass`) because `TileChamber` and `SpringTank` in `pkg/sounds` do not yet expose a live `set_spec` method.
 - **Thread-attach and unload behavior:** `bs_plugin_process` performs zero heap allocations once a thread has called `bs_plug_rt_thread_enter()`. The very first call on a brand-new host worker thread performs one small runtime registration allocation (4,832 bytes on Linux x86_64) and registers a `pthread_key` exit hook. Because Blood `0.0.29` does not unregister that key on library unload, the Linux bundles link with `-Wl,-z,nodelete` and macOS bundles pin themselves with `RTLD_NODELETE` so host worker threads that outlive `dlclose()` exit safely.

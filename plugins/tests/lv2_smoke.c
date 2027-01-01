@@ -36,7 +36,7 @@ static bool has_lat_uri(const char *uri) {
     const char *s = strrchr(uri, '/');
     if (!s) return false;
     ++s;
-    return strcmp(s, "linear-eq") == 0 || strcmp(s, "clipper") == 0 || strcmp(s, "color") == 0;
+    return strcmp(s, "linear-eq") == 0 || strcmp(s, "mb-sat") == 0 || strcmp(s, "clipper") == 0 || strcmp(s, "color") == 0;
 }
 
 int main(int argc, char **argv) {

@@ -100,6 +100,7 @@ static inline bool lv2_ensure_thread(void) {
 
 static bool lv2_slug_has_latency(const char *slug) {
     return strcmp(slug, "linear-eq") == 0 ||
+           strcmp(slug, "mb-sat") == 0 ||
            strcmp(slug, "clipper") == 0 ||
            strcmp(slug, "color") == 0;
 }

@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.21)
 
+if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment target (matches Blood's macOS 15.0 floor)")
+endif()
+
 project(BloodSoundPlugins VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
@@ -12,6 +16,9 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 if(APPLE)
+    enable_language(OBJC OBJCXX)
+    set(CMAKE_OBJC_VISIBILITY_PRESET hidden)
+    set(CMAKE_OBJCXX_VISIBILITY_PRESET hidden)
     set(BS_DEFAULT_AUV2 ON)
     set(BS_DEFAULT_LV2 OFF)
 elseif(UNIX)
@@ -215,6 +222,10 @@ if(BS_BUILD_CLAP OR BS_BUILD_VST3 OR BS_BUILD_AUV2 OR BS_BUILD_STANDALONE)
     endif()
 
     if(APPLE AND TARGET blood_sound_auv2)
+        add_custom_command(TARGET blood_sound_auv2 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${BS_PLUGINS_DIST}/BloodSound.component/Contents/Resources"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${BS_RES_DIR}" "${BS_PLUGINS_DIST}/BloodSound.component/Contents/Resources"
+        )
         target_link_options(blood_sound_auv2 PRIVATE
             "-Wl,-unexported_symbol,_bs_plugin_*"
             "-Wl,-unexported_symbol,_bs_plug_rt_*")
