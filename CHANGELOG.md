@@ -2,6 +2,15 @@
 
 All notable changes to `blood-sound` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **`close_grand` (`CloseGrand`):** a seven-foot grand measured from right above its strings, for
+  quiet playing and for pianos that are filtered or muffled afterwards. Fitted from the CC0 Steinway
+  B of the Versilian Community Sample Library. It plays in `Piece` and `catalog_render`, but not yet
+  in the live engine.
+
 ## [0.1.0] - 2026-12-31
 
 Initial public release of `blood-sound`, targeting Blood `0.0.29`.
