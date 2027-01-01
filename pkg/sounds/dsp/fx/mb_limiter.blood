@@ -1,0 +1,502 @@
+/// Real-time zero-allocation 4-band phase-coherent LR4 lookahead mastering
+/// multiband limiter (`MultibandLimiter`, `MultibandLimiterSpec`). Splits audio
+/// with the shared `f64` `MbcXover4` tree, applies per-band drive/gain and
+/// O(1) monotonic-deque sliding-window lookahead peak limiting (`2 ms`) with
+/// adaptive dual-rate release and variable `stereo_link`, then sums into a
+/// final `1 ms` lookahead brickwall safety limiter guaranteeing output peaks
+/// strictly `<= ceiling_db` with zero clipping. Exact constant latency
+/// (`round(0.002 * sr) + round(0.001 * sr)`: `132 / 144 / 288` frames at
+/// 44.1/48/96 kHz) with `DryLine`-aligned `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+/// Configuration for [[MultibandLimiter]] (60 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct MultibandLimiterSpec {
+    /// Per-band limiter thresholds in dBFS (`-36..=0`).
+    pub thresh_db: [f32; 4] = [-6.0, -6.0, -6.0, -6.0]
+    /// Per-band pre-limiter drive/gain in dB (`-24..=12`).
+    pub gain_db: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// Final safety output ceiling in dBFS (`-24..=0`).
+    pub ceiling_db: f32 = -0.3
+    /// Attack smoothing time in ms (`0.1..=10`, bounded by lookahead).
+    pub attack_ms: f32 = 1.5
+    /// Base adaptive release time in ms (`10..=1000`).
+    pub release_ms: f32 = 80.0
+    /// Stereo detector linking in `0..=1` (`0` = dual-mono, `1` = linked).
+    pub stereo_link: f32 = 1.0
+    /// Dry/wet mix in `0..=1` (latency-aligned).
+    pub mix: f32 = 1.0
+    /// Low / low-mid LR4 crossover in Hz (`40..=500`).
+    pub cross_low_hz: u16 = 120u16
+    /// Low-mid / high-mid LR4 crossover in Hz (`250..=4000`).
+    pub cross_mid_hz: u16 = 1200u16
+    /// High-mid / high LR4 crossover in Hz (`2000..=16000`).
+    pub cross_high_hz: u16 = 6000u16
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Clean, open mastering peak control with minimal pumping.
+pub fn MultibandLimiterSpec.transparent_master() -> MultibandLimiterSpec {
+    MultibandLimiterSpec {
+        thresh_db: [-3.0, -3.5, -3.5, -4.0],
+        gain_db: [1.5, 1.5, 1.5, 1.5],
+        ceiling_db: -0.8, attack_ms: 1.8, release_ms: 120.0, stereo_link: 0.9,
+    }
+}
+
+/// Dense, assertive modern loudness maximizing across all four bands.
+pub fn MultibandLimiterSpec.loud_modern() -> MultibandLimiterSpec {
+    MultibandLimiterSpec {
+        thresh_db: [-8.0, -7.5, -7.0, -7.5],
+        gain_db: [5.5, 5.0, 5.0, 4.5],
+        ceiling_db: -0.5, attack_ms: 1.0, release_ms: 65.0, stereo_link: 0.85,
+    }
+}
+
+/// Tight drum/mix-bus control preserving low-end punch and crisp transients.
+pub fn MultibandLimiterSpec.punchy_bus() -> MultibandLimiterSpec {
+    MultibandLimiterSpec {
+        thresh_db: [-5.0, -6.5, -6.0, -5.5],
+        gain_db: [2.5, 2.0, 2.5, 2.0],
+        ceiling_db: -1.0, attack_ms: 1.5, release_ms: 55.0, stereo_link: 1.0,
+    }
+}
+
+/// Conservative broadcast/streaming ceiling with smooth, steady release.
+pub fn MultibandLimiterSpec.broadcast_safe() -> MultibandLimiterSpec {
+    MultibandLimiterSpec {
+        thresh_db: [-6.0, -6.0, -6.0, -6.0],
+        gain_db: [0.0, 0.0, 0.0, 0.0],
+        ceiling_db: -2.0, attack_ms: 2.0, release_ms: 180.0, stereo_link: 1.0,
+    }
+}
+
+/// Exact O(1)-amortized sliding-window peak-hold using a monotonic deque.
+priv struct MblPeakWin {
+    vals: Vec<f32>
+    idxs: Vec<u64>
+    head: u64
+    tail: u64
+    mask: u64
+    win: u64
+    tick: u64
+}
+
+priv fn mbl_pw_new() -> MblPeakWin {
+    MblPeakWin { vals: [], idxs: [], head: 0, tail: 0, mask: 0, win: 1, tick: 0 }
+}
+
+priv fn mbl_pw_prepare(mut w: MblPeakWin, win: u64) {
+    let cap: u64 = 16
+    while cap <= win + 4 { cap = cap << 1 }
+    w.vals = Vec.filled(cap, 0.0)
+    w.idxs = Vec.filled(cap, 0u64)
+    w.mask = cap - 1
+    w.win = win
+    w.head = 0
+    w.tail = 0
+    w.tick = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbl_pw_reset(mut w: MblPeakWin) {
+    w.head = 0
+    w.tail = 0
+    w.tick = 0
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mbl_pw_push(mut w: MblPeakWin, x: f32) -> f32 {
+    if w.vals.is_empty() { return x }
+    let t = w.tick
+    w.tick = t + 1
+    let mask = w.mask
+    while w.head != w.tail {
+        let back = (w.tail - 1) & mask
+        if w.vals[back] <= x {
+            w.tail = back
+        } else {
+            break
+        }
+    }
+    w.vals[w.tail] = x
+    w.idxs[w.tail] = t
+    w.tail = (w.tail + 1) & mask
+    if t >= w.win {
+        let cutoff = t - w.win
+        while w.head != w.tail && w.idxs[w.head] < cutoff {
+            w.head = (w.head + 1) & mask
+        }
+    }
+    w.vals[w.head]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbl_step_gain(
+    cur: f64, req: f64, mut slow_gr: f64,
+    att_a: f64, min_drop: f64, rel_fast: f64, rel_slow: f64,
+) -> f64 {
+    let gr = 1.0 - cur
+    slow_gr = slow_gr + 0.0005 * (gr - slow_gr)
+    if req < cur {
+        let drop = std.f64.max(min_drop, (cur - req) * att_a)
+        std.f64.max(req, cur - drop)
+    } else {
+        // Adaptive release: faster on brief peaks, slower under sustained GR.
+        let k = clamp_f64(slow_gr * 2.0, 0.0, 1.0)
+        let ra = rel_fast + k * (rel_slow - rel_fast)
+        std.f64.min(1.0, cur + ra * (req - cur))
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbl_la_pair(rate: SampleRate) -> (u64, u64) {
+    let sr = rate.hz()
+    let b = std.num.max(8, std.f64.round(0.002 * sr).to_u64())
+    let o = std.num.max(4, std.f64.round(0.001 * sr).to_u64())
+    (b, o)
+}
+
+/// 4-band LR4 lookahead mastering multiband limiter (`Module` + `Effect`).
+pub struct MultibandLimiter {
+    priv spec: MultibandLimiterSpec
+    priv rate: SampleRate
+    priv band_la: u64
+    priv out_la: u64
+    priv xo_l: MbcXover4
+    priv xo_r: MbcXover4
+    priv bd_l: Vec<RateDelay>
+    priv bd_r: Vec<RateDelay>
+    priv bp_l: Vec<MblPeakWin>
+    priv bp_r: Vec<MblPeakWin>
+    priv od_l: RateDelay
+    priv od_r: RateDelay
+    priv op_l: MblPeakWin
+    priv op_r: MblPeakWin
+    priv dry: DryLine
+    priv thr_lin: [f64; 4]
+    priv drv_tgt: [f64; 4]
+    priv drv_cur: [f64; 4]
+    priv bg_l: [f64; 4]
+    priv bg_r: [f64; 4]
+    priv bslow_l: [f64; 4]
+    priv bslow_r: [f64; 4]
+    priv last_gr: [f32; 4]
+    priv og_l: f64
+    priv og_r: f64
+    priv oslow_l: f64
+    priv oslow_r: f64
+    priv ceil_lin: f64
+    priv att_a: f64
+    priv b_drop: f64
+    priv o_drop: f64
+    priv rel_fast: f64
+    priv rel_slow: f64
+    priv link: f64
+    priv sm_a: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbl_recalc(mut e: MultibandLimiter) {
+    let r = e.rate
+    let max_f = (0.44 * r.hz()).to_f32()
+    let sp = e.spec
+    let f1 = clamp_f32(sp.cross_low_hz.to_f32(), 40.0, std.f32.min(500.0, max_f * 0.25))
+    let f2 = clamp_f32(sp.cross_mid_hz.to_f32(), std.f32.max(250.0, f1 * 1.4), std.f32.min(4000.0, max_f * 0.55))
+    let f3 = clamp_f32(sp.cross_high_hz.to_f32(), std.f32.max(2000.0, f2 * 1.4), std.f32.min(16000.0, max_f))
+    mbc_xo4_set(mut e.xo_l, r, f1, f2, f3)
+    mbc_xo4_set(mut e.xo_r, r, f1, f2, f3)
+
+    for b in 0..4 {
+        let tdb = peq_san_f32(sp.thresh_db[b], -6.0, -36.0, 0.0)
+        let gdb = peq_san_f32(sp.gain_db[b], 0.0, -24.0, 12.0)
+        e.thr_lin[b] = db_to_lin(tdb).to_f64()
+        e.drv_tgt[b] = db_to_lin(gdb).to_f64()
+    }
+    let cdb = peq_san_f32(sp.ceiling_db, -0.3, -24.0, 0.0)
+    e.ceil_lin = db_to_lin(cdb).to_f64()
+
+    let att_ms = peq_san_f32(sp.attack_ms, 1.5, 0.1, 10.0)
+    let rel_ms = peq_san_f32(sp.release_ms, 80.0, 10.0, 1000.0)
+    e.att_a = r.smooth_alpha(std.f32.min(att_ms, 2.0), 1).to_f64()
+    e.b_drop = 1.0 / std.f64.max(e.band_la.to_f64(), 1.0)
+    e.o_drop = 1.0 / std.f64.max(e.out_la.to_f64(), 1.0)
+    e.rel_fast = r.smooth_alpha(rel_ms * 0.65, 1).to_f64()
+    e.rel_slow = r.smooth_alpha(rel_ms * 2.4, 1).to_f64()
+    e.link = peq_san_f32(sp.stereo_link, 1.0, 0.0, 1.0).to_f64()
+    e.sm_a = r.smooth_alpha(10.0, 1).to_f64()
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbl_to_u16(v: f32, lo: f32, hi: f32) -> u16 {
+    let s = peq_san_f32(v, lo, lo, hi)
+    std.f32.floor(s + 0.5).to_u64().to_u16()
+}
+
+/// Creates a new [[MultibandLimiter]]; call `prepare` before `process`.
+pub fn MultibandLimiter.new(spec: MultibandLimiterSpec) -> MultibandLimiter {
+    let rate = SampleRate.studio()
+    let (bla, ola) = mbl_la_pair(rate)
+    let bd_l: Vec<RateDelay> = Vec.with_capacity(4)
+    let bd_r: Vec<RateDelay> = Vec.with_capacity(4)
+    let bp_l: Vec<MblPeakWin> = Vec.with_capacity(4)
+    let bp_r: Vec<MblPeakWin> = Vec.with_capacity(4)
+    for _ in 0..4 {
+        bd_l.push(RateDelay.new()); bd_r.push(RateDelay.new())
+        bp_l.push(mbl_pw_new()); bp_r.push(mbl_pw_new())
+    }
+    let e = MultibandLimiter {
+        spec, rate, band_la: bla, out_la: ola,
+        xo_l: mbc_xo4_new(), xo_r: mbc_xo4_new(),
+        bd_l, bd_r, bp_l, bp_r,
+        od_l: RateDelay.new(), od_r: RateDelay.new(),
+        op_l: mbl_pw_new(), op_r: mbl_pw_new(),
+        dry: DryLine.new(),
+        thr_lin: [0.5; 4], drv_tgt: [1.0; 4], drv_cur: [1.0; 4],
+        bg_l: [1.0; 4], bg_r: [1.0; 4],
+        bslow_l: [0.0; 4], bslow_r: [0.0; 4],
+        last_gr: [0.0; 4],
+        og_l: 1.0, og_r: 1.0, oslow_l: 0.0, oslow_r: 0.0,
+        ceil_lin: 0.966, att_a: 0.02, b_drop: 0.01, o_drop: 0.02,
+        rel_fast: 0.0004, rel_slow: 0.0001, link: 1.0,
+        sm_a: 0.002, mix_tgt: 1.0, mix_cur: 1.0, ready: false,
+    }
+    mbl_recalc(mut e)
+    e.drv_cur = e.drv_tgt
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates limiter parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn MultibandLimiter.set_spec(mut e: MultibandLimiter, spec: MultibandLimiterSpec) {
+    e.spec = spec
+    mbl_recalc(mut e)
+}
+
+/// Returns the current [[MultibandLimiterSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MultibandLimiter.spec(e: MultibandLimiter) -> MultibandLimiterSpec {
+    e.spec
+}
+
+/// Returns current per-band gain reduction in dB (positive = attenuation).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MultibandLimiter.band_gr_db(e: MultibandLimiter) -> [f32; 4] {
+    e.last_gr
+}
+
+impl Module for MultibandLimiter {
+    fn prepare(mut e: MultibandLimiter, spec: StreamSpec) {
+        e.rate = spec.rate
+        let (bla, ola) = mbl_la_pair(spec.rate)
+        e.band_la = bla
+        e.out_la = ola
+        for b in 0..4 {
+            e.bd_l[b].prepare_samples(bla + 4)
+            e.bd_r[b].prepare_samples(bla + 4)
+            mbl_pw_prepare(mut e.bp_l[b], bla)
+            mbl_pw_prepare(mut e.bp_r[b], bla)
+        }
+        e.od_l.prepare_samples(ola + 4)
+        e.od_r.prepare_samples(ola + 4)
+        mbl_pw_prepare(mut e.op_l, ola)
+        mbl_pw_prepare(mut e.op_r, ola)
+        e.dry.prepare((bla + ola).to_u32())
+        e.ready = true
+        mbl_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: MultibandLimiter, _seed: u64) {
+        mbc_xo4_reset(mut e.xo_l)
+        mbc_xo4_reset(mut e.xo_r)
+        for b in 0..4 {
+            e.bd_l[b].reset(); e.bd_r[b].reset()
+            mbl_pw_reset(mut e.bp_l[b]); mbl_pw_reset(mut e.bp_r[b])
+        }
+        e.od_l.reset(); e.od_r.reset()
+        mbl_pw_reset(mut e.op_l); mbl_pw_reset(mut e.op_r)
+        e.dry.reset()
+        e.drv_cur = e.drv_tgt
+        e.bg_l = [1.0; 4]; e.bg_r = [1.0; 4]
+        e.bslow_l = [0.0; 4]; e.bslow_r = [0.0; 4]
+        e.last_gr = [0.0; 4]
+        e.og_l = 1.0; e.og_r = 1.0
+        e.oslow_l = 0.0; e.oslow_r = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: MultibandLimiter, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "cross_low_hz", label: "Xover Low", lo: 40.0, hi: 500.0, nominal: s.cross_low_hz.to_f32(), scale: .Int, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "cross_mid_hz", label: "Xover Mid", lo: 250.0, hi: 4000.0, nominal: s.cross_mid_hz.to_f32(), scale: .Int, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "cross_high_hz", label: "Xover High", lo: 2000.0, hi: 16000.0, nominal: s.cross_high_hz.to_f32(), scale: .Int, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "thresh_0", label: "Low Thresh", lo: -36.0, hi: 0.0, nominal: s.thresh_db[0], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "thresh_1", label: "LoMid Thresh", lo: -36.0, hi: 0.0, nominal: s.thresh_db[1], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "thresh_2", label: "HiMid Thresh", lo: -36.0, hi: 0.0, nominal: s.thresh_db[2], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "thresh_3", label: "High Thresh", lo: -36.0, hi: 0.0, nominal: s.thresh_db[3], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gain_0", label: "Low Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db[0], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gain_1", label: "LoMid Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db[1], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gain_2", label: "HiMid Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db[2], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gain_3", label: "High Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db[3], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ceiling_db", label: "Ceiling", lo: -24.0, hi: 0.0, nominal: s.ceiling_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.1, hi: 10.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 1000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_link", label: "Link", lo: 0.0, hi: 1.0, nominal: s.stereo_link, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: MultibandLimiter, v: [f32]) {
+        if v.len() < 17 { return }
+        let s = e.spec
+        s.cross_low_hz = mbl_to_u16(v[0], 40.0, 500.0)
+        s.cross_mid_hz = mbl_to_u16(v[1], 250.0, 4000.0)
+        s.cross_high_hz = mbl_to_u16(v[2], 2000.0, 16000.0)
+        for b in 0..4 { s.thresh_db[b] = v[3 + b]; s.gain_db[b] = v[7 + b] }
+        s.ceiling_db = v[11]
+        s.attack_ms = v[12]
+        s.release_ms = v[13]
+        s.stereo_link = v[14]
+        s.mix = v[15]
+        s.bypass = v[16] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MultibandLimiter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MultibandLimiter, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            mbc_xo4_flush(mut e.xo_l)
+            mbc_xo4_flush(mut e.xo_r)
+        }
+
+        let bla = e.band_la
+        let ola = e.out_la
+        let att_a = e.att_a
+        let b_drop = e.b_drop
+        let o_drop = e.o_drop
+        let rf = e.rel_fast
+        let rs = e.rel_slow
+        let link = e.link
+        let unlk = 1.0 - link
+        let ceil = e.ceil_lin
+        let sa = e.sm_a
+        let sa32 = sa.to_f32()
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl_dry, dr_dry) = e.dry.step(xl, xr)
+
+            let bl = mbc_xo4_step(mut e.xo_l, xl.to_f64())
+            let br = mbc_xo4_step(mut e.xo_r, xr.to_f64())
+
+            let sum_l = 0.0
+            let sum_r = 0.0
+            for b in 0..4 {
+                e.drv_cur[b] = e.drv_cur[b] + sa * (e.drv_tgt[b] - e.drv_cur[b])
+                let dg = e.drv_cur[b]
+                let sl = (bl[b] * dg).to_f32()
+                let sr_v = (br[b] * dg).to_f32()
+                e.bd_l[b].write(sl)
+                e.bd_r[b].write(sr_v)
+                let pl = mbl_pw_push(mut e.bp_l[b], sl.abs()).to_f64()
+                let pr = mbl_pw_push(mut e.bp_r[b], sr_v.abs()).to_f64()
+                let pm = std.f64.max(pl, pr)
+                let det_l = link * pm + unlk * pl
+                let det_r = link * pm + unlk * pr
+                let thr = e.thr_lin[b]
+                let req_l = if det_l > thr { thr / det_l } else { 1.0 }
+                let req_r = if det_r > thr { thr / det_r } else { 1.0 }
+                let sgl = e.bslow_l[b]
+                let sgr = e.bslow_r[b]
+                let gl = mbl_step_gain(e.bg_l[b], req_l, mut sgl, att_a, b_drop, rf, rs)
+                let gr = mbl_step_gain(e.bg_r[b], req_r, mut sgr, att_a, b_drop, rf, rs)
+                e.bslow_l[b] = sgl; e.bslow_r[b] = sgr
+
+                let yl = e.bd_l[b].read_int(bla).to_f64()
+                let yr = e.bd_r[b].read_int(bla).to_f64()
+                if yl.abs() * gl > thr { gl = thr / yl.abs() }
+                if yr.abs() * gr > thr { gr = thr / yr.abs() }
+                e.bg_l[b] = gl; e.bg_r[b] = gr
+                sum_l = sum_l + yl * gl
+                sum_r = sum_r + yr * gr
+            }
+
+            // Final 1 ms lookahead brickwall safety limiter.
+            let fl = sum_l.to_f32()
+            let fr = sum_r.to_f32()
+            e.od_l.write(fl)
+            e.od_r.write(fr)
+            let opl = mbl_pw_push(mut e.op_l, fl.abs()).to_f64()
+            let opr = mbl_pw_push(mut e.op_r, fr.abs()).to_f64()
+            let opm = std.f64.max(opl, opr)
+            let odet_l = link * opm + unlk * opl
+            let odet_r = link * opm + unlk * opr
+            let oreq_l = if odet_l > ceil { ceil / odet_l } else { 1.0 }
+            let oreq_r = if odet_r > ceil { ceil / odet_r } else { 1.0 }
+            let osl = e.oslow_l
+            let osr = e.oslow_r
+            let ogl = mbl_step_gain(e.og_l, oreq_l, mut osl, att_a, o_drop, rf, rs)
+            let ogr = mbl_step_gain(e.og_r, oreq_r, mut osr, att_a, o_drop, rf, rs)
+            e.oslow_l = osl; e.oslow_r = osr
+
+            let out_l = e.od_l.read_int(ola).to_f64()
+            let out_r = e.od_r.read_int(ola).to_f64()
+            let c_safe = ceil * 0.999999
+            if out_l.abs() * ogl > c_safe { ogl = c_safe / out_l.abs() }
+            if out_r.abs() * ogr > c_safe { ogr = c_safe / out_r.abs() }
+            e.og_l = ogl; e.og_r = ogr
+
+            let wl = clamp_f64(out_l * ogl, -c_safe, c_safe).to_f32()
+            let wr = clamp_f64(out_r * ogr, -c_safe, c_safe).to_f32()
+
+            e.mix_cur = e.mix_cur + sa32 * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl_dry
+                io.r[i] = dr_dry
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl_dry * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr_dry * dg + wr * mx)
+                }
+            }
+        }
+
+        if hi == QUANTUM {
+            for b in 0..4 {
+                let g = std.f64.min(e.bg_l[b], e.bg_r[b])
+                e.last_gr[b] = if g >= 0.999999 { 0.0 } else { -lin_to_db(std.f64.max(g, 1.0e-6)) }
+            }
+        }
+    }
+
+    fn latency(e: MultibandLimiter) -> u32 { (e.band_la + e.out_la).to_u32() }
+    fn tail_s(e: MultibandLimiter) -> f32 { ((e.band_la + e.out_la).to_f64() / e.rate.hz()).to_f32() + 0.05 }
+}

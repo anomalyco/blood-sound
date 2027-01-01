@@ -1,0 +1,439 @@
+/// Real-time zero-allocation stereo tape-azimuth and inter-channel timing-skew
+/// repair processor (`RtAzimuth`, `RtAzimuthSpec`, `AzimuthMode`). Uses a
+/// constant centered lookahead (`ceil(0.005 * sr) + 2` frames: `223 / 242 / 482`
+/// at 44.1/48/96 kHz) with symmetric 4-point 3rd-order Lagrange fractional
+/// delay for `+-5 ms` skew correction. `Auto` mode runs a bounded, zero-alloc
+/// coarse-to-fine normalized cross-correlation tracker with parabolic
+/// sub-sample refinement, silence/confidence gating (never drifts on silence,
+/// mono, or uncorrelated audio), and rate-limited slew to avoid pitch warble
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RAZ_MAX_MS: f32 = 5.0
+priv const RAZ_MIN_CORR: f64 = 0.45
+priv const RAZ_GATE_RMS_SQ: f64 = 1.0e-5 // ~-50 dBFS
+
+/// Tracking mode for [[RtAzimuth]].
+@derive(Copy, Eq, Show)
+pub enum AzimuthMode {
+    /// Fixed sub-sample skew correction from `skew_ms`.
+    Manual
+    /// Adaptive bounded L/R cross-correlation lag tracker.
+    Auto
+}
+
+/// Configuration for [[RtAzimuth]] (20 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtAzimuthSpec {
+    /// Manual skew correction in ms (`-5..=5`; positive delays R relative to L).
+    pub skew_ms: f32 = 0.0
+    /// Maximum `Auto` search and correction range in ms (`0.1..=5`).
+    pub max_skew_ms: f32 = 2.0
+    /// `Auto` tracking and slew speed in `0.05..=1`.
+    pub track_speed: f32 = 0.5
+    /// Dry/wet mix in `0..=1` (latency-aligned).
+    pub mix: f32 = 1.0
+    /// `Manual` or `Auto` azimuth tracking.
+    pub mode: AzimuthMode = .Auto
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Gentle automatic alignment for open-reel stereo tape transfers.
+pub fn RtAzimuthSpec.tape_transfer() -> RtAzimuthSpec {
+    RtAzimuthSpec { mode: .Auto, max_skew_ms: 1.5, track_speed: 0.45 }
+}
+
+/// Wider, slightly faster tracker for drifting compact-cassette transfers.
+pub fn RtAzimuthSpec.cassette_rescue() -> RtAzimuthSpec {
+    RtAzimuthSpec { mode: .Auto, max_skew_ms: 3.5, track_speed: 0.70 }
+}
+
+/// Tight, conservative alignment for coincident/near-coincident stereo mics.
+pub fn RtAzimuthSpec.stereo_mic_tight() -> RtAzimuthSpec {
+    RtAzimuthSpec { mode: .Auto, max_skew_ms: 0.8, track_speed: 0.30 }
+}
+
+/// Clean manual zero-skew starting point for static sub-sample trim.
+pub fn RtAzimuthSpec.manual_trim() -> RtAzimuthSpec {
+    RtAzimuthSpec { mode: .Manual, skew_ms: 0.0, max_skew_ms: 5.0, track_speed: 0.5 }
+}
+
+/// Real-time stereo azimuth / timing-skew repair (`Module` + `Effect`).
+pub struct RtAzimuth {
+    priv spec: RtAzimuthSpec
+    priv rate: SampleRate
+    priv center: u64
+    priv dl: RateDelay
+    priv dr: RateDelay
+    priv dry: DryLine
+    priv ana_l: Vec<f32>
+    priv ana_r: Vec<f32>
+    priv ana_mask: u64
+    priv ana_pos: u64
+    priv ana_cnt: u64
+    priv ana_hop: u64
+    priv ana_win: u64
+    priv coarse_step: i64
+    priv max_lag: i64
+    priv hp_r: f32
+    priv lp_a: f32
+    priv hpx_l: f32, priv hpy_l: f32, priv lpy_l: f32
+    priv hpx_r: f32, priv hpy_r: f32, priv lpy_r: f32
+    priv skew_tgt: f64
+    priv skew_cur: f64
+    priv est_alpha: f64
+    priv max_slew: f64
+    priv man_alpha: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn raz_center_frames(rate: SampleRate) -> u64 {
+    std.f64.ceil(0.005 * rate.hz()).to_u64() + 2
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn raz_next_pow2(v: u64) -> u64 {
+    let p: u64 = 16
+    while p < v { p = p << 1 }
+    p
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raz_recalc(mut e: RtAzimuth) {
+    let sr = e.rate.hz()
+    let sp = e.spec
+    let max_ms = peq_san_f32(sp.max_skew_ms, 2.0, 0.1, RAZ_MAX_MS).to_f64()
+    let ml = std.f64.round(max_ms * 0.001 * sr).to_i64()
+    let cap_lag = if e.center > 2 { (e.center - 2).to_i64() } else { 1i64 }
+    e.max_lag = if ml < 1i64 { 1i64 } else if ml > cap_lag { cap_lag } else { ml }
+
+    let spd = peq_san_f32(sp.track_speed, 0.5, 0.05, 1.0).to_f64()
+    e.est_alpha = 0.08 + 0.42 * spd
+    // Max slew in samples/sample (0.00025..0.003 => < 0.15% pitch shift per channel).
+    e.max_slew = 0.00025 + 0.00275 * spd
+    e.man_alpha = e.rate.smooth_alpha(15.0, 1).to_f64()
+
+    if sp.mode == .Manual {
+        let sk = peq_san_f32(sp.skew_ms, 0.0, -RAZ_MAX_MS, RAZ_MAX_MS).to_f64()
+        let lim = (e.center - 2).to_f64() * 2.0
+        e.skew_tgt = clamp_f64(sk * 0.001 * sr, -lim, lim)
+    } else {
+        let lim = e.max_lag.to_f64()
+        e.skew_tgt = clamp_f64(e.skew_tgt, -lim, lim)
+    }
+
+    e.hp_r = std.f64.exp(-std.f64.TAU * 200.0 / sr).to_f32()
+    let lp_hz = std.f64.min(4000.0, 0.35 * sr)
+    e.lp_a = (1.0 - std.f64.exp(-std.f64.TAU * lp_hz / sr)).to_f32()
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn raz_corr_at(e: RtAzimuth, base_l: u64, lag: i64, win: u64, stride: u64) -> f64 {
+    let mask = e.ana_mask
+    let base_r = if lag >= 0i64 {
+        (base_l + lag.to_u64()) & mask
+    } else {
+        (base_l - (-lag).to_u64()) & mask
+    }
+    let s_lr = 0.0
+    let s_ll = 0.0
+    let s_rr = 0.0
+    let k: u64 = 0
+    while k < win {
+        let lv = e.ana_l[(base_l + k) & mask].to_f64()
+        let rv = e.ana_r[(base_r + k) & mask].to_f64()
+        s_lr = s_lr + lv * rv
+        s_ll = s_ll + lv * lv
+        s_rr = s_rr + rv * rv
+        k += stride
+    }
+    let d = s_ll * s_rr
+    if d < 1.0e-20 { 0.0 } else { s_lr / std.f64.sqrt(d) }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn raz_update_auto(mut e: RtAzimuth) {
+    let win = e.ana_win
+    let ml = e.max_lag
+    let mask = e.ana_mask
+    // Anchor window so base_l + win + ml stays strictly inside written history.
+    let margin = ml.to_u64() + 2
+    let base_l = (e.ana_pos - win - margin) & mask
+
+    let el = 0.0
+    let er = 0.0
+    let k: u64 = 0
+    while k < win {
+        let idx = (base_l + k) & mask
+        let lv = e.ana_l[idx].to_f64()
+        let rv = e.ana_r[idx].to_f64()
+        el = el + lv * lv
+        er = er + rv * rv
+        k += 2
+    }
+    let cnt = (win >> 1).to_f64()
+    if el < RAZ_GATE_RMS_SQ * cnt || er < RAZ_GATE_RMS_SQ * cnt { return }
+
+    let step = e.coarse_step
+    let best_lag: i64 = 0i64
+    let r0 = raz_corr_at(e, base_l, 0i64, win, 2)
+    let best_r = r0
+    let lag = -ml
+    while lag <= ml {
+        let r = raz_corr_at(e, base_l, lag, win, 2)
+        if r > best_r {
+            best_r = r
+            best_lag = lag
+        }
+        lag += step
+    }
+
+    // Fine 1-sample search around coarse winner.
+    let flo = if best_lag - step < -ml { -ml } else { best_lag - step }
+    let fhi = if best_lag + step > ml { ml } else { best_lag + step }
+    let fl = flo
+    let fine_lag = best_lag
+    let fine_r = -2.0
+    while fl <= fhi {
+        let r = raz_corr_at(e, base_l, fl, win, 1)
+        if r > fine_r {
+            fine_r = r
+            fine_lag = fl
+        }
+        fl += 1i64
+    }
+
+    if fine_r < RAZ_MIN_CORR { return }
+
+    // Parabolic sub-sample peak refinement.
+    let delta = 0.0
+    if fine_lag > -ml && fine_lag < ml {
+        let rm = raz_corr_at(e, base_l, fine_lag - 1i64, win, 1)
+        let rp = raz_corr_at(e, base_l, fine_lag + 1i64, win, 1)
+        let denom = rm - 2.0 * fine_r + rp
+        if denom < -1.0e-9 {
+            delta = clamp_f64(0.5 * (rm - rp) / denom, -0.5, 0.5)
+        }
+    }
+    let est_lag = fine_lag.to_f64() + delta
+    // If R[n] = L[n - D], corr(L[t], R[t + D]) peaks at +D; correct with skew = -D.
+    let r0_full = if fine_lag == 0i64 { fine_r } else { raz_corr_at(e, base_l, 0i64, win, 1) }
+    if est_lag.abs() < 0.25 && r0_full > 0.85 {
+        e.skew_tgt = e.skew_tgt + e.est_alpha * (-est_lag - e.skew_tgt)
+    } else if fine_r > r0_full + 0.008 {
+        let want = clamp_f64(-est_lag, -ml.to_f64(), ml.to_f64())
+        e.skew_tgt = e.skew_tgt + e.est_alpha * (want - e.skew_tgt)
+    }
+}
+
+/// Creates a new [[RtAzimuth]]; call `prepare` before `process`.
+pub fn RtAzimuth.new(spec: RtAzimuthSpec) -> RtAzimuth {
+    let rate = SampleRate.studio()
+    let center = raz_center_frames(rate)
+    let e = RtAzimuth {
+        spec, rate, center,
+        dl: RateDelay.new(), dr: RateDelay.new(), dry: DryLine.new(),
+        ana_l: [], ana_r: [], ana_mask: 0, ana_pos: 0, ana_cnt: 0,
+        ana_hop: 512, ana_win: 256, coarse_step: 2i64, max_lag: 96i64,
+        hp_r: 0.97, lp_a: 0.4,
+        hpx_l: 0.0, hpy_l: 0.0, lpy_l: 0.0,
+        hpx_r: 0.0, hpy_r: 0.0, lpy_r: 0.0,
+        skew_tgt: 0.0, skew_cur: 0.0,
+        est_alpha: 0.25, max_slew: 0.0015, man_alpha: 0.001,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        ready: false,
+    }
+    raz_recalc(mut e)
+    e.skew_cur = e.skew_tgt
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates azimuth parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn RtAzimuth.set_spec(mut e: RtAzimuth, spec: RtAzimuthSpec) {
+    e.spec = spec
+    raz_recalc(mut e)
+}
+
+/// Returns the current [[RtAzimuthSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtAzimuth.spec(e: RtAzimuth) -> RtAzimuthSpec {
+    e.spec
+}
+
+/// Returns the currently applied smoothed skew correction in milliseconds.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtAzimuth.applied_skew_ms(e: RtAzimuth) -> f32 {
+    (e.skew_cur * 1000.0 / e.rate.hz()).to_f32()
+}
+
+impl Module for RtAzimuth {
+    fn prepare(mut e: RtAzimuth, spec: StreamSpec) {
+        e.rate = spec.rate
+        let center = raz_center_frames(spec.rate)
+        e.center = center
+        let d_cap = center * 2 + 8
+        e.dl.prepare_samples(d_cap)
+        e.dr.prepare_samples(d_cap)
+        e.dry.prepare(center.to_u32())
+
+        let hi = spec.rate.hz_u32() >= 72000u32
+        e.ana_win = if hi { 512 } else { 256 }
+        e.ana_hop = if hi { 1024 } else { 512 }
+        e.coarse_step = if hi { 4i64 } else { 2i64 }
+        let ana_len = raz_next_pow2(e.ana_win + center * 2 + 16)
+        e.ana_l = Vec.filled(ana_len, 0.0)
+        e.ana_r = Vec.filled(ana_len, 0.0)
+        e.ana_mask = ana_len - 1
+        e.ready = true
+        raz_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: RtAzimuth, _seed: u64) {
+        e.dl.reset(); e.dr.reset(); e.dry.reset()
+        for v in mut e.ana_l { v = 0.0 }
+        for v in mut e.ana_r { v = 0.0 }
+        e.ana_pos = 0
+        e.ana_cnt = 0
+        e.hpx_l = 0.0; e.hpy_l = 0.0; e.lpy_l = 0.0
+        e.hpx_r = 0.0; e.hpy_r = 0.0; e.lpy_r = 0.0
+        if e.spec.mode == .Auto {
+            e.skew_tgt = 0.0
+            e.skew_cur = 0.0
+        } else {
+            raz_recalc(mut e)
+            e.skew_cur = e.skew_tgt
+        }
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: RtAzimuth, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        let mv = match s.mode { .Manual => 0.0, .Auto => 1.0 }
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: mv, scale: .Choice, choices: "Manual|Auto", role: .Mix })
+        rows.push(ParamDesc { key: "skew_ms", label: "Skew", lo: -5.0, hi: 5.0, nominal: s.skew_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "max_skew_ms", label: "Max Skew", lo: 0.1, hi: 5.0, nominal: s.max_skew_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "track_speed", label: "Speed", lo: 0.05, hi: 1.0, nominal: s.track_speed, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: RtAzimuth, v: [f32]) {
+        if v.len() < 6 { return }
+        let s = e.spec
+        s.mode = if v[0] >= 0.5 { .Auto } else { .Manual }
+        s.skew_ms = v[1]
+        s.max_skew_ms = v[2]
+        s.track_speed = v[3]
+        s.mix = v[4]
+        s.bypass = v[5] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtAzimuth {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtAzimuth, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hpy_l = denorm_guard(e.hpy_l); e.lpy_l = denorm_guard(e.lpy_l)
+            e.hpy_r = denorm_guard(e.hpy_r); e.lpy_r = denorm_guard(e.lpy_r)
+        }
+
+        let center = e.center
+        let cf = center.to_f64()
+        let d_max = (center * 2 - 2).to_f64()
+        let is_auto = e.spec.mode == .Auto
+        let hp_r = e.hp_r
+        let lp_a = e.lp_a
+        let amask = e.ana_mask
+        let ahop = e.ana_hop
+        let slew = e.max_slew
+        let man_a = e.man_alpha
+        let mtgt = e.mix_tgt
+        let ma = e.mix_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl_dry, dr_dry) = e.dry.step(xl, xr)
+            e.dl.write(xl)
+            e.dr.write(xr)
+
+            // Band-limited analysis stream (200 Hz..4 kHz) for alias-free lag tracking.
+            let hpl = xl - e.hpx_l + hp_r * e.hpy_l
+            e.hpx_l = xl; e.hpy_l = hpl
+            e.lpy_l = e.lpy_l + lp_a * (hpl - e.lpy_l)
+            let hpr = xr - e.hpx_r + hp_r * e.hpy_r
+            e.hpx_r = xr; e.hpy_r = hpr
+            e.lpy_r = e.lpy_r + lp_a * (hpr - e.lpy_r)
+
+            let ap = e.ana_pos
+            e.ana_l[ap] = e.lpy_l
+            e.ana_r[ap] = e.lpy_r
+            e.ana_pos = (ap + 1) & amask
+            e.ana_cnt += 1
+            if e.ana_cnt >= ahop {
+                e.ana_cnt = 0
+                if is_auto { raz_update_auto(mut e) }
+            }
+
+            if is_auto {
+                let diff = e.skew_tgt - e.skew_cur
+                if diff > slew { e.skew_cur = e.skew_cur + slew }
+                else if diff < -slew { e.skew_cur = e.skew_cur - slew }
+                else { e.skew_cur = e.skew_tgt }
+            } else {
+                e.skew_cur = e.skew_cur + man_a * (e.skew_tgt - e.skew_cur)
+            }
+
+            let sk = e.skew_cur
+            let (wl, wr) = if sk.abs() < 1.0e-6 {
+                (e.dl.read_int(center), e.dr.read_int(center))
+            } else {
+                let tl = clamp_f64(cf - 0.5 * sk, 1.0, d_max)
+                let tr = clamp_f64(cf + 0.5 * sk, 1.0, d_max)
+                (e.dl.read_lagrange3(tl), e.dr.read_lagrange3(tr))
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl_dry
+                io.r[i] = dr_dry
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl_dry * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr_dry * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: RtAzimuth) -> u32 { e.center.to_u32() }
+    fn tail_s(e: RtAzimuth) -> f32 { (e.center.to_f64() / e.rate.hz()).to_f32() }
+}

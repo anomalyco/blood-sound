@@ -1,0 +1,449 @@
+/// Real-time zero-allocation STFT per-bin downward and upward spectral
+/// dynamics processor (`SpectralComp`, `SpectralCompSpec`). Uses packed-stereo
+/// 75%-overlap square-root-Hann overlap-add with `FftPlan` (`N = 512` at
+/// 44.1/48 kHz, `1024` at 96 kHz, exact constant latency `N` frames), a
+/// configurable target spectral tilt (`dB/oct`), symmetric neighbor-bin
+/// linking to prevent musical-noise warble, selectable frequency range, and
+/// `DryLine`-aligned dry/wet `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SPC_OLA_SCALE: f32 = 0.5
+priv const SPC_LN10_OVER_20: f32 = 0.11512925
+priv const SPC_DB_PER_LOG2: f32 = 6.0205999
+priv const SPC_UP_GATE_DB: f32 = -84.0
+priv const SPC_UP_FLOOR_DB: f32 = -72.0
+priv const SPC_MAX_CUT_DB: f32 = 36.0
+priv const SPC_EPS: f32 = 1.0e-20
+
+/// Configuration for [[SpectralComp]] (52 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SpectralCompSpec {
+    /// Target spectral tilt in dB/octave pivoted at 1 kHz (`-12..=12`).
+    pub tilt_db_oct: f32 = -3.0
+    /// Downward compression threshold relative to target curve in dB (`-72..=0`).
+    pub down_thresh_db: f32 = -24.0
+    /// Downward compression ratio (`1..=20`, `1` = off).
+    pub down_ratio: f32 = 3.0
+    /// Upward compression threshold relative to target curve in dB (`-84..=0`).
+    pub up_thresh_db: f32 = -48.0
+    /// Upward compression ratio (`1..=8`, `1` = off).
+    pub up_ratio: f32 = 1.5
+    /// Maximum upward boost per bin in dB (`0..=18`).
+    pub max_boost_db: f32 = 6.0
+    /// Per-bin gain-change attack time in milliseconds (`0.5..=200`).
+    pub attack_ms: f32 = 10.0
+    /// Per-bin gain-change release time in milliseconds (`5..=1000`).
+    pub release_ms: f32 = 80.0
+    /// Neighbor-bin smoothing/linking amount in `0..=1`.
+    pub smooth: f32 = 0.5
+    /// Lower active frequency bound in Hz (`20..=2000`).
+    pub low_hz: f32 = 60.0
+    /// Upper active frequency bound in Hz (`500..=22000`).
+    pub high_hz: f32 = 18000.0
+    /// Dry/wet mix in `0..=1` (latency-aligned).
+    pub mix: f32 = 1.0
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Subtle broadband spectral leveling around a natural pink-like tilt.
+pub fn SpectralCompSpec.gentle_balance() -> SpectralCompSpec {
+    SpectralCompSpec {
+        tilt_db_oct: -3.0,
+        down_thresh_db: -22.0, down_ratio: 2.0,
+        up_thresh_db: -50.0, up_ratio: 1.35, max_boost_db: 4.0,
+        attack_ms: 15.0, release_ms: 110.0, smooth: 0.65,
+        low_hz: 80.0, high_hz: 16000.0, mix: 0.75,
+    }
+}
+
+/// Focused downward control for poking narrow resonances.
+pub fn SpectralCompSpec.tame_resonances() -> SpectralCompSpec {
+    SpectralCompSpec {
+        tilt_db_oct: -2.5,
+        down_thresh_db: -26.0, down_ratio: 4.5,
+        up_thresh_db: -72.0, up_ratio: 1.0, max_boost_db: 0.0,
+        attack_ms: 4.0, release_ms: 65.0, smooth: 0.25,
+        low_hz: 200.0, high_hz: 12000.0, mix: 0.85,
+    }
+}
+
+/// Dense combined downward and upward spectral shaping for synths and buses.
+pub fn SpectralCompSpec.dense_upward() -> SpectralCompSpec {
+    SpectralCompSpec {
+        tilt_db_oct: -3.0,
+        down_thresh_db: -20.0, down_ratio: 4.0,
+        up_thresh_db: -42.0, up_ratio: 2.5, max_boost_db: 9.0,
+        attack_ms: 8.0, release_ms: 90.0, smooth: 0.55,
+        low_hz: 60.0, high_hz: 18000.0, mix: 0.8,
+    }
+}
+
+/// Smooth vocal presence and harshness control with wide bin linking.
+pub fn SpectralCompSpec.vocal_polish() -> SpectralCompSpec {
+    SpectralCompSpec {
+        tilt_db_oct: -2.0,
+        down_thresh_db: -24.0, down_ratio: 3.0,
+        up_thresh_db: -48.0, up_ratio: 1.4, max_boost_db: 3.5,
+        attack_ms: 6.0, release_ms: 85.0, smooth: 0.5,
+        low_hz: 140.0, high_hz: 14000.0, mix: 0.7,
+    }
+}
+
+/// Real-time STFT downward + upward spectral compressor (`Module` + `Effect`).
+pub struct SpectralComp {
+    priv spec: SpectralCompSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv tilt_db: Vec<f32>
+    priv tgt_db: Vec<f32>
+    priv env_db: Vec<f32>
+    priv dry: DryLine
+    priv k_lo: u64
+    priv k_hi: u64
+    priv inv_norm: f32
+    priv d_thr: f32
+    priv d_slope: f32
+    priv u_thr: f32
+    priv u_slope: f32
+    priv max_boost: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv link_pole: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spc_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 2048 } else if hz >= 72000u32 { 1024 } else { 512 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spc_hop_alpha(ms: f32, hop: u64, sr: f64) -> f32 {
+    let tau = (ms.to_f64() * 0.001) * sr
+    let p = std.f64.exp(-(hop.to_f64()) / std.f64.max(tau, 1.0))
+    clamp_f32((1.0 - p).to_f32(), 0.0005, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spc_recalc(mut e: SpectralComp) {
+    let sp = e.spec
+    let sr = e.rate.hz()
+    let tilt = peq_san_f32(sp.tilt_db_oct, -3.0, -12.0, 12.0).to_f64()
+    e.d_thr = peq_san_f32(sp.down_thresh_db, -24.0, -72.0, 0.0)
+    let dr = peq_san_f32(sp.down_ratio, 3.0, 1.0, 20.0)
+    e.d_slope = 1.0 - 1.0 / dr
+    e.u_thr = peq_san_f32(sp.up_thresh_db, -48.0, -84.0, 0.0)
+    let ur = peq_san_f32(sp.up_ratio, 1.5, 1.0, 8.0)
+    e.u_slope = 1.0 - 1.0 / ur
+    e.max_boost = peq_san_f32(sp.max_boost_db, 6.0, 0.0, 18.0)
+
+    let hop = if e.hop == 0 { 128 } else { e.hop }
+    e.att_a = spc_hop_alpha(peq_san_f32(sp.attack_ms, 10.0, 0.5, 200.0), hop, sr)
+    e.rel_a = spc_hop_alpha(peq_san_f32(sp.release_ms, 80.0, 5.0, 1000.0), hop, sr)
+
+    let sm = peq_san_f32(sp.smooth, 0.5, 0.0, 1.0)
+    e.link_pole = sm * 0.85
+
+    let nyq = (sr * 0.48).to_f32()
+    let f_lo = peq_san_f32(sp.low_hz, 60.0, 20.0, std.f32.min(2000.0, nyq * 0.5))
+    let f_hi = peq_san_f32(sp.high_hz, 18000.0, std.f32.max(500.0, f_lo * 1.25), std.f32.min(22000.0, nyq))
+
+    let half = if e.n >= 2 { e.n >> 1 } else { 1 }
+    let bin_hz = sr / std.f64.max(e.n.to_f64(), 2.0)
+    let klo = std.f64.floor(f_lo.to_f64() / bin_hz).to_u64()
+    let khi = std.f64.ceil(f_hi.to_f64() / bin_hz).to_u64()
+    e.k_lo = std.num.max(1, std.num.min(klo, half - 1))
+    e.k_hi = std.num.max(e.k_lo, std.num.min(khi, half - 1))
+    e.inv_norm = 4.0 / std.f32.max(e.n.to_f32(), 4.0)
+
+    let bins = e.tilt_db.len()
+    for k in 0..bins {
+        let f = std.f64.max(k.to_f64() * bin_hz, 40.0)
+        let oct = std.f64.log2(f / 1000.0)
+        e.tilt_db[k] = clamp_f64(tilt * oct, -24.0, 24.0).to_f32()
+    }
+
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spc_process_frame(mut e: SpectralComp) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    let inv_n2 = e.inv_norm * e.inv_norm
+    let klo = e.k_lo
+    let khi = e.k_hi
+    let d_thr = e.d_thr
+    let d_sl = e.d_slope
+    let u_thr = e.u_thr
+    let u_sl = e.u_slope
+    let max_b = e.max_boost
+
+    e.tgt_db[0] = 0.0
+    e.tgt_db[half] = 0.0
+    for k in 1..half {
+        if k < klo || k > khi {
+            e.tgt_db[k] = 0.0
+            continue
+        }
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        // |X_L|^2 + |X_R|^2 == 0.5 * (|Z[k]|^2 + |Z[n-k]|^2) by Parseval on packed stereo.
+        let pwr = 0.25 * (rk * rk + ik * ik + rm * rm + imk * imk) * inv_n2
+        let in_db = if pwr <= SPC_EPS { -120.0 } else { 0.5 * SPC_DB_PER_LOG2 * fast_log2(pwr) }
+        let rel = in_db - e.tilt_db[k]
+        let g = 0.0
+        if rel > d_thr && d_sl > 0.0 {
+            let cut = (rel - d_thr) * d_sl
+            g = -std.f32.min(cut, SPC_MAX_CUT_DB)
+        } else if rel < u_thr && u_sl > 0.0 && max_b > 0.0 && in_db > SPC_UP_GATE_DB {
+            let gate = clamp_f32((in_db - SPC_UP_GATE_DB) / (SPC_UP_FLOOR_DB - SPC_UP_GATE_DB), 0.0, 1.0)
+            let clamped_rel = std.f32.max(rel, SPC_UP_FLOOR_DB)
+            let boost = (u_thr - clamped_rel) * u_sl * gate
+            g = std.f32.min(boost, max_b)
+        }
+        e.tgt_db[k] = g
+    }
+
+    // Zero-phase symmetric forward/backward neighbor-bin linking across active bins.
+    let lp = e.link_pole
+    if lp > 1.0e-4 && khi > klo {
+        let la = 1.0 - lp
+        let acc = e.tgt_db[klo]
+        for k in (klo + 1)..=khi {
+            acc = lp * acc + la * e.tgt_db[k]
+            e.tgt_db[k] = acc
+        }
+        let acc_b = e.tgt_db[khi]
+        let k = khi
+        while k > klo {
+            k -= 1
+            acc_b = lp * acc_b + la * e.tgt_db[k]
+            e.tgt_db[k] = acc_b
+        }
+    }
+
+    let att = e.att_a
+    let rel_a = e.rel_a
+    for k in 1..half {
+        let tgt = e.tgt_db[k]
+        let cur = e.env_db[k]
+        let a = if tgt.abs() > cur.abs() { att } else { rel_a }
+        let nxt = denorm_guard(cur + a * (tgt - cur))
+        e.env_db[k] = nxt
+        if nxt.abs() > 1.0e-4 {
+            let g_lin = fast_exp(nxt * SPC_LN10_OVER_20)
+            let mk = n - k
+            e.re[k] = e.re[k] * g_lin
+            e.im[k] = e.im[k] * g_lin
+            e.re[mk] = e.re[mk] * g_lin
+            e.im[mk] = e.im[mk] * g_lin
+        }
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * SPC_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[SpectralComp]]; call `prepare` before `process`.
+pub fn SpectralComp.new(spec: SpectralCompSpec) -> SpectralComp {
+    let rate = SampleRate.studio()
+    let n = spc_fft_len(rate)
+    let e = SpectralComp {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        tilt_db: [], tgt_db: [], env_db: [],
+        dry: DryLine.new(),
+        k_lo: 1, k_hi: (n >> 1) - 1, inv_norm: 4.0 / n.to_f32(),
+        d_thr: -24.0, d_slope: 0.66, u_thr: -48.0, u_slope: 0.33, max_boost: 6.0,
+        att_a: 0.2, rel_a: 0.03, link_pole: 0.42,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        ready: false,
+    }
+    spc_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates spectral dynamics parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn SpectralComp.set_spec(mut e: SpectralComp, spec: SpectralCompSpec) {
+    e.spec = spec
+    spc_recalc(mut e)
+}
+
+/// Returns the current [[SpectralCompSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn SpectralComp.spec(e: SpectralComp) -> SpectralCompSpec {
+    e.spec
+}
+
+impl Module for SpectralComp {
+    fn prepare(mut e: SpectralComp, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = spc_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n
+        e.mask = n - 1
+        e.hop = n >> 2
+        e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.tilt_db = Vec.filled(bins, 0.0)
+        e.tgt_db = Vec.filled(bins, 0.0)
+        e.env_db = Vec.filled(bins, 0.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        spc_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: SpectralComp, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.tgt_db { v = 0.0 }
+        for v in mut e.env_db { v = 0.0 }
+        e.dry.reset()
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: SpectralComp, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "tilt_db_oct", label: "Tilt", lo: -12.0, hi: 12.0, nominal: s.tilt_db_oct, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "down_thresh_db", label: "Down Thresh", lo: -72.0, hi: 0.0, nominal: s.down_thresh_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "down_ratio", label: "Down Ratio", lo: 1.0, hi: 20.0, nominal: s.down_ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "up_thresh_db", label: "Up Thresh", lo: -84.0, hi: 0.0, nominal: s.up_thresh_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "up_ratio", label: "Up Ratio", lo: 1.0, hi: 8.0, nominal: s.up_ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "max_boost_db", label: "Max Boost", lo: 0.0, hi: 18.0, nominal: s.max_boost_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.5, hi: 200.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 5.0, hi: 1000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "smooth", label: "Bin Link", lo: 0.0, hi: 1.0, nominal: s.smooth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "low_hz", label: "Low Hz", lo: 20.0, hi: 2000.0, nominal: s.low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_hz", label: "High Hz", lo: 500.0, hi: 22000.0, nominal: s.high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: SpectralComp, v: [f32]) {
+        if v.len() < 13 { return }
+        let s = e.spec
+        s.tilt_db_oct = v[0]
+        s.down_thresh_db = v[1]
+        s.down_ratio = v[2]
+        s.up_thresh_db = v[3]
+        s.up_ratio = v[4]
+        s.max_boost_db = v[5]
+        s.attack_ms = v[6]
+        s.release_ms = v[7]
+        s.smooth = v[8]
+        s.low_hz = v[9]
+        s.high_hz = v[10]
+        s.mix = v[11]
+        s.bypass = v[12] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SpectralComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SpectralComp, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mtgt = e.mix_tgt
+        let ma = e.mix_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = xl
+            e.in_r[p] = xr
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                spc_process_frame(mut e)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: SpectralComp) -> u32 { e.n.to_u32() }
+    fn tail_s(e: SpectralComp) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}
