@@ -1,0 +1,429 @@
+/// Real-time zero-allocation automatic dynamic spectral resonance suppressor
+/// ([[ResonanceTamer]], [[ResonanceTamerSpec]]). Distinct from the zero-latency
+/// 16-band SVF `LiveDeHarsh`, runs a packed-stereo 75%-overlap square-root-Hann
+/// COLA STFT via `FftPlan` (`N = 1024` below `72 kHz`, `2048` at `72..144 kHz`,
+/// `4096` at `>= 144 kHz`, exact constant latency `N` frames). Compares each
+/// bin's temporally smoothed log-power against an O(bins) prefix-sum local
+/// log-frequency spectral envelope (with a narrow guard band around the bin)
+/// and smoothly attenuates only protruding narrow resonances, with `stereo_link`,
+/// `audition_delta`, and `DryLine`-aligned `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RTM_OLA_SCALE: f32 = 0.5
+priv const RTM_IN_CLAMP: f32 = 32.0
+priv const RTM_DB_TO_LOG2: f32 = 0.16609640
+priv const RTM_POW_LOG2_TO_DB: f32 = 3.01029996
+priv const RTM_POW_FLOOR: f32 = 1.0e-14
+
+/// Configuration for [[ResonanceTamer]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ResonanceTamerSpec {
+    /// Maximum dynamic resonance attenuation in dB (`0..=24`).
+    pub depth_db: f32 = 12.0
+    /// Notch/envelope sharpness in `0..=1` (higher isolates narrower spikes).
+    pub sharpness: f32 = 0.6
+    /// Prominence selectivity in `0..=1` (higher ignores milder bumps and noise).
+    pub selectivity: f32 = 0.5
+    /// Per-bin attenuation attack time in ms (`0.5..=100`).
+    pub attack_ms: f32 = 4.0
+    /// Per-bin attenuation release time in ms (`10..=500`).
+    pub release_ms: f32 = 60.0
+    /// Lower edge of the active suppression band in Hz (`40..=4000`).
+    pub low_hz: f32 = 150.0
+    /// Upper edge of the active suppression band in Hz (`1000..=20000`).
+    pub high_hz: f32 = 16000.0
+    /// Stereo detector linking in `0..=1` (`1` = fast linked path).
+    pub stereo_link: f32 = 1.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, the wet path outputs only the removed resonant energy.
+    pub audition_delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced vocal presence and nasal-resonance smoothing preset.
+pub fn ResonanceTamerSpec.vocal_smooth() -> ResonanceTamerSpec {
+    ResonanceTamerSpec { depth_db: 12.0, sharpness: 0.6, selectivity: 0.5, attack_ms: 4.0, release_ms: 60.0, low_hz: 250.0, high_hz: 12000.0 }
+}
+
+/// Upper-mid and high-frequency cymbal/overhead harshness preset.
+pub fn ResonanceTamerSpec.harsh_cymbals() -> ResonanceTamerSpec {
+    ResonanceTamerSpec { depth_db: 14.0, sharpness: 0.5, selectivity: 0.45, attack_ms: 2.0, release_ms: 50.0, low_hz: 1800.0, high_hz: 16000.0 }
+}
+
+/// Low-mid boxy room-mode resonance preset.
+pub fn ResonanceTamerSpec.boxy_room_tame() -> ResonanceTamerSpec {
+    ResonanceTamerSpec { depth_db: 10.0, sharpness: 0.65, selectivity: 0.55, attack_ms: 8.0, release_ms: 95.0, low_hz: 120.0, high_hz: 1200.0 }
+}
+
+/// Deep, narrow surgical peak-suppression preset.
+pub fn ResonanceTamerSpec.surgical_peak_cut() -> ResonanceTamerSpec {
+    ResonanceTamerSpec { depth_db: 20.0, sharpness: 0.85, selectivity: 0.5, attack_ms: 2.5, release_ms: 45.0, low_hz: 150.0, high_hz: 16000.0 }
+}
+
+/// Real-time STFT dynamic spectral resonance suppressor (`Module` + `Effect`).
+pub struct ResonanceTamer {
+    priv spec: ResonanceTamerSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv sm_l: Vec<f32>
+    priv sm_r: Vec<f32>
+    priv db_buf: Vec<f32>
+    priv pfx: Vec<f32>
+    priv tgt_l: Vec<f32>
+    priv tgt_r: Vec<f32>
+    priv gr_l: Vec<f32>
+    priv gr_r: Vec<f32>
+    priv dry: DryLine
+    priv k_lo: u64
+    priv k_hi: u64
+    priv inv_n2: f32
+    priv depth_db: f32
+    priv thr_db: f32
+    priv lo_mul: f32
+    priv hi_mul: f32
+    priv guard_frac: f32
+    priv smooth_w: f32
+    priv pow_a: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv link: f32
+    priv last_gr_db: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rtm_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 4096 } else if hz >= 72000u32 { 2048 } else { 1024 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtm_recalc(mut e: ResonanceTamer) {
+    let s = e.spec
+    let sr = e.rate.hz()
+    let nf = std.f64.max(e.n.to_f64(), 2.0)
+    let half = e.n >> 1
+    let max_k = if half > 2 { half - 1 } else { 1 }
+    let bin_hz = (sr / nf).to_f32()
+    let nyq = (sr * 0.48).to_f32()
+    let lo_hz = peq_san_f32(s.low_hz, 150.0, 40.0, 4000.0)
+    let hi_hz = clamp_f32(peq_san_f32(s.high_hz, 16000.0, 1000.0, 20000.0), std.f32.min(lo_hz * 1.25, nyq), nyq)
+    let kl = std.f32.floor(lo_hz / std.f32.max(bin_hz, 1.0)).to_u64()
+    let kh = std.f32.floor(hi_hz / std.f32.max(bin_hz, 1.0) + 0.5).to_u64()
+    e.k_lo = std.num.max(1u64, std.num.min(kl, max_k))
+    e.k_hi = std.num.max(e.k_lo, std.num.min(kh, max_k))
+    e.inv_n2 = (4.0 / (nf * nf)).to_f32()
+    e.depth_db = peq_san_f32(s.depth_db, 12.0, 0.0, 24.0)
+    let sharp = peq_san_f32(s.sharpness, 0.6, 0.0, 1.0)
+    let sel = peq_san_f32(s.selectivity, 0.5, 0.0, 1.0)
+    // Local log-frequency flanking window spans 1.2..1.7 octaves with a guard band
+    // wide enough that a narrow resonant peak's skirt cannot inflate its own baseline.
+    let half_oct = 0.85 - 0.25 * sharp
+    e.lo_mul = fast_exp2(-half_oct)
+    e.hi_mul = fast_exp2(half_oct)
+    e.guard_frac = 0.14 - 0.04 * sharp
+    e.smooth_w = 0.18 * (1.0 - sharp)
+    e.thr_db = 1.5 + 4.0 * sel
+    let hop = if e.hop == 0 { 256 } else { e.hop }
+    // ~60 ms power EMA suppresses random noise-bin variance while tracking ringing peaks.
+    e.pow_a = e.rate.smooth_alpha(60.0, hop)
+    e.att_a = e.rate.smooth_alpha(peq_san_f32(s.attack_ms, 4.0, 0.5, 100.0), hop)
+    e.rel_a = e.rate.smooth_alpha(peq_san_f32(s.release_ms, 60.0, 10.0, 500.0), hop)
+    e.link = peq_san_f32(s.stereo_link, 1.0, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@derive(Copy)
+priv struct RtmConfig {
+    priv half: u64
+    priv k_lo: u64
+    priv k_hi: u64
+    priv lo_mul: f32
+    priv hi_mul: f32
+    priv guard_frac: f32
+    priv thr_db: f32
+    priv depth_db: f32
+    priv smooth_w: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtm_compute_targets(sm: [f32], mut db_buf: Vec<f32>, mut pfx: Vec<f32>, mut tgt: Vec<f32>, cfg: RtmConfig) {
+    let half = cfg.half; let k_lo = cfg.k_lo; let k_hi = cfg.k_hi
+    let lo_mul = cfg.lo_mul; let hi_mul = cfg.hi_mul; let guard_frac = cfg.guard_frac
+    let thr_db = cfg.thr_db; let depth_db = cfg.depth_db; let smooth_w = cfg.smooth_w
+    pfx[0] = 0.0
+    for k in 0..half {
+        let p = sm[k]
+        let db = if p > RTM_POW_FLOOR { fast_log2(p) * RTM_POW_LOG2_TO_DB } else { -140.0 }
+        db_buf[k] = db
+        pfx[k + 1] = pfx[k] + db
+    }
+    let max_k = half - 1
+    for k in 1..half {
+        if k < k_lo || k > k_hi || sm[k] <= RTM_POW_FLOOR * 10.0 {
+            tgt[k] = 0.0
+            continue
+        }
+        let kf = k.to_f32()
+        let g = std.num.max(2u64, std.f32.floor(kf * guard_frac + 0.5).to_u64())
+        let w_lo_raw = std.f32.floor(kf * lo_mul).to_u64()
+        let w_hi_raw = std.f32.floor(kf * hi_mul + 0.5).to_u64()
+        let w_lo = std.num.max(1u64, if k > g + 3 && w_lo_raw > k - g - 3 { k - g - 3 } else { w_lo_raw })
+        let w_hi = std.num.min(max_k, std.num.max(w_hi_raw, k + g + 3))
+        let g_lo = std.num.max(w_lo, if k > g { k - g } else { 1u64 })
+        let g_hi = std.num.min(w_hi, k + g)
+        // Equal-weight left and right log-frequency flanks stay unbiased on tilted (pink) spectra.
+        let l_cnt = if g_lo > w_lo { g_lo - w_lo } else { 0u64 }
+        let r_cnt = if w_hi > g_hi { w_hi - g_hi } else { 0u64 }
+        if l_cnt == 0 && r_cnt == 0 { tgt[k] = 0.0; continue }
+        let env_db = if l_cnt > 0 && r_cnt > 0 {
+            let lm = (pfx[g_lo] - pfx[w_lo]) / l_cnt.to_f32()
+            let rm = (pfx[w_hi + 1] - pfx[g_hi + 1]) / r_cnt.to_f32()
+            0.5 * (lm + rm)
+        } else if l_cnt > 0 {
+            (pfx[g_lo] - pfx[w_lo]) / l_cnt.to_f32()
+        } else {
+            (pfx[w_hi + 1] - pfx[g_hi + 1]) / r_cnt.to_f32()
+        }
+        let prom = db_buf[k] - env_db
+        tgt[k] = if prom > thr_db {
+            clamp_f32((prom - thr_db) * 1.8, 0.0, std.f32.min(depth_db, prom))
+        } else { 0.0 }
+    }
+    if smooth_w > 0.01 && half > 4 {
+        let cw = 1.0 - 2.0 * smooth_w
+        let prev = tgt[1]
+        for k in 2..(half - 1) {
+            let cur = tgt[k]
+            let nxt = tgt[k + 1]
+            tgt[k] = smooth_w * (prev + nxt) + cw * cur
+            prev = cur
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rtm_process_frame(mut e: ResonanceTamer) {
+    let n = e.n; let mask = e.mask; let half = n >> 1; let base = e.pos
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w; e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+    let depth = e.depth_db
+    let linked = e.link >= 0.9999
+    let inv_n2 = e.inv_n2; let pa = e.pow_a
+    if depth > 1.0e-5 {
+        for k in 1..half {
+            let mk = n - k
+            let rk = e.re[k]; let ik = e.im[k]; let rm = e.re[mk]; let imk = e.im[mk]
+            let xlr = 0.5 * (rk + rm); let xli = 0.5 * (ik - imk)
+            let xrr = 0.5 * (ik + imk); let xri = 0.5 * (rm - rk)
+            let pl = (xlr * xlr + xli * xli) * inv_n2
+            let pr = (xrr * xrr + xri * xri) * inv_n2
+            if linked {
+                let pm = 0.5 * (pl + pr)
+                e.sm_l[k] = denorm_guard(e.sm_l[k] + pa * (pm - e.sm_l[k]))
+            } else {
+                e.sm_l[k] = denorm_guard(e.sm_l[k] + pa * (pl - e.sm_l[k]))
+                e.sm_r[k] = denorm_guard(e.sm_r[k] + pa * (pr - e.sm_r[k]))
+            }
+        }
+        let cfg = RtmConfig {
+            half, k_lo: e.k_lo, k_hi: e.k_hi, lo_mul: e.lo_mul, hi_mul: e.hi_mul,
+            guard_frac: e.guard_frac, thr_db: e.thr_db, depth_db: depth, smooth_w: e.smooth_w,
+        }
+        rtm_compute_targets(e.sm_l.view_of(), mut e.db_buf, mut e.pfx, mut e.tgt_l, cfg)
+        if !linked {
+            rtm_compute_targets(e.sm_r.view_of(), mut e.db_buf, mut e.pfx, mut e.tgt_r, cfg)
+        }
+    } else {
+        for k in 1..half { e.tgt_l[k] = 0.0; e.tgt_r[k] = 0.0 }
+    }
+    let att_a = e.att_a; let rel_a = e.rel_a; let lnk = e.link
+    let max_gr: f32 = 0.0
+    if linked {
+        for k in 1..half {
+            let t = e.tgt_l[k]; let c = e.gr_l[k]
+            let nxt = c + (if t > c { att_a } else { rel_a }) * (t - c)
+            let db = if nxt < 1.0e-6 { 0.0 } else { nxt }
+            e.gr_l[k] = db
+            if db > max_gr { max_gr = db }
+            if db > 1.0e-5 {
+                let g = fast_exp2(-db * RTM_DB_TO_LOG2)
+                let mk = n - k
+                e.re[k] = e.re[k] * g; e.im[k] = e.im[k] * g
+                e.re[mk] = e.re[mk] * g; e.im[mk] = e.im[mk] * g
+            }
+        }
+    } else {
+        for k in 1..half {
+            let tl0 = e.tgt_l[k]; let tr0 = e.tgt_r[k]; let tm = std.f32.max(tl0, tr0)
+            let tl = tl0 + lnk * (tm - tl0); let tr = tr0 + lnk * (tm - tr0)
+            let cl = e.gr_l[k]; let cr = e.gr_r[k]
+            let nl = cl + (if tl > cl { att_a } else { rel_a }) * (tl - cl)
+            let nr = cr + (if tr > cr { att_a } else { rel_a }) * (tr - cr)
+            let dbl = if nl < 1.0e-6 { 0.0 } else { nl }
+            let dbr = if nr < 1.0e-6 { 0.0 } else { nr }
+            e.gr_l[k] = dbl; e.gr_r[k] = dbr
+            let dm = std.f32.max(dbl, dbr)
+            if dm > max_gr { max_gr = dm }
+            if dm > 1.0e-5 {
+                let gl = fast_exp2(-dbl * RTM_DB_TO_LOG2)
+                let gr = fast_exp2(-dbr * RTM_DB_TO_LOG2)
+                let mk = n - k
+                let rk = e.re[k]; let ik = e.im[k]; let rm = e.re[mk]; let imk = e.im[mk]
+                let xlr = 0.5 * (rk + rm) * gl; let xli = 0.5 * (ik - imk) * gl
+                let xrr = 0.5 * (ik + imk) * gr; let xri = 0.5 * (rm - rk) * gr
+                e.re[k] = xlr - xri; e.im[k] = xli + xrr
+                e.re[mk] = xlr + xri; e.im[mk] = xrr - xli
+            }
+        }
+    }
+    e.last_gr_db = max_gr
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * RTM_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[ResonanceTamer]]; call `prepare` before `process`.
+pub fn ResonanceTamer.new(spec: ResonanceTamerSpec) -> ResonanceTamer {
+    let rate = SampleRate.studio()
+    let n = rtm_fft_len(rate)
+    let e = ResonanceTamer {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1, pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [], in_l: [], in_r: [], out_l: [], out_r: [],
+        re: [], im: [], sm_l: [], sm_r: [], db_buf: [], pfx: [], tgt_l: [], tgt_r: [],
+        gr_l: [], gr_r: [], dry: DryLine.new(),
+        k_lo: 3, k_hi: 341, inv_n2: 3.814697e-6, depth_db: 12.0, thr_db: 5.25,
+        lo_mul: 0.75, hi_mul: 1.32, guard_frac: 0.05, smooth_w: 0.1,
+        pow_a: 0.11, att_a: 0.7, rel_a: 0.08, link: 1.0, last_gr_db: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    rtm_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates resonance-tamer parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn ResonanceTamer.set_spec(mut e: ResonanceTamer, spec: ResonanceTamerSpec) { e.spec = spec; rtm_recalc(mut e) }
+
+/// Returns the current [[ResonanceTamerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn ResonanceTamer.spec(e: ResonanceTamer) -> ResonanceTamerSpec { e.spec }
+
+impl Module for ResonanceTamer {
+    fn prepare(mut e: ResonanceTamer, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = rtm_fft_len(spec.rate); let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 2; e.bins = bins
+        e.plan = FftPlan.new(n); e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0); e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0); e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0); e.im = Vec.filled(n, 0.0)
+        e.sm_l = Vec.filled(bins, 0.0); e.sm_r = Vec.filled(bins, 0.0)
+        e.db_buf = Vec.filled(bins, -140.0); e.pfx = Vec.filled(bins + 1, 0.0)
+        e.tgt_l = Vec.filled(bins, 0.0); e.tgt_r = Vec.filled(bins, 0.0)
+        e.gr_l = Vec.filled(bins, 0.0); e.gr_r = Vec.filled(bins, 0.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true; rtm_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: ResonanceTamer, _seed: u64) {
+        e.pos = 0; e.hop_cnt = 0; e.last_gr_db = 0.0
+        for v in mut e.in_l { v = 0.0 }; for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }; for v in mut e.out_r { v = 0.0 }
+        for v in mut e.sm_l { v = 0.0 }; for v in mut e.sm_r { v = 0.0 }
+        for v in mut e.tgt_l { v = 0.0 }; for v in mut e.tgt_r { v = 0.0 }
+        for v in mut e.gr_l { v = 0.0 }; for v in mut e.gr_r { v = 0.0 }
+        e.dry.reset(); e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: ResonanceTamer, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "depth_db", label: "Depth", lo: 0.0, hi: 24.0, nominal: s.depth_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sharpness", label: "Sharpness", lo: 0.0, hi: 1.0, nominal: s.sharpness, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "selectivity", label: "Selectivity", lo: 0.0, hi: 1.0, nominal: s.selectivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.5, hi: 100.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 500.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "low_hz", label: "Low Freq", lo: 40.0, hi: 4000.0, nominal: s.low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_hz", label: "High Freq", lo: 1000.0, hi: 20000.0, nominal: s.high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_link", label: "Link", lo: 0.0, hi: 1.0, nominal: s.stereo_link, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "audition_delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.audition_delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: ResonanceTamer, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.depth_db = v[0]; s.sharpness = v[1]; s.selectivity = v[2]
+        s.attack_ms = v[3]; s.release_ms = v[4]; s.low_hz = v[5]; s.high_hz = v[6]
+        s.stereo_link = v[7]; s.mix = v[8]; s.audition_delta = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for ResonanceTamer {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: ResonanceTamer, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask; let hop = e.hop; let mtgt = e.mix_tgt; let ma = e.mix_a
+        let bypass = e.spec.bypass; let delta = e.spec.audition_delta
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]; let wr = e.out_r[p]
+            e.out_l[p] = 0.0; e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -RTM_IN_CLAMP, RTM_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -RTM_IN_CLAMP, RTM_IN_CLAMP)
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop { e.hop_cnt = 0; rtm_process_frame(mut e) }
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl; io.r[i] = dr
+            } else {
+                let yl = if delta { clamp_f32(dl, -RTM_IN_CLAMP, RTM_IN_CLAMP) - wl } else { wl }
+                let yr = if delta { clamp_f32(dr, -RTM_IN_CLAMP, RTM_IN_CLAMP) - wr } else { wr }
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(yl); io.r[i] = arr_flush_out(yr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + yl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + yr * mx)
+                }
+                if e.last_gr_db > 0.01 { m.record(i, e.last_gr_db * mx) }
+            }
+        }
+    }
+    fn latency(e: ResonanceTamer) -> u32 { e.n.to_u32() }
+    fn tail_s(e: ResonanceTamer) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}
