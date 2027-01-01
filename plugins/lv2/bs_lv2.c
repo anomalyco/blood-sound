@@ -337,7 +337,7 @@ static void lv2_init_once(void) {
     if (g_lv2_ready) return;
 #if defined(__APPLE__)
     /* Keep this image mapped if host worker threads outlive dlclose():
-     * Blood 0.0.29's bs_plug_rt_thread_enter() registers a pthread_key destructor. */
+     * Blood's runtime bs_plug_rt_thread_enter() registers a pthread_key destructor. */
     {
         Dl_info info;
         if (dladdr((const void *)&lv2_init_once, &info) != 0 && info.dli_fname) {

@@ -1284,7 +1284,7 @@ bool CLAP_ABI bs_clap_entry_init(const char *plugin_path) {
     }
 #if defined(__APPLE__)
     /* Keep this image mapped if host worker threads outlive dlclose():
-     * Blood 0.0.29's bs_plug_rt_thread_enter() registers a pthread_key destructor. */
+     * Blood's runtime bs_plug_rt_thread_enter() registers a pthread_key destructor. */
     {
         Dl_info info;
         if (dladdr((const void *)&bs_clap_entry_init, &info) != 0 && info.dli_fname) {
