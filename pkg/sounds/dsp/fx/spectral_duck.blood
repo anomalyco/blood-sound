@@ -1,0 +1,546 @@
+/// Real-time zero-allocation STFT sidechain and self-keyed spectral ducker
+/// (`SpectralDuck`, `SpectralDuckSpec`).
+/// Packed-stereo 75%-overlap sqrt-Hann COLA on main (`N = 1024 / 2048 / 4096`
+/// for `< 72k / < 144k / >= 144k`, exact constant latency `N`), full-Hann on
+/// the external key for low-sidelobe carving, and `DryLine`-aligned `mix`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SDK_OLA_SCALE: f32 = 0.5
+priv const SDK_IN_CLAMP: f32 = 32.0
+priv const SDK_KEY_SILENCE: f32 = 1.0e-8
+priv const SDK_KEY_FLOOR: f32 = 0.004
+priv const SDK_DB_PER_LOG2: f32 = 6.0206
+priv const SDK_LOG2_PER_DB: f32 = 0.16609640
+priv const SDK_SELF_AVG_A: f32 = 0.12195122
+priv const SDK_SELF_THRESH_DB: f32 = 6.0
+priv const SDK_ENV_EPS: f32 = 1.0e-6
+
+/// Configuration for [[SpectralDuck]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SpectralDuckSpec {
+    /// Ducking depth scale in `0..=1`.
+    pub amount: f32 = 0.65
+    /// Lower active frequency edge in Hz (`20..=8000`).
+    pub lo_hz: f32 = 80.0
+    /// Upper active frequency edge in Hz (`200..=20000`).
+    pub hi_hz: f32 = 12000.0
+    /// Per-bin gain-reduction attack time in ms (`0.5..=200`).
+    pub attack_ms: f32 = 5.0
+    /// Per-bin gain-reduction release time in ms (`10..=1500`).
+    pub release_ms: f32 = 120.0
+    /// Maximum per-bin attenuation in dB (`0..=36`).
+    pub max_cut_db: f32 = 18.0
+    /// Key-magnitude smoothing width in FFT bins (`0..=16`).
+    pub smooth_bins: f32 = 2.0
+    /// Key sensitivity tilt in dB pivoted at 1 kHz (`-12..=12`).
+    pub tilt_db: f32 = 0.0
+    /// Stereo detector link in `0..=1` (`0` = dual mono, `1` = linked).
+    pub stereo_link: f32 = 1.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, gently ducks prominent tonal peaks of the main input itself.
+    pub self_key: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Carves a clear vocal pocket out of a stereo music bed.
+pub fn SpectralDuckSpec.vocal_over_music() -> SpectralDuckSpec {
+    SpectralDuckSpec {
+        amount: 0.65, lo_hz: 180.0, hi_hz: 8500.0, attack_ms: 6.0, release_ms: 140.0,
+        max_cut_db: 12.0, smooth_bins: 2.5, tilt_db: 1.5, stereo_link: 1.0,
+    }
+}
+
+/// Tight low-end pocket letting a kick punch cleanly through bass.
+pub fn SpectralDuckSpec.kick_over_bass() -> SpectralDuckSpec {
+    SpectralDuckSpec {
+        amount: 0.85, lo_hz: 30.0, hi_hz: 320.0, attack_ms: 1.5, release_ms: 95.0,
+        max_cut_db: 18.0, smooth_bins: 1.5, tilt_db: -3.0, stereo_link: 1.0,
+    }
+}
+
+/// Balanced mid-to-high pocket for lead instruments with partial stereo link.
+pub fn SpectralDuckSpec.lead_pocket() -> SpectralDuckSpec {
+    SpectralDuckSpec {
+        amount: 0.55, lo_hz: 300.0, hi_hz: 10000.0, attack_ms: 8.0, release_ms: 160.0,
+        max_cut_db: 10.0, smooth_bins: 3.0, tilt_db: 0.0, stereo_link: 0.65,
+    }
+}
+
+/// Subtle self-keyed tonal-peak unmasking without an external sidechain.
+pub fn SpectralDuckSpec.gentle_self_unmask() -> SpectralDuckSpec {
+    SpectralDuckSpec {
+        amount: 0.45, lo_hz: 200.0, hi_hz: 12000.0, attack_ms: 10.0, release_ms: 180.0,
+        max_cut_db: 8.0, smooth_bins: 2.0, tilt_db: 0.0, stereo_link: 0.8, self_key: true,
+    }
+}
+
+/// Real-time STFT dynamic spectral ducker (`Module` + `Effect`).
+pub struct SpectralDuck {
+    priv spec: SpectralDuckSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv key_silent_frames: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv key_l: Vec<f32>
+    priv key_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv kre: Vec<f32>
+    priv kim: Vec<f32>
+    priv mag_l: Vec<f32>
+    priv mag_r: Vec<f32>
+    priv avg_l: Vec<f32>
+    priv avg_r: Vec<f32>
+    priv env_l: Vec<f32>
+    priv env_r: Vec<f32>
+    priv bin_w: Vec<f32>
+    priv bin_tilt: Vec<f32>
+    priv dry: DryLine
+    priv amount: f32
+    priv max_cut_db: f32
+    priv smooth_a: f32
+    priv stereo_link: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv max_env_db: f32
+    priv last_gr_db: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdk_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 4096 } else if hz >= 72000u32 { 2048 } else { 1024 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdk_zero(mut buf: Vec<f32>) {
+    for v in mut buf { v = 0.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdk_smoothstep(t: f64) -> f64 {
+    let c = clamp_f64(t, 0.0, 1.0)
+    c * c * (3.0 - 2.0 * c)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_smooth_fb(mut buf: Vec<f32>, a: f32) {
+    let nb = buf.len()
+    if nb < 2 || a >= 0.9999 { return }
+    let s = buf[0]
+    for k in 1..nb {
+        s = s + a * (buf[k] - s)
+        if s < 1.0e-20 { s = 0.0 }
+        buf[k] = s
+    }
+    let idx = nb - 1
+    let b = buf[idx]
+    while idx > 0 {
+        idx -= 1
+        b = b + a * (buf[idx] - b)
+        if b < 1.0e-20 { b = 0.0 }
+        buf[idx] = b
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_recalc(mut e: SpectralDuck) {
+    let sp = e.spec
+    let sr = e.rate.hz()
+    let nyq = (sr * 0.48).to_f32()
+    let hi_max = std.f32.min(20000.0, nyq)
+    let lo_raw = peq_san_f32(sp.lo_hz, 80.0, 20.0, std.f32.min(8000.0, nyq))
+    let hi_raw = peq_san_f32(sp.hi_hz, 12000.0, std.f32.min(200.0, hi_max), hi_max)
+    let lo_hz = std.f32.min(lo_raw, hi_raw).to_f64()
+    let hi_hz = std.f32.max(lo_raw, hi_raw).to_f64()
+
+    e.amount = peq_san_f32(sp.amount, 0.65, 0.0, 1.0)
+    e.max_cut_db = peq_san_f32(sp.max_cut_db, 18.0, 0.0, 36.0)
+    let sb = peq_san_f32(sp.smooth_bins, 2.0, 0.0, 16.0)
+    e.smooth_a = if sb > 0.05 { 1.0 / (1.0 + sb * 0.6) } else { 1.0 }
+    let tilt_db = peq_san_f32(sp.tilt_db, 0.0, -12.0, 12.0)
+    e.stereo_link = peq_san_f32(sp.stereo_link, 1.0, 0.0, 1.0)
+
+    let hop = if e.hop == 0 { 256 } else { e.hop }
+    e.att_a = e.rate.smooth_alpha(peq_san_f32(sp.attack_ms, 5.0, 0.5, 200.0), hop)
+    e.rel_a = e.rate.smooth_alpha(peq_san_f32(sp.release_ms, 120.0, 10.0, 1500.0), hop)
+
+    let bin_hz = sr / std.f64.max(e.n.to_f64(), 2.0)
+    let lo_edge = std.f64.max(lo_hz * 0.12, bin_hz * 0.5)
+    let hi_edge = std.f64.max(hi_hz * 0.12, bin_hz * 0.5)
+    let nb = e.bin_w.len()
+    for k in 0..nb {
+        if k == 0 {
+            e.bin_w[0] = 0.0; e.bin_tilt[0] = 1.0
+        } else {
+            let f = k.to_f64() * bin_hz
+            let wl = if f >= lo_hz { 1.0 } else { sdk_smoothstep((f - (lo_hz - lo_edge)) / lo_edge) }
+            let wh = if f <= hi_hz { 1.0 } else { sdk_smoothstep((hi_hz + hi_edge - f) / hi_edge) }
+            e.bin_w[k] = (wl * wh).to_f32()
+            let u = clamp_f64(std.f64.log2(f / 1000.0) / 3.0, -1.0, 1.0)
+            e.bin_tilt[k] = db_to_lin(tilt_db * u.to_f32())
+        }
+    }
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdk_key_tgt_db(kn: f32, amt: f32, max_cut: f32, bw: f32) -> f32 {
+    if kn <= SDK_KEY_FLOOR || bw <= 0.0 { return 0.0 }
+    let drive = clamp_f32((SDK_DB_PER_LOG2 * fast_log2(kn) + 48.0) / 34.0, 0.0, 1.25)
+    std.f32.min(max_cut, max_cut * amt * drive) * bw
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdk_self_tgt_db(mag: f32, avg: f32, amt: f32, max_cut: f32, bw: f32) -> f32 {
+    if mag <= 1.0e-6 || bw <= 0.0 { return 0.0 }
+    let diff = SDK_DB_PER_LOG2 * (fast_log2(mag + 1.0e-12) - fast_log2(avg + 1.0e-12))
+    std.f32.min(max_cut, std.f32.max(0.0, diff - SDK_SELF_THRESH_DB) * amt) * bw
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdk_step_env(cur: f32, tgt: f32, att_a: f32, rel_a: f32) -> f32 {
+    let a = if tgt > cur { att_a } else { rel_a }
+    let nxt = cur + a * (tgt - cur)
+    if nxt < SDK_ENV_EPS { 0.0 } else { nxt }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sdk_env_gain(env_db: f32) -> f32 {
+    if env_db <= 1.0e-5 { 1.0 } else { fast_exp2(-env_db * SDK_LOG2_PER_DB) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_ola_unity(mut e: SpectralDuck) {
+    let n = e.n; let mask = e.mask; let base = e.pos
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        let ws = w * w * SDK_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.in_l[idx] * ws
+        e.out_r[idx] = e.out_r[idx] + e.in_r[idx] * ws
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_unpack_mags(mut e: SpectralDuck, from_key: bool, scale: f32) {
+    let n = e.n; let half = n >> 1
+    let r0 = if from_key { e.kre[0] } else { e.re[0] }
+    let i0 = if from_key { e.kim[0] } else { e.im[0] }
+    let rh = if from_key { e.kre[half] } else { e.re[half] }
+    let ih = if from_key { e.kim[half] } else { e.im[half] }
+    e.mag_l[0] = r0.abs() * scale; e.mag_r[0] = i0.abs() * scale
+    e.mag_l[half] = rh.abs() * scale; e.mag_r[half] = ih.abs() * scale
+    for k in 1..half {
+        let mk = n - k
+        let rk = if from_key { e.kre[k] } else { e.re[k] }
+        let ik = if from_key { e.kim[k] } else { e.im[k] }
+        let rm = if from_key { e.kre[mk] } else { e.re[mk] }
+        let imk = if from_key { e.kim[mk] } else { e.im[mk] }
+        let xlr = 0.5 * (rk + rm); let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk); let xri = 0.5 * (rm - rk)
+        e.mag_l[k] = std.f32.sqrt(xlr * xlr + xli * xli) * scale
+        e.mag_r[k] = std.f32.sqrt(xrr * xrr + xri * xri) * scale
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_decay_envs(mut e: SpectralDuck) {
+    let nb = e.bins; let rel_a = e.rel_a; let mx: f32 = 0.0
+    for k in 0..nb {
+        let el = sdk_step_env(e.env_l[k], 0.0, rel_a, rel_a)
+        let er = sdk_step_env(e.env_r[k], 0.0, rel_a, rel_a)
+        e.env_l[k] = el; e.env_r[k] = er
+        mx = std.f32.max(mx, std.f32.max(el, er))
+    }
+    e.max_env_db = mx; e.last_gr_db = mx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_update_self_envs(mut e: SpectralDuck) {
+    let scale = 3.14 / e.n.to_f32()
+    sdk_unpack_mags(mut e, false, scale)
+    let nb = e.bins
+    for k in 0..nb { e.avg_l[k] = e.mag_l[k]; e.avg_r[k] = e.mag_r[k] }
+    sdk_smooth_fb(mut e.avg_l, SDK_SELF_AVG_A)
+    sdk_smooth_fb(mut e.avg_r, SDK_SELF_AVG_A)
+    let amt = e.amount; let max_cut = e.max_cut_db; let link = e.stereo_link
+    let att_a = e.att_a; let rel_a = e.rel_a; let mx: f32 = 0.0
+    for k in 0..nb {
+        let bw = e.bin_w[k]
+        let tl = sdk_self_tgt_db(e.mag_l[k], e.avg_l[k], amt, max_cut, bw)
+        let tr = sdk_self_tgt_db(e.mag_r[k], e.avg_r[k], amt, max_cut, bw)
+        let tmx = std.f32.max(tl, tr)
+        let el = sdk_step_env(e.env_l[k], tl + link * (tmx - tl), att_a, rel_a)
+        let er = sdk_step_env(e.env_r[k], tr + link * (tmx - tr), att_a, rel_a)
+        e.env_l[k] = el; e.env_r[k] = er
+        mx = std.f32.max(mx, std.f32.max(el, er))
+    }
+    e.max_env_db = mx; e.last_gr_db = mx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_update_key_envs(mut e: SpectralDuck) {
+    let n = e.n; let mask = e.mask; let base = e.pos
+    // Full-Hann window keeps distant sidechain sidelobes well below the floor.
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.plan.win[k]
+        e.kre[k] = e.key_l[idx] * w; e.kim[k] = e.key_r[idx] * w
+    }
+    e.plan.exec(mut e.kre, mut e.kim)
+    sdk_unpack_mags(mut e, true, 4.0 / n.to_f32())
+    let sa = e.smooth_a
+    if sa < 0.9999 {
+        sdk_smooth_fb(mut e.mag_l, sa)
+        sdk_smooth_fb(mut e.mag_r, sa)
+    }
+    let nb = e.bins; let amt = e.amount; let max_cut = e.max_cut_db
+    let link = e.stereo_link; let att_a = e.att_a; let rel_a = e.rel_a; let mx: f32 = 0.0
+    for k in 0..nb {
+        let kl = e.mag_l[k]; let kr = e.mag_r[k]; let kmx = std.f32.max(kl, kr)
+        let tilt = e.bin_tilt[k]; let bw = e.bin_w[k]
+        if link >= 0.9999 {
+            let t = sdk_key_tgt_db(kmx * tilt, amt, max_cut, bw)
+            let el = sdk_step_env(e.env_l[k], t, att_a, rel_a)
+            e.env_l[k] = el; e.env_r[k] = el
+            mx = std.f32.max(mx, el)
+        } else {
+            let tl = sdk_key_tgt_db((kl + link * (kmx - kl)) * tilt, amt, max_cut, bw)
+            let tr = sdk_key_tgt_db((kr + link * (kmx - kr)) * tilt, amt, max_cut, bw)
+            let el = sdk_step_env(e.env_l[k], tl, att_a, rel_a)
+            let er = sdk_step_env(e.env_r[k], tr, att_a, rel_a)
+            e.env_l[k] = el; e.env_r[k] = er
+            mx = std.f32.max(mx, std.f32.max(el, er))
+        }
+    }
+    e.max_env_db = mx; e.last_gr_db = mx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_apply_gains(mut e: SpectralDuck) {
+    let n = e.n; let half = n >> 1
+    e.re[0] = e.re[0] * sdk_env_gain(e.env_l[0])
+    e.im[0] = e.im[0] * sdk_env_gain(e.env_r[0])
+    e.re[half] = e.re[half] * sdk_env_gain(e.env_l[half])
+    e.im[half] = e.im[half] * sdk_env_gain(e.env_r[half])
+    for k in 1..half {
+        let gl = sdk_env_gain(e.env_l[k]); let gr = sdk_env_gain(e.env_r[k])
+        if gl >= 1.0 && gr >= 1.0 { continue }
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]; let rm = e.re[mk]; let imk = e.im[mk]
+        let ylr = 0.5 * (rk + rm) * gl; let yli = 0.5 * (ik - imk) * gl
+        let yrr = 0.5 * (ik + imk) * gr; let yri = 0.5 * (rm - rk) * gr
+        e.re[k] = ylr - yri; e.im[k] = yli + yrr
+        e.re[mk] = ylr + yri; e.im[mk] = yrr - yli
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_process_frame(mut e: SpectralDuck) {
+    let n = e.n
+    if e.amount <= 1.0e-7 || e.max_cut_db <= 1.0e-7 {
+        if e.max_env_db > 0.0 {
+            sdk_zero(mut e.env_l); sdk_zero(mut e.env_r)
+            e.max_env_db = 0.0; e.last_gr_db = 0.0
+        }
+        sdk_ola_unity(mut e)
+        return
+    }
+    let key_quiet = !e.spec.self_key && e.key_silent_frames >= n
+    if key_quiet && e.max_env_db <= SDK_ENV_EPS {
+        e.max_env_db = 0.0; e.last_gr_db = 0.0
+        sdk_ola_unity(mut e)
+        return
+    }
+    let mask = e.mask; let base = e.pos
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w; e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+    if e.spec.self_key {
+        sdk_update_self_envs(mut e)
+    } else if key_quiet {
+        sdk_decay_envs(mut e)
+    } else {
+        sdk_update_key_envs(mut e)
+    }
+    if e.max_env_db > 1.0e-5 { sdk_apply_gains(mut e) }
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * SDK_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[SpectralDuck]]; call `prepare` before `process`.
+pub fn SpectralDuck.new(spec: SpectralDuckSpec) -> SpectralDuck {
+    let rate = SampleRate.studio()
+    let n = sdk_fft_len(rate)
+    let e = SpectralDuck {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0, key_silent_frames: n, plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], key_l: [], key_r: [], out_l: [], out_r: [],
+        re: [], im: [], kre: [], kim: [], mag_l: [], mag_r: [],
+        avg_l: [], avg_r: [], env_l: [], env_r: [], bin_w: [], bin_tilt: [],
+        dry: DryLine.new(), amount: 0.65, max_cut_db: 18.0, smooth_a: 0.45,
+        stereo_link: 1.0, att_a: 0.5, rel_a: 0.05, max_env_db: 0.0, last_gr_db: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002, ready: false,
+    }
+    sdk_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates spectral duck parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn SpectralDuck.set_spec(mut e: SpectralDuck, spec: SpectralDuckSpec) {
+    e.spec = spec; sdk_recalc(mut e)
+}
+
+/// Returns the current [[SpectralDuckSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn SpectralDuck.spec(e: SpectralDuck) -> SpectralDuckSpec { e.spec }
+
+/// Processes `main` in place using an explicit external sidechain `key` block.
+@budget(max_heap_allocs: 0)
+pub fn SpectralDuck.process_sidechain(mut e: SpectralDuck, mut main: StereoBlock, key: StereoBlock, ctx: ProcessContext) {
+    let m = Meter {}
+    e.process(ctx, key, mut main, mut m)
+}
+
+impl Module for SpectralDuck {
+    fn prepare(mut e: SpectralDuck, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = sdk_fft_len(spec.rate); let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 2; e.bins = bins
+        e.plan = FftPlan.new(n); e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0); e.in_r = Vec.filled(n, 0.0)
+        e.key_l = Vec.filled(n, 0.0); e.key_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0); e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0); e.im = Vec.filled(n, 0.0)
+        e.kre = Vec.filled(n, 0.0); e.kim = Vec.filled(n, 0.0)
+        e.mag_l = Vec.filled(bins, 0.0); e.mag_r = Vec.filled(bins, 0.0)
+        e.avg_l = Vec.filled(bins, 0.0); e.avg_r = Vec.filled(bins, 0.0)
+        e.env_l = Vec.filled(bins, 0.0); e.env_r = Vec.filled(bins, 0.0)
+        e.bin_w = Vec.filled(bins, 0.0); e.bin_tilt = Vec.filled(bins, 1.0)
+        e.dry.prepare(n.to_u32()); e.ready = true
+        sdk_recalc(mut e); e.reset(spec.seed)
+    }
+
+    fn reset(mut e: SpectralDuck, _seed: u64) {
+        e.pos = 0; e.hop_cnt = 0; e.key_silent_frames = e.n
+        e.max_env_db = 0.0; e.last_gr_db = 0.0
+        sdk_zero(mut e.in_l); sdk_zero(mut e.in_r)
+        sdk_zero(mut e.key_l); sdk_zero(mut e.key_r)
+        sdk_zero(mut e.out_l); sdk_zero(mut e.out_r)
+        sdk_zero(mut e.env_l); sdk_zero(mut e.env_r)
+        e.dry.reset(); e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: SpectralDuck, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "amount", label: "Amount", lo: 0.0, hi: 1.0, nominal: s.amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "lo_hz", label: "Low Cut", lo: 20.0, hi: 8000.0, nominal: s.lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "hi_hz", label: "High Cut", lo: 200.0, hi: 20000.0, nominal: s.hi_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.5, hi: 200.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 1500.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "max_cut_db", label: "Max Cut", lo: 0.0, hi: 36.0, nominal: s.max_cut_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_bins", label: "Smooth", lo: 0.0, hi: 16.0, nominal: s.smooth_bins, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -12.0, hi: 12.0, nominal: s.tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_link", label: "Stereo Link", lo: 0.0, hi: 1.0, nominal: s.stereo_link, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "self_key", label: "Self Key", lo: 0.0, hi: 1.0, nominal: if s.self_key { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: SpectralDuck, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.amount = v[0]; s.lo_hz = v[1]; s.hi_hz = v[2]
+        s.attack_ms = v[3]; s.release_ms = v[4]; s.max_cut_db = v[5]
+        s.smooth_bins = v[6]; s.tilt_db = v[7]; s.stereo_link = v[8]
+        s.mix = v[9]; s.self_key = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SpectralDuck {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SpectralDuck, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let n = e.n; let mask = e.mask; let hop = e.hop
+        let mtgt = e.mix_tgt; let ma = e.mix_a; let bypass = e.spec.bypass
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let kl = if std.f32.is_finite(key.l[i]) { clamp_f32(key.l[i], -SDK_IN_CLAMP, SDK_IN_CLAMP) } else { 0.0 }
+            let kr = if std.f32.is_finite(key.r[i]) { clamp_f32(key.r[i], -SDK_IN_CLAMP, SDK_IN_CLAMP) } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]; let wr = e.out_r[p]
+            e.out_l[p] = 0.0; e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -SDK_IN_CLAMP, SDK_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -SDK_IN_CLAMP, SDK_IN_CLAMP)
+            e.key_l[p] = kl; e.key_r[p] = kr
+            if kl.abs() < SDK_KEY_SILENCE && kr.abs() < SDK_KEY_SILENCE {
+                if e.key_silent_frames < n { e.key_silent_frames += 1 }
+            } else { e.key_silent_frames = 0 }
+            e.pos = (p + 1) & mask; e.hop_cnt += 1
+            let fired = e.hop_cnt >= hop
+            if fired { e.hop_cnt = 0; sdk_process_frame(mut e) }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl; io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl); io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+                if (fired || (i & 15) == 0) && e.last_gr_db * mx > 0.01 {
+                    m.record(i, e.last_gr_db * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: SpectralDuck) -> u32 { e.n.to_u32() }
+    fn tail_s(e: SpectralDuck) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}

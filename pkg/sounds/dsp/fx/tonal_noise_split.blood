@@ -1,0 +1,546 @@
+/// Real-time zero-allocation STFT tonal/noise and harmonic/percussive splitter
+/// (`TonalNoiseSplit`, `TonalNoiseSpec`, `TonalNoiseMode`). Uses packed-stereo
+/// 75%-overlap square-root-Hann COLA overlap-add with `FftPlan` (`N = 1024` at
+/// `44.1 / 48 kHz`, `2048` at `>= 72 kHz`, exact constant latency `N` frames),
+/// branchless 7-tap and 9-tap optimal median networks, complementary Wiener
+/// masks shared across L/R, independent level, tilt, and M/S width controls,
+/// and `DryLine`-aligned `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const TNS_OLA_SCALE: f32 = 0.5
+priv const TNS_IN_CLAMP: f32 = 32.0
+priv const TNS_HIST_LEN: u64 = 7
+priv const TNS_MUTE_DB: f32 = -47.5
+priv const TNS_NOISE_BIAS: f32 = 1.65
+priv const TNS_EPS: f32 = 1.0e-12
+priv const TNS_SMOOTH_MS: f32 = 25.0
+priv const TNS_TILT_PIVOT_HZ: f64 = 1000.0
+
+/// Spectral decomposition mode for [[TonalNoiseSplit]].
+@derive(Copy, Eq, Show)
+pub enum TonalNoiseMode {
+    /// Separates narrowband steady tones from broadband noise via smoothed floor estimation.
+    TonalNoise
+    /// Separates sustained harmonics from transients via 7-frame and 9-bin medians.
+    HarmonicPercussive
+}
+
+/// Configuration for [[TonalNoiseSplit]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TonalNoiseSpec {
+    /// Tonal/harmonic gain in dB (`-48..=12`; `<= -47.5` mutes to linear 0).
+    pub tonal_db: f32 = 0.0
+    /// Noise/percussive gain in dB (`-48..=12`; `<= -47.5` mutes to linear 0).
+    pub noise_db: f32 = 0.0
+    /// Tonal/harmonic spectral tilt in dB around 1 kHz (`-12..=12`).
+    pub tonal_tilt_db: f32 = 0.0
+    /// Noise/percussive spectral tilt in dB around 1 kHz (`-12..=12`).
+    pub noise_tilt_db: f32 = 0.0
+    /// Tonal/harmonic stereo side width (`0..=2`, `1` = unchanged).
+    pub tonal_width: f32 = 1.0
+    /// Noise/percussive stereo side width (`0..=2`, `1` = unchanged).
+    pub noise_width: f32 = 1.0
+    /// Wiener mask sharpness exponent (`0.5..=4.0`).
+    pub separation: f32 = 2.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Decomposition mode.
+    pub mode: TonalNoiseMode = .TonalNoise
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Keeps only the tonal component and mutes the noise component.
+pub fn TonalNoiseSpec.isolate_tonal() -> TonalNoiseSpec {
+    TonalNoiseSpec { tonal_db: 0.0, noise_db: -48.0, separation: 2.0, mode: .TonalNoise, mix: 1.0 }
+}
+
+/// Keeps only the noise component and mutes the tonal component.
+pub fn TonalNoiseSpec.isolate_noise() -> TonalNoiseSpec {
+    TonalNoiseSpec { tonal_db: -48.0, noise_db: 0.0, separation: 2.0, mode: .TonalNoise, mix: 1.0 }
+}
+
+/// Focuses tonal core toward center while brightening and widening noise air.
+pub fn TonalNoiseSpec.wide_air_tight_tone() -> TonalNoiseSpec {
+    TonalNoiseSpec {
+        tonal_db: 0.0, noise_db: 1.5,
+        tonal_tilt_db: -1.0, noise_tilt_db: 3.0,
+        tonal_width: 0.7, noise_width: 1.55,
+        separation: 2.0, mode: .TonalNoise, mix: 1.0,
+    }
+}
+
+/// Lifts percussive transients over sustained harmonic body.
+pub fn TonalNoiseSpec.punchy_percussive() -> TonalNoiseSpec {
+    TonalNoiseSpec {
+        tonal_db: -2.0, noise_db: 3.5,
+        tonal_tilt_db: -0.5, noise_tilt_db: 1.5,
+        tonal_width: 0.9, noise_width: 1.15,
+        separation: 2.2, mode: .HarmonicPercussive, mix: 1.0,
+    }
+}
+
+/// Real-time STFT tonal/noise and harmonic/percussive splitter (`Module` + `Effect`).
+pub struct TonalNoiseSplit {
+    priv spec: TonalNoiseSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv h_pos: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv mag: Vec<f32>
+    priv sm_mag: Vec<f32>
+    priv hist: Vec<f32>
+    priv gt: Vec<f32>
+    priv gn: Vec<f32>
+    priv dry: DryLine
+    priv sm_a: f32
+    priv sep: f32
+    priv t_width: f32
+    priv n_width: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv is_unity: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_fft_len(rate: SampleRate) -> u64 {
+    if rate.hz_u32() >= 72000u32 { 2048 } else { 1024 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_mode_to_f32(m: TonalNoiseMode) -> f32 {
+    match m { .TonalNoise => 0.0, .HarmonicPercussive => 1.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_mode_from_f32(v: f32) -> TonalNoiseMode {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 0.0, 0.0, 1.0).to_u64()
+    if idx == 1 { .HarmonicPercussive } else { .TonalNoise }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_cs(mut a: f32, mut b: f32) {
+    let lo = std.f32.min(a, b)
+    let hi = std.f32.max(a, b)
+    a = lo
+    b = hi
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_bin_sub(k: u64, d: u64) -> u64 {
+    if k > d + 1 { k - d } else { 1 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_bin_add(k: u64, d: u64, last: u64) -> u64 {
+    let s = k + d
+    if s > last { last } else { s }
+}
+
+/// Optimal 13-comparator branchless median across the 7-frame causal history.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_horiz_med7(hist: Vec<f32>, k: u64, bins: u64) -> f32 {
+    let x0 = hist[k]
+    let x1 = hist[bins + k]
+    let x2 = hist[2 * bins + k]
+    let x3 = hist[3 * bins + k]
+    let x4 = hist[4 * bins + k]
+    let x5 = hist[5 * bins + k]
+    let x6 = hist[6 * bins + k]
+    tns_cs(mut x0, mut x5); tns_cs(mut x0, mut x3)
+    tns_cs(mut x1, mut x6); tns_cs(mut x2, mut x4)
+    tns_cs(mut x0, mut x1); tns_cs(mut x3, mut x5)
+    tns_cs(mut x2, mut x6); tns_cs(mut x2, mut x3)
+    tns_cs(mut x3, mut x6); tns_cs(mut x4, mut x5)
+    tns_cs(mut x1, mut x4); tns_cs(mut x1, mut x3)
+    std.f32.min(x3, x4)
+}
+
+/// Optimal 19-comparator branchless 9-tap vertical median with stride 3.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_vert_med9(src: Vec<f32>, k: u64, bins: u64) -> f32 {
+    let last = bins - 1
+    let k0 = if k < 1 { 1 } else { k }
+    let x0 = src[tns_bin_sub(k, 12)]
+    let x1 = src[tns_bin_sub(k, 9)]
+    let x2 = src[tns_bin_sub(k, 6)]
+    let x3 = src[tns_bin_sub(k, 3)]
+    let x4 = src[k0]
+    let x5 = src[tns_bin_add(k, 3, last)]
+    let x6 = src[tns_bin_add(k, 6, last)]
+    let x7 = src[tns_bin_add(k, 9, last)]
+    let x8 = src[tns_bin_add(k, 12, last)]
+    tns_cs(mut x1, mut x2); tns_cs(mut x4, mut x5); tns_cs(mut x7, mut x8)
+    tns_cs(mut x0, mut x1); tns_cs(mut x3, mut x4); tns_cs(mut x6, mut x7)
+    tns_cs(mut x1, mut x2); tns_cs(mut x4, mut x5); tns_cs(mut x7, mut x8)
+    tns_cs(mut x0, mut x3); tns_cs(mut x5, mut x8); tns_cs(mut x4, mut x7)
+    tns_cs(mut x3, mut x6); tns_cs(mut x1, mut x4); tns_cs(mut x2, mut x5)
+    tns_cs(mut x4, mut x7); tns_cs(mut x2, mut x4); tns_cs(mut x4, mut x6)
+    std.f32.max(x2, x4)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_wiener_mask(h: f32, p_val: f32, sep: f32, eq_val: f32) -> f32 {
+    if h <= TNS_EPS && p_val <= TNS_EPS { return eq_val }
+    if h <= TNS_EPS { return 0.0 }
+    if p_val <= TNS_EPS { return 1.0 }
+    let ex = sep * (fast_log2(h) - fast_log2(p_val))
+    if ex >= 20.0 { return 1.0 }
+    if ex <= -20.0 { return 0.0 }
+    let rp = fast_exp2(ex)
+    rp / (1.0 + rp)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_bin_mask(e: TonalNoiseSplit, k: u64) -> f32 {
+    let bins = e.bins
+    if e.spec.mode == .TonalNoise {
+        let vf = tns_vert_med9(e.sm_mag, k, bins)
+        let h = std.f32.max(0.0, e.sm_mag[k] - TNS_NOISE_BIAS * vf)
+        tns_wiener_mask(h, vf, e.sep, 0.0)
+    } else {
+        let h = tns_horiz_med7(e.hist, k, bins)
+        let p_val = tns_vert_med9(e.mag, k, bins)
+        tns_wiener_mask(h, p_val, e.sep, 0.5)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tns_recalc(mut e: TonalNoiseSplit) {
+    let sp = e.spec
+    let t_db = peq_san_f32(sp.tonal_db, 0.0, -48.0, 12.0)
+    let n_db = peq_san_f32(sp.noise_db, 0.0, -48.0, 12.0)
+    let t_tilt = peq_san_f32(sp.tonal_tilt_db, 0.0, -12.0, 12.0)
+    let n_tilt = peq_san_f32(sp.noise_tilt_db, 0.0, -12.0, 12.0)
+    let tw = peq_san_f32(sp.tonal_width, 1.0, 0.0, 2.0)
+    let nw = peq_san_f32(sp.noise_width, 1.0, 0.0, 2.0)
+    e.sep = peq_san_f32(sp.separation, 2.0, 0.5, 4.0)
+    e.t_width = tw
+    e.n_width = nw
+
+    let hop = if e.hop == 0 { 256 } else { e.hop }
+    e.sm_a = e.rate.smooth_alpha(TNS_SMOOTH_MS, hop)
+
+    let t_mute = t_db <= TNS_MUTE_DB
+    let n_mute = n_db <= TNS_MUTE_DB
+    let bin_hz = e.rate.hz() / std.f64.max(e.n.to_f64(), 2.0)
+    let nb = e.gt.len()
+    for k in 0..nb {
+        let f = std.f64.max(k.to_f64() * bin_hz, 40.0)
+        let u = clamp_f64(std.f64.log2(f / TNS_TILT_PIVOT_HZ) * 0.25, -1.0, 1.0).to_f32()
+        if t_mute {
+            e.gt[k] = 0.0
+        } else {
+            let dt = t_db + u * t_tilt
+            e.gt[k] = if dt.abs() < 1.0e-6 { 1.0 } else { db_to_lin(dt) }
+        }
+        if n_mute {
+            e.gn[k] = 0.0
+        } else {
+            let dn = n_db + u * n_tilt
+            e.gn[k] = if dn.abs() < 1.0e-6 { 1.0 } else { db_to_lin(dn) }
+        }
+    }
+
+    let g_flat = t_db.abs() < 1.0e-6 && n_db.abs() < 1.0e-6
+    let t_flat = t_tilt.abs() < 1.0e-6 && n_tilt.abs() < 1.0e-6
+    let w_flat = (tw - 1.0).abs() < 1.0e-6 && (nw - 1.0).abs() < 1.0e-6
+    e.is_unity = g_flat && t_flat && w_flat
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tns_update_mags(mut e: TonalNoiseSplit) {
+    let n = e.n
+    let half = n >> 1
+    let bins = e.bins
+    let h_off = e.h_pos * bins
+    let a = e.sm_a
+
+    let dc_l = e.re[0]; let dc_r = e.im[0]
+    e.mag[0] = std.f32.sqrt(0.5 * (dc_l * dc_l + dc_r * dc_r))
+    let ny_l = e.re[half]; let ny_r = e.im[half]
+    e.mag[half] = std.f32.sqrt(0.5 * (ny_l * ny_l + ny_r * ny_r))
+
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm)
+        let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk)
+        let xri = 0.5 * (rm - rk)
+        e.mag[k] = std.f32.sqrt(0.5 * (xlr * xlr + xli * xli + xrr * xrr + xri * xri))
+    }
+
+    for k in 0..bins {
+        let m = e.mag[k]
+        let prev = e.sm_mag[k]
+        let sm = prev + a * (m - prev)
+        e.sm_mag[k] = if sm < 1.0e-20 { 0.0 } else { sm }
+        e.hist[h_off + k] = m
+    }
+    let next_h = e.h_pos + 1
+    e.h_pos = if next_h >= TNS_HIST_LEN { 0 } else { next_h }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tns_apply_real_bin(mut e: TonalNoiseSplit, k: u64, tw: f32, nw: f32) {
+    let mt = tns_bin_mask(e, k)
+    let mn = 1.0 - mt
+    let gt = e.gt[k]
+    let gn = e.gn[k]
+    let gm = mt * gt + mn * gn
+    let gs = mt * gt * tw + mn * gn * nw
+    let mr = 0.5 * (e.re[k] + e.im[k])
+    let sr_ = 0.5 * (e.re[k] - e.im[k])
+    e.re[k] = mr * gm + sr_ * gs
+    e.im[k] = mr * gm - sr_ * gs
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tns_apply_masks(mut e: TonalNoiseSplit) {
+    let n = e.n
+    let half = n >> 1
+    let tw = e.t_width
+    let nw = e.n_width
+
+    tns_apply_real_bin(mut e, 0, tw, nw)
+    tns_apply_real_bin(mut e, half, tw, nw)
+
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm)
+        let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk)
+        let xri = 0.5 * (rm - rk)
+
+        let mt = tns_bin_mask(e, k)
+        let mn = 1.0 - mt
+        let gt = e.gt[k]
+        let gn = e.gn[k]
+        let gm = mt * gt + mn * gn
+        let gs = mt * gt * tw + mn * gn * nw
+
+        let mr = 0.5 * (xlr + xrr)
+        let mi = 0.5 * (xli + xri)
+        let sr_ = 0.5 * (xlr - xrr)
+        let si = 0.5 * (xli - xri)
+        let ylr = mr * gm + sr_ * gs
+        let yli = mi * gm + si * gs
+        let yrr = mr * gm - sr_ * gs
+        let yri = mi * gm - si * gs
+
+        e.re[k] = ylr - yri
+        e.im[k] = yli + yrr
+        e.re[mk] = ylr + yri
+        e.im[mk] = yrr - yli
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tns_process_frame(mut e: TonalNoiseSplit) {
+    let n = e.n
+    let mask = e.mask
+    let base = e.pos
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+    tns_update_mags(mut e)
+    if !e.is_unity {
+        tns_apply_masks(mut e)
+    }
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * TNS_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[TonalNoiseSplit]]; call `prepare` before `process`.
+pub fn TonalNoiseSplit.new(spec: TonalNoiseSpec) -> TonalNoiseSplit {
+    let rate = SampleRate.studio()
+    let n = tns_fft_len(rate)
+    let e = TonalNoiseSplit {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0, h_pos: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        mag: [], sm_mag: [], hist: [], gt: [], gn: [],
+        dry: DryLine.new(),
+        sm_a: 0.2, sep: 2.0, t_width: 1.0, n_width: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        is_unity: true, ready: false,
+    }
+    tns_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates splitter parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn TonalNoiseSplit.set_spec(mut e: TonalNoiseSplit, spec: TonalNoiseSpec) {
+    e.spec = spec
+    tns_recalc(mut e)
+}
+
+/// Returns the current [[TonalNoiseSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TonalNoiseSplit.spec(e: TonalNoiseSplit) -> TonalNoiseSpec {
+    e.spec
+}
+
+impl Module for TonalNoiseSplit {
+    fn prepare(mut e: TonalNoiseSplit, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = tns_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 2; e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.mag = Vec.filled(bins, 0.0)
+        e.sm_mag = Vec.filled(bins, 0.0)
+        e.hist = Vec.filled(TNS_HIST_LEN * bins, 0.0)
+        e.gt = Vec.filled(bins, 1.0)
+        e.gn = Vec.filled(bins, 1.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        tns_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: TonalNoiseSplit, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.h_pos = 0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.mag { v = 0.0 }
+        for v in mut e.sm_mag { v = 0.0 }
+        for v in mut e.hist { v = 0.0 }
+        e.dry.reset()
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: TonalNoiseSplit, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "tonal_db", label: "Tonal Gain", lo: -48.0, hi: 12.0, nominal: s.tonal_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "noise_db", label: "Noise Gain", lo: -48.0, hi: 12.0, nominal: s.noise_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "tonal_tilt_db", label: "Tonal Tilt", lo: -12.0, hi: 12.0, nominal: s.tonal_tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "noise_tilt_db", label: "Noise Tilt", lo: -12.0, hi: 12.0, nominal: s.noise_tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "tonal_width", label: "Tonal Width", lo: 0.0, hi: 2.0, nominal: s.tonal_width, role: .Mix })
+        rows.push(ParamDesc { key: "noise_width", label: "Noise Width", lo: 0.0, hi: 2.0, nominal: s.noise_width, role: .Mix })
+        rows.push(ParamDesc { key: "separation", label: "Separation", lo: 0.5, hi: 4.0, nominal: s.separation, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: tns_mode_to_f32(s.mode), scale: .Choice, choices: "Tonal/Noise|Harmonic/Percussive", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: TonalNoiseSplit, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.tonal_db = v[0]; s.noise_db = v[1]
+        s.tonal_tilt_db = v[2]; s.noise_tilt_db = v[3]
+        s.tonal_width = v[4]; s.noise_width = v[5]
+        s.separation = v[6]; s.mix = v[7]
+        s.mode = tns_mode_from_f32(v[8])
+        s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for TonalNoiseSplit {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: TonalNoiseSplit, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mtgt = e.mix_tgt
+        let ma = e.mix_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -TNS_IN_CLAMP, TNS_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -TNS_IN_CLAMP, TNS_IN_CLAMP)
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                tns_process_frame(mut e)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: TonalNoiseSplit) -> u32 { e.n.to_u32() }
+    fn tail_s(e: TonalNoiseSplit) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}

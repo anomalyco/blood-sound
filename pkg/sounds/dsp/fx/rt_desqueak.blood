@@ -1,0 +1,502 @@
+/// Real-time zero-allocation STFT string-squeak and fret-slide suppressor
+/// (`LiveDeSqueak`, `LiveDeSqueakSpec`). Uses packed-stereo 75%-overlap
+/// square-root-Hann COLA overlap-add with `FftPlan` (`N = 512` below `72 kHz`,
+/// `1024` at `72..144 kHz`, `2048` at `>= 144 kHz`, exact constant latency `N`
+/// frames). Detects narrowband chirping or sudden bright bursts relative to
+/// body energy and a freeze-guarded slow baseline, attenuates only inside
+/// `lo_hz..hi_hz`, supports delta audition, and aligns `mix` with `DryLine`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const DSQ_OLA_SCALE: f32 = 0.5
+priv const DSQ_IN_CLAMP: f32 = 32.0
+priv const DSQ_DB_TO_LOG2: f32 = 0.16609640
+
+/// Configuration for [[LiveDeSqueak]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeSqueakSpec {
+    /// Detection sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.65
+    /// Maximum per-bin squeak attenuation in dB (`0..=36`).
+    pub reduction_db: f32 = 18.0
+    /// Lower edge of the squeak detection and attenuation band in Hz (`800..=6000`).
+    pub lo_hz: f32 = 1800.0
+    /// Upper edge of the squeak detection and attenuation band in Hz (`3000..=18000`).
+    pub hi_hz: f32 = 9500.0
+    /// Gain-reduction attack time in ms (`0.5..=50`).
+    pub attack_ms: f32 = 2.0
+    /// Gain-reduction release time in ms (`10..=300`).
+    pub release_ms: f32 = 45.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, the wet path outputs only the removed squeak signal.
+    pub audition_delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced suppression for steel-string acoustic guitar fret squeaks.
+pub fn LiveDeSqueakSpec.acoustic_fret_tame() -> LiveDeSqueakSpec {
+    LiveDeSqueakSpec {
+        sensitivity: 0.65, reduction_db: 18.0, lo_hz: 1800.0, hi_hz: 9500.0,
+        attack_ms: 2.0, release_ms: 45.0, mix: 1.0,
+    }
+}
+
+/// Lower-band preset tuned for roundwound electric and upright bass slides.
+pub fn LiveDeSqueakSpec.bass_slide_clean() -> LiveDeSqueakSpec {
+    LiveDeSqueakSpec {
+        sensitivity: 0.70, reduction_db: 20.0, lo_hz: 1000.0, hi_hz: 6500.0,
+        attack_ms: 2.5, release_ms: 60.0, mix: 1.0,
+    }
+}
+
+/// Subtle, transparent reduction that keeps natural finger texture intact.
+pub fn LiveDeSqueakSpec.gentle_string_polish() -> LiveDeSqueakSpec {
+    LiveDeSqueakSpec {
+        sensitivity: 0.45, reduction_db: 10.0, lo_hz: 2200.0, hi_hz: 9000.0,
+        attack_ms: 4.0, release_ms: 55.0, mix: 0.85,
+    }
+}
+
+/// Fast, deep cut for loud close-miked string squeaks and harsh slides.
+pub fn LiveDeSqueakSpec.aggressive_squeak_cut() -> LiveDeSqueakSpec {
+    LiveDeSqueakSpec {
+        sensitivity: 0.85, reduction_db: 30.0, lo_hz: 1400.0, hi_hz: 12000.0,
+        attack_ms: 1.0, release_ms: 70.0, mix: 1.0,
+    }
+}
+
+/// Real-time STFT string-squeak suppressor (`Module` + `Effect`).
+pub struct LiveDeSqueak {
+    priv spec: LiveDeSqueakSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv pow_buf: Vec<f32>
+    priv bin_base: Vec<f32>
+    priv env_db: Vec<f32>
+    priv dry: DryLine
+    priv body_lo: u64
+    priv body_hi: u64
+    priv k_lo: u64
+    priv k_hi: u64
+    priv bin_hz: f32
+    priv hop_ms: f32
+    priv inv_n2: f32
+    priv half_w: f32
+    priv sens: f32
+    priv red_db: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv base_att_a: f32
+    priv base_rel_a: f32
+    priv chirp_att_a: f32
+    priv chirp_rel_a: f32
+    priv band_base: f32
+    priv prev_band_e: f32
+    priv prev_centroid_hz: f32
+    priv chirp_env: f32
+    priv last_gr_db: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dsq_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 2048 } else if hz >= 72000u32 { 1024 } else { 512 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dsq_hz_to_bin(hz: f32, bin_hz: f32, lo: u64, hi: u64, round_up: bool) -> u64 {
+    let bias: f32 = if round_up { 0.5 } else { 0.0 }
+    let raw = std.f32.floor(hz / std.f32.max(bin_hz, 1.0) + bias)
+    let k = if raw <= 0.0 { 0 } else { raw.to_u64() }
+    if k < lo { lo } else if k > hi { hi } else { k }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dsq_recalc(mut e: LiveDeSqueak) {
+    let sp = e.spec
+    let sr = e.rate.hz()
+    let nf = std.f64.max(e.n.to_f64(), 2.0)
+    let hop = if e.hop == 0 { 128 } else { e.hop }
+    let half = e.n >> 1
+    let max_k = if half > 1 { half - 1 } else { 1 }
+    let bin_hz = (sr / nf).to_f32()
+    let nyq = (sr * 0.48).to_f32()
+
+    let lo_raw = peq_san_f32(sp.lo_hz, 1800.0, 800.0, 6000.0)
+    let hi_raw = peq_san_f32(sp.hi_hz, 9500.0, 3000.0, 18000.0)
+    let lo_f = std.f32.min(lo_raw, nyq * 0.9)
+    let hi_f = clamp_f32(hi_raw, lo_f, nyq)
+
+    e.bin_hz = bin_hz
+    e.hop_ms = (hop.to_f64() * 1000.0 / sr).to_f32()
+    e.inv_n2 = (4.0 / (nf * nf)).to_f32()
+    e.half_w = std.f32.max(6.0, 800.0 / std.f32.max(bin_hz, 1.0))
+
+    e.body_lo = dsq_hz_to_bin(80.0, bin_hz, 1, max_k, false)
+    e.body_hi = dsq_hz_to_bin(1200.0, bin_hz, e.body_lo, max_k, true)
+    e.k_lo = dsq_hz_to_bin(lo_f, bin_hz, 1, max_k, false)
+    e.k_hi = dsq_hz_to_bin(hi_f, bin_hz, e.k_lo, max_k, true)
+
+    e.sens = peq_san_f32(sp.sensitivity, 0.65, 0.0, 1.0)
+    e.red_db = peq_san_f32(sp.reduction_db, 18.0, 0.0, 36.0)
+    let att_ms = peq_san_f32(sp.attack_ms, 2.0, 0.5, 50.0)
+    let rel_ms = peq_san_f32(sp.release_ms, 45.0, 10.0, 300.0)
+    e.att_a = e.rate.smooth_alpha(att_ms, hop)
+    e.rel_a = e.rate.smooth_alpha(rel_ms, hop)
+    e.base_att_a = e.rate.smooth_alpha(300.0, hop)
+    e.base_rel_a = e.rate.smooth_alpha(80.0, hop)
+    e.chirp_att_a = e.rate.smooth_alpha(4.0, hop)
+    e.chirp_rel_a = e.rate.smooth_alpha(30.0, hop)
+
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dsq_detect(mut e: LiveDeSqueak) -> (f32, u64) {
+    let body_e: f32 = 0.0
+    for k in e.body_lo..(e.body_hi + 1) {
+        body_e = body_e + e.pow_buf[k]
+    }
+
+    let k_lo = e.k_lo
+    let k_hi = e.k_hi
+    let band_e: f32 = 0.0
+    let w_sum: f32 = 0.0
+    let max_p: f32 = 0.0
+    let peak_k = k_lo
+    for k in k_lo..(k_hi + 1) {
+        let pk = e.pow_buf[k]
+        band_e = band_e + pk
+        w_sum = w_sum + k.to_f32() * pk
+        if pk > max_p {
+            max_p = pk
+            peak_k = k
+        }
+    }
+
+    let cnt = (k_hi - k_lo + 1).to_f32()
+    let centroid_hz = (w_sum / (band_e + 1.0e-20)) * e.bin_hz
+    let c_vel: f32 = if e.prev_band_e > 1.0e-7 && band_e > 1.0e-7 {
+        (centroid_hz - e.prev_centroid_hz).abs() / std.f32.max(e.hop_ms, 0.01)
+    } else {
+        0.0
+    }
+    let ca = if c_vel > e.chirp_env { e.chirp_att_a } else { e.chirp_rel_a }
+    let ce = e.chirp_env + ca * (c_vel - e.chirp_env)
+    e.chirp_env = if ce < 1.0e-9 { 0.0 } else { ce }
+
+    let score: f32 = if band_e > 1.0e-6 && e.sens > 1.0e-5 && e.red_db > 1.0e-5 {
+        let sens = e.sens
+        let peakiness = max_p / (band_e / cnt + 1.0e-20)
+        let ratio = band_e / (body_e + 1.0e-12)
+        let jump = band_e / (e.band_base + 1.0e-12)
+
+        let chirp_thr = 12.0 - 9.0 * sens
+        let s_chirp = clamp_f32((e.chirp_env - chirp_thr * 0.5) / (chirp_thr * 0.5 + 0.5), 0.0, 1.0)
+        let peak_thr = 8.0 - 3.5 * sens
+        let s_peak = clamp_f32((peakiness - peak_thr) / 4.0, 0.0, 1.0)
+        let ratio_thr = 0.65 - 0.50 * sens
+        let s_ratio = clamp_f32((ratio - ratio_thr) / (ratio_thr + 0.05), 0.0, 1.0)
+        let jump_thr = 4.5 - 2.5 * sens
+        let s_jump = clamp_f32((jump - jump_thr) / 2.5, 0.0, 1.0)
+
+        let a = s_chirp * s_peak * std.f32.max(s_jump, clamp_f32(ratio / 0.04, 0.0, 1.0))
+        let b = s_ratio * s_peak * std.f32.max(s_jump, s_chirp)
+        clamp_f32(std.f32.max(a, b), 0.0, 1.0)
+    } else {
+        0.0
+    }
+
+    // Slow upward baseline tracking during an active squeak so bursts stay detected.
+    let freeze = 1.0 - 0.95 * score
+    let ba = if band_e > e.band_base { e.base_att_a * freeze } else { e.base_rel_a }
+    e.band_base = denorm_guard(e.band_base + ba * (band_e - e.band_base))
+    e.prev_band_e = band_e
+    if band_e > 1.0e-7 { e.prev_centroid_hz = centroid_hz }
+    (score, peak_k)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dsq_apply_gains(mut e: LiveDeSqueak, score: f32, peak_k: u64) {
+    let n = e.n
+    let half = n >> 1
+    let k_lo = e.k_lo
+    let k_hi = e.k_hi
+    let red = e.red_db * score
+    let inv_hw = 1.0 / e.half_w
+    let pk_f = peak_k.to_f32()
+    let freeze = 1.0 - 0.95 * score
+    let att_a = e.att_a
+    let rel_a = e.rel_a
+    let b_att = e.base_att_a * freeze
+    let b_rel = e.base_rel_a
+    let max_gr: f32 = 0.0
+
+    for k in 1..half {
+        let tgt_db: f32 = 0.0
+        if k >= k_lo && k <= k_hi {
+            let pk = e.pow_buf[k]
+            let bb = e.bin_base[k]
+            if red > 0.0 {
+                let u = (k.to_f32() - pk_f).abs() * inv_hw
+                let peak_win: f32 = if u >= 1.0 {
+                    0.0
+                } else {
+                    let t = 1.0 - u * u
+                    t * t
+                }
+                let excess_w = clamp_f32((pk / (bb + 1.0e-12) - 2.0) / 4.0, 0.0, 1.0)
+                tgt_db = red * std.f32.max(peak_win, excess_w)
+            }
+            let ba = if pk > bb { b_att } else { b_rel }
+            e.bin_base[k] = denorm_guard(bb + ba * (pk - bb))
+        }
+
+        let cur = e.env_db[k]
+        let ea = if tgt_db > cur { att_a } else { rel_a }
+        let nxt = cur + ea * (tgt_db - cur)
+        let db = if nxt < 1.0e-6 { 0.0 } else { nxt }
+        e.env_db[k] = db
+        if db > max_gr { max_gr = db }
+
+        if db > 1.0e-5 {
+            // Stereo-linked real gain scales packed complex conjugate bins identically.
+            let g = fast_exp2(-db * DSQ_DB_TO_LOG2)
+            let mk = n - k
+            e.re[k] = e.re[k] * g
+            e.im[k] = e.im[k] * g
+            e.re[mk] = e.re[mk] * g
+            e.im[mk] = e.im[mk] * g
+        }
+    }
+    e.last_gr_db = max_gr
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dsq_process_frame(mut e: LiveDeSqueak) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+    let inv_n2 = e.inv_n2
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm)
+        let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk)
+        let xri = 0.5 * (rm - rk)
+        e.pow_buf[k] = 0.5 * (xlr * xlr + xli * xli + xrr * xrr + xri * xri) * inv_n2
+    }
+
+    let (score, peak_k) = dsq_detect(mut e)
+    dsq_apply_gains(mut e, score, peak_k)
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * DSQ_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[LiveDeSqueak]]; call `prepare` before `process`.
+pub fn LiveDeSqueak.new(spec: LiveDeSqueakSpec) -> LiveDeSqueak {
+    let rate = SampleRate.studio()
+    let n = dsq_fft_len(rate)
+    let e = LiveDeSqueak {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        pow_buf: [], bin_base: [], env_db: [],
+        dry: DryLine.new(),
+        body_lo: 1, body_hi: 12, k_lo: 19, k_hi: 101,
+        bin_hz: 93.75, hop_ms: 2.6667, inv_n2: 1.5258789e-5, half_w: 8.5,
+        sens: 0.65, red_db: 18.0,
+        att_a: 0.7, rel_a: 0.06, base_att_a: 0.009, base_rel_a: 0.03,
+        chirp_att_a: 0.5, chirp_rel_a: 0.08,
+        band_base: 0.0, prev_band_e: 0.0, prev_centroid_hz: 0.0,
+        chirp_env: 0.0, last_gr_db: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        ready: false,
+    }
+    dsq_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates de-squeak parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeSqueak.set_spec(mut e: LiveDeSqueak, spec: LiveDeSqueakSpec) {
+    e.spec = spec
+    dsq_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeSqueakSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeSqueak.spec(e: LiveDeSqueak) -> LiveDeSqueakSpec {
+    e.spec
+}
+
+impl Module for LiveDeSqueak {
+    fn prepare(mut e: LiveDeSqueak, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = dsq_fft_len(spec.rate)
+        let hop = n >> 2
+        let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = hop; e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.pow_buf = Vec.filled(bins, 0.0)
+        e.bin_base = Vec.filled(bins, 0.0)
+        e.env_db = Vec.filled(bins, 0.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        dsq_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeSqueak, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.band_base = 0.0
+        e.prev_band_e = 0.0
+        e.prev_centroid_hz = 0.0
+        e.chirp_env = 0.0
+        e.last_gr_db = 0.0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.pow_buf { v = 0.0 }
+        for v in mut e.bin_base { v = 0.0 }
+        for v in mut e.env_db { v = 0.0 }
+        e.dry.reset()
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: LiveDeSqueak, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "reduction_db", label: "Reduction", lo: 0.0, hi: 36.0, nominal: s.reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "lo_hz", label: "Low Freq", lo: 800.0, hi: 6000.0, nominal: s.lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "hi_hz", label: "High Freq", lo: 3000.0, hi: 18000.0, nominal: s.hi_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.5, hi: 50.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 300.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "audition_delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.audition_delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeSqueak, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.sensitivity = v[0]; s.reduction_db = v[1]
+        s.lo_hz = v[2]; s.hi_hz = v[3]
+        s.attack_ms = v[4]; s.release_ms = v[5]
+        s.mix = v[6]
+        s.audition_delta = v[7] >= 0.5
+        s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeSqueak {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeSqueak, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mtgt = e.mix_tgt
+        let ma = e.mix_a
+        let bypass = e.spec.bypass
+        let delta = e.spec.audition_delta
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -DSQ_IN_CLAMP, DSQ_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -DSQ_IN_CLAMP, DSQ_IN_CLAMP)
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                dsq_process_frame(mut e)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let yl = if delta { clamp_f32(dl, -DSQ_IN_CLAMP, DSQ_IN_CLAMP) - wl } else { wl }
+                let yr = if delta { clamp_f32(dr, -DSQ_IN_CLAMP, DSQ_IN_CLAMP) - wr } else { wr }
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(yl)
+                    io.r[i] = arr_flush_out(yr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + yl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + yr * mx)
+                }
+                if e.last_gr_db > 0.01 {
+                    m.record(i, e.last_gr_db * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveDeSqueak) -> u32 { e.n.to_u32() }
+    fn tail_s(e: LiveDeSqueak) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}

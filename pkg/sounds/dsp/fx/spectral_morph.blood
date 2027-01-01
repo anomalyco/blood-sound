@@ -1,0 +1,614 @@
+/// Real-time zero-allocation STFT stereo spectral morpher and cross-synthesizer
+/// (`SpectralMorph`, `SpectralMorphSpec`, `SpectralMorphMode`,
+/// `SpectralMorphCarrier`).
+/// Packed-stereo 75%-overlap sqrt-Hann COLA (`N = 1024` below `144 kHz`, `2048`
+/// at or above `144 kHz`, exact constant latency `N`), sidechain latching with
+/// `freeze_b`, deterministic input-scaled fallback carriers, and
+/// `DryLine`-aligned `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SPM_OLA_SCALE: f32 = 0.5
+priv const SPM_IN_CLAMP: f32 = 32.0
+priv const SPM_KEY_THRESH: f32 = 1.0e-7
+priv const SPM_MAG_EPS: f32 = 1.0e-12
+priv const SPM_ENERGY_EPS: f32 = 1.0e-24
+
+/// Spectral combination mode for [[SpectralMorph]].
+@derive(Copy, Eq, Show)
+pub enum SpectralMorphMode {
+    /// Log-magnitude interpolation between main (A) and target (B).
+    Blend
+    /// Imprints the smoothed spectral envelope of B onto A's fine structure.
+    CrossEnv
+    /// Geometric-mean spectral intersection of A and B.
+    Multiply
+    /// Per-bin maximum magnitude between A and B.
+    MaxHold
+}
+
+/// Deterministic fallback target used when no external sidechain key is present.
+@derive(Copy, Eq, Show)
+pub enum SpectralMorphCarrier {
+    /// Mirrors the main input's own magnitude and phase.
+    Main
+    /// Formant-shaped harmonic comb at multiples of 110 Hz scaled to main.
+    Harmonic
+    /// Deterministic pink-tilted noise spectrum scaled to main's frame RMS.
+    Noise
+}
+
+/// Configuration for [[SpectralMorph]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SpectralMorphSpec {
+    /// Morph amount from A to B in `0..=1` (`0` = exact COLA unity).
+    pub morph: f32 = 0.5
+    /// Spectral envelope smoothing width for `CrossEnv` in `0..=1`.
+    pub env_smooth: f32 = 0.35
+    /// Phase interpolation amount toward B in `0..=1` (scaled by `morph`).
+    pub phase_mix: f32 = 0.0
+    /// Target B spectral tilt in dB pivoted at 1 kHz (`-12..=12`).
+    pub tilt_db: f32 = 0.0
+    /// Smoothed RMS energy matching toward A in `0..=1`.
+    pub gain_match: f32 = 0.5
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Spectral morphing mode.
+    pub mode: SpectralMorphMode = .CrossEnv
+    /// Fallback carrier when no external sidechain key is active.
+    pub carrier: SpectralMorphCarrier = .Harmonic
+    /// When true, holds the last captured B spectrum without overwriting it.
+    pub freeze_b: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Smooth envelope transfer for shaping pads or synths with a vocal key.
+pub fn SpectralMorphSpec.vocal_pad_cross() -> SpectralMorphSpec {
+    SpectralMorphSpec { morph: 0.65, env_smooth: 0.35, tilt_db: 1.0, gain_match: 0.7, mode: .CrossEnv }
+}
+
+/// Halfway log-magnitude and partial-phase blend with harmonic fallback.
+pub fn SpectralMorphSpec.harmonic_blend() -> SpectralMorphSpec {
+    SpectralMorphSpec { morph: 0.5, env_smooth: 0.3, phase_mix: 0.25, gain_match: 0.6, mode: .Blend }
+}
+
+/// Focused spectral intersection keeping only shared partials.
+pub fn SpectralMorphSpec.spectral_intersect() -> SpectralMorphSpec {
+    SpectralMorphSpec { morph: 0.85, env_smooth: 0.2, phase_mix: 0.15, gain_match: 0.5, mode: .Multiply }
+}
+
+/// Held-spectrum envelope shaper ready to latch a target frame.
+pub fn SpectralMorphSpec.frozen_shaper() -> SpectralMorphSpec {
+    SpectralMorphSpec { morph: 0.75, env_smooth: 0.45, tilt_db: -1.5, gain_match: 0.75, mode: .CrossEnv, freeze_b: true }
+}
+
+/// Real-time STFT stereo spectral morpher (`Module` + `Effect`).
+pub struct SpectralMorph {
+    priv spec: SpectralMorphSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv key_silent_frames: u64
+    priv rng: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv key_l: Vec<f32>
+    priv key_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv kre: Vec<f32>
+    priv kim: Vec<f32>
+    priv a_mag_l: Vec<f32>
+    priv a_mag_r: Vec<f32>
+    priv a_ur_l: Vec<f32>
+    priv a_ui_l: Vec<f32>
+    priv a_ur_r: Vec<f32>
+    priv a_ui_r: Vec<f32>
+    priv b_mag_l: Vec<f32>
+    priv b_mag_r: Vec<f32>
+    priv b_ur_l: Vec<f32>
+    priv b_ui_l: Vec<f32>
+    priv b_ur_r: Vec<f32>
+    priv b_ui_r: Vec<f32>
+    priv env_al: Vec<f32>
+    priv env_ar: Vec<f32>
+    priv env_bl: Vec<f32>
+    priv env_br: Vec<f32>
+    priv bin_tilt: Vec<f32>
+    priv harm_prof: Vec<f32>
+    priv pink_prof: Vec<f32>
+    priv dry: DryLine
+    priv morph: f32
+    priv env_a: f32
+    priv phase_mix: f32
+    priv gain_match: f32
+    priv gm_cur: f32
+    priv gm_a: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv has_b: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 4096 } else if hz >= 72000u32 { 2048 } else { 1024 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_fill(mut buf: Vec<f32>, val: f32) {
+    for v in mut buf { v = val }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_sign(x: f32) -> f32 { if x >= 0.0 { 1.0 } else { -1.0 } }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_mode_to_f32(m: SpectralMorphMode) -> f32 {
+    match m { .Blend => 0.0, .CrossEnv => 1.0, .Multiply => 2.0, .MaxHold => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_mode_from_f32(v: f32) -> SpectralMorphMode {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 1.0, 0.0, 3.0).to_u64()
+    if idx == 0 { .Blend } else if idx == 2 { .Multiply } else if idx == 3 { .MaxHold } else { .CrossEnv }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_carrier_to_f32(c: SpectralMorphCarrier) -> f32 {
+    match c { .Main => 0.0, .Harmonic => 1.0, .Noise => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_carrier_from_f32(v: f32) -> SpectralMorphCarrier {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 1.0, 0.0, 2.0).to_u64()
+    if idx == 0 { .Main } else if idx == 2 { .Noise } else { .Harmonic }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spm_smooth_fb(mut buf: Vec<f32>, a: f32) {
+    let nb = buf.len()
+    if nb < 2 || a >= 0.9999 { return }
+    let s = buf[0]
+    for k in 1..nb {
+        s = s + a * (buf[k] - s)
+        if s < 1.0e-20 { s = 0.0 }
+        buf[k] = s
+    }
+    let idx = nb - 1; let b = buf[idx]
+    while idx > 0 {
+        idx -= 1
+        b = b + a * (buf[idx] - b)
+        if b < 1.0e-20 { b = 0.0 }
+        buf[idx] = b
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spm_build_profiles(mut e: SpectralMorph) {
+    let nb = e.harm_prof.len()
+    if nb < 2 { return }
+    let bin_hz = e.rate.hz() / std.f64.max(e.n.to_f64(), 2.0)
+    let sigma = std.f64.max(bin_hz * 0.85, 22.0)
+    e.harm_prof[0] = 0.0; e.pink_prof[0] = 0.0
+    let h_sum: f64 = 0.0; let p_sq: f64 = 0.0
+    for k in 1..nb {
+        let f = k.to_f64() * bin_hz
+        let hv: f64 = if f < 55.0 { 0.0 } else {
+            let h_idx = std.f64.max(1.0, std.f64.floor(f / 110.0 + 0.5))
+            let dist = (f - h_idx * 110.0) / sigma
+            let comb = std.f64.exp(-0.5 * dist * dist) / std.f64.sqrt(h_idx)
+            let d1 = (f - 600.0) / 260.0; let d2 = (f - 1800.0) / 600.0
+            comb * (0.35 + 1.1 * std.f64.exp(-0.5 * d1 * d1) + 0.85 * std.f64.exp(-0.5 * d2 * d2))
+        }
+        let pv = 1.0 / std.f64.sqrt(std.f64.max(f, 80.0) / 1000.0)
+        e.harm_prof[k] = hv.to_f32(); e.pink_prof[k] = pv.to_f32()
+        h_sum += hv; p_sq += pv * pv
+    }
+    let h_norm = if h_sum > 1.0e-12 { ((nb - 1).to_f64() / h_sum).to_f32() } else { 0.0 }
+    let p_norm = if p_sq > 1.0e-12 { (1.0 / std.f64.sqrt(p_sq)).to_f32() } else { 0.0 }
+    for k in 1..nb {
+        e.harm_prof[k] = e.harm_prof[k] * h_norm
+        e.pink_prof[k] = e.pink_prof[k] * p_norm
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spm_recalc(mut e: SpectralMorph) {
+    let sp = e.spec; let sr = e.rate.hz()
+    e.morph = peq_san_f32(sp.morph, 0.5, 0.0, 1.0)
+    e.env_a = 1.0 / (2.0 + peq_san_f32(sp.env_smooth, 0.35, 0.0, 1.0) * 18.0)
+    e.phase_mix = peq_san_f32(sp.phase_mix, 0.0, 0.0, 1.0)
+    let tilt_db = peq_san_f32(sp.tilt_db, 0.0, -12.0, 12.0)
+    e.gain_match = peq_san_f32(sp.gain_match, 0.5, 0.0, 1.0)
+    let hop = if e.hop == 0 { 256 } else { e.hop }
+    e.gm_a = e.rate.smooth_alpha(25.0, hop)
+    let bin_hz = sr / std.f64.max(e.n.to_f64(), 2.0)
+    let nb = e.bin_tilt.len()
+    for k in 0..nb {
+        if k == 0 || tilt_db.abs() < 1.0e-6 { e.bin_tilt[k] = 1.0 } else {
+            let u = clamp_f64(std.f64.log2(k.to_f64() * bin_hz / 1000.0) / 3.0, -1.0, 1.0)
+            e.bin_tilt[k] = db_to_lin(tilt_db * u.to_f32())
+        }
+    }
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_polar(xr: f32, xi: f32) -> (f32, f32, f32) {
+    let mag = std.f32.sqrt(xr * xr + xi * xi)
+    if mag < SPM_MAG_EPS { (0.0, 1.0, 0.0) } else { let inv = 1.0 / mag; (mag, xr * inv, xi * inv) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spm_unpack_main(mut e: SpectralMorph) -> (f32, f32, f32, f32) {
+    let n = e.n; let half = n >> 1
+    let dcl = e.re[0]; let dcr = e.im[0]; let nyl = e.re[half]; let nyr = e.im[half]
+    let dml = dcl.abs(); let dmr = dcr.abs(); let nml = nyl.abs(); let nmr = nyr.abs()
+    e.a_mag_l[0] = dml; e.a_ur_l[0] = spm_sign(dcl); e.a_ui_l[0] = 0.0
+    e.a_mag_r[0] = dmr; e.a_ur_r[0] = spm_sign(dcr); e.a_ui_r[0] = 0.0
+    e.a_mag_l[half] = nml; e.a_ur_l[half] = spm_sign(nyl); e.a_ui_l[half] = 0.0
+    e.a_mag_r[half] = nmr; e.a_ur_r[half] = spm_sign(nyr); e.a_ui_r[half] = 0.0
+    let sum_l: f32 = nml; let sum_r: f32 = nmr
+    let e_l: f32 = dml * dml + nml * nml; let e_r: f32 = dmr * dmr + nmr * nmr
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]; let rm = e.re[mk]; let imk = e.im[mk]
+        let (ml, ulr, uli) = spm_polar(0.5 * (rk + rm), 0.5 * (ik - imk))
+        let (mr, urr, uri) = spm_polar(0.5 * (ik + imk), 0.5 * (rm - rk))
+        e.a_mag_l[k] = ml; e.a_ur_l[k] = ulr; e.a_ui_l[k] = uli
+        e.a_mag_r[k] = mr; e.a_ur_r[k] = urr; e.a_ui_r[k] = uri
+        sum_l += ml; sum_r += mr; e_l += ml * ml; e_r += mr * mr
+    }
+    (sum_l, sum_r, e_l, e_r)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spm_capture_key(mut e: SpectralMorph) {
+    let n = e.n; let mask = e.mask; let half = n >> 1; let base = e.pos
+    for k in 0..n {
+        let idx = (base + k) & mask; let w = e.win[k]
+        e.kre[k] = e.key_l[idx] * w; e.kim[k] = e.key_r[idx] * w
+    }
+    e.plan.exec(mut e.kre, mut e.kim)
+    let dcl = e.kre[0]; let dcr = e.kim[0]; let nyl = e.kre[half]; let nyr = e.kim[half]
+    e.b_mag_l[0] = dcl.abs(); e.b_ur_l[0] = spm_sign(dcl); e.b_ui_l[0] = 0.0
+    e.b_mag_r[0] = dcr.abs(); e.b_ur_r[0] = spm_sign(dcr); e.b_ui_r[0] = 0.0
+    e.b_mag_l[half] = nyl.abs(); e.b_ur_l[half] = spm_sign(nyl); e.b_ui_l[half] = 0.0
+    e.b_mag_r[half] = nyr.abs(); e.b_ur_r[half] = spm_sign(nyr); e.b_ui_r[half] = 0.0
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.kre[k]; let ik = e.kim[k]; let rm = e.kre[mk]; let imk = e.kim[mk]
+        let (ml, ulr, uli) = spm_polar(0.5 * (rk + rm), 0.5 * (ik - imk))
+        let (mr, urr, uri) = spm_polar(0.5 * (ik + imk), 0.5 * (rm - rk))
+        e.b_mag_l[k] = ml; e.b_ur_l[k] = ulr; e.b_ui_l[k] = uli
+        e.b_mag_r[k] = mr; e.b_ur_r[k] = urr; e.b_ui_r[k] = uri
+    }
+    e.has_b = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spm_synth_fallback(mut e: SpectralMorph, sum_l: f32, sum_r: f32, e_l: f32, e_r: f32) {
+    let nb = e.bins
+    if e_l <= SPM_ENERGY_EPS && e_r <= SPM_ENERGY_EPS {
+        if e.has_b { spm_fill(mut e.b_mag_l, 0.0); spm_fill(mut e.b_mag_r, 0.0); e.has_b = false }
+        return
+    }
+    match e.spec.carrier {
+        .Main => {
+            for k in 0..nb {
+                e.b_mag_l[k] = e.a_mag_l[k]; e.b_ur_l[k] = e.a_ur_l[k]; e.b_ui_l[k] = e.a_ui_l[k]
+                e.b_mag_r[k] = e.a_mag_r[k]; e.b_ur_r[k] = e.a_ur_r[k]; e.b_ui_r[k] = e.a_ui_r[k]
+            }
+        }
+        .Harmonic => {
+            let inv = 1.0 / std.num.max(nb - 1, 1).to_f32()
+            let mean_l = sum_l * inv; let mean_r = sum_r * inv
+            for k in 0..nb {
+                let hp = e.harm_prof[k]
+                e.b_mag_l[k] = hp * mean_l; e.b_ur_l[k] = e.a_ur_l[k]; e.b_ui_l[k] = e.a_ui_l[k]
+                e.b_mag_r[k] = hp * mean_r; e.b_ur_r[k] = e.a_ur_r[k]; e.b_ui_r[k] = e.a_ui_r[k]
+            }
+        }
+        .Noise => {
+            let rms_l = std.f32.sqrt(e_l); let rms_r = std.f32.sqrt(e_r); let half = nb - 1
+            e.b_mag_l[0] = 0.0; e.b_ur_l[0] = 1.0; e.b_ui_l[0] = 0.0
+            e.b_mag_r[0] = 0.0; e.b_ur_r[0] = 1.0; e.b_ui_r[0] = 0.0
+            for k in 1..nb {
+                let pp = e.pink_prof[k]
+                e.b_mag_l[k] = pp * rms_l * (0.3 + 1.2 * rng_u01(mut e.rng))
+                e.b_mag_r[k] = pp * rms_r * (0.3 + 1.2 * rng_u01(mut e.rng))
+                if k == half {
+                    e.b_ur_l[k] = spm_sign(rng_bipolar(mut e.rng)); e.b_ui_l[k] = 0.0
+                    e.b_ur_r[k] = spm_sign(rng_bipolar(mut e.rng)); e.b_ui_r[k] = 0.0
+                } else {
+                    let pl = rng_u01(mut e.rng); let pr = rng_u01(mut e.rng)
+                    e.b_ur_l[k] = fast_sin01(wrap01(pl + 0.25)); e.b_ui_l[k] = fast_sin01(pl)
+                    e.b_ur_r[k] = fast_sin01(wrap01(pr + 0.25)); e.b_ui_r[k] = fast_sin01(pr)
+                }
+            }
+        }
+    }
+    e.has_b = true
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_morph_mag(mode: SpectralMorphMode, m: f32, ma: f32, mb: f32, ea: f32, eb: f32) -> f32 {
+    match mode {
+        .Blend => {
+            if ma < SPM_MAG_EPS && mb < SPM_MAG_EPS { 0.0 } else {
+                let lv = (1.0 - m) * fast_log2(ma + SPM_MAG_EPS) + m * fast_log2(mb + SPM_MAG_EPS)
+                fast_exp2(clamp_f32(lv, -40.0, 20.0))
+            }
+        }
+        .CrossEnv => {
+            if ma < SPM_MAG_EPS { 0.0 } else {
+                let ratio = (eb + 1.0e-9) / (ea + 1.0e-9)
+                if m >= 0.9999 {
+                    ma * clamp_f32(ratio, 0.015625, 16.0)
+                } else {
+                    ma * fast_exp2(m * clamp_f32(fast_log2(ratio), -6.0, 4.0))
+                }
+            }
+        }
+        .Multiply => ma + m * (std.f32.sqrt(ma * mb) - ma)
+        .MaxHold => ma + m * (std.f32.max(ma, mb) - ma)
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spm_blend_phase(pm: f32, uar: f32, uai: f32, ubr: f32, ubi: f32) -> (f32, f32) {
+    if pm <= 1.0e-7 { return (uar, uai) }
+    let pr = (1.0 - pm) * uar + pm * ubr; let pi = (1.0 - pm) * uai + pm * ubi
+    let nrm = std.f32.sqrt(pr * pr + pi * pi)
+    if nrm < 1.0e-9 { (uar, uai) } else { let inv = 1.0 / nrm; (pr * inv, pi * inv) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spm_combine_bins(mut e: SpectralMorph) -> f32 {
+    let n = e.n; let half = n >> 1; let nb = e.bins
+    let mode = e.spec.mode; let m = e.morph; let pm = m * e.phase_mix
+    let is_max = mode is .MaxHold
+    if mode is .CrossEnv {
+        for k in 0..nb {
+            let t = e.bin_tilt[k]
+            e.env_al[k] = e.a_mag_l[k]; e.env_ar[k] = e.a_mag_r[k]
+            e.env_bl[k] = e.b_mag_l[k] * t; e.env_br[k] = e.b_mag_r[k] * t
+        }
+        let ea = e.env_a
+        spm_smooth_fb(mut e.env_al, ea); spm_smooth_fb(mut e.env_ar, ea)
+        spm_smooth_fb(mut e.env_bl, ea); spm_smooth_fb(mut e.env_br, ea)
+    }
+    let out_e: f32 = 0.0
+    for k in 0..nb {
+        let t = e.bin_tilt[k]
+        let mal = e.a_mag_l[k]; let mar = e.a_mag_r[k]
+        let mbl = e.b_mag_l[k] * t; let mbr = e.b_mag_r[k] * t
+        let oml = spm_morph_mag(mode, m, mal, mbl, e.env_al[k], e.env_bl[k])
+        let omr = spm_morph_mag(mode, m, mar, mbr, e.env_ar[k], e.env_br[k])
+        let pml = if is_max && mbl <= mal { 0.0 } else { pm }
+        let pmr = if is_max && mbr <= mar { 0.0 } else { pm }
+        let (prl, pil) = spm_blend_phase(pml, e.a_ur_l[k], e.a_ui_l[k], e.b_ur_l[k], e.b_ui_l[k])
+        let (prr, pir) = spm_blend_phase(pmr, e.a_ur_r[k], e.a_ui_r[k], e.b_ur_r[k], e.b_ui_r[k])
+        if k == 0 || k == half {
+            e.re[k] = if prl >= 0.0 { oml } else { -oml }
+            e.im[k] = if prr >= 0.0 { omr } else { -omr }
+        } else {
+            let mk = n - k
+            let ylr = oml * prl; let yli = oml * pil; let yrr = omr * prr; let yri = omr * pir
+            e.re[k] = ylr - yri; e.im[k] = yli + yrr
+            e.re[mk] = ylr + yri; e.im[mk] = yrr - yli
+        }
+        out_e += oml * oml + omr * omr
+    }
+    out_e
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spm_process_frame(mut e: SpectralMorph) {
+    let n = e.n; let mask = e.mask; let base = e.pos
+    let key_active = e.key_silent_frames < n; let m = e.morph
+    if m <= 1.0e-7 {
+        if !e.spec.freeze_b && key_active { spm_capture_key(mut e) }
+        for k in 0..n {
+            let idx = (base + k) & mask; let w = e.win[k]; let ws = w * w * SPM_OLA_SCALE
+            e.out_l[idx] = e.out_l[idx] + e.in_l[idx] * ws
+            e.out_r[idx] = e.out_r[idx] + e.in_r[idx] * ws
+        }
+        return
+    }
+    for k in 0..n {
+        let idx = (base + k) & mask; let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w; e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+    let (sum_l, sum_r, e_l, e_r) = spm_unpack_main(mut e)
+    if !e.spec.freeze_b {
+        if key_active { spm_capture_key(mut e) } else { spm_synth_fallback(mut e, sum_l, sum_r, e_l, e_r) }
+    }
+    if e_l <= SPM_ENERGY_EPS && e_r <= SPM_ENERGY_EPS && !e.has_b { return }
+    let out_e = spm_combine_bins(mut e)
+    let in_e = e_l + e_r
+    let g_apply: f32 = if e.gain_match > 1.0e-6 {
+        let g_tgt: f32 = if in_e > 1.0e-14 && out_e > 1.0e-14 && out_e > in_e * 1.0e-4 {
+            1.0 + e.gain_match * m * (clamp_f32(std.f32.sqrt(in_e / out_e), 0.125, 8.0) - 1.0)
+        } else { 1.0 }
+        e.gm_cur = e.gm_cur + e.gm_a * (g_tgt - e.gm_cur)
+        e.gm_cur
+    } else { e.gm_cur = 1.0; 1.0 }
+    e.plan.exec_inv(mut e.re, mut e.im)
+    let ola = SPM_OLA_SCALE * g_apply
+    for k in 0..n {
+        let idx = (base + k) & mask; let ws = e.win[k] * ola
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[SpectralMorph]]; call `prepare` before `process`.
+pub fn SpectralMorph.new(spec: SpectralMorphSpec) -> SpectralMorph {
+    let rate = SampleRate.studio(); let n = spm_fft_len(rate)
+    let e = SpectralMorph {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0, key_silent_frames: n, rng: 0x9E3779B97F4A7C15u64,
+        plan: FftPlan.new(2), win: [], in_l: [], in_r: [], key_l: [], key_r: [],
+        out_l: [], out_r: [], re: [], im: [], kre: [], kim: [],
+        a_mag_l: [], a_mag_r: [], a_ur_l: [], a_ui_l: [], a_ur_r: [], a_ui_r: [],
+        b_mag_l: [], b_mag_r: [], b_ur_l: [], b_ui_l: [], b_ur_r: [], b_ui_r: [],
+        env_al: [], env_ar: [], env_bl: [], env_br: [],
+        bin_tilt: [], harm_prof: [], pink_prof: [], dry: DryLine.new(),
+        morph: 0.5, env_a: 0.12, phase_mix: 0.0, gain_match: 0.5, gm_cur: 1.0,
+        gm_a: 0.2, mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002, has_b: false, ready: false,
+    }
+    spm_recalc(mut e); e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates spectral morph parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn SpectralMorph.set_spec(mut e: SpectralMorph, spec: SpectralMorphSpec) {
+    e.spec = spec; spm_recalc(mut e)
+}
+
+/// Returns the current [[SpectralMorphSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn SpectralMorph.spec(e: SpectralMorph) -> SpectralMorphSpec { e.spec }
+
+/// Processes `main` in place using an explicit external sidechain `key` block.
+@budget(max_heap_allocs: 0)
+pub fn SpectralMorph.process_sidechain(mut e: SpectralMorph, mut main: StereoBlock, key: StereoBlock, ctx: ProcessContext) {
+    let m = Meter {}
+    e.process(ctx, key, mut main, mut m)
+}
+
+impl Module for SpectralMorph {
+    fn prepare(mut e: SpectralMorph, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = spm_fft_len(spec.rate); let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 2; e.bins = bins
+        e.plan = FftPlan.new(n); e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0); e.in_r = Vec.filled(n, 0.0)
+        e.key_l = Vec.filled(n, 0.0); e.key_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0); e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0); e.im = Vec.filled(n, 0.0)
+        e.kre = Vec.filled(n, 0.0); e.kim = Vec.filled(n, 0.0)
+        e.a_mag_l = Vec.filled(bins, 0.0); e.a_mag_r = Vec.filled(bins, 0.0)
+        e.a_ur_l = Vec.filled(bins, 1.0); e.a_ui_l = Vec.filled(bins, 0.0)
+        e.a_ur_r = Vec.filled(bins, 1.0); e.a_ui_r = Vec.filled(bins, 0.0)
+        e.b_mag_l = Vec.filled(bins, 0.0); e.b_mag_r = Vec.filled(bins, 0.0)
+        e.b_ur_l = Vec.filled(bins, 1.0); e.b_ui_l = Vec.filled(bins, 0.0)
+        e.b_ur_r = Vec.filled(bins, 1.0); e.b_ui_r = Vec.filled(bins, 0.0)
+        e.env_al = Vec.filled(bins, 0.0); e.env_ar = Vec.filled(bins, 0.0)
+        e.env_bl = Vec.filled(bins, 0.0); e.env_br = Vec.filled(bins, 0.0)
+        e.bin_tilt = Vec.filled(bins, 1.0)
+        e.harm_prof = Vec.filled(bins, 0.0); e.pink_prof = Vec.filled(bins, 0.0)
+        e.dry.prepare(n.to_u32()); e.ready = true
+        spm_build_profiles(mut e); spm_recalc(mut e); e.reset(spec.seed)
+    }
+
+    fn reset(mut e: SpectralMorph, seed: u64) {
+        e.pos = 0; e.hop_cnt = 0; e.key_silent_frames = e.n
+        let s = seed ^ 0x9E3779B97F4A7C15u64
+        e.rng = if s == 0u64 { 0xD1B54A32D192ED03u64 } else { s }
+        e.has_b = false; e.gm_cur = 1.0
+        spm_fill(mut e.in_l, 0.0); spm_fill(mut e.in_r, 0.0)
+        spm_fill(mut e.key_l, 0.0); spm_fill(mut e.key_r, 0.0)
+        spm_fill(mut e.out_l, 0.0); spm_fill(mut e.out_r, 0.0)
+        spm_fill(mut e.b_mag_l, 0.0); spm_fill(mut e.b_mag_r, 0.0)
+        spm_fill(mut e.b_ur_l, 1.0); spm_fill(mut e.b_ui_l, 0.0)
+        spm_fill(mut e.b_ur_r, 1.0); spm_fill(mut e.b_ui_r, 0.0)
+        e.dry.reset(); e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: SpectralMorph, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "morph", label: "Morph", lo: 0.0, hi: 1.0, nominal: s.morph, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "env_smooth", label: "Env Smooth", lo: 0.0, hi: 1.0, nominal: s.env_smooth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "phase_mix", label: "Phase Mix", lo: 0.0, hi: 1.0, nominal: s.phase_mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -12.0, hi: 12.0, nominal: s.tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gain_match", label: "Gain Match", lo: 0.0, hi: 1.0, nominal: s.gain_match, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 3.0, nominal: spm_mode_to_f32(s.mode), scale: .Choice, choices: "Blend|CrossEnv|Multiply|MaxHold", role: .Mix })
+        rows.push(ParamDesc { key: "carrier", label: "Carrier", lo: 0.0, hi: 2.0, nominal: spm_carrier_to_f32(s.carrier), scale: .Choice, choices: "Main|Harmonic|Noise", role: .Mix })
+        rows.push(ParamDesc { key: "freeze_b", label: "Freeze B", lo: 0.0, hi: 1.0, nominal: if s.freeze_b { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: SpectralMorph, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.morph = v[0]; s.env_smooth = v[1]; s.phase_mix = v[2]
+        s.tilt_db = v[3]; s.gain_match = v[4]; s.mix = v[5]
+        s.mode = spm_mode_from_f32(v[6]); s.carrier = spm_carrier_from_f32(v[7])
+        s.freeze_b = v[8] >= 0.5; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SpectralMorph {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SpectralMorph, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let n = e.n; let mask = e.mask; let hop = e.hop
+        let mtgt = e.mix_tgt; let ma = e.mix_a; let bypass = e.spec.bypass
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let kl = if std.f32.is_finite(key.l[i]) { clamp_f32(key.l[i], -SPM_IN_CLAMP, SPM_IN_CLAMP) } else { 0.0 }
+            let kr = if std.f32.is_finite(key.r[i]) { clamp_f32(key.r[i], -SPM_IN_CLAMP, SPM_IN_CLAMP) } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]; let wr = e.out_r[p]
+            e.out_l[p] = 0.0; e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -SPM_IN_CLAMP, SPM_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -SPM_IN_CLAMP, SPM_IN_CLAMP)
+            e.key_l[p] = kl; e.key_r[p] = kr
+            if kl.abs() <= SPM_KEY_THRESH && kr.abs() <= SPM_KEY_THRESH {
+                if e.key_silent_frames < n { e.key_silent_frames += 1 }
+            } else { e.key_silent_frames = 0 }
+            e.pos = (p + 1) & mask; e.hop_cnt += 1
+            if e.hop_cnt >= hop { e.hop_cnt = 0; spm_process_frame(mut e) }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl; io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl); io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: SpectralMorph) -> u32 { e.n.to_u32() }
+    fn tail_s(e: SpectralMorph) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}

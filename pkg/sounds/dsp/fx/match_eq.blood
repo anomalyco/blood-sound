@@ -1,0 +1,611 @@
+/// Real-time zero-allocation STFT spectrum-matching equalizer (`MatchEq`,
+/// `MatchEqSpec`, `MatchEqProfile`, `MatchLearnMode`). Uses packed-stereo
+/// 75%-overlap square-root-Hann COLA overlap-add with `FftPlan` (`N = 1024`
+/// at `44.1 / 48 kHz`, `2048` at `>= 72 kHz`, exact constant latency `N`
+/// frames), fractional-octave prefix-sum smoothing, six built-in tonal
+/// profiles, offline and live source/reference capture, custom target spectra,
+/// and `DryLine`-aligned `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const MEQ_OLA_SCALE: f32 = 0.5
+priv const MEQ_IN_CLAMP: f32 = 32.0
+priv const MEQ_FRAME_GATE: f64 = 1.0e-10
+priv const MEQ_POW_FLOOR: f64 = 1.0e-18
+priv const MEQ_DB_PER_LOG2_POW: f64 = 3.010299956639812
+priv const MEQ_DIFF_CLAMP_DB: f64 = 36.0
+priv const MEQ_MEAN_GATE_DB: f64 = 60.0
+
+/// Built-in target tonal profile for [[MatchEq]].
+@derive(Copy, Eq, Show)
+pub enum MatchEqProfile {
+    /// Neutral 0 dB reference response.
+    Flat
+    /// Warm low-mid body with gentle presence and softened top end.
+    WarmBroadcast
+    /// Lean low end, cleared mud, and lifted upper-mid clarity.
+    VocalPresence
+    /// Deep sub weight with a smooth high-frequency roll-off.
+    DarkCinema
+    /// Subtle low foundation, clean lower mids, and open upper air.
+    AiryMaster
+    /// Trimmed sub rumble, focused punch, and scooped boxy mids.
+    TightBass
+}
+
+/// Live spectrum capture mode for [[MatchEq]].
+@derive(Copy, Eq, Show)
+pub enum MatchLearnMode {
+    /// Normal matching playback using the current EQ response.
+    Off
+    /// Accumulates incoming audio into the source average spectrum.
+    Source
+    /// Accumulates incoming audio into the reference spectrum at unity gain.
+    Reference
+}
+
+/// Configuration for [[MatchEq]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct MatchEqSpec {
+    /// Match strength in `-1..=1` (negative values invert the EQ response).
+    pub amount: f32 = 1.0
+    /// Fractional-octave smoothing width in octaves (`0.1..=2.0`).
+    pub smooth_oct: f32 = 0.35
+    /// Maximum per-bin boost in dB (`0..=24`).
+    pub max_boost_db: f32 = 12.0
+    /// Maximum per-bin cut in dB (`0..=24`).
+    pub max_cut_db: f32 = 12.0
+    /// Lower active frequency bound in Hz (`20..=2000`).
+    pub lo_hz: f32 = 40.0
+    /// Upper active frequency bound in Hz (`1000..=20000`).
+    pub hi_hz: f32 = 18000.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Built-in target tonal profile.
+    pub profile: MatchEqProfile = .Flat
+    /// Live spectrum learning mode.
+    pub learn_mode: MatchLearnMode = .Off
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Warm broadcast contour with gentle presence.
+pub fn MatchEqSpec.warm_broadcast() -> MatchEqSpec {
+    MatchEqSpec { amount: 0.85, smooth_oct: 0.4, max_boost_db: 8.0, max_cut_db: 8.0, lo_hz: 50.0, hi_hz: 16000.0, profile: .WarmBroadcast }
+}
+
+/// Forward vocal contour with trimmed low end and lifted presence.
+pub fn MatchEqSpec.vocal_presence() -> MatchEqSpec {
+    MatchEqSpec { amount: 0.9, smooth_oct: 0.35, max_boost_db: 9.0, max_cut_db: 9.0, lo_hz: 60.0, hi_hz: 18000.0, profile: .VocalPresence }
+}
+
+/// Open, balanced mastering contour with lifted upper air.
+pub fn MatchEqSpec.airy_master() -> MatchEqSpec {
+    MatchEqSpec { amount: 0.75, smooth_oct: 0.5, max_boost_db: 6.0, max_cut_db: 6.0, lo_hz: 30.0, hi_hz: 20000.0, profile: .AiryMaster }
+}
+
+/// Weighty cinematic contour with deep lows and darkened highs.
+pub fn MatchEqSpec.dark_cinema() -> MatchEqSpec {
+    MatchEqSpec { amount: 0.9, smooth_oct: 0.5, max_boost_db: 10.0, max_cut_db: 10.0, lo_hz: 25.0, hi_hz: 18000.0, profile: .DarkCinema }
+}
+
+/// Real-time STFT spectrum-matching equalizer (`Module` + `Effect`).
+pub struct MatchEq {
+    priv spec: MatchEqSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv ref_pow: Vec<f64>
+    priv src_pow: Vec<f64>
+    priv custom_db: Vec<f64>
+    priv profile_db: Vec<f64>
+    priv pfx: Vec<f64>
+    priv tmp_a: Vec<f64>
+    priv tmp_b: Vec<f64>
+    priv bin_w: Vec<f32>
+    priv bin_gain: Vec<f32>
+    priv ref_cnt: u64
+    priv src_cnt: u64
+    priv dry: DryLine
+    priv k_lo: u64
+    priv k_hi: u64
+    priv inv_n2: f64
+    priv smooth_oct: f64
+    priv amount: f32
+    priv max_boost_db: f32
+    priv max_cut_db: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv has_custom: bool
+    priv curve_dirty: bool
+    priv is_unity: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meq_fft_len(rate: SampleRate) -> u64 {
+    if rate.hz_u32() >= 72000u32 { 2048 } else { 1024 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meq_profile_to_f32(p: MatchEqProfile) -> f32 {
+    match p { .Flat => 0.0, .WarmBroadcast => 1.0, .VocalPresence => 2.0, .DarkCinema => 3.0, .AiryMaster => 4.0, .TightBass => 5.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meq_profile_from_f32(v: f32) -> MatchEqProfile {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 0.0, 0.0, 5.0).to_u64()
+    match idx { 1 => .WarmBroadcast, 2 => .VocalPresence, 3 => .DarkCinema, 4 => .AiryMaster, 5 => .TightBass, _ => .Flat }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meq_learn_to_f32(m: MatchLearnMode) -> f32 {
+    match m { .Off => 0.0, .Source => 1.0, .Reference => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meq_learn_from_f32(v: f32) -> MatchLearnMode {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 0.0, 0.0, 2.0).to_u64()
+    if idx == 1 { .Source } else if idx == 2 { .Reference } else { .Off }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meq_bell(f: f64, fc: f64, w_oct: f64, db: f64) -> f64 {
+    let u = std.f64.log2(f / fc) / w_oct
+    db * std.f64.exp(-0.5 * u * u)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meq_shelf(f: f64, fc: f64, w_oct: f64, db: f64, high: bool) -> f64 {
+    let sgn = if high { -2.5 } else { 2.5 }
+    let u = clamp_f64(std.f64.log2(f / fc) / w_oct * sgn, -30.0, 30.0)
+    db / (1.0 + std.f64.exp(u))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_profile_at(p: MatchEqProfile, hz: f64) -> f64 {
+    let f = std.f64.max(hz, 10.0)
+    match p {
+        .Flat => 0.0
+        .WarmBroadcast => meq_bell(f, 120.0, 0.75, 2.5) + meq_bell(f, 400.0, 0.65, -1.5) + meq_bell(f, 3500.0, 0.75, 2.0) + meq_shelf(f, 12000.0, 0.6, -1.5, true)
+        .VocalPresence => meq_shelf(f, 120.0, 0.6, -2.5, false) + meq_bell(f, 320.0, 0.6, -1.5) + meq_bell(f, 3000.0, 0.7, 3.5) + meq_bell(f, 10000.0, 0.8, 2.0)
+        .DarkCinema => meq_bell(f, 60.0, 0.75, 3.5) + meq_bell(f, 180.0, 0.7, 1.0) + meq_shelf(f, 5000.0, 0.8, -3.5, true)
+        .AiryMaster => meq_bell(f, 70.0, 0.75, 1.2) + meq_bell(f, 350.0, 0.65, -0.6) + meq_bell(f, 4000.0, 0.75, 1.5) + meq_bell(f, 12000.0, 0.85, 3.2)
+        .TightBass => meq_shelf(f, 40.0, 0.5, -4.0, false) + meq_bell(f, 90.0, 0.55, 2.0) + meq_bell(f, 240.0, 0.6, -2.5) + meq_bell(f, 2500.0, 0.75, 1.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_smooth_oct(mut buf: Vec<f64>, mut pfx: Vec<f64>, oct: f64) {
+    let nb = buf.len()
+    if nb < 3 || oct <= 1.0e-4 { return }
+    pfx[0] = 0.0
+    for k in 0..nb { pfx[k + 1] = pfx[k] + buf[k] }
+    let r_hi = std.f64.pow(2.0, 0.5 * oct)
+    let r_lo = 1.0 / r_hi
+    let last = nb - 1
+    for k in 1..nb {
+        let kf = k.to_f64()
+        let lo = std.num.max(1, std.num.min(std.f64.floor(kf * r_lo + 0.5).to_u64(), last))
+        let hi = std.num.max(lo, std.num.min(std.f64.floor(kf * r_hi + 0.5).to_u64(), last))
+        buf[k] = (pfx[hi + 1] - pfx[lo]) / (hi - lo + 1).to_f64()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_pow_to_db(pow: Vec<f64>, cnt: u64, mut dst: Vec<f64>, mut pfx: Vec<f64>, oct: f64) {
+    let nb = dst.len()
+    let inv_c = 1.0 / std.f64.max(cnt.to_f64(), 1.0)
+    for k in 0..nb { dst[k] = pow[k] * inv_c }
+    meq_smooth_oct(mut dst, mut pfx, oct)
+    for k in 0..nb {
+        dst[k] = MEQ_DB_PER_LOG2_POW * std.f64.log2(std.f64.max(0.0, dst[k]) + MEQ_POW_FLOOR)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_log_mean(buf: Vec<f64>, k_lo: u64, k_hi: u64, gated: bool) -> f64 {
+    let thr = -1.0e30
+    if gated {
+        let pk = -1.0e9
+        for k in k_lo..(k_hi + 1) { pk = std.f64.max(pk, buf[k]) }
+        thr = pk - MEQ_MEAN_GATE_DB
+    }
+    let s = 0.0; let ws = 0.0
+    for k in k_lo..(k_hi + 1) {
+        if buf[k] > thr {
+            let w = 1.0 / std.num.max(k, 1).to_f64()
+            s = s + buf[k] * w; ws = ws + w
+        }
+    }
+    if ws > 0.0 { s / ws } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_pair_means(ref_db: Vec<f64>, src_db: Vec<f64>, k_lo: u64, k_hi: u64) -> (f64, f64) {
+    let r_pk = -1.0e9; let s_pk = -1.0e9
+    for k in k_lo..(k_hi + 1) {
+        r_pk = std.f64.max(r_pk, ref_db[k])
+        s_pk = std.f64.max(s_pk, src_db[k])
+    }
+    let r_thr = r_pk - MEQ_MEAN_GATE_DB; let s_thr = s_pk - MEQ_MEAN_GATE_DB
+    let rs = 0.0; let ss = 0.0; let ws = 0.0
+    for k in k_lo..(k_hi + 1) {
+        if ref_db[k] > r_thr && src_db[k] > s_thr {
+            let w = 1.0 / std.num.max(k, 1).to_f64()
+            rs = rs + ref_db[k] * w; ss = ss + src_db[k] * w; ws = ws + w
+        }
+    }
+    if ws > 0.0 { (rs / ws, ss / ws) } else { (meq_log_mean(ref_db, k_lo, k_hi, true), meq_log_mean(src_db, k_lo, k_hi, true)) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_rebuild_curve(mut e: MatchEq) {
+    if !e.ready { return }
+    let nb = e.bins; let amt = e.amount
+    if amt.abs() <= 1.0e-7 {
+        for k in 0..nb { e.bin_gain[k] = 1.0 }
+        e.is_unity = true; e.curve_dirty = false
+        return
+    }
+    let oct = e.smooth_oct; let klo = e.k_lo; let khi = e.k_hi
+    if e.has_custom && e.src_cnt > 0 {
+        meq_pow_to_db(e.src_pow, e.src_cnt, mut e.tmp_b, mut e.pfx, oct)
+        let tm = meq_log_mean(e.custom_db, klo, khi, false)
+        let sm = meq_log_mean(e.tmp_b, klo, khi, true)
+        for k in 0..nb { e.tmp_a[k] = clamp_f64((e.custom_db[k] - tm) - (e.tmp_b[k] - sm), -MEQ_DIFF_CLAMP_DB, MEQ_DIFF_CLAMP_DB) }
+        meq_smooth_oct(mut e.tmp_a, mut e.pfx, oct * 0.5)
+    } else if e.has_custom {
+        for k in 0..nb { e.tmp_a[k] = e.custom_db[k] }
+    } else if e.ref_cnt > 0 && e.src_cnt > 0 {
+        meq_pow_to_db(e.ref_pow, e.ref_cnt, mut e.tmp_a, mut e.pfx, oct)
+        meq_pow_to_db(e.src_pow, e.src_cnt, mut e.tmp_b, mut e.pfx, oct)
+        let (rm, sm) = meq_pair_means(e.tmp_a, e.tmp_b, klo, khi)
+        for k in 0..nb { e.tmp_a[k] = clamp_f64((e.tmp_a[k] - rm) - (e.tmp_b[k] - sm), -MEQ_DIFF_CLAMP_DB, MEQ_DIFF_CLAMP_DB) }
+        meq_smooth_oct(mut e.tmp_a, mut e.pfx, oct * 0.5)
+    } else if e.ref_cnt == 0 && e.src_cnt > 0 {
+        meq_pow_to_db(e.src_pow, e.src_cnt, mut e.tmp_b, mut e.pfx, oct)
+        let sm = meq_log_mean(e.tmp_b, klo, khi, true)
+        for k in 0..nb { e.tmp_a[k] = clamp_f64(e.profile_db[k] - (e.tmp_b[k] - sm), -MEQ_DIFF_CLAMP_DB, MEQ_DIFF_CLAMP_DB) }
+        meq_smooth_oct(mut e.tmp_a, mut e.pfx, oct * 0.5)
+    } else {
+        for k in 0..nb { e.tmp_a[k] = e.profile_db[k] }
+    }
+    let max_b = e.max_boost_db; let max_c = e.max_cut_db; let unity = true
+    for k in 0..nb {
+        let d = clamp_f32(e.tmp_a[k].to_f32() * amt, -max_c, max_b) * e.bin_w[k]
+        if d.abs() < 1.0e-6 { e.bin_gain[k] = 1.0 } else { e.bin_gain[k] = db_to_lin(d); unity = false }
+    }
+    e.is_unity = unity; e.curve_dirty = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_recalc(mut e: MatchEq) {
+    let sp = e.spec; let sr = e.rate.hz(); let nyq = (sr * 0.48).to_f32()
+    e.amount = peq_san_f32(sp.amount, 1.0, -1.0, 1.0)
+    e.smooth_oct = peq_san_f32(sp.smooth_oct, 0.35, 0.1, 2.0).to_f64()
+    e.max_boost_db = peq_san_f32(sp.max_boost_db, 12.0, 0.0, 24.0)
+    e.max_cut_db = peq_san_f32(sp.max_cut_db, 12.0, 0.0, 24.0)
+    let f_lo = peq_san_f32(sp.lo_hz, 40.0, 20.0, std.f32.min(2000.0, nyq * 0.5))
+    let hi_max = std.f32.max(f_lo * 1.05, std.f32.min(20000.0, nyq))
+    let hi_min = std.f32.min(std.f32.max(1000.0, f_lo * 1.25), hi_max)
+    let f_hi = peq_san_f32(sp.hi_hz, 18000.0, hi_min, hi_max)
+
+    let nf = std.f64.max(e.n.to_f64(), 2.0); let bin_hz = sr / nf
+    e.inv_n2 = 1.0 / (nf * nf)
+    let half = if e.n >= 2 { e.n >> 1 } else { 1 }
+    let lo_d = f_lo.to_f64(); let hi_d = f_hi.to_f64()
+    let last = std.num.max(1, half - 1)
+    e.k_lo = std.num.max(1, std.num.min(std.f64.floor(lo_d / bin_hz).to_u64(), last))
+    e.k_hi = std.num.max(e.k_lo, std.num.min(std.f64.floor(hi_d / bin_hz + 0.5).to_u64(), last))
+
+    let lo_span = std.f64.max(lo_d * 0.15, bin_hz * 0.25)
+    let hi_span = std.f64.max(hi_d * 0.13, bin_hz * 0.25)
+    let nb = e.bin_w.len()
+    for k in 0..nb {
+        let f = k.to_f64() * bin_hz
+        e.profile_db[k] = meq_profile_at(sp.profile, f)
+        if k == 0 || f <= lo_d || f >= hi_d {
+            e.bin_w[k] = 0.0
+        } else {
+            let tl = clamp_f64((f - lo_d) / lo_span, 0.0, 1.0)
+            let th = clamp_f64((hi_d - f) / hi_span, 0.0, 1.0)
+            e.bin_w[k] = (tl * tl * (3.0 - 2.0 * tl) * th * th * (3.0 - 2.0 * th)).to_f32()
+        }
+    }
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+    if e.ready { meq_rebuild_curve(mut e) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_accum_spectrum(mut e: MatchEq, is_ref: bool) -> bool {
+    let n = e.n; let half = n >> 1; let inv_n2 = e.inv_n2
+    let dc_l = e.re[0].to_f64(); let dc_r = e.im[0].to_f64()
+    let ny_l = e.re[half].to_f64(); let ny_r = e.im[half].to_f64()
+    let p0 = 0.5 * (dc_l * dc_l + dc_r * dc_r) * inv_n2
+    let ph = 0.5 * (ny_l * ny_l + ny_r * ny_r) * inv_n2
+    e.tmp_a[0] = p0; e.tmp_a[half] = ph
+    let tot = p0 + ph
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k].to_f64(); let ik = e.im[k].to_f64()
+        let rm = e.re[mk].to_f64(); let imk = e.im[mk].to_f64()
+        let xlr = 0.5 * (rk + rm); let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk); let xri = 0.5 * (rm - rk)
+        let p = 0.5 * (xlr * xlr + xli * xli + xrr * xrr + xri * xri) * inv_n2
+        e.tmp_a[k] = p; tot = tot + p
+    }
+    if tot <= MEQ_FRAME_GATE { return false }
+    let nb = e.bins
+    if is_ref {
+        for k in 0..nb { e.ref_pow[k] = e.ref_pow[k] + e.tmp_a[k] }
+        e.ref_cnt += 1
+    } else {
+        for k in 0..nb { e.src_pow[k] = e.src_pow[k] + e.tmp_a[k] }
+        e.src_cnt += 1
+    }
+    true
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn meq_san_in(x: f32) -> f32 {
+    if std.f32.is_finite(x) { clamp_f32(x, -MEQ_IN_CLAMP, MEQ_IN_CLAMP) } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_learn_slice(mut e: MatchEq, l: [f32], r: [f32], is_ref: bool) {
+    if !e.ready { return }
+    let count = std.num.min(l.len(), r.len())
+    if count == 0 { return }
+    let n = e.n
+    if count < n {
+        for k in 0..count {
+            let w = e.plan.win[k]
+            e.re[k] = meq_san_in(l[k]) * w; e.im[k] = meq_san_in(r[k]) * w
+        }
+        for k in count..n { e.re[k] = 0.0; e.im[k] = 0.0 }
+        e.plan.exec(mut e.re, mut e.im)
+        if meq_accum_spectrum(mut e, is_ref) { e.curve_dirty = true }
+    } else {
+        let stride = std.num.max(1, n >> 1)
+        let off: u64 = 0
+        while off + n <= count {
+            for k in 0..n {
+                let w = e.plan.win[k]
+                e.re[k] = meq_san_in(l[off + k]) * w; e.im[k] = meq_san_in(r[off + k]) * w
+            }
+            e.plan.exec(mut e.re, mut e.im)
+            if meq_accum_spectrum(mut e, is_ref) { e.curve_dirty = true }
+            off += stride
+        }
+    }
+    meq_rebuild_curve(mut e)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn meq_process_frame(mut e: MatchEq) {
+    let lm = e.spec.learn_mode
+    if lm == .Off && e.curve_dirty { meq_rebuild_curve(mut e) }
+    let n = e.n; let mask = e.mask; let half = n >> 1; let base = e.pos
+    for k in 0..n {
+        let idx = (base + k) & mask; let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w; e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+    if lm == .Source {
+        if meq_accum_spectrum(mut e, false) { e.curve_dirty = true }
+    } else if lm == .Reference {
+        if meq_accum_spectrum(mut e, true) { e.curve_dirty = true }
+    }
+    // Identical real gain on L and R scales the packed complex pair directly.
+    if !e.is_unity && lm != .Reference {
+        let g0 = e.bin_gain[0]; let gh = e.bin_gain[half]
+        e.re[0] = e.re[0] * g0; e.im[0] = e.im[0] * g0
+        e.re[half] = e.re[half] * gh; e.im[half] = e.im[half] * gh
+        for k in 1..half {
+            let mk = n - k; let g = e.bin_gain[k]
+            e.re[k] = e.re[k] * g; e.im[k] = e.im[k] * g
+            e.re[mk] = e.re[mk] * g; e.im[mk] = e.im[mk] * g
+        }
+    }
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask; let ws = e.win[k] * MEQ_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[MatchEq]]; call `prepare` before `process` or learning.
+pub fn MatchEq.new(spec: MatchEqSpec) -> MatchEq {
+    let rate = SampleRate.studio(); let n = meq_fft_len(rate)
+    let e = MatchEq {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1, pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [], in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        ref_pow: [], src_pow: [], custom_db: [], profile_db: [],
+        pfx: [], tmp_a: [], tmp_b: [], bin_w: [], bin_gain: [],
+        ref_cnt: 0, src_cnt: 0, dry: DryLine.new(),
+        k_lo: 1, k_hi: 1, inv_n2: 1.0, smooth_oct: 0.35,
+        amount: 1.0, max_boost_db: 12.0, max_cut_db: 12.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        has_custom: false, curve_dirty: false, is_unity: true, ready: false,
+    }
+    meq_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates match EQ parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn MatchEq.set_spec(mut e: MatchEq, spec: MatchEqSpec) {
+    e.spec = spec; meq_recalc(mut e)
+}
+
+/// Returns the current [[MatchEqSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MatchEq.spec(e: MatchEq) -> MatchEqSpec { e.spec }
+
+/// Accumulates a stereo reference slice into the learned reference spectrum.
+@budget(max_heap_allocs: 0)
+pub fn MatchEq.learn_ref(mut e: MatchEq, l: [f32], r: [f32]) { meq_learn_slice(mut e, l, r, true) }
+
+/// Accumulates a stereo source slice into the learned source spectrum.
+@budget(max_heap_allocs: 0)
+pub fn MatchEq.learn_src(mut e: MatchEq, l: [f32], r: [f32]) { meq_learn_slice(mut e, l, r, false) }
+
+/// Clears all learned reference, source, and custom target spectra.
+@budget(max_heap_allocs: 0)
+pub fn MatchEq.clear_learned(mut e: MatchEq) {
+    for v in mut e.ref_pow { v = 0.0 }
+    for v in mut e.src_pow { v = 0.0 }
+    for v in mut e.custom_db { v = 0.0 }
+    e.ref_cnt = 0; e.src_cnt = 0; e.has_custom = false; e.curve_dirty = false
+    if e.ready { meq_rebuild_curve(mut e) }
+}
+
+/// Sets a custom target response in dB, linearly resampled across FFT bins.
+@budget(max_heap_allocs: 0)
+pub fn MatchEq.set_target_db(mut e: MatchEq, bins_db: [f32]) {
+    let m = bins_db.len()
+    if !e.ready || m == 0 { return }
+    let nb = e.bins
+    if m == 1 {
+        let v = peq_san_f32(bins_db[0], 0.0, -36.0, 36.0).to_f64()
+        for k in 0..nb { e.custom_db[k] = v }
+    } else {
+        let scale = (m - 1).to_f64() / std.f64.max((nb - 1).to_f64(), 1.0)
+        for k in 0..nb {
+            let pos = k.to_f64() * scale
+            let i0 = std.num.min(std.f64.floor(pos).to_u64(), m - 1)
+            let i1 = std.num.min(i0 + 1, m - 1)
+            let v0 = peq_san_f32(bins_db[i0], 0.0, -36.0, 36.0).to_f64()
+            let v1 = peq_san_f32(bins_db[i1], 0.0, -36.0, 36.0).to_f64()
+            e.custom_db[k] = v0 + (v1 - v0) * (pos - i0.to_f64())
+        }
+    }
+    e.has_custom = true; meq_rebuild_curve(mut e)
+}
+
+/// Returns true when any reference, source, or custom target is stored.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MatchEq.has_learned(e: MatchEq) -> bool { e.ref_cnt > 0 || e.src_cnt > 0 || e.has_custom }
+
+impl Module for MatchEq {
+    fn prepare(mut e: MatchEq, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = meq_fft_len(spec.rate); let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 2; e.bins = bins
+        e.plan = FftPlan.new(n); e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0); e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0); e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0); e.im = Vec.filled(n, 0.0)
+        e.ref_pow = Vec.filled(bins, 0.0); e.src_pow = Vec.filled(bins, 0.0)
+        e.custom_db = Vec.filled(bins, 0.0); e.profile_db = Vec.filled(bins, 0.0)
+        e.pfx = Vec.filled(bins + 1, 0.0)
+        e.tmp_a = Vec.filled(bins, 0.0); e.tmp_b = Vec.filled(bins, 0.0)
+        e.bin_w = Vec.filled(bins, 0.0); e.bin_gain = Vec.filled(bins, 1.0)
+        e.ref_cnt = 0; e.src_cnt = 0; e.has_custom = false; e.curve_dirty = false
+        e.dry.prepare(n.to_u32()); e.ready = true
+        meq_recalc(mut e); e.reset(spec.seed)
+    }
+
+    fn reset(mut e: MatchEq, _seed: u64) {
+        e.pos = 0; e.hop_cnt = 0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        e.dry.reset(); e.mix_cur = e.mix_tgt
+        if e.spec.learn_mode != .Off {
+            for v in mut e.ref_pow { v = 0.0 }
+            for v in mut e.src_pow { v = 0.0 }
+            e.ref_cnt = 0; e.src_cnt = 0; e.curve_dirty = false
+            meq_rebuild_curve(mut e)
+        } else if e.curve_dirty {
+            meq_rebuild_curve(mut e)
+        }
+    }
+
+    fn describe(e: MatchEq, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "amount", label: "Amount", lo: -1.0, hi: 1.0, nominal: s.amount, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_oct", label: "Smooth", lo: 0.1, hi: 2.0, nominal: s.smooth_oct, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "max_boost_db", label: "Max Boost", lo: 0.0, hi: 24.0, nominal: s.max_boost_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "max_cut_db", label: "Max Cut", lo: 0.0, hi: 24.0, nominal: s.max_cut_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "lo_hz", label: "Low Freq", lo: 20.0, hi: 2000.0, nominal: s.lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "hi_hz", label: "High Freq", lo: 1000.0, hi: 20000.0, nominal: s.hi_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "profile", label: "Profile", lo: 0.0, hi: 5.0, nominal: meq_profile_to_f32(s.profile), scale: .Choice, choices: "Flat|Warm Broadcast|Vocal Presence|Dark Cinema|Airy Master|Tight Bass", role: .Mix })
+        rows.push(ParamDesc { key: "learn_mode", label: "Learn", lo: 0.0, hi: 2.0, nominal: meq_learn_to_f32(s.learn_mode), scale: .Choice, choices: "Off|Source|Reference", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: MatchEq, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.amount = v[0]; s.smooth_oct = v[1]; s.max_boost_db = v[2]; s.max_cut_db = v[3]
+        s.lo_hz = v[4]; s.hi_hz = v[5]; s.mix = v[6]
+        s.profile = meq_profile_from_f32(v[7]); s.learn_mode = meq_learn_from_f32(v[8])
+        s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MatchEq {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MatchEq, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask; let hop = e.hop; let mtgt = e.mix_tgt; let ma = e.mix_a; let bypass = e.spec.bypass
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos; let wl = e.out_l[p]; let wr = e.out_r[p]
+            e.out_l[p] = 0.0; e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -MEQ_IN_CLAMP, MEQ_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -MEQ_IN_CLAMP, MEQ_IN_CLAMP)
+            e.pos = (p + 1) & mask; e.hop_cnt += 1
+            if e.hop_cnt >= hop { e.hop_cnt = 0; meq_process_frame(mut e) }
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl; io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl); io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx); io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: MatchEq) -> u32 { e.n.to_u32() }
+    fn tail_s(e: MatchEq) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}
