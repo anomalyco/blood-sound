@@ -1,0 +1,307 @@
+/// Real-time zero-allocation strictly mono-compatible mono-to-stereo
+/// synthesizer (`PseudoStereo`, `PseudoStereoSpec`). Generates a pure
+/// Side-only decorrelated signal from the input Mid using 12 deterministic
+/// sparse velvet-noise micro-reflection taps (`4..=35 ms`), 4 cascaded
+/// second-order allpass filters, `mono_below_hz` HPF, `air_hz` LPF, and
+/// optional subtle tap modulation, outputting `L = M + S`, `R = M - S` while
+/// preserving any existing input Side. On mono input (`L == R`), summing
+/// `0.5 * (L + R)` cancels the synthesized Side to floating-point precision
+/// with zero Haas comb-filtering (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const PST_TAPS: u64 = 12
+priv const PST_MAX_DELAY_S: f64 = 0.042
+priv const PST_BW_Q: f32 = 0.70710678
+priv const PST_IN_CLAMP: f32 = 32.0
+priv const PST_SIDE_GAIN: f32 = 0.62
+
+// Deterministic sparse velvet-noise tap positions (fraction of time_ms) and balanced signs.
+priv const PST_TAP_POS: [f64; 12] = [
+    0.11, 0.29, 0.53, 0.83,
+    0.19, 0.37, 0.67, 0.94,
+    0.07, 0.44, 0.74, 1.00,
+]
+priv const PST_TAP_SGN: [f32; 12] = [
+    1.0, -1.0, 1.0, -1.0,
+    -1.0, 1.0, -1.0, 1.0,
+    1.0, -1.0, -1.0, 1.0,
+]
+priv const PST_AP_HZ: [f64; 4] = [320.0, 910.0, 2400.0, 5800.0]
+
+/// Configuration for [[PseudoStereo]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PseudoStereoSpec {
+    /// Synthesized Side width multiplier in `0..=1.5`.
+    pub width: f32 = 0.85
+    /// Micro-reflection span in milliseconds (`4..=35`).
+    pub time_ms: f32 = 18.0
+    /// Velvet-noise tap density in `0..=1` (fades in taps 5..12).
+    pub density: f32 = 0.7
+    /// Side-path high-pass cutoff keeping bass strictly mono in Hz (`40..=600`).
+    pub mono_below_hz: f32 = 180.0
+    /// Side-path low-pass cutoff in Hz (`2000..=20000`).
+    pub air_hz: f32 = 12000.0
+    /// Subtle slow modulation on two micro-reflection taps (`0..=1`).
+    pub shimmer_mod: f32 = 0.15
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Balanced, transparent stereo spread for mono tracks with solid mono sum.
+pub fn PseudoStereoSpec.natural_mono_lift() -> PseudoStereoSpec {
+    PseudoStereoSpec {
+        width: 0.85, time_ms: 18.0, density: 0.7,
+        mono_below_hz: 180.0, air_hz: 12000.0, shimmer_mod: 0.12, mix: 1.0,
+    }
+}
+
+/// Focused, short-span spread for mono electric or acoustic guitars.
+pub fn PseudoStereoSpec.tight_guitar_spread() -> PseudoStereoSpec {
+    PseudoStereoSpec {
+        width: 0.95, time_ms: 11.0, density: 0.55,
+        mono_below_hz: 220.0, air_hz: 9500.0, shimmer_mod: 0.08, mix: 1.0,
+    }
+}
+
+/// Broad, dense stereo field with gentle drift for mono synth leads and pads.
+pub fn PseudoStereoSpec.lush_synth_field() -> PseudoStereoSpec {
+    PseudoStereoSpec {
+        width: 1.15, time_ms: 28.0, density: 0.95,
+        mono_below_hz: 160.0, air_hz: 14500.0, shimmer_mod: 0.42, mix: 1.0,
+    }
+}
+
+/// Airy, high-passed stereo halo for dry mono vocals.
+pub fn PseudoStereoSpec.vocal_air_room() -> PseudoStereoSpec {
+    PseudoStereoSpec {
+        width: 0.65, time_ms: 15.0, density: 0.8,
+        mono_below_hz: 320.0, air_hz: 13000.0, shimmer_mod: 0.18, mix: 0.9,
+    }
+}
+
+/// Zero-latency mono-compatible stereo synthesizer (`Module` + `Effect`).
+pub struct PseudoStereo {
+    priv spec: PseudoStereoSpec
+    priv rate: SampleRate
+    priv dl: RateDelay
+    priv tap_d: [f32; 12]
+    priv tap_w: [f32; 12]
+    priv ap: [RateAllpass2; 4]
+    priv hp: RateBiquad
+    priv lp: RateBiquad
+    priv mod_ph: f64
+    priv mod_inc: f64
+    priv mod_amp: f32
+    priv gain_tgt: f32
+    priv gain_cur: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pst_set_ap2(mut ap: RateAllpass2, sr: f64, hz: f64, q: f64) {
+    let fc = clamp_f64(hz, 40.0, sr * 0.42)
+    let w0 = std.f64.TAU * fc / sr
+    let alpha = std.f64.sin(w0) / (2.0 * q)
+    let cs = std.f64.cos(w0)
+    let inv_a0 = 1.0 / (1.0 + alpha)
+    let a1 = (-2.0 * cs * inv_a0).to_f32()
+    let a2 = ((1.0 - alpha) * inv_a0).to_f32()
+    ap.set(a1, a2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pst_recalc(mut e: PseudoStereo) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let t_s = peq_san_f32(sp.time_ms, 18.0, 4.0, 35.0).to_f64() * 0.001
+    let dens = peq_san_f32(sp.density, 0.7, 0.0, 1.0)
+    let shim = peq_san_f32(sp.shimmer_mod, 0.15, 0.0, 1.0).to_f64()
+    e.mod_amp = (0.00035 * shim * sr).to_f32()
+    e.mod_inc = 0.42 / sr
+
+    let e_sum: f64 = 0.0
+    for k in 0..PST_TAPS {
+        let ds = std.f64.max(PST_TAP_POS[k] * t_s * sr, e.mod_amp.to_f64() + 4.0)
+        e.tap_d[k] = ds.to_f32()
+        let active_w = if k < 4 {
+            1.0
+        } else if k < 8 {
+            clamp_f32(dens * 2.0, 0.0, 1.0)
+        } else {
+            clamp_f32((dens - 0.5) * 2.0, 0.0, 1.0)
+        }
+        let w = PST_TAP_SGN[k] * active_w
+        e.tap_w[k] = w
+        e_sum = e_sum + (w * w).to_f64()
+    }
+    let norm = if e_sum > 1.0e-9 { (1.0 / std.f64.sqrt(e_sum)).to_f32() } else { 0.0 }
+    for k in 0..PST_TAPS { e.tap_w[k] = e.tap_w[k] * norm }
+
+    for k in 0..4 {
+        pst_set_ap2(mut e.ap[k], sr, PST_AP_HZ[k], 0.65)
+    }
+
+    let nyq = (sr * 0.46).to_f32()
+    let mh = peq_san_f32(sp.mono_below_hz, 180.0, 40.0, std.f32.min(600.0, nyq * 0.25))
+    let ah = peq_san_f32(sp.air_hz, 12000.0, 2000.0, std.f32.min(20000.0, nyq))
+    e.hp.set_coeffs(RateBiquad.highpass(r, mh, PST_BW_Q))
+    e.lp.set_coeffs(RateBiquad.lowpass(r, ah, PST_BW_Q))
+
+    let w = peq_san_f32(sp.width, 0.85, 0.0, 1.5)
+    e.gain_tgt = w * PST_SIDE_GAIN
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pst_snap(mut e: PseudoStereo) {
+    e.gain_cur = e.gain_tgt
+    e.mix_cur = e.mix_tgt
+}
+
+/// Creates a new [[PseudoStereo]]; call `prepare` before `process`.
+pub fn PseudoStereo.new(spec: PseudoStereoSpec) -> PseudoStereo {
+    let id = RateBiquad.identity()
+    let e = PseudoStereo {
+        spec,
+        rate: SampleRate.studio(),
+        dl: RateDelay.new(),
+        tap_d: [64.0; 12], tap_w: [0.0; 12],
+        ap: [RateAllpass2.new(), RateAllpass2.new(), RateAllpass2.new(), RateAllpass2.new()],
+        hp: id, lp: id,
+        mod_ph: 0.0, mod_inc: 0.00001, mod_amp: 0.0,
+        gain_tgt: 0.5, gain_cur: 0.5,
+        mix_tgt: 1.0, mix_cur: 1.0, sm_a: 0.002,
+        ready: false,
+    }
+    pst_recalc(mut e)
+    pst_snap(mut e)
+    e
+}
+
+/// Updates stereo synthesizer parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn PseudoStereo.set_spec(mut e: PseudoStereo, spec: PseudoStereoSpec) {
+    e.spec = spec
+    pst_recalc(mut e)
+}
+
+/// Returns the current [[PseudoStereoSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn PseudoStereo.spec(e: PseudoStereo) -> PseudoStereoSpec {
+    e.spec
+}
+
+impl Module for PseudoStereo {
+    fn prepare(mut e: PseudoStereo, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dl.prepare(spec.rate, PST_MAX_DELAY_S)
+        e.ready = true
+        pst_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: PseudoStereo, _seed: u64) {
+        e.dl.reset()
+        for k in 0..4 { e.ap[k].reset() }
+        e.hp.reset(); e.lp.reset()
+        e.mod_ph = 0.0
+        pst_snap(mut e)
+    }
+
+    fn describe(e: PseudoStereo, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 1.5, nominal: s.width, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "time_ms", label: "Time", lo: 4.0, hi: 35.0, nominal: s.time_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "density", label: "Density", lo: 0.0, hi: 1.0, nominal: s.density, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mono_below_hz", label: "Mono Below", lo: 40.0, hi: 600.0, nominal: s.mono_below_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "air_hz", label: "Air", lo: 2000.0, hi: 20000.0, nominal: s.air_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "shimmer_mod", label: "Shimmer", lo: 0.0, hi: 1.0, nominal: s.shimmer_mod, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: PseudoStereo, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = e.spec
+        s.width = v[0]; s.time_ms = v[1]; s.density = v[2]
+        s.mono_below_hz = v[3]; s.air_hz = v[4]; s.shimmer_mod = v[5]
+        s.mix = v[6]; s.bypass = v[7] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for PseudoStereo {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: PseudoStereo, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            for k in 0..4 { e.ap[k].flush() }
+            e.hp.flush(); e.lp.flush()
+        }
+
+        let sa = e.sm_a
+        let gtgt = e.gain_tgt
+        let mtgt = e.mix_tgt
+        let m_inc = e.mod_inc
+        let m_amp = e.mod_amp
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let mid = 0.5 * (xl + xr)
+            let in_side = 0.5 * (xl - xr)
+
+            e.gain_cur = e.gain_cur + sa * (gtgt - e.gain_cur)
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+
+            let cm = clamp_f32(mid, -PST_IN_CLAMP, PST_IN_CLAMP)
+            e.dl.write(cm)
+
+            let mv = if m_amp > 1.0e-5 { arr_sin01(e.mod_ph).to_f32() * m_amp } else { 0.0 }
+            let nph = e.mod_ph + m_inc
+            e.mod_ph = if nph >= 1.0 { nph - 1.0 } else { nph }
+
+            let acc: f32 = 0.0
+            for k in 0..PST_TAPS {
+                let w = e.tap_w[k]
+                if w != 0.0 {
+                    let off = if k == 1 { mv } else if k == 3 { -mv } else { 0.0 }
+                    acc = acc + e.dl.read_lin(e.tap_d[k] + off) * w
+                }
+            }
+
+            let s = e.ap[0].step(acc)
+            s = e.ap[1].step(s)
+            s = e.ap[2].step(s)
+            s = e.ap[3].step(s)
+            s = e.lp.step(e.hp.step(s))
+
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let s_gen = arr_flush_out(s * e.gain_cur * e.mix_cur)
+                let s_tot = in_side + s_gen
+                io.l[i] = arr_flush_out(mid + s_tot)
+                io.r[i] = arr_flush_out(mid - s_tot)
+            }
+        }
+    }
+
+    fn latency(_e: PseudoStereo) -> u32 { 0u32 }
+    fn tail_s(e: PseudoStereo) -> f32 {
+        peq_san_f32(e.spec.time_ms, 18.0, 4.0, 35.0) * 0.001 + 0.01
+    }
+}

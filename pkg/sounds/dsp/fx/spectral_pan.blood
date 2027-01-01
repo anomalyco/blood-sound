@@ -1,0 +1,446 @@
+/// Real-time zero-allocation STFT frequency-dependent stereo panner and
+/// harmonic spreader (`SpectralPan`, `SpectralPanSpec`, `SpectralPanMode`).
+/// Uses packed-stereo 75%-overlap square-root-Hann COLA overlap-add with
+/// `FftPlan` (`N = 512` at `44.1 / 48 kHz`, `1024` at `96 kHz`, exact constant
+/// latency `N` frames), constant-power real-valued (zero-phase-shift) per-bin
+/// gains for clean mono summing, strict mono bass below `mono_below_hz`, and
+/// `DryLine`-aligned `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SPP_OLA_SCALE: f32 = 0.5
+priv const SPP_IN_CLAMP: f32 = 32.0
+
+/// Frequency-to-pan mapping mode for [[SpectralPan]].
+@derive(Copy, Eq, Show)
+pub enum SpectralPanMode {
+    /// Smooth low-to-high sweep across L and R around `center_hz`.
+    Tilt
+    /// Adjacent logarithmic frequency bands fanned to opposite sides.
+    Alternate
+    /// Sinusoidal pan ripple across logarithmic frequency scaled by `density`.
+    Wave
+    /// Smoothly rotating sinusoidal pan across log frequency at `rate_hz`.
+    Swirl
+}
+
+/// Configuration for [[SpectralPan]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SpectralPanSpec {
+    /// Pan spread and polarity in `-1..=1` (`0` = centered unity).
+    pub spread: f32 = 0.8
+    /// Pivot frequency in Hz (`150..=8000`).
+    pub center_hz: f32 = 1000.0
+    /// Frequencies at or below this cutoff stay dead-center mono (`20..=800`).
+    pub mono_below_hz: f32 = 160.0
+    /// Bands or cycles per octave for `Alternate`, `Wave`, and `Swirl` (`0.25..=8.0`).
+    pub density: f32 = 1.5
+    /// Rotation rate in Hz for `Swirl` (`0.02..=6.0`).
+    pub rate_hz: f32 = 0.35
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Spectral panning mode.
+    pub mode: SpectralPanMode = .Tilt
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Smooth left-to-right spectral tilt with centered bass.
+pub fn SpectralPanSpec.horizon_tilt() -> SpectralPanSpec {
+    SpectralPanSpec { spread: 0.85, center_hz: 1000.0, mono_below_hz: 160.0, mode: .Tilt, mix: 1.0 }
+}
+
+/// Alternating log-band harmonic fan for pads and keys.
+pub fn SpectralPanSpec.harmonic_fan() -> SpectralPanSpec {
+    SpectralPanSpec {
+        spread: 0.75, center_hz: 900.0, mono_below_hz: 180.0,
+        density: 2.0, mode: .Alternate, mix: 1.0,
+    }
+}
+
+/// Static sinusoidal spectral ripple across the stereo field.
+pub fn SpectralPanSpec.prism_ripple() -> SpectralPanSpec {
+    SpectralPanSpec {
+        spread: 0.80, center_hz: 1200.0, mono_below_hz: 150.0,
+        density: 1.25, mode: .Wave, mix: 1.0,
+    }
+}
+
+/// Slowly drifting spectral swirl keeping low end anchored in the center.
+pub fn SpectralPanSpec.slow_swirl() -> SpectralPanSpec {
+    SpectralPanSpec {
+        spread: 0.85, center_hz: 1000.0, mono_below_hz: 180.0,
+        density: 1.0, rate_hz: 0.35, mode: .Swirl, mix: 1.0,
+    }
+}
+
+/// Real-time STFT frequency-dependent stereo panner (`Module` + `Effect`).
+pub struct SpectralPan {
+    priv spec: SpectralPanSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv bin_gl: Vec<f32>
+    priv bin_gr: Vec<f32>
+    priv bin_u: Vec<f32>
+    priv bin_fade: Vec<f32>
+    priv mono_bins: u64
+    priv dry: DryLine
+    priv spread_tgt: f64
+    priv spread_cur: f64
+    priv spread_a: f64
+    priv density: f64
+    priv swirl_ph: f64
+    priv swirl_inc: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spp_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 2048 } else if hz >= 72000u32 { 1024 } else { 512 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spp_mode_to_f32(m: SpectralPanMode) -> f32 {
+    match m { .Tilt => 0.0, .Alternate => 1.0, .Wave => 2.0, .Swirl => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spp_mode_from_f32(v: f32) -> SpectralPanMode {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 0.0, 0.0, 3.0).to_u64()
+    if idx == 1 { .Alternate } else if idx == 2 { .Wave } else if idx == 3 { .Swirl } else { .Tilt }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spp_pan_gains(p: f32) -> (f32, f32) {
+    // Constant-power law normalized to (1, 1) at p = 0: gl^2 + gr^2 = 2.
+    let pc = clamp_f32(p, -1.0, 1.0)
+    let ph = (pc + 1.0) * 0.125
+    let s2: f32 = 1.41421356
+    (s2 * fast_sin01(0.25 - ph), s2 * fast_sin01(ph))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spp_fill_gains(mut e: SpectralPan) {
+    let nb = e.bin_gl.len()
+    let mode = e.spec.mode
+    let sp = e.spread_cur.to_f32()
+    let dens = e.density.to_f32()
+    let sw = e.swirl_ph.to_f32()
+    for k in 0..nb {
+        let fade = e.bin_fade[k]
+        if fade <= 0.0 || sp.abs() < 1.0e-7 {
+            e.bin_gl[k] = 1.0
+            e.bin_gr[k] = 1.0
+        } else {
+            let u = e.bin_u[k]
+            let raw: f32 = match mode {
+                .Tilt => clamp_f32(u * 0.4, -1.0, 1.0)
+                .Alternate => {
+                    let b = std.f32.floor((u + 16.0) * dens).to_u64()
+                    if (b & 1) == 0 { -1.0 } else { 1.0 }
+                }
+                .Wave => {
+                    let x = u * dens
+                    fast_sin01(x - std.f32.floor(x))
+                }
+                .Swirl => {
+                    let x = u * dens - sw
+                    fast_sin01(x - std.f32.floor(x))
+                }
+            }
+            let (gl, gr) = spp_pan_gains(raw * sp * fade)
+            e.bin_gl[k] = gl
+            e.bin_gr[k] = gr
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spp_recalc(mut e: SpectralPan) {
+    let sp = e.spec
+    let sr = e.rate.hz()
+    let nyq = (sr * 0.45).to_f32()
+    e.spread_tgt = peq_san_f32(sp.spread, 0.8, -1.0, 1.0).to_f64()
+    let ctr = peq_san_f32(sp.center_hz, 1000.0, 150.0, std.f32.min(8000.0, nyq)).to_f64()
+    let mono_hz = peq_san_f32(sp.mono_below_hz, 160.0, 20.0, std.f32.min(800.0, nyq * 0.4)).to_f64()
+    e.density = peq_san_f32(sp.density, 1.5, 0.25, 8.0).to_f64()
+    let rate_hz = peq_san_f32(sp.rate_hz, 0.35, 0.02, 6.0).to_f64()
+    let hop = if e.hop == 0 { 128 } else { e.hop }
+    e.swirl_inc = rate_hz * hop.to_f64() / sr
+    e.spread_a = e.rate.smooth_alpha(15.0, hop).to_f64()
+
+    let bin_hz = sr / std.f64.max(e.n.to_f64(), 2.0)
+    let nb = e.bin_u.len()
+    let mb: u64 = 0
+    for k in 0..nb {
+        let f = k.to_f64() * bin_hz
+        if f <= mono_hz {
+            e.bin_u[k] = 0.0
+            e.bin_fade[k] = 0.0
+            mb = k + 1
+        } else {
+            e.bin_u[k] = std.f64.log2(f / ctr).to_f32()
+            let t = clamp_f64((f - mono_hz) / std.f64.max(mono_hz * 0.35, bin_hz), 0.0, 1.0)
+            e.bin_fade[k] = (t * t * (3.0 - 2.0 * t)).to_f32()
+        }
+    }
+    e.mono_bins = mb
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+    spp_fill_gains(mut e)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spp_process_frame(mut e: SpectralPan) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+
+    let sp_diff = e.spread_tgt - e.spread_cur
+    let need_upd = e.spec.mode == .Swirl || sp_diff.abs() > 1.0e-6
+    if sp_diff.abs() > 1.0e-6 {
+        e.spread_cur = e.spread_cur + e.spread_a * sp_diff
+        if (e.spread_tgt - e.spread_cur).abs() <= 1.0e-6 { e.spread_cur = e.spread_tgt }
+    }
+    if need_upd {
+        spp_fill_gains(mut e)
+    }
+    if e.spec.mode == .Swirl {
+        let np = e.swirl_ph + e.swirl_inc
+        e.swirl_ph = np - std.f64.floor(np)
+    }
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    let mb = e.mono_bins
+    // DC and Nyquist bins are purely real in L and R.
+    if mb > 0 {
+        let dc_m = 0.5 * (e.re[0] + e.im[0])
+        e.re[0] = dc_m; e.im[0] = dc_m
+    } else {
+        e.re[0] = e.re[0] * e.bin_gl[0]
+        e.im[0] = e.im[0] * e.bin_gr[0]
+    }
+    if half < mb {
+        let ny_m = 0.5 * (e.re[half] + e.im[half])
+        e.re[half] = ny_m; e.im[half] = ny_m
+    } else {
+        e.re[half] = e.re[half] * e.bin_gl[half]
+        e.im[half] = e.im[half] * e.bin_gr[half]
+    }
+
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm)
+        let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk)
+        let xri = 0.5 * (rm - rk)
+        let ylr = xlr
+        let yli = xli
+        let yrr = xrr
+        let yri = xri
+        if k < mb {
+            let mr = 0.5 * (xlr + xrr)
+            let mi = 0.5 * (xli + xri)
+            ylr = mr; yli = mi; yrr = mr; yri = mi
+        } else {
+            let gl = e.bin_gl[k]
+            let gr = e.bin_gr[k]
+            ylr = xlr * gl; yli = xli * gl
+            yrr = xrr * gr; yri = xri * gr
+        }
+        e.re[k] = ylr - yri
+        e.im[k] = yli + yrr
+        e.re[mk] = ylr + yri
+        e.im[mk] = yrr - yli
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * SPP_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[SpectralPan]]; call `prepare` before `process`.
+pub fn SpectralPan.new(spec: SpectralPanSpec) -> SpectralPan {
+    let rate = SampleRate.studio()
+    let n = spp_fft_len(rate)
+    let e = SpectralPan {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        bin_gl: [], bin_gr: [], bin_u: [], bin_fade: [],
+        mono_bins: 0,
+        dry: DryLine.new(),
+        spread_tgt: 0.8, spread_cur: 0.8, spread_a: 0.2,
+        density: 1.5, swirl_ph: 0.0, swirl_inc: 0.001,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        ready: false,
+    }
+    spp_recalc(mut e)
+    e.spread_cur = e.spread_tgt
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates spectral pan parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn SpectralPan.set_spec(mut e: SpectralPan, spec: SpectralPanSpec) {
+    e.spec = spec
+    spp_recalc(mut e)
+}
+
+/// Returns the current [[SpectralPanSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn SpectralPan.spec(e: SpectralPan) -> SpectralPanSpec {
+    e.spec
+}
+
+impl Module for SpectralPan {
+    fn prepare(mut e: SpectralPan, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = spp_fft_len(spec.rate)
+        let hop = n >> 2
+        let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = hop; e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.bin_gl = Vec.filled(bins, 1.0)
+        e.bin_gr = Vec.filled(bins, 1.0)
+        e.bin_u = Vec.filled(bins, 0.0)
+        e.bin_fade = Vec.filled(bins, 0.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        spp_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: SpectralPan, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.swirl_ph = 0.0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        e.dry.reset()
+        e.spread_cur = e.spread_tgt
+        e.mix_cur = e.mix_tgt
+        spp_fill_gains(mut e)
+    }
+
+    fn describe(e: SpectralPan, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "spread", label: "Spread", lo: -1.0, hi: 1.0, nominal: s.spread, unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "center_hz", label: "Center", lo: 150.0, hi: 8000.0, nominal: s.center_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mono_below_hz", label: "Mono Below", lo: 20.0, hi: 800.0, nominal: s.mono_below_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "density", label: "Density", lo: 0.25, hi: 8.0, nominal: s.density, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "rate_hz", label: "Rate", lo: 0.02, hi: 6.0, nominal: s.rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 3.0, nominal: spp_mode_to_f32(s.mode), scale: .Choice, choices: "Tilt|Alternate|Wave|Swirl", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: SpectralPan, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = e.spec
+        s.spread = v[0]; s.center_hz = v[1]; s.mono_below_hz = v[2]
+        s.density = v[3]; s.rate_hz = v[4]; s.mix = v[5]
+        s.mode = spp_mode_from_f32(v[6])
+        s.bypass = v[7] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SpectralPan {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SpectralPan, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mtgt = e.mix_tgt
+        let ma = e.mix_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = clamp_f32(xl, -SPP_IN_CLAMP, SPP_IN_CLAMP)
+            e.in_r[p] = clamp_f32(xr, -SPP_IN_CLAMP, SPP_IN_CLAMP)
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                spp_process_frame(mut e)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: SpectralPan) -> u32 { e.n.to_u32() }
+    fn tail_s(e: SpectralPan) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}

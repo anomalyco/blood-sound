@@ -1,0 +1,390 @@
+/// Real-time zero-allocation windowed slow-motion pitch-and-time dropper
+/// (`SlowTime`, `SlowTimeSpec`, `SlowRatio`). Uses dual overlapping
+/// raised-cosine read heads over a pre-allocated stereo ring buffer with
+/// `f64` cubic-Hermite interpolation, selectable `1.5x` / `2x` / `4x` speed
+/// ratios, optional reverse playback, phase-coherent LR4 low/high band-split
+/// so sub-bass and air remain at normal speed, and wet-path tone rolloff
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SLT_MAX_BUF_S: f64 = 7.0
+priv const SLT_MIN_WIN_MS: f32 = 125.0
+priv const SLT_MAX_WIN_MS: f32 = 4000.0
+priv const SLT_MIN_SM_MS: f32 = 5.0
+priv const SLT_MAX_SM_MS: f32 = 120.0
+priv const SLT_IN_CLAMP: f32 = 32.0
+
+/// Playback slowdown ratio for [[SlowTime]].
+@derive(Copy, Eq, Show)
+pub enum SlowRatio {
+    /// 1.5x slower (read speed 2/3, roughly a fifth down).
+    OnePointFive
+    /// 2x slower (read speed 1/2, exact octave down).
+    Half
+    /// 4x slower (read speed 1/4, exact two octaves down).
+    Quarter
+}
+
+/// Configuration for [[SlowTime]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SlowTimeSpec {
+    /// Loop window duration in milliseconds (`125..=4000`).
+    pub window_ms: f32 = 500.0
+    /// Raised-cosine crossfade duration at each window wrap in ms (`5..=120`).
+    pub smooth_ms: f32 = 30.0
+    /// Lower LR4 split in Hz (`20..=2000`; `<= 25` disables low-band bypass).
+    pub lo_hz: f32 = 20.0
+    /// Upper LR4 split in Hz (`1000..=20000`; `>= 19500` disables high-band bypass).
+    pub hi_hz: f32 = 20000.0
+    /// Wet-path one-pole low-pass tone cutoff in Hz (`400..=20000`).
+    pub tone_hz: f32 = 12000.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Slowdown ratio (`1.5x`, `2x`, or `4x`).
+    pub ratio: SlowRatio = .Half
+    /// When true, reads each slowed window backward.
+    pub reverse: bool = false
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Classic dark octave-down half-speed drop across the full spectrum.
+pub fn SlowTimeSpec.dark_half() -> SlowTimeSpec {
+    SlowTimeSpec { window_ms: 500.0, smooth_ms: 32.0, tone_hz: 7500.0, ratio: .Half, mix: 1.0 }
+}
+
+/// Keeps sub-bass and crisp air at normal speed while mids melt to half speed.
+pub fn SlowTimeSpec.mid_melt() -> SlowTimeSpec {
+    SlowTimeSpec {
+        window_ms: 600.0, smooth_ms: 40.0, lo_hz: 180.0, hi_hz: 5200.0,
+        tone_hz: 6200.0, ratio: .Half, mix: 0.85,
+    }
+}
+
+/// Deep two-octave-down slow-motion pad texture with long crossfades.
+pub fn SlowTimeSpec.quarter_drone() -> SlowTimeSpec {
+    SlowTimeSpec { window_ms: 1400.0, smooth_ms: 90.0, tone_hz: 4200.0, ratio: .Quarter, mix: 0.75 }
+}
+
+/// Backward-reading half-speed window with warm damped highs.
+pub fn SlowTimeSpec.reverse_tape() -> SlowTimeSpec {
+    SlowTimeSpec {
+        window_ms: 500.0, smooth_ms: 45.0, tone_hz: 6800.0,
+        ratio: .Half, reverse: true, mix: 0.8,
+    }
+}
+
+/// Zero-latency windowed slow-motion stereo processor (`Module` + `Effect`).
+pub struct SlowTime {
+    priv spec: SlowTimeSpec
+    priv rate: SampleRate
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv mask: u64
+    priv head: u64
+    priv xo_l: MbsXover3
+    priv xo_r: MbsXover3
+    priv lp_l: RatePole
+    priv lp_r: RatePole
+    priv has_lo: bool
+    priv has_hi: bool
+    priv win_tgt: f64
+    priv xf_tgt: f64
+    priv drift_tgt: f64
+    priv win_cur: f64
+    priv xf_cur: f64
+    priv drift_a: f64
+    priv drift_b: f64
+    priv age_a: f64
+    priv age_b: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn slt_speed(r: SlowRatio) -> f64 {
+    match r {
+        .OnePointFive => 2.0 / 3.0
+        .Half => 0.5
+        .Quarter => 0.25
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn slt_ratio_to_f32(r: SlowRatio) -> f32 {
+    match r { .OnePointFive => 0.0, .Half => 1.0, .Quarter => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn slt_ratio_from_f32(v: f32) -> SlowRatio {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 1.0, 0.0, 2.0).to_u64()
+    if idx == 0 { .OnePointFive } else if idx == 2 { .Quarter } else { .Half }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn slt_read_hermite64(buf: [f32], mask: u64, head: u64, delay: f64) -> f32 {
+    if buf.len() < 4 { return 0.0 }
+    let max_d = (mask - 3).to_f64()
+    let dc = clamp_f64(delay, 1.0, max_d)
+    let i = std.f64.floor(dc).to_u64()
+    let f = dc - i.to_f64()
+    let ym1 = buf[(head - (i - 1)) & mask].to_f64()
+    let y0 = buf[(head - i) & mask].to_f64()
+    let y1 = buf[(head - (i + 1)) & mask].to_f64()
+    let y2 = buf[(head - (i + 2)) & mask].to_f64()
+    let c1 = 0.5 * (y1 - ym1)
+    let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1)
+    (((c3 * f + c2) * f + c1) * f + y0).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slt_recalc(mut e: SlowTime) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let w_ms = peq_san_f32(sp.window_ms, 500.0, SLT_MIN_WIN_MS, SLT_MAX_WIN_MS).to_f64()
+    let s_ms = peq_san_f32(sp.smooth_ms, 30.0, SLT_MIN_SM_MS, SLT_MAX_SM_MS).to_f64()
+    let w_samp = std.f64.max(64.0, w_ms * 0.001 * sr)
+    let x_samp = clamp_f64(s_ms * 0.001 * sr, 16.0, w_samp * 0.45)
+    let spd = slt_speed(sp.ratio)
+    e.win_tgt = w_samp
+    e.xf_tgt = x_samp
+    e.drift_tgt = if sp.reverse { 1.0 + spd } else { 1.0 - spd }
+
+    let nyq = (sr * 0.45).to_f32()
+    let lo_f = peq_san_f32(sp.lo_hz, 20.0, 20.0, std.f32.min(2000.0, nyq * 0.5))
+    let hi_f = peq_san_f32(sp.hi_hz, 20000.0, 1000.0, 20000.0)
+    e.has_lo = lo_f > 25.0
+    e.has_hi = hi_f < std.f32.min(19500.0, nyq)
+    let f1 = if e.has_lo { lo_f } else { 80.0 }
+    let f2 = if e.has_hi { std.f32.max(hi_f, f1 * 1.4) } else { std.f32.min(12000.0, nyq) }
+    if e.has_lo && e.has_hi {
+        mbs_xo3_set(mut e.xo_l, r, f1, f2)
+        mbs_xo3_set(mut e.xo_r, r, f1, f2)
+    } else if e.has_lo {
+        mbc_lr4_set(mut e.xo_l.lo, r, f1)
+        mbc_lr4_set(mut e.xo_r.lo, r, f1)
+    } else if e.has_hi {
+        mbc_lr4_set(mut e.xo_l.hi, r, f2)
+        mbc_lr4_set(mut e.xo_r.hi, r, f2)
+    }
+
+    let tone = peq_san_f32(sp.tone_hz, 12000.0, 400.0, std.f32.min(20000.0, (sr * 0.48).to_f32()))
+    e.lp_l.set_lp(r, tone)
+    e.lp_r.set_lp(r, tone)
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slt_snap(mut e: SlowTime) {
+    e.win_cur = e.win_tgt
+    e.xf_cur = e.xf_tgt
+    e.drift_a = e.drift_tgt
+    e.drift_b = e.drift_tgt
+    e.mix_cur = e.mix_tgt
+}
+
+/// Creates a new [[SlowTime]]; call `prepare` before `process`.
+pub fn SlowTime.new(spec: SlowTimeSpec) -> SlowTime {
+    let e = SlowTime {
+        spec,
+        rate: SampleRate.studio(),
+        buf_l: [], buf_r: [], mask: 0, head: 0,
+        xo_l: mbs_xo3_new(), xo_r: mbs_xo3_new(),
+        lp_l: RatePole.new(), lp_r: RatePole.new(),
+        has_lo: false, has_hi: false,
+        win_tgt: 24000.0, xf_tgt: 1440.0, drift_tgt: 0.5,
+        win_cur: 24000.0, xf_cur: 1440.0, drift_a: 0.5, drift_b: 0.5,
+        age_a: 0.0, age_b: 24000.0,
+        mix_tgt: 1.0, mix_cur: 1.0, sm_a: 0.002, ready: false,
+    }
+    slt_recalc(mut e)
+    slt_snap(mut e)
+    e
+}
+
+/// Updates parameters live without allocating; window and ratio latch at the next wrap.
+@budget(max_heap_allocs: 0)
+pub fn SlowTime.set_spec(mut e: SlowTime, spec: SlowTimeSpec) {
+    e.spec = spec
+    slt_recalc(mut e)
+}
+
+/// Returns the current [[SlowTimeSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn SlowTime.spec(e: SlowTime) -> SlowTimeSpec {
+    e.spec
+}
+
+impl Module for SlowTime {
+    fn prepare(mut e: SlowTime, spec: StreamSpec) {
+        e.rate = spec.rate
+        let need = std.f64.ceil(SLT_MAX_BUF_S * spec.rate.hz()).to_u64() + 16
+        let cap = fft_next_pow2(std.num.max(need, 1024))
+        e.buf_l = Vec.filled(cap, 0.0)
+        e.buf_r = Vec.filled(cap, 0.0)
+        e.mask = cap - 1
+        e.ready = true
+        slt_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: SlowTime, _seed: u64) {
+        for v in mut e.buf_l { v = 0.0 }
+        for v in mut e.buf_r { v = 0.0 }
+        e.head = 0
+        mbs_xo3_reset(mut e.xo_l)
+        mbs_xo3_reset(mut e.xo_r)
+        e.lp_l.reset()
+        e.lp_r.reset()
+        slt_snap(mut e)
+        e.age_a = 0.0
+        e.age_b = e.win_cur
+    }
+
+    fn describe(e: SlowTime, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "window_ms", label: "Window", lo: 125.0, hi: 4000.0, nominal: s.window_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_ms", label: "Smooth", lo: 5.0, hi: 120.0, nominal: s.smooth_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "lo_hz", label: "Low Split", lo: 20.0, hi: 2000.0, nominal: s.lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "hi_hz", label: "High Split", lo: 1000.0, hi: 20000.0, nominal: s.hi_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Tone", lo: 400.0, hi: 20000.0, nominal: s.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 0.0, hi: 2.0, nominal: slt_ratio_to_f32(s.ratio), scale: .Choice, choices: "1.5x|2x|4x", role: .Mix })
+        rows.push(ParamDesc { key: "reverse", label: "Reverse", lo: 0.0, hi: 1.0, nominal: if s.reverse { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: SlowTime, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.window_ms = v[0]; s.smooth_ms = v[1]
+        s.lo_hz = v[2]; s.hi_hz = v[3]
+        s.tone_hz = v[4]; s.mix = v[5]
+        s.ratio = slt_ratio_from_f32(v[6])
+        s.reverse = v[7] >= 0.5
+        s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SlowTime {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SlowTime, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            if e.has_lo || e.has_hi {
+                mbs_xo3_flush(mut e.xo_l)
+                mbs_xo3_flush(mut e.xo_r)
+            }
+            e.lp_l.flush()
+            e.lp_r.flush()
+        }
+
+        let mask = e.mask
+        let has_lo = e.has_lo
+        let has_hi = e.has_hi
+        let mtgt = e.mix_tgt
+        let sa = e.sm_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let cl = clamp_f32(xl, -SLT_IN_CLAMP, SLT_IN_CLAMP)
+            let cr = clamp_f32(xr, -SLT_IN_CLAMP, SLT_IN_CLAMP)
+
+            let pass_l: f32 = 0.0
+            let pass_r: f32 = 0.0
+            let mid_l = cl
+            let mid_r = cr
+            if has_lo && has_hi {
+                let bl = mbs_xo3_step(mut e.xo_l, cl.to_f64())
+                let br = mbs_xo3_step(mut e.xo_r, cr.to_f64())
+                pass_l = (bl[0] + bl[2]).to_f32()
+                pass_r = (br[0] + br[2]).to_f32()
+                mid_l = bl[1].to_f32()
+                mid_r = br[1].to_f32()
+            } else if has_lo {
+                let (ll, ml) = mbc_lr4_step(mut e.xo_l.lo, cl.to_f64())
+                let (lr, mr) = mbc_lr4_step(mut e.xo_r.lo, cr.to_f64())
+                pass_l = ll.to_f32(); pass_r = lr.to_f32()
+                mid_l = ml.to_f32(); mid_r = mr.to_f32()
+            } else if has_hi {
+                let (ml, hl) = mbc_lr4_step(mut e.xo_l.hi, cl.to_f64())
+                let (mr, hr) = mbc_lr4_step(mut e.xo_r.hi, cr.to_f64())
+                pass_l = hl.to_f32(); pass_r = hr.to_f32()
+                mid_l = ml.to_f32(); mid_r = mr.to_f32()
+            }
+
+            let h = (e.head + 1) & mask
+            e.head = h
+            e.buf_l[h] = mid_l
+            e.buf_r[h] = mid_r
+
+            if e.age_a >= e.win_cur {
+                e.age_b = e.age_a
+                e.drift_b = e.drift_a
+                e.age_a = 0.0
+                e.win_cur = e.win_tgt
+                e.xf_cur = e.xf_tgt
+                e.drift_a = e.drift_tgt
+            }
+
+            let da = 2.0 + e.age_a * e.drift_a
+            let sl = slt_read_hermite64(e.buf_l.view_of(), mask, h, da)
+            let sr_s = slt_read_hermite64(e.buf_r.view_of(), mask, h, da)
+
+            if e.age_a < e.xf_cur {
+                let u = e.age_a / e.xf_cur
+                // Raised-cosine: 0.5 * (1 - cos(pi * u)) = 0.5 * (1 - sin(2*pi*(0.25 + 0.5*u))).
+                let w_in = (0.5 * (1.0 - arr_sin01(0.25 + 0.5 * u))).to_f32()
+                let w_out = 1.0 - w_in
+                let db = 2.0 + e.age_b * e.drift_b
+                let bl_s = slt_read_hermite64(e.buf_l.view_of(), mask, h, db)
+                let br_s = slt_read_hermite64(e.buf_r.view_of(), mask, h, db)
+                sl = sl * w_in + bl_s * w_out
+                sr_s = sr_s * w_in + br_s * w_out
+                e.age_b = e.age_b + 1.0
+            }
+            e.age_a = e.age_a + 1.0
+
+            let wl = pass_l + e.lp_l.step_lp(sl)
+            let wr = pass_r + e.lp_r.step_lp(sr_s)
+
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: SlowTime) -> u32 { 0u32 }
+    fn tail_s(e: SlowTime) -> f32 {
+        peq_san_f32(e.spec.window_ms, 500.0, SLT_MIN_WIN_MS, SLT_MAX_WIN_MS) * 0.001
+    }
+}

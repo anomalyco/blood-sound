@@ -1,0 +1,523 @@
+/// Real-time zero-allocation controlled harmonic feedback and infinite-sustain
+/// generator (`HarmonicFeedback`, `HarmonicFeedbackSpec`, `FeedbackMode`).
+/// Tracks the dominant input pitch (`55..=1400 Hz`) via a downsampled (~6 kHz)
+/// normalized square-difference autocorrelation (NSDF) detector with parabolic
+/// interpolation and hysteresis lock, gated cleanly below `gate_db`, and swells
+/// in a softly clipped, organically phase-modulated singing harmonic
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const HFB_DS_LEN: u64 = 256
+priv const HFB_DS_MASK: u64 = 255
+priv const HFB_DS_WIN: u64 = 128
+priv const HFB_DS_HOP: u64 = 64
+priv const HFB_MAX_TAU: u64 = 126
+priv const HFB_BW_Q: f32 = 0.70710678
+priv const HFB_IN_CLAMP: f32 = 16.0
+priv const HFB_OSC_GAIN: f32 = 0.45
+
+/// Harmonic overtone selection for [[HarmonicFeedback]].
+@derive(Copy, Eq, Show)
+pub enum FeedbackMode {
+    /// Sub-octave (`0.5x` fundamental).
+    Sub
+    /// Unison fundamental (`1x`).
+    Fundamental
+    /// Second harmonic, one octave up (`2x`).
+    Octave
+    /// Third harmonic, octave plus fifth (`3x`).
+    Fifth
+    /// Fourth harmonic, two octaves up (`4x`).
+    TwoOctave
+    /// Blended `1x + 2x + 3x` with gentle body-resonance tilt.
+    Natural
+}
+
+/// Configuration for [[HarmonicFeedback]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct HarmonicFeedbackSpec {
+    /// Feedback swell-in time in milliseconds (`40..=2500`).
+    pub onset_ms: f32 = 350.0
+    /// Feedback decay time after input drops below gate in ms (`20..=2000`).
+    pub release_ms: f32 = 220.0
+    /// Feedback harmonic output level in `0..=1.5`.
+    pub amount: f32 = 0.7
+    /// Warm soft-clipping saturation on the singing harmonic (`0..=1`).
+    pub drive: f32 = 0.35
+    /// Harmonic low-pass tone cutoff in Hz (`400..=12000`).
+    pub tone_hz: f32 = 3200.0
+    /// Input gate threshold in dB (`-72..=-12`).
+    pub gate_db: f32 = -42.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Harmonic ratio mode.
+    pub mode: FeedbackMode = .Fifth
+    /// When true, includes the dry input inside the wet signal.
+    pub dry_on: bool = true
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Classic singing octave-plus-fifth (`3x`) lead-guitar bloom.
+pub fn HarmonicFeedbackSpec.singing_fifth() -> HarmonicFeedbackSpec {
+    HarmonicFeedbackSpec {
+        onset_ms: 380.0, release_ms: 240.0, amount: 0.75, drive: 0.38,
+        tone_hz: 3200.0, gate_db: -44.0, mode: .Fifth, dry_on: true, mix: 1.0,
+    }
+}
+
+/// Smooth, focused second-harmonic (`2x`) octave swell.
+pub fn HarmonicFeedbackSpec.octave_bloom() -> HarmonicFeedbackSpec {
+    HarmonicFeedbackSpec {
+        onset_ms: 480.0, release_ms: 280.0, amount: 0.70, drive: 0.28,
+        tone_hz: 3800.0, gate_db: -42.0, mode: .Octave, dry_on: true, mix: 1.0,
+    }
+}
+
+/// Organic blended `1x + 2x + 3x` infinite sustain.
+pub fn HarmonicFeedbackSpec.natural_sustain() -> HarmonicFeedbackSpec {
+    HarmonicFeedbackSpec {
+        onset_ms: 300.0, release_ms: 220.0, amount: 0.65, drive: 0.32,
+        tone_hz: 2800.0, gate_db: -46.0, mode: .Natural, dry_on: true, mix: 1.0,
+    }
+}
+
+/// Deep sub-octave (`0.5x`) harmonic-only drone swell.
+pub fn HarmonicFeedbackSpec.sub_drone() -> HarmonicFeedbackSpec {
+    HarmonicFeedbackSpec {
+        onset_ms: 650.0, release_ms: 420.0, amount: 0.85, drive: 0.22,
+        tone_hz: 1100.0, gate_db: -40.0, mode: .Sub, dry_on: false, mix: 1.0,
+    }
+}
+
+/// Zero-latency controlled harmonic feedback generator (`Module` + `Effect`).
+pub struct HarmonicFeedback {
+    priv spec: HarmonicFeedbackSpec
+    priv rate: SampleRate
+    priv aa_lp: RateBiquad
+    priv aa_dc: RateDc
+    priv tone_l: RateBiquad
+    priv tone_r: RateBiquad
+    priv out_dc_l: RateDc
+    priv out_dc_r: RateDc
+    priv ds_buf: [f32; 256]
+    priv nsdf: [f32; 128]
+    priv ds_pos: u64
+    priv ds_cnt: u64
+    priv ds_hop: u64
+    priv dec: u64
+    priv ds_sr: f64
+    priv tau_min: u64
+    priv tau_max: u64
+    priv f0_tgt: f64
+    priv f0_cur: f64
+    priv f0_cand: f64
+    priv f0_a: f64
+    priv locked: bool
+    priv gate_open: bool
+    priv gate_lin: f32
+    priv in_env: f32
+    priv env_atk: f32
+    priv env_rel: f32
+    priv swell: f32
+    priv onset_a: f32
+    priv rel_a: f32
+    priv osc_ph: f64
+    priv vib_ph: f64
+    priv vib_inc: f64
+    priv amt_tgt: f32
+    priv amt_cur: f32
+    priv drv_tgt: f32
+    priv drv_cur: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn hfb_mode_to_f32(m: FeedbackMode) -> f32 {
+    match m {
+        .Sub => 0.0
+        .Fundamental => 1.0
+        .Octave => 2.0
+        .Fifth => 3.0
+        .TwoOctave => 4.0
+        .Natural => 5.0
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn hfb_mode_from_f32(v: f32) -> FeedbackMode {
+    let idx = peq_san_f32(std.f32.floor(v + 0.5), 3.0, 0.0, 5.0).to_u64()
+    if idx == 0 { .Sub }
+    else if idx == 1 { .Fundamental }
+    else if idx == 2 { .Octave }
+    else if idx == 4 { .TwoOctave }
+    else if idx == 5 { .Natural }
+    else { .Fifth }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hfb_detect_pitch(mut e: HarmonicFeedback) {
+    let pos = e.ds_pos
+    let base = (pos + HFB_DS_LEN - HFB_DS_WIN) & HFB_DS_MASK
+    let e0: f64 = 0.0
+    for j in 0..HFB_DS_WIN {
+        let s = e.ds_buf[(base + j) & HFB_DS_MASK].to_f64()
+        e0 = e0 + s * s
+    }
+    let rms = std.f64.sqrt(e0 / HFB_DS_WIN.to_f64()).to_f32()
+    if rms < e.gate_lin * 0.5 {
+        e.locked = false
+        e.f0_cand = 0.0
+        return
+    }
+
+    let tmin = e.tau_min
+    let tmax = e.tau_max
+    let best_v: f32 = -1.0
+    for tau in (tmin - 1)..(tmax + 2) {
+        let r_sum: f64 = 0.0
+        let m_sum: f64 = 0.0
+        for j in 0..HFB_DS_WIN {
+            let a = e.ds_buf[(base + j) & HFB_DS_MASK].to_f64()
+            let b = e.ds_buf[(base + j + HFB_DS_LEN - tau) & HFB_DS_MASK].to_f64()
+            r_sum = r_sum + a * b
+            m_sum = m_sum + a * a + b * b
+        }
+        let v = if m_sum > 1.0e-12 { (2.0 * r_sum / m_sum).to_f32() } else { 0.0 }
+        e.nsdf[tau] = v
+        if tau >= tmin && tau <= tmax && v > best_v { best_v = v }
+    }
+
+    let min_clarity: f32 = if e.locked { 0.45 } else { 0.55 }
+    if best_v < min_clarity {
+        e.locked = false
+        return
+    }
+
+    // Pick the first local peak above 0.82 * best_v to avoid sub-octave lock.
+    let thresh = std.f32.max(min_clarity, best_v * 0.82)
+    let pick: u64 = 0
+    for tau in tmin..(tmax + 1) {
+        let v = e.nsdf[tau]
+        if v >= thresh && v >= e.nsdf[tau - 1] && v >= e.nsdf[tau + 1] {
+            pick = tau
+            break
+        }
+    }
+    if pick == 0 { return }
+
+    // Parabolic sub-sample refinement.
+    let ym = e.nsdf[pick - 1].to_f64()
+    let y0 = e.nsdf[pick].to_f64()
+    let yp = e.nsdf[pick + 1].to_f64()
+    let denom = ym - 2.0 * y0 + yp
+    let delta = if denom.abs() > 1.0e-9 { clamp_f64(0.5 * (ym - yp) / denom, -0.5, 0.5) } else { 0.0 }
+    let f_est = clamp_f64(e.ds_sr / (pick.to_f64() + delta), 55.0, 1400.0)
+
+    if !e.locked {
+        e.f0_tgt = f_est
+        if e.swell < 0.02 { e.f0_cur = f_est }
+        e.f0_cand = f_est
+        e.locked = true
+    } else {
+        let rel = (f_est - e.f0_tgt).abs() / std.f64.max(e.f0_tgt, 1.0)
+        if rel <= 0.06 {
+            e.f0_tgt = e.f0_tgt + 0.45 * (f_est - e.f0_tgt)
+            e.f0_cand = f_est
+        } else if e.f0_cand > 0.0 && ((f_est - e.f0_cand).abs() / e.f0_cand) <= 0.06 {
+            e.f0_tgt = f_est
+        } else {
+            e.f0_cand = f_est
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hfb_recalc(mut e: HarmonicFeedback) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let dec = std.num.max(1, std.f64.round(sr / 6000.0).to_u64())
+    e.dec = dec
+    e.ds_sr = sr / dec.to_f64()
+    let tmin = std.num.max(3, std.f64.floor(e.ds_sr / 1450.0).to_u64())
+    let tmax = std.num.min(HFB_MAX_TAU - 1, std.f64.ceil(e.ds_sr / 52.0).to_u64())
+    e.tau_min = tmin
+    e.tau_max = std.num.max(tmin + 2, tmax)
+
+    let nyq = (sr * 0.45).to_f32()
+    let aa_hz = std.f32.min(1800.0, (e.ds_sr * 0.36).to_f32())
+    e.aa_lp.set_coeffs(RateBiquad.lowpass(r, aa_hz, HFB_BW_Q))
+
+    let thz = peq_san_f32(sp.tone_hz, 3200.0, 400.0, std.f32.min(12000.0, nyq))
+    let tlp = RateBiquad.lowpass(r, thz, HFB_BW_Q)
+    e.tone_l.set_coeffs(tlp); e.tone_r.set_coeffs(tlp)
+
+    let gdb = peq_san_f32(sp.gate_db, -42.0, -72.0, -12.0)
+    e.gate_lin = db_to_lin(gdb)
+    e.env_atk = r.smooth_alpha(5.0, 1)
+    e.env_rel = r.smooth_alpha(40.0, 1)
+    let on_ms = peq_san_f32(sp.onset_ms, 350.0, 40.0, 2500.0)
+    let rl_ms = peq_san_f32(sp.release_ms, 220.0, 20.0, 2000.0)
+    e.onset_a = r.smooth_alpha(on_ms, 1)
+    e.rel_a = r.smooth_alpha(rl_ms, 1)
+    e.f0_a = r.smooth_alpha(12.0, 1).to_f64()
+    e.vib_inc = 4.7 / sr
+
+    e.amt_tgt = peq_san_f32(sp.amount, 0.7, 0.0, 1.5)
+    e.drv_tgt = peq_san_f32(sp.drive, 0.35, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hfb_snap(mut e: HarmonicFeedback) {
+    e.amt_cur = e.amt_tgt
+    e.drv_cur = e.drv_tgt
+    e.mix_cur = e.mix_tgt
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn hfb_eval_osc(ph: f64, mode: FeedbackMode, f0: f64, max_f: f64) -> f32 {
+    let s = match mode {
+        .Sub => arr_sin01(ph * 0.5)
+        .Fundamental => arr_sin01(ph)
+        .Octave => if f0 * 2.0 < max_f { arr_sin01(ph * 2.0) } else { 0.0 }
+        .Fifth => if f0 * 3.0 < max_f { arr_sin01(ph * 3.0) } else { 0.0 }
+        .TwoOctave => if f0 * 4.0 < max_f { arr_sin01(ph * 4.0) } else { 0.0 }
+        .Natural => {
+            let h1 = arr_sin01(ph) * 0.48
+            let h2 = if f0 * 2.0 < max_f { arr_sin01(ph * 2.0) * 0.34 } else { 0.0 }
+            let h3 = if f0 * 3.0 < max_f { arr_sin01(ph * 3.0) * 0.28 } else { 0.0 }
+            h1 + h2 + h3
+        }
+    }
+    s.to_f32()
+}
+
+/// Creates a new [[HarmonicFeedback]]; call `prepare` before `process`.
+pub fn HarmonicFeedback.new(spec: HarmonicFeedbackSpec) -> HarmonicFeedback {
+    let id = RateBiquad.identity()
+    let e = HarmonicFeedback {
+        spec,
+        rate: SampleRate.studio(),
+        aa_lp: id, aa_dc: RateDc.new(),
+        tone_l: id, tone_r: id,
+        out_dc_l: RateDc.new(), out_dc_r: RateDc.new(),
+        ds_buf: [0.0; 256], nsdf: [0.0; 128],
+        ds_pos: 0, ds_cnt: 0, ds_hop: 0,
+        dec: 8, ds_sr: 6000.0, tau_min: 4, tau_max: 116,
+        f0_tgt: 220.0, f0_cur: 220.0, f0_cand: 0.0, f0_a: 0.002,
+        locked: false, gate_open: false, gate_lin: 0.008,
+        in_env: 0.0, env_atk: 0.004, env_rel: 0.0005,
+        swell: 0.0, onset_a: 0.00006, rel_a: 0.0001,
+        osc_ph: 0.0, vib_ph: 0.0, vib_inc: 0.0001,
+        amt_tgt: 0.7, amt_cur: 0.7,
+        drv_tgt: 0.35, drv_cur: 0.35,
+        mix_tgt: 1.0, mix_cur: 1.0, sm_a: 0.002,
+    }
+    hfb_recalc(mut e)
+    hfb_snap(mut e)
+    e
+}
+
+/// Updates feedback parameters live without allocating or clearing pitch lock.
+@budget(max_heap_allocs: 0)
+pub fn HarmonicFeedback.set_spec(mut e: HarmonicFeedback, spec: HarmonicFeedbackSpec) {
+    e.spec = spec
+    hfb_recalc(mut e)
+}
+
+/// Returns the current [[HarmonicFeedbackSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn HarmonicFeedback.spec(e: HarmonicFeedback) -> HarmonicFeedbackSpec {
+    e.spec
+}
+
+/// Returns the currently locked fundamental frequency in Hz (`0.0` when unlocked).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn HarmonicFeedback.tracked_hz(e: HarmonicFeedback) -> f32 {
+    if e.locked { e.f0_cur.to_f32() } else { 0.0 }
+}
+
+impl Module for HarmonicFeedback {
+    fn prepare(mut e: HarmonicFeedback, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.aa_dc.prepare(spec.rate, 40.0)
+        e.out_dc_l.prepare(spec.rate, 20.0)
+        e.out_dc_r.prepare(spec.rate, 20.0)
+        hfb_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: HarmonicFeedback, _seed: u64) {
+        e.aa_lp.reset(); e.aa_dc.reset()
+        e.tone_l.reset(); e.tone_r.reset()
+        e.out_dc_l.reset(); e.out_dc_r.reset()
+        e.ds_buf = [0.0; 256]
+        e.nsdf = [0.0; 128]
+        e.ds_pos = 0; e.ds_cnt = 0; e.ds_hop = 0
+        e.f0_tgt = 220.0; e.f0_cur = 220.0; e.f0_cand = 0.0
+        e.locked = false; e.gate_open = false
+        e.in_env = 0.0; e.swell = 0.0
+        e.osc_ph = 0.0; e.vib_ph = 0.0
+        hfb_snap(mut e)
+    }
+
+    fn describe(e: HarmonicFeedback, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "onset_ms", label: "Onset", lo: 40.0, hi: 2500.0, nominal: s.onset_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 20.0, hi: 2000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "amount", label: "Amount", lo: 0.0, hi: 1.5, nominal: s.amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Tone", lo: 400.0, hi: 12000.0, nominal: s.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "gate_db", label: "Gate", lo: -72.0, hi: -12.0, nominal: s.gate_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 5.0, nominal: hfb_mode_to_f32(s.mode), scale: .Choice, choices: "Sub|Fundamental|Octave|Fifth|TwoOctave|Natural", role: .Mix })
+        rows.push(ParamDesc { key: "dry_on", label: "Dry On", lo: 0.0, hi: 1.0, nominal: if s.dry_on { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: HarmonicFeedback, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.onset_ms = v[0]; s.release_ms = v[1]
+        s.amount = v[2]; s.drive = v[3]
+        s.tone_hz = v[4]; s.gate_db = v[5]
+        s.mix = v[6]; s.mode = hfb_mode_from_f32(v[7])
+        s.dry_on = v[8] >= 0.5; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for HarmonicFeedback {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: HarmonicFeedback, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            e.aa_lp.flush(); e.aa_dc.flush()
+            e.tone_l.flush(); e.tone_r.flush()
+            e.out_dc_l.flush(); e.out_dc_r.flush()
+            e.in_env = cl_flush_f32(e.in_env)
+            e.swell = cl_flush_f32(e.swell)
+        }
+
+        let dt = e.rate.dt()
+        let max_f = e.rate.hz() * 0.44
+        let dec = e.dec
+        let sa = e.sm_a
+        let ea = e.env_atk; let er = e.env_rel
+        let on_a = e.onset_a; let rl_a = e.rel_a
+        let glin = e.gate_lin
+        let f0_a = e.f0_a
+        let v_inc = e.vib_inc
+        let mode = e.spec.mode
+        let dry_on = e.spec.dry_on
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let cl = clamp_f32(xl, -HFB_IN_CLAMP, HFB_IN_CLAMP)
+            let cr = clamp_f32(xr, -HFB_IN_CLAMP, HFB_IN_CLAMP)
+            let mono = 0.5 * (cl + cr)
+
+            e.amt_cur = e.amt_cur + sa * (e.amt_tgt - e.amt_cur)
+            e.drv_cur = e.drv_cur + sa * (e.drv_tgt - e.drv_cur)
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+
+            let pk = mono.abs()
+            let ec = if pk > e.in_env { ea } else { er }
+            e.in_env = e.in_env + ec * (pk - e.in_env)
+
+            let aa = e.aa_lp.step(e.aa_dc.step(mono))
+            e.ds_cnt += 1
+            if e.ds_cnt >= dec {
+                e.ds_cnt = 0
+                e.ds_buf[e.ds_pos] = aa
+                e.ds_pos = (e.ds_pos + 1) & HFB_DS_MASK
+                e.ds_hop += 1
+                if e.ds_hop >= HFB_DS_HOP {
+                    e.ds_hop = 0
+                    hfb_detect_pitch(mut e)
+                }
+            }
+
+            if e.gate_open {
+                if e.in_env < glin * 0.7 || !e.locked { e.gate_open = false }
+            } else if e.in_env > glin && e.locked {
+                e.gate_open = true
+            }
+
+            if e.gate_open {
+                e.swell = e.swell + on_a * (1.0 - e.swell)
+            } else {
+                e.swell = e.swell - rl_a * e.swell
+            }
+
+            e.f0_cur = e.f0_cur + f0_a * (e.f0_tgt - e.f0_cur)
+            let vib = arr_sin01(e.vib_ph) * 0.0022
+            let nvp = e.vib_ph + v_inc
+            e.vib_ph = if nvp >= 1.0 { nvp - 1.0 } else { nvp }
+
+            // Keep osc_ph wrapped in [0, 2) so Sub (0.5x) stays phase-continuous.
+            let ph = e.osc_ph
+            let nph = ph + e.f0_cur * dt
+            e.osc_ph = if nph >= 2.0 { nph - 2.0 } else { nph }
+
+            let fb_l: f32 = 0.0
+            let fb_r: f32 = 0.0
+            let sw = e.swell * e.swell
+            if sw > 1.0e-9 {
+                let d_gain = 1.0 + 3.2 * e.drv_cur
+                let d_comp = 1.0 / (1.0 + 0.55 * e.drv_cur)
+                let ol = hfb_eval_osc(ph + vib, mode, e.f0_cur, max_f)
+                let or_s = hfb_eval_osc(ph - vib * 0.8 + 0.03, mode, e.f0_cur, max_f)
+                let sl = tanh7(ol * d_gain) * d_comp
+                let sr_s = tanh7(or_s * d_gain) * d_comp
+                let g = sw * e.amt_cur * HFB_OSC_GAIN
+                fb_l = e.out_dc_l.step(e.tone_l.step(sl)) * g
+                fb_r = e.out_dc_r.step(e.tone_r.step(sr_s)) * g
+            } else {
+                let _ = e.tone_l.step(0.0)
+                let _ = e.tone_r.step(0.0)
+                let _ = e.out_dc_l.step(0.0)
+                let _ = e.out_dc_r.step(0.0)
+            }
+
+            let wl = (if dry_on { cl } else { 0.0 }) + fb_l
+            let wr = (if dry_on { cr } else { 0.0 }) + fb_r
+
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: HarmonicFeedback) -> u32 { 0u32 }
+    fn tail_s(e: HarmonicFeedback) -> f32 {
+        peq_san_f32(e.spec.release_ms, 220.0, 20.0, 2000.0) * 0.005
+    }
+}
