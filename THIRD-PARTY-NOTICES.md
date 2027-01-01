@@ -17,6 +17,9 @@ The only embedded acoustic filter or impulse-response data in `pkg/sounds` are:
    `pkg/sounds/synth/data/horn_harmon.blood`.
 2. Four short, direct-stripped measured stereo room and chamber impulse responses (0.60 to 1.60 s
    at 48 kHz, packed as 128-frame block-floating-point `i16` stereo) in `pkg/sounds/dsp/data/ir_*.blood`.
+3. Three short, 2048-tap (42.7 ms at 48 kHz) minimum-phase unit-RMS mono speaker-cabinet impulse
+   responses in `pkg/sounds/dsp/data/cab_irs.blood` (two 4x12 guitar cabinets and one physically
+   modeled 8x10 bass cabinet; see Section 2).
 
 Zero WAV or other standalone audio files are bundled anywhere in this repository. The 13-slot
 foley kit used by `examples/runner.blood` and the `examples/scores/` demos is synthesized
@@ -74,6 +77,10 @@ redistributed in this repository.
 | Accordion | `pkg/sounds/synth/data/rd_accordion.blood` | [TinySOL v6.0](https://zenodo.org/records/3685367) (DOI: `10.5281/zenodo.3685367`), Cella et al. (2020), as above; `Acc` canonical (`-N-`) `train` split | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | Barrel organ & pipe organ | `pkg/sounds/synth/data/rd_{renaissance_organ,pipe_organ}.blood` | [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL) (Renaissance Organ 8'/4'/Full; Pipe Organ quiet/loud manual and quiet 8'/loud 16' pedal), Versilian Studios and VCSL contributors | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Studio, stage & hand percussion | `pkg/sounds/synth/data/drum_hits_{studio,stage,hand}.blood` | [Unruly Drums](https://github.com/sfzinstruments/karoryfer.unruly-drums), [Big Rusty Drums](https://github.com/sfzinstruments/karoryfer.big-rusty-drums), [Swirly Drums](https://github.com/sfzinstruments/karoryfer.swirly-drums), and [The Frankensnare](https://github.com/sfzinstruments/karoryfer.frankensnare) (Karoryfer Samples); [Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Rock / metal drums & cymbals (`DrumKitStyle.Metal`, `HitTableV2`) | `pkg/sounds/synth/data/drum_hits_metal_{shells,hats,cym}.blood` | [Naked Drums](https://github.com/sfzinstruments/WilkinsonAudio.NakedDrums) by Wilkinson Audio (SFZ port by kinwie, commit `407732a`); reduced from `train`-split multi-mic mixes (round-robins 1 to 4 only) to parametric `HitTableV2` mode, pitch-drop, transient-atom, and sixth-octave noise-envelope tables (zero raw PCM retained) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| Electric guitar DI, open bridge pickup (`high_gain_guitar`, `lead_guitar`) | `pkg/sounds/synth/data/struck_eguitar.blood` | [FreePats Electric Guitar FSBS (direct)](https://github.com/freepats/electric-guitar-FSBS-direct); 19 anchors fitted from `train`-split `_01` takes only into parametric `StruckTable` partial, phase, and residual tables (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Electric guitar DI, palm-muted (`high_gain_guitar`, `lead_guitar`) | `pkg/sounds/synth/data/struck_eguitar_pm.blood` | [Guitar-TECHS v1](https://zenodo.org/records/14963133), Pedroza et al. (ICASSP 2025), using sliced mono DI takes via [Peel Studio](https://github.com/Vheissu/peel-studio) (`assets/strings/palm-muted`); 14 anchors from `train`-split pitches only. Modifications: converted/resampled to 48 kHz mono 24-bit and fitted into parametric `StruckTable` partial, phase, and residual tables (zero raw PCM retained) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| Picked electric bass DI (`picked_bass`) | `pkg/sounds/synth/data/struck_picked_bass.blood` | [Meta Open Sound: Meta Electric Bass v1.0.0](https://github.com/facebookincubator/Meta-open-sound); 10 anchors (soft finger and hard pick layers) fitted from `train`-split pitches only into parametric `StruckTable` partial, phase, and residual tables (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
 Note: `MechKeyboard`, `WhooshSynth`, and `TactileSynth` (`pkg/sounds/phys/foley/`) store only compact scalar synthesis parameter presets (36 to 48 floats each, zero PCM or embedded data tables).
 
@@ -89,6 +96,17 @@ block-floating-point `i16` stereo at 48 kHz.
 | `st_margarets` | `pkg/sounds/dsp/data/ir_st_margarets.blood` | St. Margaret's Church (NCEM), York (1.56 s, pos 3, native stereo Rode NT1 room pair, resampled from 44.1 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Jack Hallybone (`page_id=702`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `guildhall` | `pkg/sounds/dsp/data/ir_guildhall.blood` | York Guildhall Council Chamber (1.08 s, `s1r1`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York (`page_id=790`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `heslington` | `pkg/sounds/dsp/data/ir_heslington.blood` | Heslington Church, York (1.60 s, VAA Group 2 impulse `003`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Marc Ciufo Green, Michael Lovedee-Turner, and Yuchen Gong (`page_id=508`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+
+### Speaker Cabinet Impulse Responses (`pkg/sounds/dsp/data/cab_irs.blood`)
+
+All three speaker-cabinet IRs are truncated and windowed to 2048 taps (42.7 ms at 48 kHz), converted
+to minimum phase, and normalized to unit RMS.
+
+| `CabVoicing` ID | File | Cabinet & Processing | Source & Attribution | License |
+| --- | --- | --- | --- | --- |
+| `Closed4x12Bright` | `pkg/sounds/dsp/data/cab_irs.blood` | 4x12 closed-back guitar cabinet (`#12`, `4x12_modern.wav`, 2048-tap minimum-phase unit-RMS FIR at 48 kHz). Source SHA-256: `6b05c813831d967c983be2632021ddeca38209625b4083c4709c3636c627008e`. Modifications: truncated/windowed to 2048 taps at 48 kHz, converted to minimum phase, normalized to unit RMS | Jester's Brutal Pack 1.0 by Bastian Karschewski / Jester Dyne Productions, via live mirror [raduliviu/riffamp](https://github.com/raduliviu/riffamp) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `Closed4x12Dark` | `pkg/sounds/dsp/data/cab_irs.blood` | 4x12 closed-back guitar cabinet (`#11`, `4x12_full.wav`, 2048-tap minimum-phase unit-RMS FIR at 48 kHz). Source SHA-256: `a4cf39c9e7ab6d3ce10d01726419f7d410410970301034983a7c8cd0a2717860`. Modifications: truncated/windowed to 2048 taps at 48 kHz, converted to minimum phase, normalized to unit RMS | Jester's Brutal Pack 1.0 by Bastian Karschewski / Jester Dyne Productions, via live mirror [raduliviu/riffamp](https://github.com/raduliviu/riffamp) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `Sealed8x10Bass` | `pkg/sounds/dsp/data/cab_irs.blood` | 8x10 sealed bass cabinet (`48k/rock-03-8x10-stack.wav`, 2048-tap minimum-phase unit-RMS FIR at 48 kHz). **Physically modeled with Bass Cab Builder v0.6.4, not a microphone measurement.** Source SHA-256: `2e6898135c9a143900b96eec02451a4f8ed74509c68611d9a446dc14bafe4a30`. Modifications: truncated/windowed to 2048 taps at 48 kHz, converted to minimum phase, normalized to unit RMS | [Darwin's Cat Bass Cab IRs v1.1](https://darwinscat.com/felitronics/ir/bass-cab-free-irs) by Darwin's Cat | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 ## 3. Bundled Web Fonts (`studio/web/fonts/`)
 

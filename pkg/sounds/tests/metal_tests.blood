@@ -1,0 +1,396 @@
+/// Tests for the high-gain metal/thrash suite: `Amp` (4x oversampling aliasing suppression,
+/// cabinet frequency response, smart noise gate, `Chain` integration), `MetalGuitar`
+/// (`high_gain_guitar`, `lead_guitar`), `PickedBass` (`picked_bass`), and `DrumKitStyle.Metal`.
+namespace sounds
+
+priv fn mtt_energy(buf: AudioBuffer, t0_s: f64, t1_s: f64) -> f64 {
+    let sr = buf.sample_rate.to_f64()
+    let f0 = (t0_s * sr).to_u64()
+    let f1 = std.num.min(buf.frames(), (t1_s * sr).to_u64())
+    if f1 <= f0 { return 0.0 }
+    let s: f64 = 0.0
+    for i in f0..f1 {
+        let l = buf.samples[i * 2].to_f64()
+        let r = buf.samples[i * 2 + 1].to_f64()
+        s += l * l + r * r
+    }
+    s / ((f1 - f0) * 2).to_f64()
+}
+
+priv fn mtt_peak_finite(buf: AudioBuffer) -> f32 {
+    let pk: f32 = 0.0
+    for i in 0..buf.samples.len() {
+        let x = buf.samples[i]
+        assert std.f32.is_finite(x)
+        let a = x.abs()
+        if a > pk { pk = a }
+    }
+    pk
+}
+
+/// 4-term Blackman-Harris windowed DFT magnitude (linear) of `xs` at exact bin `k`.
+priv fn mtt_dft_mag(xs: [f64], k: u64) -> f64 {
+    let n = xs.len()
+    let nf = n.to_f64()
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w0 = std.f64.TAU * k.to_f64() / nf
+    for i in 0..n {
+        let (sn, cs) = std.f64.sin_cos(w0 * i.to_f64())
+        re += xs[i] * cs
+        im -= xs[i] * sn
+    }
+    std.f64.sqrt(re * re + im * im)
+}
+
+/// Measures worst-case non-harmonic alias bin vs fundamental (in dB) for a coherent high-gain sine
+/// through `Amp` with `cab: .Bypass` at 48 kHz.
+priv fn mtt_alias_suppression_db(hz_bin: u64, n: u64) -> f64 {
+    let rate = SampleRate.studio()
+    let sp = AmpSpec {
+        voicing: .ClassicThrash, cab: .Bypass,
+        gain: 0.88, boost: 0.80, bass: 0.5, mid: 0.5, treble: 0.65,
+        presence: 0.5, resonance: 0.0, sag: 0.0, gate_db: -96.0, out_db: 0.0, master: 0.75,
+    }
+    let amp = Amp.new(sp)
+    amp.prepare(StreamSpec { rate })
+    let key = StereoBlock {}
+    let m = Meter {}
+    let settle: u64 = 4096
+    let total = settle + n
+    let cap: Vec<f64> = Vec.with_capacity(n)
+    let w_in = std.f64.TAU * hz_bin.to_f64() / n.to_f64()
+    let q_cnt = total / QUANTUM
+    for q in 0..q_cnt {
+        let io = StereoBlock {}
+        for i in 0..QUANTUM {
+            let idx = q * QUANTUM + i
+            let x = (0.45 * std.f64.sin(w_in * idx.to_f64())).to_f32()
+            io.l[i] = x; io.r[i] = x
+        }
+        amp.process(ProcessContext { frame: q * QUANTUM, lo: 0, hi: QUANTUM }, key, mut io, mut m)
+        for i in 0..QUANTUM {
+            let idx = q * QUANTUM + i
+            if idx >= settle && cap.len() < n {
+                cap.push(io.l[i].to_f64())
+            }
+        }
+    }
+    // Apply 4-term Blackman-Harris window (-92 dB sidelobes).
+    let nf = n.to_f64()
+    for i in 0..n {
+        let p = std.f64.TAU * i.to_f64() / nf
+        let win = 0.35875 - 0.48829 * std.f64.cos(p) + 0.14128 * std.f64.cos(2.0 * p) - 0.01168 * std.f64.cos(3.0 * p)
+        cap[i] = cap[i] * win
+    }
+    let fund = mtt_dft_mag(cap.view_of(), hz_bin)
+    let max_bin = (n * 20000) / 48000
+    let worst_alias: f64 = 1.0e-18
+    for k in 8..max_bin {
+        // Skip true non-aliased harmonics (and ±5 bins of Blackman-Harris mainlobe).
+        let is_harm = false
+        let h: u64 = 1
+        while h * hz_bin < n / 2 {
+            let hb = h * hz_bin
+            let d = if k >= hb { k - hb } else { hb - k }
+            if d <= 5 { is_harm = true; break }
+            h += 1
+        }
+        if is_harm { continue }
+        let mag = mtt_dft_mag(cap.view_of(), k)
+        if mag > worst_alias { worst_alias = mag }
+    }
+    20.0 * std.f64.log10(std.num.max(fund, 1.0e-18) / worst_alias)
+}
+
+/// Evaluates `Amp` cabinet-only relative response (dB) at `hz` by stepping a clean low-level
+/// impulse through `cab` vs `.Bypass` at `Crunch` low gain.
+priv fn mtt_run_cab_ir(c: CabVoicing, n: u64) -> Vec<f64> {
+    let rate = SampleRate.studio()
+    let key = StereoBlock {}
+    let m = Meter {}
+    let sp = AmpSpec {
+        voicing: .Crunch, cab: c, gain: 0.0, boost: 0.0,
+        bass: 0.5, mid: 0.5, treble: 0.5, presence: 0.35, resonance: 0.0,
+        sag: 0.0, gate_db: -96.0, out_db: 0.0, master: 0.0,
+    }
+    let a = Amp.new(sp)
+    a.prepare(StreamSpec { rate })
+    let ir: Vec<f64> = Vec.with_capacity(n)
+    for q in 0..(n / QUANTUM) {
+        let io = StereoBlock {}
+        if q == 0 { io.l[0] = 0.002; io.r[0] = 0.002 }
+        a.process(ProcessContext { frame: q * QUANTUM, lo: 0, hi: QUANTUM }, key, mut io, mut m)
+        for i in 0..QUANTUM { ir.push(io.l[i].to_f64()) }
+    }
+    ir
+}
+
+priv fn mtt_cab_resp_db(cab: CabVoicing, freqs: [f64]) -> Vec<f64> {
+    let n: u64 = 2048
+    let ir_c = mtt_run_cab_ir(cab, n)
+    let ir_b = mtt_run_cab_ir(.Bypass, n)
+    let out: Vec<f64> = []
+    for f in freqs {
+        let w = std.f64.TAU * f / 48000.0
+        let cr: f64 = 0.0; let ci: f64 = 0.0
+        let br: f64 = 0.0; let bi: f64 = 0.0
+        for i in 0..n {
+            let (sn, cs) = std.f64.sin_cos(w * i.to_f64())
+            cr += ir_c[i] * cs; ci -= ir_c[i] * sn
+            br += ir_b[i] * cs; bi -= ir_b[i] * sn
+        }
+        let mc = std.f64.sqrt(cr * cr + ci * ci)
+        let mb = std.num.max(std.f64.sqrt(br * br + bi * bi), 1.0e-18)
+        out.push(20.0 * std.f64.log10(std.num.max(mc, 1.0e-18) / mb))
+    }
+    out
+}
+
+priv fn mtt_band_energy(buf: AudioBuffer, hz: f32, q: f32, t0_s: f64, t1_s: f64) -> f64 {
+    let rate = SampleRate.from_hz(buf.sample_rate) ?? SampleRate.studio()
+    let bp = RateBiquad.bandpass(rate, hz, q)
+    let f0 = (t0_s * rate.hz()).to_u64()
+    let f1 = std.num.min(buf.frames(), (t1_s * rate.hz()).to_u64())
+    let s: f64 = 0.0
+    for i in 0..f1 {
+        let x = 0.5 * (buf.samples[i * 2] + buf.samples[i * 2 + 1])
+        let y = bp.step(x)
+        if i >= f0 { s += (y * y).to_f64() }
+    }
+    if f1 > f0 { s / (f1 - f0).to_f64() } else { 0.0 }
+}
+
+test "tests.metal: Amp 8x oversampling suppresses aliasing > 50 dB at 3 kHz and 5 kHz" {
+    // N = 1024 at 48 kHz: bin 64 = 3000 Hz, bin 107 = 5015.625 Hz (non-submultiple of 48 kHz
+    // so folded aliases never hide on top of true harmonics!).
+    let sup_3k = mtt_alias_suppression_db(65, 1024) // 3046.875 Hz
+    let sup_5k = mtt_alias_suppression_db(107, 1024) // 5015.625 Hz
+    assert sup_3k > 50.0
+    assert sup_5k > 50.0
+}
+
+test "tests.metal: Amp cabinet voicings have realistic resonances, notches, and steep roll-off" {
+    let br = mtt_cab_resp_db(.Closed4x12Bright, [125.0, 650.0, 2400.0, 4200.0, 5500.0, 10000.0, 14000.0])
+    assert br[0] > br[1] + 6.0       // 125 Hz closed-back 4x12 body over 650 Hz scoop
+    assert br[2] > br[1] + 8.0       // 2.4 kHz cone-breakup bite over 650 Hz scoop
+    assert br[3] < br[2] - 3.0       // 4.2 kHz dip below 2.4 kHz bite
+    assert br[5] < br[2] - 24.0      // steep roll-off by 10 kHz
+    assert br[6] < br[2] - 38.0      // zero 14 kHz beehive fizz
+
+    let dk = mtt_cab_resp_db(.Closed4x12Dark, [125.0, 650.0, 2400.0, 5500.0, 10000.0])
+    assert dk[0] > dk[1] + 8.0       // fuller low-end body over 650 Hz scoop
+    assert dk[3] < br[4] - 4.0       // darker 5.5 kHz presence than Bright for L/R contrast
+    assert dk[4] < dk[2] - 26.0      // steep roll-off by 10 kHz
+
+    let bs = mtt_cab_resp_db(.Sealed8x10Bass, [80.0, 450.0, 1250.0, 7500.0])
+    assert bs[0] > bs[1] + 3.0       // punchy 80 Hz sealed 8x10 chest
+    assert bs[2] > bs[1] + 1.5       // 1.25 kHz upper-mid presence
+    assert bs[3] < bs[2] - 24.0      // steep roll-off by 7.5 kHz
+}
+
+test "tests.metal: Amp smart noise gate clamps gaps and integrates with Chain params" {
+    let rate = SampleRate.studio()
+    let cs = ChainSpec.new()
+    cs.then(.Amp(AmpSpec { voicing: .ModernHighGain, cab: .Closed4x12Bright, gain: 0.9, gate_db: -48.0 }))
+    let ch = Chain.from_spec(cs)
+    let tbl = ParamTable.new()
+    ch.mount_params(mut tbl, "fx") catch { _ => { assert false; return } }
+    // 13 Amp params + 1 trailing slot mix = 14.
+    assert tbl.len() == 14
+    ch.prepare(StreamSpec { rate })
+    let key = StereoBlock {}
+    let active_pk: f32 = 0.0
+    let tail_pk: f32 = 0.0
+    for q in 0..320 {
+        let io = StereoBlock {}
+        if q < 30 {
+            for i in 0..QUANTUM {
+                let x = 0.35 * fast_sin01(wrap01((q * QUANTUM + i).to_f32() * rate.dt_f32() * 110.0))
+                io.l[i] = x; io.r[i] = x
+            }
+        } else {
+            // Tiny -70 dBFS hum below gate close threshold (-54 dBFS).
+            for i in 0..QUANTUM { io.l[i] = 0.0003; io.r[i] = 0.0003 }
+        }
+        ch.process(ProcessContext { frame: q * QUANTUM, lo: 0, hi: QUANTUM }, key, mut io)
+        for i in 0..QUANTUM {
+            let a = io.l[i].abs()
+            if q >= 5 && q < 30 && a > active_pk { active_pk = a }
+            if q >= 280 && a > tail_pk { tail_pk = a }
+        }
+    }
+    assert active_pk > 0.1
+    assert tail_pk < 1.0e-3
+    // Verify live param update via Chain.sync_params.
+    assert tbl.aim(ParamId.of("fx.0.amp.mid"), Norm.of(0.2))
+    let _ = tbl.step_quantum()
+    ch.sync_params(tbl)
+}
+
+test "tests.metal: MetalGuitar shared-amp intermodulation, palm mute, pinch, dive-bomb, tremolo, double-track" {
+    let rate = SampleRate.studio()
+    let rs = CatalogRenderSpec { rate, seed: 101, dry: true }
+    // 1. Shared polyphonic amp intermodulation on tritone Eb2 (39) + A2 (45).
+    let tl_a = Timeline.new(); tl_a.note(0.01, 0.35, 39u8, 0.92)
+    let tl_b = Timeline.new(); tl_b.note(0.01, 0.35, 45u8, 0.92)
+    let tl_ab = Timeline.new(); tl_ab.note(0.01, 0.35, 39u8, 0.92); tl_ab.note(0.01, 0.35, 45u8, 0.92)
+    let ba = render_high_gain_guitar(tl_a, 0.42, rs, 0.0) catch { _ => { assert false; return } }
+    let bb = render_high_gain_guitar(tl_b, 0.42, rs, 0.0) catch { _ => { assert false; return } }
+    let bab = render_high_gain_guitar(tl_ab, 0.42, rs, 0.0) catch { _ => { assert false; return } }
+    let imd: f64 = 0.0; let ref_e: f64 = 0.0
+    for i in 1000..15000 {
+        let lin = (ba.samples[i * 2] + bb.samples[i * 2]).to_f64()
+        let act = bab.samples[i * 2].to_f64()
+        let d = act - lin
+        imd += d * d; ref_e += act * act
+    }
+    assert imd > 0.25 * ref_e
+
+    // 2. Palm mute (Pressure = 0.85) drastically shortens sustain and emphasizes 110-170 Hz chug.
+    let tl_op = Timeline.new(); tl_op.note(0.01, 0.65, 39u8, 0.92)
+    let tl_pm = Timeline.new(); tl_pm.note(0.01, 0.65, 39u8, 0.92); tl_pm.touch(39u8, .Pressure, 0.01, 0.0, 0.85)
+    let di_op = render_metal_guitar_with(MetalGuitarSpec.di(), tl_op, 0.72, rs, 0.0) catch { _ => { assert false; return } }
+    let di_pm = render_metal_guitar_with(MetalGuitarSpec.di(), tl_pm, 0.72, rs, 0.0) catch { _ => { assert false; return } }
+    assert mtt_energy(di_pm, 0.28, 0.60) < 0.05 * mtt_energy(di_op, 0.28, 0.60)
+    let op_ratio = mtt_band_energy(di_op, 138.0, 1.5, 0.01, 0.14) / std.num.max(1.0e-12, mtt_band_energy(di_op, 1800.0, 1.0, 0.01, 0.14))
+    let pm_ratio = mtt_band_energy(di_pm, 138.0, 1.5, 0.01, 0.14) / std.num.max(1.0e-12, mtt_band_energy(di_pm, 1800.0, 1.0, 0.01, 0.14))
+    assert pm_ratio > 2.5 * op_ratio
+
+    // 3. Pinch harmonic (Speed = 0.85 -> 5th partial of A2=110 Hz = 550 Hz, plus 1100 Hz).
+    let tl_n = Timeline.new(); tl_n.note(0.01, 0.40, 57u8, 0.90)
+    let tl_p = Timeline.new(); tl_p.note(0.01, 0.40, 57u8, 0.90); tl_p.touch(57u8, .Speed, 0.01, 0.0, 0.85)
+    let dn = render_metal_guitar_with(MetalGuitarSpec.di(), tl_n, 0.45, rs, 0.0) catch { _ => { assert false; return } }
+    let dp = render_metal_guitar_with(MetalGuitarSpec.di(), tl_p, 0.45, rs, 0.0) catch { _ => { assert false; return } }
+    let pn_5 = mtt_band_energy(dp, 1100.0, 6.0, 0.06, 0.35)
+    let nm_5 = mtt_band_energy(dn, 1100.0, 6.0, 0.06, 0.35)
+    assert pn_5 > 3.0 * nm_5
+
+    // 4. Wide ±24 semitone dive-bomb & 200 BPM fast tremolo picking stay finite and bounded.
+    let tl_db = Timeline.new()
+    tl_db.note(0.01, 0.60, 40u8, 0.95)
+    tl_db.push_at(0.08, .Bend { note: .Some(NoteRef { key: 40u8 }), semitones: -24.0, over_ms: 220.0 })
+    tl_db.push_at(0.32, .Bend { note: .Some(NoteRef { key: 40u8 }), semitones: 24.0, over_ms: 220.0 })
+    let b_db = render_high_gain_guitar(tl_db, 0.70, rs, 0.0) catch { _ => { assert false; return } }
+    let pk_db = mtt_peak_finite(b_db)
+    assert pk_db > 0.05 && pk_db < 1.5
+
+    let tl_tr = Timeline.new()
+    for i in 0..16 { tl_tr.note(0.01 + i.to_f64() * 0.0375, 0.036, 39u8, 0.95) }
+    let b_tr = render_high_gain_guitar(tl_tr, 0.70, rs, 0.0) catch { _ => { assert false; return } }
+    let pk_tr = mtt_peak_finite(b_tr)
+    assert pk_tr > 0.1 && pk_tr < 1.5
+
+    // 5. Double-tracking: distinct seeds + Bright/Dark cabs, phase-healthy mono sum.
+    let gl = render_metal_guitar_with(MetalGuitarSpec.rhythm(), tl_op, 0.50, CatalogRenderSpec { rate, seed: 11, dry: true }, 0.0) catch { _ => { assert false; return } }
+    let gr = render_metal_guitar_with(MetalGuitarSpec.rhythm_dark(), tl_op, 0.50, CatalogRenderSpec { rate, seed: 29, dry: true }, 0.0) catch { _ => { assert false; return } }
+    let el: f64 = 0.0; let er: f64 = 0.0; let ed: f64 = 0.0; let em: f64 = 0.0
+    for i in 0..gl.frames() {
+        let l = gl.samples[i * 2].to_f64(); let r = gr.samples[i * 2].to_f64()
+        el += l * l; er += r * r; ed += (l - r) * (l - r); em += (l + r) * (l + r)
+    }
+    assert ed > 0.05 * (el + er)
+    assert em > 0.55 * (el + er) // no hollow mono cancellation
+
+    // 6. lead_guitar dry: true omits stereo slapback delay.
+    let tl_ld = Timeline.new(); tl_ld.note(0.01, 0.15, 64u8, 0.90)
+    let ld_wet = render_lead_guitar(tl_ld, 0.65, CatalogRenderSpec { rate, seed: 7, dry: false }, 0.0) catch { _ => { assert false; return } }
+    let ld_dry = render_lead_guitar(tl_ld, 0.65, CatalogRenderSpec { rate, seed: 7, dry: true }, 0.0) catch { _ => { assert false; return } }
+    assert mtt_energy(ld_wet, 0.25, 0.55) > 5.0 * mtt_energy(ld_dry, 0.25, 0.55) + 1.0e-6
+    for i in 0..ld_dry.frames() { assert ld_dry.samples[i * 2] == ld_dry.samples[i * 2 + 1] }
+}
+
+test "tests.metal: MetalGuitar and PickedBass multi-rate, range, zero-alloc, and sub-block identity" {
+    let rates: [SampleRate; 3] = [SampleRate.cd(), SampleRate.studio(), SampleRate.from_hz(96000u32) ?? SampleRate.studio()]
+    for rate in rates {
+        let ga = MetalGuitar.new(MetalGuitarSpec.rhythm())
+        let gb = MetalGuitar.new(MetalGuitarSpec.rhythm())
+        let ss = StreamSpec { rate, seed: 33 }
+        ga.prepare(ss); gb.prepare(ss)
+        let ev = Gesture.NoteOn { note: NoteRef { key: 39u8 }, vel: Norm.of(0.9) }
+        ga.send(ev, 0); gb.send(ev, 0)
+        let a0 = std.perf.heap_allocs()
+        for q in 0..24 {
+            let oa = StereoBlock {}; let ob = StereoBlock {}
+            ga.run(ProcessContext { frame: q * QUANTUM, lo: 0, hi: QUANTUM }, mut oa)
+            gb.run(ProcessContext { frame: q * QUANTUM, lo: 0, hi: 21 }, mut ob)
+            gb.run(ProcessContext { frame: q * QUANTUM, lo: 21, hi: QUANTUM }, mut ob)
+            for i in 0..QUANTUM {
+                assert std.f32.is_finite(oa.l[i]) && oa.l[i] == ob.l[i] && oa.r[i] == ob.r[i]
+            }
+        }
+        assert std.perf.heap_allocs() == a0
+
+        let ba = PickedBass.new(PickedBassSpec {})
+        let bb = PickedBass.new(PickedBassSpec {})
+        ba.prepare(ss); bb.prepare(ss)
+        let bev = Gesture.NoteOn { note: NoteRef { key: 27u8 }, vel: Norm.of(0.92) }
+        ba.send(bev, 0); bb.send(bev, 0)
+        let a1 = std.perf.heap_allocs()
+        for q in 0..24 {
+            let oa = StereoBlock {}; let ob = StereoBlock {}
+            ba.run(ProcessContext { frame: q * QUANTUM, lo: 0, hi: QUANTUM }, mut oa)
+            bb.run(ProcessContext { frame: q * QUANTUM, lo: 0, hi: 29 }, mut ob)
+            bb.run(ProcessContext { frame: q * QUANTUM, lo: 29, hi: QUANTUM }, mut ob)
+            for i in 0..QUANTUM {
+                assert std.f32.is_finite(oa.l[i]) && oa.l[i] == ob.l[i] && oa.r[i] == ob.r[i]
+            }
+        }
+        assert std.perf.heap_allocs() == a1
+    }
+
+    // Range checks + PickedBass velocity-gated fret clank and palm mute.
+    let st = SampleRate.studio()
+    let rs = CatalogRenderSpec { rate: st, seed: 5, dry: true }
+    for k in [35u8, 39u8, 40u8, 52u8, 64u8, 76u8, 88u8] {
+        let tl = Timeline.new(); tl.note(0.005, 0.14, k, 0.88)
+        let b = catalog_render("high_gain_guitar", tl, 0.20, rs) catch { _ => { assert false; return } }
+        assert mtt_peak_finite(b) > 0.05
+    }
+    for k in [24u8, 27u8, 28u8, 36u8, 48u8, 64u8] {
+        let tl = Timeline.new(); tl.note(0.005, 0.18, k, 0.88)
+        let b = catalog_render("picked_bass", tl, 0.24, rs) catch { _ => { assert false; return } }
+        assert mtt_peak_finite(b) > 0.05
+    }
+    let tl_s = Timeline.new(); tl_s.note(0.01, 0.25, 28u8, 0.30)
+    let tl_h = Timeline.new(); tl_h.note(0.01, 0.25, 28u8, 0.96)
+    let bs_s = render_picked_bass_with(PickedBassSpec { di_only: true, dry: true }, tl_s, 0.30, rs, 0.0) catch { _ => { assert false; return } }
+    let bs_h = render_picked_bass_with(PickedBassSpec { di_only: true, dry: true }, tl_h, 0.30, rs, 0.0) catch { _ => { assert false; return } }
+    let cl_s = mtt_band_energy(bs_s, 2100.0, 1.2, 0.01, 0.06) / std.num.max(1.0e-12, mtt_energy(bs_s, 0.01, 0.20))
+    let cl_h = mtt_band_energy(bs_h, 2100.0, 1.2, 0.01, 0.06) / std.num.max(1.0e-12, mtt_energy(bs_h, 0.01, 0.20))
+    assert cl_h > 2.0 * cl_s
+    assert high_gain_guitar_param_descs().len() == 10
+    assert lead_guitar_param_descs().len() == 10
+    assert picked_bass_param_descs().len() == 8
+}
+
+test "tests.metal: DrumKitStyle.Metal double-kick alternation, tight tail, and demo" {
+    assert (drum_kit_style("metal") ?? .StudioTight) == .Metal
+    assert DrumKitStyle.Metal.name() == "metal"
+    let rate = SampleRate.studio()
+    let spec = DrumKitSpec { style: .Metal, room: 0.0, glue: 0.0, drive: 0.0, seed: 19 }
+    // Alternating L/R beater produces distinct consecutive kicks.
+    let two = render_drum_kit([
+        DrumHit { at_s: 0.0, piece: .Kick, vel: 0.92 },
+        DrumHit { at_s: 0.25, piece: .Kick, vel: 0.92 },
+    ], 0.50, rate, spec)
+    assert mtt_peak_finite(two) > 0.1
+    let off = rate.frames(0.25)
+    let diff: f64 = 0.0; let same: f64 = 0.0
+    for i in 0..3000 {
+        let a = two.samples[i * 2].to_f64()
+        let d = a - two.samples[(off + i) * 2].to_f64()
+        diff += d * d; same += a * a
+    }
+    assert diff > 0.02 * same
+    // Tight kick tail: 180..240 ms is far below 0..50 ms for 200 BPM double-bass clarity.
+    let one = render_drum_kit([DrumHit { at_s: 0.0, piece: .Kick, vel: 0.95 }], 0.30, rate, spec)
+    assert mtt_energy(one, 0.18, 0.25) < 0.04 * mtt_energy(one, 0.0, 0.05)
+    // Full 200 BPM 16th double-kick + snare + crash with default Metal bus stays clean and finite.
+    let hits = drum_demo_hits(.Metal)
+    let dur = drum_hits_len(hits.view_of())
+    assert dur > 8.0 && dur < 14.0
+    let full = render_drum_kit(hits.view_of(), 2.0, rate, DrumKitSpec { style: .Metal, seed: 7 })
+    let pk = mtt_peak_finite(full)
+    assert pk > 0.1 && pk <= 1.0
+}
