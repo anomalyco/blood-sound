@@ -1,0 +1,723 @@
+/// Four physically modeled studio basses (`StudioBass`):
+/// - `Fretless` (`fretless_bass`): singing fingerboard-buzz "mwah" (nonlinear soft-contact wood
+///   board reflection + post-attack harmonic bloom), smooth legato pitch glides, `Touch.Place`
+///   vibrato, `Touch.Pressure` palm mute, `Touch.Bright` pickup blend and tone.
+/// - `Slap` (`slap_bass`): thumb slap (fret-clank bounce impulse + woody-metallic transient +
+///   scooped dual-pickup punch), high-velocity (`>= 0.80`) or `Touch.Speed > 0.65` snappy finger
+///   pop, and low-velocity (`< 0.28`) or high-`Pressure` (`> 0.72`) damped ghost note.
+/// - `FiveString` (`five_string_bass`): extended low-B0 (`30.87 Hz`, MIDI 23) stiff-string bass
+///   with controlled inharmonicity, dual-soapbar aperture-averaged pickups, and active 3-band EQ.
+/// - `Acoustic` (`acoustic_bass_guitar`): bronze-wound hollow-body acoustic bass guitar coupled to
+///   a 12-mode Helmholtz air cavity and top/back-plate modal resonator with finger-flesh pluck
+///   and subtle wound-string fret-noise touch.
+///
+/// Pure procedural synthesis, rate-aware (44.1/48/96 kHz), zero heap allocations in `run`, `send`,
+/// and `set_spec`, and sub-block bit-identical.
+namespace sounds
+
+priv const SKB_MAX_STRINGS: u64 = 5
+
+@derive(Copy, Eq)
+priv enum SkbArtic {
+    Normal
+    Thumb
+    Pop
+    Ghost
+}
+
+priv struct SkbVoice {
+    wg_a: SkbWg = SkbWg {}
+    wg_b: SkbWg = SkbWg {}
+    active: bool = false
+    held: bool = false
+    note: NoteRef = NoteRef { key: 0u8 }
+    artic: SkbArtic = .Normal
+    base_hz: f32 = 82.4
+    cur_hz: f32 = 82.4
+    vel: f32 = 0.7
+    amp: f32 = 0.0
+    age_s: f32 = 0.0
+    // Shaped pluck/slap excitation pulse & transient noise state.
+    exc_pos: u32 = 0u32
+    exc_len: u32 = 0u32
+    exc_amp: f32 = 0.0
+    exc_lp: RatePole = RatePole.new()
+    pop_delay: u32 = 0u32
+    pop_amp: f32 = 0.0
+    clank_env: f32 = 0.0
+    clank_dec: f32 = 0.99
+    clank_bp1: RateBiquad = RateBiquad.identity()
+    clank_bp2: RateBiquad = RateBiquad.identity()
+    thump_env: f32 = 0.0
+    thump_dec: f32 = 0.99
+    thump_ph: f32 = 0.0
+    thump_hz: f32 = 140.0
+    rel_env: f32 = 0.0
+    rel_dec: f32 = 0.995
+    // Fretless mwah formant & harmonic bloom.
+    mwah_svf: RateSvf = RateSvf.new()
+    mwah_env: f32 = 0.0
+    // Tension-modulation pitch chirp on hard plucks/pops & smooth legato glide.
+    chirp_cents: f32 = 0.0
+    chirp_dec: f32 = 0.999
+    glide: SkbRamp = SkbRamp {}
+    // Per-voice expressive lanes.
+    press: SkbRamp = SkbRamp {}
+    place: SkbRamp = SkbRamp {}
+    bright: SkbRamp = SkbRamp {}
+    speed: SkbRamp = SkbRamp {}
+    bend: SkbRamp = SkbRamp {}
+    vib_ph: f32 = 0.0
+    // Anti-click re-trigger fade.
+    fade_env: f32 = 1.0
+    fade_inc: f32 = 0.01
+    last_out: f32 = 0.0
+    steal_tail: f32 = 0.0
+    steal_dec: f32 = 0.98
+    rng: u64 = 1u64
+    start_frame: u64 = 0u64
+}
+
+/// Multi-string physically modeled studio bass engine (`fretless_bass`, `slap_bass`,
+/// `five_string_bass`, `acoustic_bass_guitar`).
+pub struct StudioBass {
+    priv spec: StudioBassSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1u64
+    priv note_seq: u32 = 0u32
+    priv strings: StringSet = StringSet.bass()
+    priv voices: Vec<SkbVoice> = []
+    // Global touch/bend defaults for newly struck notes.
+    priv g_press: f32 = 0.0
+    priv g_place: f32 = 0.0
+    priv g_bright: f32 = 0.5
+    priv g_speed: f32 = 0.0
+    priv g_bend: f32 = 0.0
+    // Preamp / cabinet / tone shaping.
+    priv hp: RateBiquad = RateBiquad.identity()
+    priv eq_lo: RateBiquad = RateBiquad.identity()
+    priv eq_mid: RateBiquad = RateBiquad.identity()
+    priv eq_growl: RateBiquad = RateBiquad.identity()
+    priv eq_hi: RateBiquad = RateBiquad.identity()
+    priv tone_lp: RateBiquad = RateBiquad.identity()
+    priv cab_lp: RateBiquad = RateBiquad.identity()
+    priv pre_dc: RateDc = RateDc.new()
+    // 12-mode hollow-body resonator (Helmholtz air + top/back plates + bridge) for Acoustic.
+    priv body0: SkbMode4 = SkbMode4 {}
+    priv body1: SkbMode4 = SkbMode4 {}
+    priv body2: SkbMode4 = SkbMode4 {}
+    priv amp: BassBiAmp = BassBiAmp.new(BassBiAmpSpec.linear_test())
+    priv room: SkbRoom = SkbRoom {}
+    priv last_bright: f32 = -1.0
+}
+
+/// Constructs a new [[StudioBass]] with `spec`.
+pub fn StudioBass.new(spec: StudioBassSpec) -> StudioBass {
+    let cs = skb_clean_spec(spec)
+    let ss = if cs.kind is .FiveString {
+        StringSet.from_midi([23u8, 28u8, 33u8, 38u8, 43u8])
+    } else {
+        StringSet.bass()
+    }
+    StudioBass { spec: cs, strings: ss }
+}
+
+/// Sets the global tuning multiplier (e.g. `2^(cents / 1200)`) without allocating.
+@budget(max_heap_allocs: 0)
+pub fn StudioBass.set_pitch(mut b: StudioBass, ratio: f64) {
+    if std.f64.is_finite(ratio) && ratio > 0.25 && ratio < 4.0 {
+        b.pitch = ratio
+    }
+}
+
+/// Updates the active [[StudioBassSpec]] live mid-note with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn StudioBass.set_spec(mut b: StudioBass, spec: StudioBassSpec) {
+    let cs = skb_clean_spec(spec)
+    b.spec = cs
+    b.strings = if cs.kind is .FiveString {
+        StringSet.from_midi([23u8, 28u8, 33u8, 38u8, 43u8])
+    } else {
+        StringSet.bass()
+    }
+    skb_update_eq(mut b)
+    skb_room_set(mut b.room, skb_room_spec(cs.kind), cs.room_mix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_update_eq(mut b: StudioBass) {
+    let r = b.rate
+    let s = b.spec
+    let (hp_hz, lo_hz, mid_hz, mid_q, gr_hz, gr_db, hi_hz, cab_hz): (f32, f32, f32, f32, f32, f32, f32, f32) = match s.kind {
+        .Fretless => (30.0, 100.0, 720.0, 1.10, 1380.0, 2.4 + 2.8 * s.character, 3100.0, 6800.0)
+        .Slap => (32.0, 88.0, 420.0, 1.10, 2250.0, 2.0 + 3.2 * s.character, 3900.0, 7800.0)
+        .FiveString => (26.0, 74.0, 320.0, 0.95, 1040.0, 1.8 + 2.6 * s.character, 3500.0, 7400.0)
+        .Acoustic => (34.0, 105.0, 290.0, 0.90, 1450.0, 1.2 + 1.4 * s.character, 3800.0, 9800.0)
+    }
+    b.hp.set_coeffs(RateBiquad.highpass(r, hp_hz, 0.68))
+    b.eq_lo.set_coeffs(RateBiquad.low_shelf(r, lo_hz, 0.72, s.bass_db))
+    b.eq_mid.set_coeffs(RateBiquad.peak(r, mid_hz, mid_q, s.mid_db))
+    b.eq_growl.set_coeffs(RateBiquad.peak(r, gr_hz, 1.25, gr_db))
+    b.eq_hi.set_coeffs(RateBiquad.high_shelf(r, hi_hz, 0.72, s.treble_db))
+    b.cab_lp.set_coeffs(RateBiquad.lowpass(r, cab_hz, 0.65))
+    b.last_bright = -1.0
+    skb_update_tone_lp(mut b, b.g_bright)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_update_tone_lp(mut b: StudioBass, bright: f32) {
+    let br = clamp_f32(bright, 0.0, 1.0)
+    if (br - b.last_bright).abs() < 0.002 { return }
+    b.last_bright = br
+    let t = clamp_f32(b.spec.tone * 0.68 + br * 0.45, 0.0, 1.0)
+    let (lo_fc, hi_fc): (f32, f32) = match b.spec.kind {
+        .Fretless => (1350.0, 7400.0)
+        .Slap => (1800.0, 9200.0)
+        .FiveString => (1500.0, 8800.0)
+        .Acoustic => (1350.0, 10200.0)
+    }
+    let fc = lo_fc * fast_exp(t * std.f32.ln(hi_fc / lo_fc))
+    b.tone_lp.set_coeffs(RateBiquad.lowpass(b.rate, fc, 0.74))
+}
+
+priv fn skb_prepare_impl(mut b: StudioBass, spec: StreamSpec) {
+    b.rate = spec.rate
+    b.seed = spec.seed
+    b.voices = Vec.with_capacity(SKB_MAX_STRINGS)
+    for _ in 0..SKB_MAX_STRINGS {
+        let v = SkbVoice {}
+        skb_wg_prepare(mut v.wg_a, spec.rate)
+        skb_wg_prepare(mut v.wg_b, spec.rate)
+        v.clank_bp1 = RateBiquad.bandpass(spec.rate, 1850.0, 2.2)
+        v.clank_bp2 = RateBiquad.bandpass(spec.rate, 3900.0, 2.8)
+        v.mwah_svf.set(spec.rate, 720.0, 2.2)
+        b.voices.push(move v)
+    }
+    // Hollow-body acoustic bass guitar modes: Helmholtz air (84, 112 Hz), back plate (146, 268),
+    // top plate (178, 224, 325, 460), and upper wood/bridge resonances (640, 980, 1520, 2420).
+    skb_mode4_set(mut b.body0, spec.rate, [84.0, 112.0, 146.0, 178.0], [7.5, 9.0, 8.5, 10.0], [0.58, 0.42, 0.36, 0.50], [-0.15, 0.15, -0.25, 0.25])
+    skb_mode4_set(mut b.body1, spec.rate, [224.0, 268.0, 325.0, 460.0], [11.0, 10.5, 12.0, 11.5], [0.34, -0.28, 0.30, 0.24], [-0.40, 0.35, -0.30, 0.45])
+    skb_mode4_set(mut b.body2, spec.rate, [640.0, 980.0, 1520.0, 2420.0], [9.5, 8.5, 7.5, 6.5], [0.22, -0.18, 0.16, 0.12], [-0.55, 0.50, -0.45, 0.55])
+    b.pre_dc.prepare(spec.rate, 10.0)
+    b.amp = BassBiAmp.new(skb_biamp_spec(b.spec.kind))
+    b.amp.prepare(spec.rate)
+    skb_update_eq(mut b)
+    skb_room_prepare(mut b.room, spec, skb_room_spec(b.spec.kind), b.spec.room_mix, 160.0, 12.0)
+    skb_reset_impl(mut b, spec.seed)
+}
+
+priv fn skb_reset_impl(mut b: StudioBass, seed: u64) {
+    b.seed = seed
+    b.note_seq = 0u32
+    b.g_press = 0.0
+    b.g_place = 0.0
+    b.g_bright = 0.5
+    b.g_speed = 0.0
+    b.g_bend = 0.0
+    for i in 0..b.voices.len() {
+        skb_wg_reset(mut b.voices[i].wg_a)
+        skb_wg_reset(mut b.voices[i].wg_b)
+        b.voices[i].active = false
+        b.voices[i].held = false
+        b.voices[i].exc_pos = 0u32
+        b.voices[i].exc_len = 0u32
+        b.voices[i].pop_delay = 0u32
+        b.voices[i].pop_amp = 0.0
+        b.voices[i].clank_env = 0.0
+        b.voices[i].thump_env = 0.0
+        b.voices[i].rel_env = 0.0
+        b.voices[i].mwah_env = 0.0
+        b.voices[i].chirp_cents = 0.0
+        b.voices[i].last_out = 0.0
+        b.voices[i].steal_tail = 0.0
+        b.voices[i].exc_lp.reset()
+        b.voices[i].clank_bp1.reset()
+        b.voices[i].clank_bp2.reset()
+        b.voices[i].mwah_svf.reset()
+        b.voices[i].rng = hash_event_seed(seed, i.to_u32(), 0u32)
+    }
+    b.hp.reset(); b.eq_lo.reset(); b.eq_mid.reset(); b.eq_growl.reset()
+    b.eq_hi.reset(); b.tone_lp.reset(); b.cab_lp.reset(); b.pre_dc.reset()
+    skb_mode4_reset(mut b.body0)
+    skb_mode4_reset(mut b.body1)
+    skb_mode4_reset(mut b.body2)
+    b.amp.reset()
+    skb_room_reset(mut b.room, seed)
+    b.last_bright = -1.0
+    skb_update_tone_lp(mut b, 0.5)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_tune_voice(mut v: SkbVoice, rate: SampleRate, s: StudioBassSpec, hz: f32, mute: f32) {
+    let key_n = clamp_f32((v.note.key.to_f32() - 23.0) / 40.0, 0.0, 1.0)
+    let (base_t60, base_lp, disp, pn, pb, ap, det_c): (f32, f32, f32, f32, f32, f32, f32) = match s.kind {
+        .Fretless => (4.6 - 1.4 * key_n, 4600.0 + 2600.0 * key_n, -0.11, 0.25, 0.092, 0.012, 1.2)
+        .Slap => (4.0 - 1.2 * key_n, 6800.0 + 3000.0 * key_n, -0.14, 0.24, 0.085, 0.012, 1.3)
+        .FiveString => (5.2 - 1.6 * key_n, 5400.0 + 2800.0 * key_n, -0.08 - 0.04 * (1.0 - key_n), 0.23, 0.088, 0.020, 0.9)
+        .Acoustic => (3.1 - 1.0 * key_n, 4500.0 + 2200.0 * key_n, -0.12, 0.28, 0.115, 0.010, 1.3)
+    }
+    let rel_t60 = if v.held {
+        if v.artic is .Ghost { 0.065 } else { base_t60 * s.sustain }
+    } else {
+        if v.artic is .Ghost { 0.045 } else { 0.14 }
+    }
+    let eff_mute = if v.artic is .Ghost { clamp_f32(mute + 0.78, 0.0, 0.96) } else { mute }
+    let vel_lp = 0.62 + 0.58 * v.vel + (if v.artic is .Pop { 0.35 } else { 0.0 })
+    let lp_a = base_lp * vel_lp
+    skb_wg_tune(mut v.wg_a, rate, SkbWgTune {
+        hz, t60_s: rel_t60, lp_hz: lp_a, disp_a: disp,
+        pos_neck: pn, pos_bridge: pb, aperture: ap, mute: eff_mute,
+    })
+    // Second orthogonal string polarization: slightly darker, slightly detuned for organic bloom.
+    let hz_b = hz * skb_cents_ratio(det_c)
+    skb_wg_tune(mut v.wg_b, rate, SkbWgTune {
+        hz: hz_b, t60_s: rel_t60 * 1.18, lp_hz: lp_a * 0.76, disp_a: disp * 0.85,
+        pos_neck: pn * 1.04, pos_bridge: pb * 0.96, aperture: ap, mute: eff_mute,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_note_on(mut b: StudioBass, note: NoteRef, vel_in: f32, frame: u64) {
+    if b.voices.is_empty() { return }
+    let sr = b.rate.hz_f32()
+    let vel = clamp_f32(vel_in, 0.02, 1.0)
+    let tgt_hz = clamp_f32((midi_to_hz(note.key.to_f32()).to_f64() * b.pitch).to_f32(), SKB_MIN_HZ, SKB_MAX_HZ)
+    b.note_seq = b.note_seq.wrapping_add(1u32)
+    let s = b.spec
+
+    // Fretless smooth legato: if a single held note started earlier and is within 12 semitones,
+    // slide that string smoothly without clearing the vibrating waveguide.
+    let idx = std.num.min(b.strings.pick_string(note.key), b.voices.len() - 1)
+    let is_legato = false
+    if s.kind is .Fretless && s.glide_ms > 2.0 {
+        for i in 0..b.voices.len() {
+            if b.voices[i].active && b.voices[i].held && b.voices[i].start_frame < frame {
+                let dk = (note.key.to_i32() - b.voices[i].note.key.to_i32()).abs()
+                if dk > 0i32 && dk <= 12i32 {
+                    idx = i
+                    is_legato = true
+                    break
+                }
+            }
+        }
+    }
+
+    b.voices[idx].rng = hash_event_seed(b.seed, idx.to_u32(), b.note_seq)
+    let prev_hz = if b.voices[idx].active { b.voices[idx].cur_hz } else { tgt_hz }
+
+    if is_legato {
+        let ratio = clamp_f32(prev_hz / tgt_hz, 0.25, 4.0)
+        let from_semi = 12.0 * std.f32.ln(ratio) / 0.69314718
+        skb_ramp_snap(mut b.voices[idx].glide, from_semi)
+        skb_ramp_set(mut b.voices[idx].glide, 0.0, s.glide_ms, sr)
+        b.voices[idx].note = note
+        b.voices[idx].base_hz = tgt_hz
+        b.voices[idx].vel = 0.45 * b.voices[idx].vel + 0.55 * vel
+        b.voices[idx].held = true
+        b.voices[idx].start_frame = frame
+        b.voices[idx].age_s = 0.02
+        // Soft finger-slide re-energize without interrupting string phase.
+        b.voices[idx].exc_pos = 0u32
+        b.voices[idx].exc_len = std.num.max(8u32, (0.0028 * sr).to_u32())
+        b.voices[idx].exc_amp = 0.14 * (0.35 + 0.65 * vel)
+        b.voices[idx].exc_lp.set_lp(b.rate, 680.0 + 700.0 * vel)
+        b.voices[idx].mwah_env = std.num.max(b.voices[idx].mwah_env, 0.55 * vel)
+        return
+    }
+
+    // Fresh pluck: preserve a tiny decaying tail of the previous output to avoid clicks.
+    if b.voices[idx].active {
+        b.voices[idx].steal_tail += b.voices[idx].last_out
+        b.voices[idx].steal_dec = skb_tau_coef(sr, 0.003)
+    }
+    skb_wg_reset(mut b.voices[idx].wg_a)
+    skb_wg_reset(mut b.voices[idx].wg_b)
+    b.voices[idx].active = true
+    b.voices[idx].held = true
+    b.voices[idx].note = note
+    b.voices[idx].base_hz = tgt_hz
+    b.voices[idx].cur_hz = tgt_hz
+    b.voices[idx].vel = vel
+    b.voices[idx].age_s = 0.0
+    b.voices[idx].start_frame = frame
+    b.voices[idx].fade_env = 0.0
+    b.voices[idx].fade_inc = 1.0 / std.num.max(12.0, 0.0012 * sr)
+    skb_ramp_snap(mut b.voices[idx].glide, 0.0)
+    skb_ramp_snap(mut b.voices[idx].press, b.g_press)
+    skb_ramp_snap(mut b.voices[idx].place, b.g_place)
+    skb_ramp_snap(mut b.voices[idx].bright, b.g_bright)
+    skb_ramp_snap(mut b.voices[idx].speed, b.g_speed)
+    skb_ramp_snap(mut b.voices[idx].bend, b.g_bend)
+    b.voices[idx].vib_ph = rng_u01(mut b.voices[idx].rng) * 0.25
+
+    // Determine articulation (especially expressive on Slap).
+    let artic: SkbArtic = if s.kind is .Slap {
+        if vel < 0.28 || b.g_press > 0.72 { .Ghost }
+        else if vel >= 0.80 || b.g_speed > 0.65 { .Pop }
+        else { .Thumb }
+    } else {
+        .Normal
+    }
+    b.voices[idx].artic = artic
+
+    // Dynamic curve (~14-18 dB expressive span from pp to ff).
+    let dyn = 0.16 + 0.84 * vel * (0.45 + 0.55 * vel)
+    b.voices[idx].amp = match artic {
+        .Ghost => 0.42 * (0.4 + 0.6 * vel)
+        .Pop => dyn * 1.18
+        .Thumb => dyn * 1.05
+        .Normal => dyn
+    }
+
+    // Pluck/slap excitation length & lowpass (shorter + brighter for slap/pop/hard hits).
+    let period_s = sr / tgt_hz
+    let (frac, exc_fc, exc_g): (f32, f32, f32) = match s.kind {
+        .Fretless => (0.30, 780.0 + 2100.0 * vel, 0.56)
+        .Slap => match artic {
+            .Ghost => (0.14, 1000.0 + 1300.0 * vel, 0.36)
+            .Pop => (0.12, 2800.0 + 5000.0 * vel, 0.68)
+            _ => (0.19, 1650.0 + 3400.0 * vel, 0.62)
+        }
+        .FiveString => (0.32, 900.0 + 2700.0 * vel, 0.60)
+        .Acoustic => (0.26, 700.0 + 2250.0 * vel, 0.55)
+    }
+    let elen = clamp_f32(period_s * frac, 10.0, 0.012 * sr)
+    b.voices[idx].exc_pos = 0u32
+    b.voices[idx].exc_len = elen.to_u32()
+    b.voices[idx].exc_amp = exc_g * (0.55 + 0.45 * vel)
+    b.voices[idx].exc_lp.reset()
+    b.voices[idx].exc_lp.set_lp(b.rate, exc_fc)
+
+    // Delayed second snap-back impulse for finger-pop against the fretboard.
+    if artic is .Pop {
+        b.voices[idx].pop_delay = std.num.max(2u32, (0.0018 * sr).to_u32())
+        b.voices[idx].pop_amp = 0.55 * vel * (0.5 + 0.5 * s.character)
+    } else {
+        b.voices[idx].pop_delay = 0u32
+        b.voices[idx].pop_amp = 0.0
+    }
+
+    // Contact / fret-clank / finger-flesh transient burst.
+    let jit = 0.92 + 0.16 * rng_u01(mut b.voices[idx].rng)
+    let (c_f1, c_f2, c_amt, c_tau, th_hz, th_amt): (f32, f32, f32, f32, f32, f32) = match s.kind {
+        .Fretless => (1150.0 * jit, 2850.0 * jit, 0.18 * vel, 0.007, 130.0, 0.12 * vel)
+        .Slap => match artic {
+            .Ghost => (1420.0 * jit, 3100.0 * jit, 0.42 * (0.5 + vel), 0.0085, 170.0, 0.38)
+            .Pop => (2200.0 * jit, 4700.0 * jit, 0.64 * vel, 0.0095, 185.0, 0.24 * vel)
+            _ => (1580.0 * jit, 3400.0 * jit, 0.44 * vel, 0.008, 128.0, 0.38 * vel)
+        }
+        .FiveString => (1280.0 * jit, 2900.0 * jit, 0.18 * vel * vel, 0.006, 92.0, 0.14 * vel)
+        .Acoustic => (1350.0 * jit, 3800.0 * jit, 0.32 * vel, 0.009, 116.0, 0.26 * vel)
+    }
+    b.voices[idx].clank_bp1.set_coeffs(RateBiquad.bandpass(b.rate, c_f1, 2.0))
+    b.voices[idx].clank_bp2.set_coeffs(RateBiquad.bandpass(b.rate, c_f2, 2.6))
+    b.voices[idx].clank_bp1.reset(); b.voices[idx].clank_bp2.reset()
+    b.voices[idx].clank_env = c_amt * s.attack_noise
+    b.voices[idx].clank_dec = skb_tau_coef(sr, c_tau)
+    b.voices[idx].thump_hz = th_hz
+    b.voices[idx].thump_ph = 0.0
+    b.voices[idx].thump_env = th_amt * s.attack_noise
+    b.voices[idx].thump_dec = skb_tau_coef(sr, 0.012)
+    b.voices[idx].rel_env = 0.0
+    b.voices[idx].mwah_env = if s.kind is .Fretless { 0.25 * vel } else { 0.0 }
+    b.voices[idx].mwah_svf.reset()
+
+    // Subtle tension-modulation upward pitch chirp on hard attacks (decays quickly to exact pitch).
+    b.voices[idx].chirp_cents = match s.kind {
+        .Slap => if artic is .Pop { 14.0 * vel } else if artic is .Thumb { 8.0 * vel } else { 0.0 }
+        .Fretless => -4.0 * (1.0 - 0.5 * vel) // gentle expressive finger-landing scoop
+        .FiveString => 3.5 * vel * vel
+        .Acoustic => 4.5 * vel * vel
+    }
+    b.voices[idx].chirp_dec = skb_tau_coef(sr, if s.kind is .Fretless { 0.032 } else { 0.022 })
+
+    skb_tune_voice(mut b.voices[idx], b.rate, s, tgt_hz, b.g_press)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_note_off(mut b: StudioBass, note: NoteRef) {
+    let sr = b.rate.hz_f32()
+    for i in 0..b.voices.len() {
+        if b.voices[i].active && b.voices[i].held && b.voices[i].note == note {
+            b.voices[i].held = false
+            if b.spec.kind is .Acoustic {
+                b.voices[i].rel_env = 0.045 * b.spec.attack_noise * b.voices[i].vel
+                b.voices[i].rel_dec = skb_tau_coef(sr, 0.018)
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_apply_touch(mut b: StudioBass, note: Option<NoteRef>, axis: TouchAxis, val: f32, over_ms: f32) {
+    let sr = b.rate.hz_f32()
+    let v = clamp_f32(val, 0.0, 1.0)
+    if note is .None {
+        match axis {
+            .Pressure => b.g_press = v
+            .Place => b.g_place = v
+            .Bright => b.g_bright = v
+            .Speed => b.g_speed = v
+        }
+    }
+    for i in 0..b.voices.len() {
+        if !b.voices[i].active { continue }
+        let hit = match note { .None => true, .Some(nr) => b.voices[i].note == nr }
+        if !hit { continue }
+        match axis {
+            .Pressure => skb_ramp_set(mut b.voices[i].press, v, over_ms, sr)
+            .Place => skb_ramp_set(mut b.voices[i].place, v, over_ms, sr)
+            .Bright => skb_ramp_set(mut b.voices[i].bright, v, over_ms, sr)
+            .Speed => skb_ramp_set(mut b.voices[i].speed, v, over_ms, sr)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_step_voice(mut v: SkbVoice, s: StudioBassSpec, dt: f32) -> f32 {
+    let _pr = skb_ramp_tick(mut v.press)
+    let _pl = skb_ramp_tick(mut v.place)
+    let br = skb_ramp_tick(mut v.bright)
+    let _sp = skb_ramp_tick(mut v.speed)
+    let _bd = skb_ramp_tick(mut v.bend)
+    let _gl = skb_ramp_tick(mut v.glide)
+    v.chirp_cents *= v.chirp_dec
+    v.age_s += dt
+
+    // Shaped bipolar pluck excitation (zero-mean raised-cosine impulse + subtle noise).
+    let exc: f32 = 0.0
+    if v.exc_pos < v.exc_len {
+        let u = v.exc_pos.to_f32() / v.exc_len.to_f32()
+        // Velocity-domain asymmetric pluck-release pulse + extended-KS noise for organic phases.
+        let win = fast_sin01(u * 0.5)
+        let nz_w: f32 = if s.kind is .Slap { 0.22 } else if s.kind is .Acoustic { 0.14 } else { 0.36 }
+        let shape = win * (1.0 - 1.62 * u) + nz_w * win * rng_bipolar(mut v.rng)
+        exc = v.exc_lp.step_lp(shape * v.exc_amp)
+        v.exc_pos += 1u32
+    }
+    if v.pop_delay > 0u32 {
+        v.pop_delay -= 1u32
+        if v.pop_delay == 0u32 {
+            exc -= v.pop_amp
+        }
+    }
+
+    // Nonlinear fingerboard/fret soft-contact parameters.
+    let (buzz_amt, buzz_gap): (f32, f32) = match s.kind {
+        .Fretless => {
+            // Singing "mwah" bloom peaks ~70-180 ms after attack as the string kisses the board.
+            let bloom = clamp_f32(v.age_s * 12.0, 0.0, 1.0) * fast_exp(-v.age_s * 1.4)
+            (s.character * (0.52 + 1.05 * bloom), 0.095 + 0.07 * (1.0 - s.character))
+        }
+        .Slap => {
+            let snap = if v.age_s < 0.045 { (1.0 - v.age_s / 0.045) * s.character } else { 0.0 }
+            let k = if v.artic is .Pop { 1.15 } else if v.artic is .Thumb { 0.75 } else { 0.25 }
+            (snap * k, 0.14)
+        }
+        .FiveString => (0.14 * s.character * v.vel, 0.24)
+        .Acoustic => (0.10 * v.vel, 0.28)
+    }
+
+    let (na, ba, ra) = skb_wg_step(mut v.wg_a, exc, buzz_amt, buzz_gap)
+    let (nb, bb, rb) = skb_wg_step(mut v.wg_b, exc * 0.42, buzz_amt * 0.35, buzz_gap * 1.25)
+
+    // Blend neck and bridge pickups; `Touch.Bright` shifts smoothly toward the bridge coil.
+    let blend = clamp_f32(s.pickup_blend + (br - 0.5) * 0.55, 0.0, 1.0)
+    let pn = na + 0.38 * nb
+    let pb = ba + 0.34 * bb
+    let raw = ra + 0.36 * rb
+    let sig = match s.kind {
+        .Acoustic => 0.58 * raw + 0.30 * pn + 0.24 * pb
+        .FiveString => 0.46 * raw + (1.0 - blend) * 0.64 * pn + blend * 0.70 * pb
+        .Slap => 0.42 * raw + (1.0 - blend) * 0.72 * pn + blend * 0.78 * pb
+        .Fretless => {
+            let pu = 0.34 * raw + (1.0 - blend) * 0.58 * pn + blend * 0.88 * pb
+            // Resonant fingerboard mwah formant (Cytomic BP scaled by 1/Q = 0.45 for unity peak).
+            let mwah_bp = v.mwah_svf.step_bp(pu) * 0.45
+            pu + mwah_bp * (0.68 * s.character * v.mwah_env)
+        }
+    }
+
+    // Contact transient (fret clank / finger-flesh / woody thump / release brush).
+    let tr: f32 = 0.0
+    if v.clank_env > 1.0e-5 || v.rel_env > 1.0e-5 {
+        let wn = rng_bipolar(mut v.rng)
+        let n1 = v.clank_bp1.step(wn)
+        let n2 = v.clank_bp2.step(wn)
+        tr += (0.65 * n1 + 0.48 * n2) * v.clank_env + 0.55 * n2 * v.rel_env
+        v.clank_env *= v.clank_dec
+        v.rel_env *= v.rel_dec
+    }
+    if v.thump_env > 1.0e-5 {
+        tr += fast_sin01(v.thump_ph) * v.thump_env
+        v.thump_ph = wrap01(v.thump_ph + v.thump_hz * dt)
+        v.thump_env *= v.thump_dec
+    }
+
+    if v.fade_env < 1.0 {
+        v.fade_env = std.num.min(1.0, v.fade_env + v.fade_inc)
+    }
+    let y = (sig * 1.45 + tr) * v.amp * v.fade_env + v.steal_tail
+    v.steal_tail *= v.steal_dec
+    v.last_out = y
+    y
+}
+
+impl Module for StudioBass {
+    fn prepare(mut m: Self, spec: StreamSpec) { skb_prepare_impl(mut m, spec) }
+    fn reset(mut m: Self, seed: u64) { skb_reset_impl(mut m, seed) }
+    fn describe(m: Self, mut rows: Vec<ParamDesc>) {
+        for d in studio_bass_param_descs(m.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut m: Self, v: [f32]) {
+        let s = m.spec
+        if v.len() > 0 { s.pickup_blend = v[0] }
+        if v.len() > 1 { s.tone = v[1] }
+        if v.len() > 2 { s.character = v[2] }
+        if v.len() > 3 { s.drive = v[3] }
+        if v.len() > 4 { s.attack_noise = v[4] }
+        if v.len() > 5 { s.sustain = v[5] }
+        if v.len() > 6 { s.room_mix = v[6] }
+        if v.len() > 7 { s.gain_db = v[7] }
+        m.set_spec(s)
+    }
+}
+
+impl Playable for StudioBass {
+    fn prepare(mut b: Self, spec: StreamSpec) { skb_prepare_impl(mut b, spec) }
+    fn reset(mut b: Self, seed: u64) { skb_reset_impl(mut b, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut b: Self, g: Gesture, frame: u64) {
+        let sr = b.rate.hz_f32()
+        match g {
+            .NoteOn { note, vel } => {
+                if vel.raw() <= 0.0 { skb_note_off(mut b, note) }
+                else { skb_note_on(mut b, note, vel.raw(), frame) }
+            }
+            .NoteOff { note, .. } => skb_note_off(mut b, note)
+            .Touch { note, axis, to, over_ms } => skb_apply_touch(mut b, note, axis, to.raw(), over_ms)
+            .Bend { note, semitones, over_ms } => {
+                let st = skb_fin(semitones, -24.0, 24.0, 0.0)
+                if note is .None { b.g_bend = st }
+                for i in 0..b.voices.len() {
+                    if !b.voices[i].active { continue }
+                    let hit = match note { .None => true, .Some(nr) => b.voices[i].note == nr }
+                    if hit { skb_ramp_set(mut b.voices[i].bend, st, over_ms, sr) }
+                }
+            }
+            .AllNotesOff => {
+                for i in 0..b.voices.len() { b.voices[i].held = false }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut b: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let lo = ctx.lo
+        let hi = ctx.hi
+        let dt = b.rate.dt_f32()
+        let s = b.spec
+
+        // Once-per-quantum control update gated strictly on `ctx.lo == 0` for sub-block identity.
+        if lo == 0 {
+            let q_dt = QUANTUM.to_f32() * dt
+            let br_sum: f32 = 0.0
+            let br_cnt: f32 = 0.0
+            for v in mut b.voices {
+                if !v.active { continue }
+                let vib_hz: f32 = if s.kind is .Fretless { 5.2 } else { 4.8 }
+                v.vib_ph = wrap01(v.vib_ph + vib_hz * q_dt)
+                let vib_depth_c = v.place.cur * (if s.kind is .Fretless { 22.0 } else { 14.0 })
+                let vib_c = fast_sin01(v.vib_ph) * vib_depth_c
+                let total_semi = v.bend.cur + v.glide.cur + (v.chirp_cents + vib_c) * 0.01
+                let hz = clamp_f32(v.base_hz * skb_semi_ratio(total_semi), SKB_MIN_HZ, SKB_MAX_HZ)
+                v.cur_hz = hz
+                skb_tune_voice(mut v, b.rate, s, hz, v.press.cur)
+                if s.kind is .Fretless {
+                    let bloom = clamp_f32(v.age_s * 9.5, 0.0, 1.0) * fast_exp(-v.age_s * 1.15)
+                    v.mwah_env = 0.25 + 0.75 * bloom
+                    let m_fc = clamp_f32(420.0 + 680.0 * bloom + 1.8 * hz, 340.0, 2200.0)
+                    v.mwah_svf.set(b.rate, m_fc, 2.2)
+                }
+                br_sum += v.bright.cur
+                br_cnt += 1.0
+            }
+            let eff_br = if br_cnt > 0.0 { br_sum / br_cnt } else { b.g_bright }
+            skb_update_tone_lp(mut b, eff_br)
+        }
+
+        let drv = 1.0 + s.drive * 2.2
+        let inv_drv = 1.0 / (1.0 + s.drive * 1.15)
+        let bias = s.drive * 0.09
+        let bias0 = tanh7(bias)
+        let is_ac = s.kind is .Acoustic
+        let body_mix = if is_ac { 0.35 + 0.45 * s.character } else { 0.0 }
+
+        for i in lo..hi {
+            let sum: f32 = 0.0
+            for vi in 0..b.voices.len() {
+                if b.voices[vi].active {
+                    sum += skb_step_voice(mut b.voices[vi], s, dt)
+                }
+            }
+            let x = b.hp.step(sum)
+            let x = b.eq_lo.step(x)
+            let x = b.eq_mid.step(x)
+            let x = b.eq_growl.step(x)
+            let x = b.eq_hi.step(x)
+            // Gentle asymmetric preamp saturation for warm even/odd harmonic glue.
+            let sat = if s.drive > 1.0e-3 {
+                b.pre_dc.step((tanh7(x * drv + bias) - bias0) * inv_drv)
+            } else {
+                x
+            }
+            let shaped = b.cab_lp.step(b.tone_lp.step(sat))
+            if is_ac {
+                let (l0, r0) = skb_mode4_step(mut b.body0, shaped)
+                let (l1, r1) = skb_mode4_step(mut b.body1, shaped)
+                let (l2, r2) = skb_mode4_step(mut b.body2, shaped)
+                let dry_w = 1.0 - 0.42 * body_mix
+                out.l[i] = shaped * dry_w + (l0 + l1 + l2) * body_mix * 1.35
+                out.r[i] = shaped * dry_w + (r0 + r1 + r2) * body_mix * 1.35
+            } else {
+                let y = b.amp.step(shaped)
+                out.l[i] = y
+                out.r[i] = y
+            }
+        }
+
+        let gain = db_to_lin(s.gain_db)
+        skb_room_process(mut b.room, ctx, mut out, s.dry, gain)
+
+        if hi == QUANTUM {
+            for v in mut b.voices {
+                if !v.active { continue }
+                skb_wg_flush(mut v.wg_a)
+                skb_wg_flush(mut v.wg_b)
+                v.exc_lp.flush(); v.clank_bp1.flush(); v.clank_bp2.flush(); v.mwah_svf.flush()
+                v.steal_tail = denorm_guard(v.steal_tail)
+                v.clank_env = denorm_guard(v.clank_env)
+                v.thump_env = denorm_guard(v.thump_env)
+                v.rel_env = denorm_guard(v.rel_env)
+                let e = v.wg_a.energy + v.wg_b.energy
+                if !v.held && v.age_s > 0.08 && e < 1.0e-10 && v.clank_env < 1.0e-5 && v.rel_env < 1.0e-5 && v.steal_tail.abs() < 1.0e-5 {
+                    v.active = false
+                }
+            }
+            b.hp.flush(); b.eq_lo.flush(); b.eq_mid.flush(); b.eq_growl.flush()
+            b.eq_hi.flush(); b.tone_lp.flush(); b.cab_lp.flush(); b.pre_dc.flush()
+            if is_ac {
+                skb_mode4_flush(mut b.body0)
+                skb_mode4_flush(mut b.body1)
+                skb_mode4_flush(mut b.body2)
+            }
+        }
+    }
+
+    fn tail_s(b: Self) -> f32 {
+        if b.spec.dry { 0.35 } else { 0.85 }
+    }
+}
