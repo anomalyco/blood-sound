@@ -1,0 +1,486 @@
+/// Real-time zero-allocation lavalier cloth-rustle and mic-handling suppressor
+/// (`LiveDeRustle`, `LiveDeRustleSpec`). Uses packed-stereo 75%-overlap
+/// square-root-Hann STFT overlap-add (`N = 512` at 44.1/48 kHz, `1024` at 96 kHz,
+/// constant latency `N` frames) to separate incoherent broadband scraping bursts
+/// and LF handling thumps from coherent voiced harmonics and clean isolated
+/// sibilants (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RDR_OLA_SCALE: f32 = 0.5
+priv const RDR_EPS: f64 = 1.0e-18
+priv const RDR_LOG2_10: f64 = 3.321928094887362
+
+/// Configuration for [[LiveDeRustle]] (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeRustleSpec {
+    /// Overall suppression strength in `0..=1`.
+    pub amount: f32 = 0.75
+    /// Rustle and handling-thump detector sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.55
+    /// Maximum per-bin attenuation in dB (`0..=36`).
+    pub max_reduction_db: f32 = 18.0
+    /// Low-frequency handling-thump cutoff in Hz (`20..=250`).
+    pub lf_cut_hz: f32 = 95.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the removed rustle/thump residual (scaled by `mix`).
+    pub delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Gentle lavalier cleanup preserving crisp speech texture.
+pub fn LiveDeRustleSpec.lav_gentle() -> LiveDeRustleSpec {
+    LiveDeRustleSpec { amount: 0.55, sensitivity: 0.45, max_reduction_db: 12.0, lf_cut_hz: 80.0 }
+}
+
+/// Balanced broadband cloth-scrape and friction suppression preset.
+pub fn LiveDeRustleSpec.cloth_scrape() -> LiveDeRustleSpec {
+    LiveDeRustleSpec { amount: 0.80, sensitivity: 0.60, max_reduction_db: 20.0, lf_cut_hz: 100.0 }
+}
+
+/// Strong preset targeting heavy mic-handling thumps and jacket rustle.
+pub fn LiveDeRustleSpec.heavy_handling() -> LiveDeRustleSpec {
+    LiveDeRustleSpec { amount: 0.95, sensitivity: 0.75, max_reduction_db: 28.0, lf_cut_hz: 140.0 }
+}
+
+/// Conservative dialog-safe preset prioritizing harmonic and sibilant transparency.
+pub fn LiveDeRustleSpec.dialog_safe() -> LiveDeRustleSpec {
+    LiveDeRustleSpec { amount: 0.45, sensitivity: 0.35, max_reduction_db: 10.0, lf_cut_hz: 70.0 }
+}
+
+/// Streaming STFT cloth-rustle and mic-handling suppressor (`Module` + `Effect`).
+pub struct LiveDeRustle {
+    priv spec: LiveDeRustleSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv pow_bin: Vec<f32>
+    priv mag_bin: Vec<f32>
+    priv mag_prev: Vec<f32>
+    priv gain_raw: Vec<f32>
+    priv gain_tmp: Vec<f32>
+    priv gain_prev: Vec<f32>
+    priv dry: DryLine
+    priv pow_norm: f64
+    priv k_lf: u64
+    priv k_body_lo: u64
+    priv k_body_hi: u64
+    priv k_mid_lo: u64
+    priv k_mid_hi: u64
+    priv k_sib_lo: u64
+    priv k_sib_hi: u64
+    priv k_top: u64
+    priv amount: f32
+    priv sens: f32
+    priv max_red_db: f32
+    priv min_gain: f32
+    priv a_att: f32
+    priv a_rel: f32
+    priv mix: f32
+    priv last_gr_db: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdr_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 2048 } else if hz >= 72000u32 { 1024 } else { 512 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdr_smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = clamp_f64((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdr_hz_bin(hz: f64, bin_hz: f64, max_k: u64) -> u64 {
+    let k = std.f64.floor(hz / bin_hz + 0.5)
+    if !(k > 0.0) { 0 } else if k >= max_k.to_f64() { max_k } else { k.to_u64() }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdr_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdr_recalc(mut e: LiveDeRustle) {
+    e.amount = peq_san_f32(e.spec.amount, 0.75, 0.0, 1.0)
+    e.sens = peq_san_f32(e.spec.sensitivity, 0.55, 0.0, 1.0)
+    e.max_red_db = peq_san_f32(e.spec.max_reduction_db, 18.0, 0.0, 36.0)
+    e.min_gain = if e.max_red_db <= 0.0 { 1.0 } else { db_to_lin(-e.max_red_db) }
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+    let lf_hz = peq_san_f32(e.spec.lf_cut_hz, 95.0, 20.0, 250.0).to_f64()
+
+    let hop = if e.hop == 0 { 128 } else { e.hop }
+    e.a_att = e.rate.smooth_alpha(3.0, hop)
+    e.a_rel = e.rate.smooth_alpha(48.0, hop)
+
+    let max_k = if e.bins > 1 { e.bins - 1 } else { 1 }
+    let bin_hz = e.rate.hz() / e.n.to_f64()
+    e.k_lf = std.num.max(1, rdr_hz_bin(lf_hz, bin_hz, max_k))
+    e.k_body_lo = std.num.max(e.k_lf + 1, rdr_hz_bin(160.0, bin_hz, max_k))
+    e.k_body_hi = std.num.max(e.k_body_lo + 1, rdr_hz_bin(1600.0, bin_hz, max_k))
+    e.k_mid_lo = std.num.max(2, rdr_hz_bin(400.0, bin_hz, max_k))
+    e.k_mid_hi = std.num.max(e.k_mid_lo + 2, rdr_hz_bin(3800.0, bin_hz, max_k))
+    e.k_sib_lo = std.num.max(e.k_mid_hi, rdr_hz_bin(4500.0, bin_hz, max_k))
+    e.k_sib_hi = std.num.max(e.k_sib_lo + 1, rdr_hz_bin(11500.0, bin_hz, max_k))
+    e.k_top = std.num.max(e.k_sib_hi, rdr_hz_bin(15000.0, bin_hz, max_k))
+}
+
+/// Creates a new [[LiveDeRustle]]; call `prepare` before `process`.
+pub fn LiveDeRustle.new(spec: LiveDeRustleSpec) -> LiveDeRustle {
+    let rate = SampleRate.studio()
+    let n = rdr_fft_len(rate)
+    let e = LiveDeRustle {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        pow_bin: [], mag_bin: [], mag_prev: [],
+        gain_raw: [], gain_tmp: [], gain_prev: [],
+        dry: DryLine.new(),
+        pow_norm: 1.0,
+        k_lf: 1, k_body_lo: 2, k_body_hi: 16,
+        k_mid_lo: 4, k_mid_hi: 40, k_sib_lo: 48, k_sib_hi: 120, k_top: 160,
+        amount: 0.75, sens: 0.55, max_red_db: 18.0, min_gain: 0.125,
+        a_att: 0.5, a_rel: 0.05, mix: 1.0, last_gr_db: 0.0, ready: false,
+    }
+    rdr_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeRustle.set_spec(mut e: LiveDeRustle, spec: LiveDeRustleSpec) {
+    e.spec = spec
+    rdr_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeRustleSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeRustle.spec(e: LiveDeRustle) -> LiveDeRustleSpec {
+    e.spec
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdr_process_frame(mut e: LiveDeRustle) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let bins = e.bins
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    let pn = e.pow_norm
+    let r0 = e.re[0].to_f64(); let i0 = e.im[0].to_f64()
+    let p0 = 0.5 * (r0 * r0 + i0 * i0) * pn
+    e.pow_bin[0] = p0.to_f32()
+    e.mag_bin[0] = std.f64.sqrt(p0 + RDR_EPS).to_f32()
+    let rh = e.re[half].to_f64(); let ih = e.im[half].to_f64()
+    let ph = 0.5 * (rh * rh + ih * ih) * pn
+    e.pow_bin[half] = ph.to_f32()
+    e.mag_bin[half] = std.f64.sqrt(ph + RDR_EPS).to_f32()
+
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k].to_f64(); let ik = e.im[k].to_f64()
+        let rm = e.re[mk].to_f64(); let imk = e.im[mk].to_f64()
+        let xlr = 0.5 * (rk + rm); let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk); let xri = 0.5 * (rm - rk)
+        let pk = (xlr * xlr + xli * xli + xrr * xrr + xri * xri) * pn
+        e.pow_bin[k] = pk.to_f32()
+        e.mag_bin[k] = std.f64.sqrt(pk + RDR_EPS).to_f32()
+    }
+
+    // Band energies and mid-band spectral flatness (400..3800 Hz).
+    let e_lf: f64 = 0.0
+    for k in 0..=e.k_lf { e_lf += e.pow_bin[k].to_f64() }
+    let e_body: f64 = 0.0
+    let body_hi = std.num.min(e.k_body_hi, half)
+    for k in e.k_body_lo..=body_hi { e_body += e.pow_bin[k].to_f64() }
+
+    let mid_hi = std.num.min(e.k_mid_hi, half)
+    let e_mid: f64 = 0.0
+    let log_sum: f64 = 0.0
+    let mid_cnt: u64 = 0
+    let flux_num: f64 = 0.0
+    let flux_den: f64 = 0.0
+    for k in e.k_mid_lo..=mid_hi {
+        let pk = e.pow_bin[k].to_f64()
+        e_mid += pk
+        log_sum += std.f64.log10(pk + RDR_EPS)
+        mid_cnt += 1
+        let mk = e.mag_bin[k].to_f64()
+        let mp = e.mag_prev[k].to_f64()
+        let diff = mk - mp
+        if diff > 0.0 { flux_num += diff }
+        flux_den += mk
+    }
+    let mid_n = if mid_cnt > 0 { mid_cnt.to_f64() } else { 1.0 }
+    let mid_mean = e_mid / mid_n
+    let mid_geo = std.f64.exp2((log_sum / mid_n) * RDR_LOG2_10)
+    let mid_sfm = clamp_f64(mid_geo / (mid_mean + RDR_EPS), 0.0, 1.0)
+    let mid_flux = clamp_f64(flux_num / (flux_den + 1.0e-9), 0.0, 1.0)
+
+    let sib_hi = std.num.min(e.k_sib_hi, half)
+    let e_sib: f64 = 0.0
+    for k in e.k_sib_lo..=sib_hi { e_sib += e.pow_bin[k].to_f64() }
+
+    // Sensitivity lowers the flatness & level gate for incoherent broadband friction.
+    let sens = e.sens.to_f64()
+    let sfm_lo = 0.24 - 0.16 * sens
+    let sfm_hi = sfm_lo + 0.24
+    let w_flat = rdr_smoothstep(sfm_lo, sfm_hi, mid_sfm)
+    let w_flux = 0.65 + 0.35 * rdr_smoothstep(0.08, 0.35, mid_flux)
+    let mid_db = 10.0 * std.f64.log10(e_mid + RDR_EPS)
+    let w_lvl = rdr_smoothstep(-68.0 - 8.0 * sens, -48.0 - 8.0 * sens, mid_db)
+
+    // Protect clean isolated sibilants (energy strongly concentrated in 4.5..11.5 kHz).
+    let sib_ratio = e_sib / (e_mid + RDR_EPS)
+    let sib_prot = rdr_smoothstep(2.5, 10.0, sib_ratio)
+    let rustle_conf = clamp_f64(w_flat * w_flux * w_lvl * (1.0 - 0.92 * sib_prot), 0.0, 1.0)
+
+    // LF handling-thump detector: sub-band surges relative to voiced body.
+    let lf_db = 10.0 * std.f64.log10(e_lf + RDR_EPS)
+    let lf_ratio = e_lf / (e_body + 1.0e-7)
+    let lf_thr = 0.45 - 0.30 * sens
+    let thump_conf = rdr_smoothstep(lf_thr, lf_thr + 1.2, lf_ratio)
+        * rdr_smoothstep(-60.0, -40.0, lf_db)
+
+    let amt = e.amount.to_f64()
+    let max_db = e.max_red_db.to_f64() * amt
+    let min_g = e.min_gain
+    let top_k = std.num.min(e.k_top, half)
+
+    for k in 0..bins {
+        let cut_db: f64 = 0.0
+        if k <= e.k_lf {
+            let edge = if k == e.k_lf { 0.85 } else { 1.0 }
+            let c = std.f64.max(thump_conf, rustle_conf * 0.6) * edge
+            cut_db = max_db * c
+        } else if k <= top_k && rustle_conf > 1.0e-4 {
+            // Local harmonic prominence check: protect narrow voiced peaks above neighbors.
+            let lo_n = if k > 3 { k - 3 } else { 1 }
+            let hi_n = std.num.min(k + 3, half)
+            let nb_sum: f64 = 0.0
+            let nb_cnt: u64 = 0
+            for j in lo_n..=hi_n {
+                if j != k {
+                    nb_sum += e.mag_bin[j].to_f64()
+                    nb_cnt += 1
+                }
+            }
+            let nb_avg = if nb_cnt > 0 { nb_sum / nb_cnt.to_f64() } else { 0.0 }
+            let prom = e.mag_bin[k].to_f64() / (nb_avg + 1.0e-9)
+            let harm_keep = rdr_smoothstep(2.4, 5.2, prom)
+            let band_w = if k >= e.k_sib_lo { 1.0 - 0.85 * sib_prot } else { 1.0 }
+            cut_db = max_db * rustle_conf * band_w * (1.0 - 0.90 * harm_keep)
+        }
+        e.gain_raw[k] = if cut_db <= 0.001 { 1.0 } else { clamp_f32(db_to_lin((-cut_db).to_f32()), min_g, 1.0) }
+        e.mag_prev[k] = e.mag_bin[k]
+    }
+
+    // Light 3-tap across-bin smoothing to avoid musical-noise artifacts.
+    if bins >= 3 {
+        let last = bins - 1
+        e.gain_tmp[0] = e.gain_raw[0]
+        e.gain_tmp[last] = e.gain_raw[last]
+        for k in 1..last {
+            e.gain_tmp[k] = 0.2 * (e.gain_raw[k - 1] + e.gain_raw[k + 1]) + 0.6 * e.gain_raw[k]
+        }
+        for k in 0..bins { e.gain_raw[k] = e.gain_tmp[k] }
+    }
+
+    let aa = e.a_att
+    let ar = e.a_rel
+    let w_sum: f64 = 0.0
+    let wg_sum: f64 = 0.0
+    for k in 0..bins {
+        let tgt = e.gain_raw[k]
+        let prev = e.gain_prev[k]
+        let g = if tgt < prev { prev + aa * (tgt - prev) } else { prev + ar * (tgt - prev) }
+        let gc = clamp_f32(g, min_g, 1.0)
+        e.gain_prev[k] = gc
+        let pw = e.pow_bin[k].to_f64()
+        w_sum += pw
+        wg_sum += pw * gc.to_f64()
+    }
+    if w_sum > 1.0e-12 {
+        let avg_g = clamp_f64(wg_sum / w_sum, 1.0e-4, 1.0)
+        e.last_gr_db = if avg_g < 0.999 { -lin_to_db(avg_g) } else { 0.0 }
+    } else {
+        e.last_gr_db = 0.0
+    }
+
+    let g0 = e.gain_prev[0]
+    e.re[0] *= g0; e.im[0] *= g0
+    let gh = e.gain_prev[half]
+    e.re[half] *= gh; e.im[half] *= gh
+    for k in 1..half {
+        let gk = e.gain_prev[k]
+        let mk = n - k
+        e.re[k] *= gk; e.im[k] *= gk
+        e.re[mk] *= gk; e.im[mk] *= gk
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * RDR_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+impl Module for LiveDeRustle {
+    fn prepare(mut e: LiveDeRustle, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = rdr_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n
+        e.mask = n - 1
+        e.hop = n >> 2
+        e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        let w2: f64 = 0.0
+        for k in 0..n {
+            let wk = e.win[k].to_f64()
+            w2 += wk * wk
+        }
+        e.pow_norm = 1.0 / std.f64.max(1.0, n.to_f64() * w2)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.pow_bin = Vec.filled(bins, 0.0)
+        e.mag_bin = Vec.filled(bins, 0.0)
+        e.mag_prev = Vec.filled(bins, 0.0)
+        e.gain_raw = Vec.filled(bins, 1.0)
+        e.gain_tmp = Vec.filled(bins, 1.0)
+        e.gain_prev = Vec.filled(bins, 1.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        rdr_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeRustle, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.last_gr_db = 0.0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.pow_bin { v = 0.0 }
+        for v in mut e.mag_bin { v = 0.0 }
+        for v in mut e.mag_prev { v = 0.0 }
+        for v in mut e.gain_raw { v = 1.0 }
+        for v in mut e.gain_tmp { v = 1.0 }
+        for v in mut e.gain_prev { v = 1.0 }
+        e.dry.reset()
+    }
+
+    fn describe(e: LiveDeRustle, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "amount", label: "Amount", lo: 0.0, hi: 1.0, nominal: e.spec.amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: e.spec.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "max_reduction_db", label: "Max Reduction", lo: 0.0, hi: 36.0, nominal: e.spec.max_reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "lf_cut_hz", label: "LF Cut", lo: 20.0, hi: 250.0, nominal: e.spec.lf_cut_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeRustle, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = e.spec
+        s.amount = v[0]; s.sensitivity = v[1]; s.max_reduction_db = v[2]
+        s.lf_cut_hz = v[3]; s.mix = v[4]
+        s.delta = v[5] >= 0.5; s.bypass = v[6] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeRustle {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeRustle, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        let delta = e.spec.delta
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = xl
+            e.in_r[p] = xr
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                rdr_process_frame(mut e)
+            }
+            if pass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                if e.last_gr_db > 0.0 {
+                    m.record(i, e.last_gr_db * mix)
+                }
+                if delta {
+                    io.l[i] = rdr_flush((dl - wl) * mix)
+                    io.r[i] = rdr_flush((dr - wr) * mix)
+                } else if mix >= 1.0 {
+                    io.l[i] = rdr_flush(wl)
+                    io.r[i] = rdr_flush(wr)
+                } else {
+                    io.l[i] = rdr_flush(dl * dry_g + wl * mix)
+                    io.r[i] = rdr_flush(dr * dry_g + wr * mix)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveDeRustle) -> u32 { e.n.to_u32() }
+    fn tail_s(e: LiveDeRustle) -> f32 { (e.n.to_f64() / e.rate.hz()).to_f32() }
+}
