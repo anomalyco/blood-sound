@@ -205,6 +205,7 @@ raw audio, PCM, samples, or residual fragments are retained or redistributed in 
 | World, orchestral, and folk voicing refinements | `pkg/sounds/synth/{world,orch,folk}/*.blood` | Freesound CC0 1.0 and University of Iowa MIS 2014 (unrestricted, bass clarinet and bassoon) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
 | Horizon world and cinematic pack F (plucks, hammered zither, balafon, drums, bowed saw) | `pkg/sounds/synth/horizon/*.blood` | Freesound CC0 1.0 and Wikimedia Commons Public Domain (guqin) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Public Domain |
 | Solstice acoustic, folk, orchestral, and prepared pack G (harp, zither, prepared piano, pump organ, sarod, bass flute, jaw harp, berimbau) | `pkg/sounds/synth/solstice/*.blood` | Freesound CC0 1.0 and University of Iowa MIS 2014 (unrestricted, bass flute) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
+| Meridian world, orchestral, and expressive pack H (santoor, uilleann pipes, morin khuur, cornet, angklung, mbira, cuica, timbales) | `pkg/sounds/synth/meridian/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
 ### 1.5 Offline Parametric Tuning References (CC BY 3.0 / 4.0)
 
@@ -264,6 +265,11 @@ synthesized output).
 | [Freesound 679005](https://freesound.org/s/679005/) ("Edakka.wav") | prasad86 | `talking_drum` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 95726](https://freesound.org/s/95726/) ("Pump Organ - Sharps_Flats - Mid Octave.wav") | elankford | `pump_organ` (`pkg/sounds/synth/solstice/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
 | [Freesound 126404](https://freesound.org/s/126404/) ("Parag-Chordia-2.wav") | xserra | `sarod` (`pkg/sounds/synth/solstice/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 45918](https://freesound.org/s/45918/) ("20071209.reel.start.wav") | dobroide | `uilleann_pipes` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 268816](https://freesound.org/s/268816/) ("me practicing uilleann pipes") | luis_audp | `uilleann_pipes` (`pkg/sounds/synth/meridian/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 68642](https://freesound.org/s/68642/) ("Lone Piper Outdoors.wav") | Benboncan | `uilleann_pipes` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 677538](https://freesound.org/s/677538/) ("morin khuur.wav") | Qleq | `morin_khuur` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 232410](https://freesound.org/s/232410/) ("Mongolian Welcoming Song") | RTB45 | `morin_khuur` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
