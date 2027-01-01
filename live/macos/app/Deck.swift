@@ -68,8 +68,13 @@ final class Deck: Panel {
         midi.lamp = 0
         board.onScroll = { [unowned self] in overview.needsDisplay = true }
 
-        let views: [NSView] = [audio, output, midi, load, meter, gain, panic] + cells + [presetChip, roomChip, touch, voicing] +
-            hero + drawer + pedals + [overview, fit, typing, audition, board]
+        var views: [NSView] = [audio, output, midi, load, meter, gain, panic]
+        views.append(contentsOf: cells)
+        views.append(contentsOf: [presetChip, roomChip, touch, voicing])
+        views.append(contentsOf: hero)
+        views.append(contentsOf: drawer)
+        views.append(contentsOf: pedals)
+        views.append(contentsOf: [overview, fit, typing, audition, board])
         views.forEach(addSubview)
         drawer.forEach { $0.isHidden = true }
         board.first = 9

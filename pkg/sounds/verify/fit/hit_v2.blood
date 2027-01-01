@@ -1,0 +1,610 @@
+/// Offline parametric analyzer for `HitTableV2` (zero raw PCM samples).
+/// Extracts damped modes with optional per-mode membrane pitch-drop `(dp, tau_p)`, two-stage decay
+/// (overlapping frequencies with distinct T60), optional attack/bloom `atk_ms`, phase-coherent
+/// short transient atoms (0..12 ms), zero-phase 48-band sixth-octave residual noise envelopes
+/// across 16 dense log-spaced knots, HF excess-kurtosis snare-wire rattle, shell-coupled AM, and
+/// metallic shimmer modulation.
+namespace sounds.verify
+
+priv const HF2_N: u64 = 131072
+priv const HF2_SHORT: u64 = 8192
+priv const HF2_LONG: u64 = 32768
+priv const HF2_ATOM_FFT: u64 = 512
+priv const HF2_LN1000: f64 = 6.907755278982137
+priv const HF2_DECAYS: [f64; 10] = [0.004, 0.012, 0.030, 0.075, 0.17, 0.40, 0.95, 2.2, 5.5, 12.0]
+
+/// One fitted v2 damped mode (with optional pitch-drop and attack/bloom).
+@derive(Eq, Show)
+pub struct HitModeV2 {
+    pub hz: f64 = 0.0
+    pub t60_s: f64 = 0.0
+    pub amp: f64 = 0.0
+    pub phase: f64 = 0.0
+    pub amp_r: f64 = 0.0
+    pub phase_r: f64 = 0.0
+    pub dp: f64 = 0.0
+    pub tau_p_s: f64 = 0.015
+    pub atk_s: f64 = 0.0
+}
+
+/// One fitted phase-coherent parametric transient atom (0..12 ms stick/beater impact).
+@derive(Copy, Eq, Show)
+pub struct HitAtomV2 {
+    pub t0_s: f64 = 0.0
+    pub hz: f64 = 0.0
+    pub t60_s: f64 = 0.001
+    pub amp: f64 = 0.0
+    pub phase: f64 = 0.0
+    pub amp_r: f64 = 0.0
+    pub phase_r: f64 = 0.0
+}
+
+/// Configuration and ablation switches for [[HitFitV2.analyze]].
+@derive(Eq, Show)
+pub struct HitFitV2Spec {
+    pub modes: u64 = 96
+    pub lo_hz: f64 = 28.0
+    pub hi_hz: f64 = 16000.0
+    pub lift: f64 = 0.0
+    pub white: f64 = 0.0
+    pub valley: f64 = 0.0
+    pub cycles: u64 = 2
+    pub chirp_modes: u64 = 12
+    pub chirp_max_hz: f64 = 1200.0
+    pub chirp_max_dp: f64 = 3.5
+    pub two_stage: bool = true
+    pub bloom_modes: bool = false
+    pub atoms: u64 = 24
+    pub atom_win_ms: f64 = 10.0
+    pub fit_wire: bool = false
+    pub fit_shimmer: bool = false
+    pub noise_smooth: f64 = 0.06
+    pub deconv_iters: u64 = 10
+    pub t60_min_s: f64 = 0.0015
+    pub t60_max_s: f64 = 20.0
+    pub tail_lift: f64 = 0.0
+    pub valley_boost: bool = true
+    pub min_gap_hz: f64 = 2.0
+    pub min_gap_rel: f64 = 0.001
+}
+
+/// Output of [[HitFitV2.analyze]] for one recorded hit.
+pub struct HitFitV2 {
+    pub modes: Vec<HitModeV2>
+    pub atoms: Vec<HitAtomV2>
+    /// 48 * 16 noise levels in dB (`b * 16 + k`).
+    pub noise_db: Vec<f32>
+    pub icc: Vec<f32>
+    pub balance_db: Vec<f32>
+    pub loud_db: f64
+    pub tonal: f64
+    pub atom_share: f64
+    pub onset: u64
+    pub wire_mix: f64
+    pub wire_dens: f64
+    pub wire_am: f64
+    pub wire_am_hz: f64
+    pub shimmer_amt: f64
+    pub shimmer_hz: f64
+    pub centroid_hz: f64
+    pub dom_hz: f64
+    pub dom_t60_s: f64
+}
+
+@derive(Copy)
+priv struct Hf2Pick {
+    w: f64 = 0.0
+    s: f64 = 1.0
+    dp: f64 = 0.0
+    tau_p: f64 = 0.015
+    atk: f64 = 0.0
+    e: f64 = 0.0
+}
+
+/// Crisp impact onset: first sample within -18 dB of peak, walking back up to 0.6 ms to -42 dB.
+pub fn hit2_find_onset(x: [f32], sr: f64) -> u64 {
+    let peak: f32 = 0.0
+    for i in 0..x.len() { peak = std.num.max(peak, x[i].abs()) }
+    if peak <= 1.0e-9 { return 0 }
+    let hi = peak * 0.12589254 // -18 dB
+    let lo = peak * 0.00794328 // -42 dB
+    let at: u64 = 0
+    while at < x.len() && x[at].abs() < hi { at += 1 }
+    if at >= x.len() { return 0 }
+    let back = std.num.min(at, std.num.max(2u64, (0.0006 * sr).to_u64()))
+    let stop = at - back
+    while at > stop && x[at - 1].abs() >= lo { at -= 1 }
+    if at > 0 { at - 1 } else { 0 }
+}
+
+@inline
+priv fn hf2_solve(cc: f64, ss: f64, cs: f64, pc: f64, ps: f64) -> (f64, f64, f64) {
+    let det = cc * ss - cs * cs
+    if !(det > 1.0e-9 * cc * ss) || !(cc > 0.0) { return (0.0, 0.0, 0.0) }
+    let a = (pc * ss - ps * cs) / det
+    let b = (ps * cc - pc * cs) / det
+    (a, b, a * pc + b * ps)
+}
+
+/// Projects `r` onto a mode `p` using the exact 4-sample-updated chirp and attack law of `Hv2Voice`.
+priv fn hf2_project(r: [f32], p: Hf2Pick, sr: f64) -> (f64, f64, f64) {
+    let m = std.num.min(r.len(), (5.5 / p.s).to_u64() + 32)
+    let rad = std.f64.exp(-p.s)
+    let has_c = p.dp > 0.001
+    let has_a = p.atk > 0.00005
+    let max_w = 0.46 * std.f64.TAU
+    let dp = p.dp
+    let dec4 = if has_c { std.f64.exp(-4.0 / (std.num.max(0.0005, p.tau_p) * sr)) } else { 0.0 }
+    let ad = if has_a { std.f64.exp(-1.0 / (p.atk * sr)) } else { 0.0 }
+    let am: f64 = if has_a { 1.0 } else { 0.0 }
+    let (sn0, cs0) = std.f64.sin_cos(p.w)
+    let tr = rad * cs0; let ti = rad * sn0
+    let zr: f64 = 1.0; let zi: f64 = 0.0
+    let pc: f64 = 0.0; let ps: f64 = 0.0
+    let cc: f64 = 0.0; let ss: f64 = 0.0; let cs: f64 = 0.0
+    for i in 0..m {
+        if has_c && (i & 3u64) == 0u64 && dp > 0.0002 {
+            let w = std.num.min(max_w, p.w * (1.0 + dp))
+            let (sn, c0) = std.f64.sin_cos(w)
+            tr = rad * c0; ti = rad * sn
+            dp *= dec4
+        }
+        let env = 1.0 - am
+        let cr = zr * env; let ci = zi * env
+        let x = r[i].to_f64()
+        pc += x * cr; ps += x * ci
+        cc += cr * cr; ss += ci * ci; cs += cr * ci
+        if has_a { am *= ad }
+        let q = zr * tr - zi * ti
+        zi = zr * ti + zi * tr
+        zr = q
+    }
+    let (a, b, en) = hf2_solve(cc, ss, cs, pc, ps)
+    (en, a, b)
+}
+
+/// Adds `-a * cos_basis - b * sin_basis` into `r` (pass `-a, -b` to add back).
+priv fn hf2_subtract(mut r: Vec<f32>, p: Hf2Pick, sr: f64, a: f64, b: f64) {
+    let m = std.num.min(r.len(), (16.0 / p.s).to_u64() + 32)
+    let rad = std.f64.exp(-p.s)
+    let has_c = p.dp > 0.001
+    let has_a = p.atk > 0.00005
+    let max_w = 0.46 * std.f64.TAU
+    let dp = p.dp
+    let dec4 = if has_c { std.f64.exp(-4.0 / (std.num.max(0.0005, p.tau_p) * sr)) } else { 0.0 }
+    let ad = if has_a { std.f64.exp(-1.0 / (p.atk * sr)) } else { 0.0 }
+    let am: f64 = if has_a { 1.0 } else { 0.0 }
+    let (sn0, cs0) = std.f64.sin_cos(p.w)
+    let tr = rad * cs0; let ti = rad * sn0
+    let zr: f64 = 1.0; let zi: f64 = 0.0
+    for i in 0..m {
+        if has_c && (i & 3u64) == 0u64 && dp > 0.0002 {
+            let w = std.num.min(max_w, p.w * (1.0 + dp))
+            let (sn, c0) = std.f64.sin_cos(w)
+            tr = rad * c0; ti = rad * sn
+            dp *= dec4
+        }
+        let env = 1.0 - am
+        r[i] = (r[i].to_f64() - (a * zr + b * zi) * env).to_f32()
+        if has_a { am *= ad }
+        let q = zr * tr - zi * ti
+        zi = zr * ti + zi * tr
+        zr = q
+    }
+}
+
+@inline
+priv fn hf2_ear(hz: f64, lift: f64) -> f64 {
+    let low = sounds.clamp_f64(hz / 140.0, 0.35, 1.0)
+    if lift != 0.0 && hz > 140.0 { std.f64.pow(hz / 140.0, lift) } else { low }
+}
+
+priv fn hf2_weights(plan: sounds.FftPlan, x: [f32], sr: f64, spec: HitFitV2Spec, mut re: Vec<f32>, mut im: Vec<f32>) -> Vec<f64> {
+    let half = HF2_N / 2
+    let out: Vec<f64> = Vec.filled(half, 1.0)
+    if spec.white > 0.0 {
+        for i in 0..HF2_N { re[i] = if i < x.len() { x[i] } else { 0.0 }; im[i] = 0.0 }
+        plan.exec(mut re, mut im)
+        let sum: Vec<f64> = Vec.filled(half + 1, 0.0)
+        for k in 0..half { sum[k + 1] = sum[k] + re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+        let top: f64 = 1.0e-20
+        for k in 0..half {
+            let lo = (k.to_f64() * 0.917).to_u64()
+            let hi = std.num.min(half, (k.to_f64() * 1.0905).to_u64() + 1)
+            out[k] = (sum[hi] - sum[lo]) / (hi - lo).to_f64()
+            top = std.num.max(top, out[k])
+        }
+        for k in 0..half { out[k] = std.f64.pow(std.num.max(1.0e-6, out[k] / top), -spec.white) }
+    }
+    for k in 0..half { out[k] = out[k] * hf2_ear(k.to_f64() * sr / HF2_N.to_f64(), spec.lift) }
+    out
+}
+
+priv fn hf2_scan(plan: sounds.FftPlan, r: [f32], sr: f64, spec: HitFitV2Spec, ear: [f64], mut re: Vec<f32>, mut im: Vec<f32>) -> Hf2Pick {
+    let n = HF2_N; let nf = n.to_f64()
+    let k0 = std.num.max(2u64, (std.num.max(0.0, spec.lo_hz) * nf / sr).to_u64())
+    let k_ny = std.num.min(n / 2 - 2, (0.4599 * nf).to_u64())
+    let k1 = std.num.min(k_ny, (std.num.max(0.0, spec.hi_hz) * nf / sr).to_u64())
+    let best = Hf2Pick {}
+    let d: u64 = 0
+    while d < 10 {
+        let sa = HF2_LN1000 / (HF2_DECAYS[d] * sr)
+        let sb = HF2_LN1000 / (HF2_DECAYS[d + 1] * sr)
+        let ra = std.f64.exp(-sa); let rb = std.f64.exp(-sb)
+        let ga: f64 = 1.0; let gb: f64 = 1.0
+        for i in 0..n {
+            if i < r.len() {
+                let rv = r[i].to_f64()
+                re[i] = (rv * ga).to_f32(); im[i] = (rv * gb).to_f32()
+                ga *= ra; gb *= rb
+            } else { re[i] = 0.0; im[i] = 0.0 }
+        }
+        plan.exec(mut re, mut im)
+        for q in 0..2 {
+            let t60_d = HF2_DECAYS[d + q]
+            if t60_d < spec.t60_min_s * 0.85 || t60_d > spec.t60_max_s * 1.5 { continue }
+            let tw = if spec.tail_lift > 0.0 { std.f64.pow(sounds.clamp_f64(t60_d / 0.15, 0.05, 20.0), spec.tail_lift) } else { 1.0 }
+            let s = if q == 0 { sa } else { sb }
+            let rad2 = std.f64.exp(-2.0 * s)
+            let tail = std.f64.exp(-2.0 * s * nf)
+            let e = (1.0 - tail) / (1.0 - rad2)
+            for k in k0..=k1 {
+                if ear[k] <= 0.0 { continue }
+                let ar = re[k].to_f64(); let ai = im[k].to_f64()
+                let br = re[n - k].to_f64(); let bi = im[n - k].to_f64()
+                let (yr, yi) = if q == 0 { (0.5 * (ar + br), 0.5 * (ai - bi)) } else { (0.5 * (ai + bi), 0.5 * (br - ar)) }
+                let (sn, cs) = std.f64.sin_cos(4.0 * std.f64.PI * k.to_f64() / nf)
+                let dr = 1.0 - rad2 * cs; let di = -rad2 * sn
+                let g = (1.0 - tail) / (dr * dr + di * di)
+                let (_a, _b, en) = hf2_solve(0.5 * (e + g * dr), 0.5 * (e - g * dr), -0.5 * g * di, yr, -yi)
+                let score = en * ear[k] * tw
+                if score > best.e { best = Hf2Pick { w: std.f64.TAU * k.to_f64() / nf, s, e: score } }
+            }
+        }
+        d += 2
+    }
+    best
+}
+
+priv fn hf2_refine_ws(r: [f32], p: Hf2Pick, sr: f64, reach: f64, w_lo: f64, w_hi: f64, s_lo: f64, s_hi: f64) -> Hf2Pick {
+    let cur = p
+    cur.w = sounds.clamp_f64(cur.w, w_lo, w_hi)
+    cur.s = sounds.clamp_f64(cur.s, s_lo, s_hi)
+    let l = std.f64.ln(cur.s)
+    let dw = std.num.max(std.f64.TAU / HF2_N.to_f64(), cur.s) * reach
+    let dl = 0.75 * reach
+    let (e, _a, _b) = hf2_project(r, cur, sr)
+    cur.e = e
+    for _ in 0..22 {
+        let moved = false
+        for q in 0..4 {
+            let cw = if q == 0 { cur.w + dw } else if q == 1 { cur.w - dw } else { cur.w }
+            let cl = if q == 2 { l + dl } else if q == 3 { l - dl } else { l }
+            let cs = std.f64.exp(cl)
+            if !(cw >= w_lo && cw <= w_hi) || !(cs >= s_lo && cs <= s_hi) { continue }
+            let cand = Hf2Pick { w: cw, s: cs, dp: cur.dp, tau_p: cur.tau_p, atk: cur.atk, e: 0.0 }
+            let (ce, _x, _y) = hf2_project(r, cand, sr)
+            if ce > cur.e { cur.e = ce; cur.w = cw; cur.s = cs; l = cl; moved = true }
+        }
+        if !moved { dw *= 0.45; dl *= 0.5 }
+        if dl < 0.006 { break }
+    }
+    cur
+}
+
+/// Coarse-to-fine search for membrane tension-modulation pitch-drop `(dp, tau_p)` on a low/mid mode.
+priv fn hf2_fit_chirp(r: [f32], base: Hf2Pick, sr: f64, max_dp: f64, w_lo: f64, w_hi: f64, s_lo: f64, s_hi: f64) -> Hf2Pick {
+    let best = base
+    let dps: [f64; 6] = [0.08, 0.20, 0.45, 0.90, 1.65, 2.75]
+    let taus: [f64; 5] = [0.004, 0.009, 0.020, 0.045, 0.090]
+    let shifts: [f64; 2] = [0.0, 0.32]
+    for dp in dps {
+        if dp > max_dp { continue }
+        for tau in taus {
+            for sh in shifts {
+                let cw = sounds.clamp_f64(base.w / (1.0 + sh * dp), w_lo, w_hi)
+                let cand = Hf2Pick { w: cw, s: base.s, dp, tau_p: tau, atk: base.atk, e: 0.0 }
+                let (ce, _a, _b) = hf2_project(r, cand, sr)
+                if ce > best.e { best = cand; best.e = ce }
+            }
+        }
+    }
+    if best.dp <= 0.001 || best.e < base.e * 1.02 { return base }
+    // Coordinate-ascent refine (w, ln s, dp, ln tau_p).
+    let dw = std.num.max(std.f64.TAU / HF2_N.to_f64(), best.s) * 0.6 + best.w * 0.04
+    let dl = 0.28; let ddp = std.num.max(0.05, best.dp * 0.28); let dt = 0.35
+    let ls = std.f64.ln(best.s); let lt = std.f64.ln(best.tau_p)
+    for _ in 0..16 {
+        let moved = false
+        for q in 0..8 {
+            let cw = if q == 0 { best.w + dw } else if q == 1 { best.w - dw } else { best.w }
+            let cls = if q == 2 { ls + dl } else if q == 3 { ls - dl } else { ls }
+            let cdp = if q == 4 { best.dp + ddp } else if q == 5 { best.dp - ddp } else { best.dp }
+            let clt = if q == 6 { lt + dt } else if q == 7 { lt - dt } else { lt }
+            let cs = std.f64.exp(cls); let ct = std.f64.exp(clt)
+            if cw < w_lo || cw > w_hi || cs < s_lo || cs > s_hi || cdp < 0.0 || cdp > max_dp || ct < 0.001 || ct > 0.18 { continue }
+            let cand = Hf2Pick { w: cw, s: cs, dp: cdp, tau_p: ct, atk: best.atk, e: 0.0 }
+            let (ce, _a, _b) = hf2_project(r, cand, sr)
+            if ce > best.e { best = cand; best.e = ce; ls = cls; lt = clt; moved = true }
+        }
+        if !moved { dw *= 0.5; dl *= 0.5; ddp *= 0.5; dt *= 0.5 }
+        if dl < 0.015 { break }
+    }
+    if best.e < base.e * 1.02 { base } else { best }
+}
+
+/// Optional attack/bloom search for cymbal and resonant modes.
+priv fn hf2_fit_bloom(r: [f32], base: Hf2Pick, sr: f64) -> Hf2Pick {
+    let best = base
+    let t60 = HF2_LN1000 / (base.s * sr)
+    for ams in [0.002f64, 0.006, 0.014, 0.028, 0.055] {
+        if ams * 3.0 > t60 { continue }
+        let cand = Hf2Pick { w: base.w, s: base.s, dp: base.dp, tau_p: base.tau_p, atk: ams, e: 0.0 }
+        let (ce, _a, _b) = hf2_project(r, cand, sr)
+        if ce > best.e { best = cand; best.e = ce }
+    }
+    if best.e < base.e * 1.03 { base } else { best }
+}
+
+priv fn hf2_too_close(picks: [Hf2Pick], hz: f64, s: f64, sr: f64, spec: HitFitV2Spec, skip: u64) -> bool {
+    let gap = std.num.max(spec.min_gap_hz, spec.min_gap_rel * hz)
+    if gap <= 0.0 { return false }
+    let near: u64 = 0
+    for i in 0..picks.len() {
+        if i == skip { continue }
+        let phz = picks[i].w * sr / std.f64.TAU
+        let pg = std.num.max(gap, std.num.max(spec.min_gap_hz, spec.min_gap_rel * phz))
+        if (phz - hz).abs() < pg {
+            if !spec.two_stage { return true }
+            let ratio = if s > picks[i].s { s / picks[i].s } else { picks[i].s / s }
+            if ratio < 2.8 { return true }
+            near += 1
+            if near >= 2 { return true }
+        }
+    }
+    false
+}
+
+priv fn hf2_mask_gap(mut ear: Vec<f64>, hz: f64, sr: f64, spec: HitFitV2Spec) {
+    let gap = std.num.max(spec.min_gap_hz, spec.min_gap_rel * hz)
+    if gap <= 0.0 || ear.is_empty() { return }
+    let nf = HF2_N.to_f64(); let last = ear.len() - 1
+    let kc = sounds.clamp_f64(std.f64.round(hz * nf / sr), 0.0, last.to_f64()).to_u64()
+    let rad = sounds.clamp_f64(std.f64.ceil(gap * nf / sr), 1.0, std.num.max(1.0, last.to_f64())).to_u64()
+    let lo = if kc > rad { kc - rad } else { 0u64 }
+    let hi = if rad >= last - kc { last } else { kc + rad }
+    for k in lo..=hi { ear[k] = 0.0 }
+}
+
+/// Projects `r` onto a causal transient atom starting at `t0` with `HIT2_ATOM_ATK_S` rise.
+priv fn hf2_atom_proj(r: [f32], t0: u64, w: f64, s: f64, sr: f64) -> (f64, f64, f64) {
+    if t0 >= r.len() { return (0.0, 0.0, 0.0) }
+    let m = std.num.min(r.len() - t0, (6.0 / s).to_u64() + 12)
+    let rad = std.f64.exp(-s)
+    let ad = std.f64.exp(-1.0 / (sounds.HIT2_ATOM_ATK_S * sr))
+    let (sn, cs) = std.f64.sin_cos(w)
+    let tr = rad * cs; let ti = rad * sn
+    let zr: f64 = 1.0; let zi: f64 = 0.0; let am: f64 = 1.0
+    let pc: f64 = 0.0; let ps: f64 = 0.0; let cc: f64 = 0.0; let ss: f64 = 0.0; let c0: f64 = 0.0
+    for i in 0..m {
+        let e = 1.0 - am
+        let cr = zr * e; let ci = zi * e
+        let x = r[t0 + i].to_f64()
+        pc += x * cr; ps += x * ci; cc += cr * cr; ss += ci * ci; c0 += cr * ci
+        am *= ad
+        let q = zr * tr - zi * ti; zi = zr * ti + zi * tr; zr = q
+    }
+    let (a, b, en) = hf2_solve(cc, ss, c0, pc, ps)
+    (en, a, b)
+}
+
+priv fn hf2_atom_sub(mut r: Vec<f32>, t0: u64, w: f64, s: f64, sr: f64, a: f64, b: f64) {
+    if t0 >= r.len() { return }
+    let m = std.num.min(r.len() - t0, (12.0 / s).to_u64() + 12)
+    let rad = std.f64.exp(-s)
+    let ad = std.f64.exp(-1.0 / (sounds.HIT2_ATOM_ATK_S * sr))
+    let (sn, cs) = std.f64.sin_cos(w)
+    let tr = rad * cs; let ti = rad * sn
+    let zr: f64 = 1.0; let zi: f64 = 0.0; let am: f64 = 1.0
+    for i in 0..m {
+        r[t0 + i] = (r[t0 + i].to_f64() - (a * zr + b * zi) * (1.0 - am)).to_f32()
+        am *= ad
+        let q = zr * tr - zi * ti; zi = zr * ti + zi * tr; zr = q
+    }
+}
+
+/// Extracts `want` phase-coherent short transient atoms from the first `win_ms` of `(rl, rr)`.
+priv fn hf2_fit_atoms(mut rl: Vec<f32>, mut rr: Vec<f32>, use_r: bool, sr: f64, want: u64, win_ms: f64) -> Vec<HitAtomV2> {
+    let out: Vec<HitAtomV2> = []
+    if want == 0 || rl.len() < 64 { return out }
+    let max_t0 = std.num.min(rl.len() - 32, (sounds.clamp_f64(win_ms, 1.0, 11.5) * 0.001 * sr).to_u64())
+    let hop = std.num.max(4u64, (0.00025 * sr).to_u64())
+    let plan = sounds.FftPlan.new(HF2_ATOM_FFT)
+    let re: Vec<f32> = Vec.filled(HF2_ATOM_FFT, 0.0)
+    let im: Vec<f32> = Vec.filled(HF2_ATOM_FFT, 0.0)
+    let t60s: [f64; 4] = [0.00045, 0.0011, 0.0026, 0.0060]
+    let k0 = std.num.max(2u64, (160.0 * HF2_ATOM_FFT.to_f64() / sr).to_u64())
+    let k1 = std.num.min(HF2_ATOM_FFT / 2 - 2, (16500.0 * HF2_ATOM_FFT.to_f64() / sr).to_u64())
+    let ad = std.f64.exp(-1.0 / (sounds.HIT2_ATOM_ATK_S * sr))
+    let w_lo = std.f64.TAU * 120.0 / sr
+    let w_hi = std.f64.TAU * std.num.min(0.45 * sr, 17500.0) / sr
+    let s_lo = HF2_LN1000 / (0.012 * sr)
+    let s_hi = HF2_LN1000 / (0.00022 * sr)
+    for _ in 0..std.num.min(want, sounds.HIT2_MAX_ATOMS) {
+        let bt0: u64 = 0; let bw: f64 = 0.0; let bs: f64 = 0.0; let be: f64 = 0.0
+        let t0: u64 = 0
+        while t0 <= max_t0 {
+            for ti in 0..4 {
+                let s = HF2_LN1000 / (t60s[ti] * sr)
+                let rad = std.f64.exp(-s)
+                let g: f64 = 1.0; let am: f64 = 1.0; let norm: f64 = 1.0e-18
+                for i in 0..HF2_ATOM_FFT {
+                    let e = g * (1.0 - am)
+                    if t0 + i < rl.len() {
+                        let x = if use_r { rr[t0 + i] } else { rl[t0 + i] }
+                        re[i] = (x.to_f64() * e).to_f32()
+                    } else { re[i] = 0.0 }
+                    im[i] = 0.0
+                    norm += e * e
+                    g *= rad; am *= ad
+                }
+                plan.exec(mut re, mut im)
+                let inv = 2.0 / norm
+                for k in k0..=k1 {
+                    let p = (re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()) * inv
+                    if p > be { be = p; bt0 = t0; bw = std.f64.TAU * k.to_f64() / HF2_ATOM_FFT.to_f64(); bs = s }
+                }
+            }
+            t0 += hop
+        }
+        if !(be > 1.0e-10) { break }
+        let src = if use_r { rr.view_of() } else { rl.view_of() }
+        let (re_e, _a0, _b0) = hf2_atom_proj(src, bt0, bw, bs, sr)
+        be = re_e
+        let dt: i64 = std.num.max(1i64, (hop / 2).to_i64())
+        let dw = std.f64.TAU / HF2_ATOM_FFT.to_f64()
+        let dl = 0.35; let ls = std.f64.ln(bs)
+        for _ in 0..10 {
+            let moved = false
+            for q in 0..6 {
+                let ct_i = bt0.to_i64() + (if q == 0 { dt } else if q == 1 { -dt } else { 0i64 })
+                if ct_i < 0i64 || ct_i.to_u64() > max_t0 { continue }
+                let cw = if q == 2 { bw + dw } else if q == 3 { bw - dw } else { bw }
+                let cls = if q == 4 { ls + dl } else if q == 5 { ls - dl } else { ls }
+                let cs = std.f64.exp(cls)
+                if cw < w_lo || cw > w_hi || cs < s_lo || cs > s_hi { continue }
+                let (ce, _x, _y) = hf2_atom_proj(src, ct_i.to_u64(), cw, cs, sr)
+                if ce > be { be = ce; bt0 = ct_i.to_u64(); bw = cw; bs = cs; ls = cls; moved = true }
+            }
+            if !moved { dt = std.num.max(1i64, dt / 2); dw *= 0.5; dl *= 0.5 }
+        }
+        let (_el, al, bl) = hf2_atom_proj(rl.view_of(), bt0, bw, bs, sr)
+        let (_er, ar, br) = hf2_atom_proj(rr.view_of(), bt0, bw, bs, sr)
+        hf2_atom_sub(mut rl, bt0, bw, bs, sr, al, bl)
+        hf2_atom_sub(mut rr, bt0, bw, bs, sr, ar, br)
+        out.push(HitAtomV2 {
+            t0_s: bt0.to_f64() / sr, hz: bw * sr / std.f64.TAU, t60_s: HF2_LN1000 / (bs * sr),
+            amp: std.f64.sqrt(al * al + bl * bl), phase: std.f64.atan2(-bl, al),
+            amp_r: std.f64.sqrt(ar * ar + br * br), phase_r: std.f64.atan2(-br, ar),
+        })
+    }
+    out
+}
+
+/// Analyzes one recorded stereo hit into a [[HitFitV2]] parametric model.
+pub fn HitFitV2.analyze(buf: sounds.AudioBuffer, spec: HitFitV2Spec) -> HitFitV2 {
+    let rate = sounds.SampleRate.from_hz(buf.sample_rate) ?? sounds.SampleRate.studio()
+    let sr = rate.hz()
+    let n = buf.frames()
+    let l: Vec<f32> = Vec.filled(n, 0.0); let r: Vec<f32> = Vec.filled(n, 0.0)
+    let loudest: Vec<f32> = Vec.filled(n, 0.0)
+    let el: f64 = 0.0; let er: f64 = 0.0
+    for i in 0..n {
+        let a = if std.f32.is_finite(buf.samples[i * 2]) { buf.samples[i * 2] } else { 0.0 }
+        let b = if std.f32.is_finite(buf.samples[i * 2 + 1]) { buf.samples[i * 2 + 1] } else { 0.0 }
+        l[i] = a; r[i] = b; loudest[i] = std.num.max(a.abs(), b.abs())
+        el += a.to_f64() * a.to_f64(); er += b.to_f64() * b.to_f64()
+    }
+    let onset = hit2_find_onset(loudest.view_of(), sr)
+    let m = std.num.min(HF2_N, n - std.num.min(n, onset))
+    let xl: Vec<f32> = Vec.filled(m, 0.0); let xr: Vec<f32> = Vec.filled(m, 0.0)
+    for i in 0..m { xl[i] = l[onset + i]; xr[i] = r[onset + i] }
+    let use_r = er > el
+    let res = if use_r { xr.clone() } else { xl.clone() }
+    let plan = sounds.FftPlan.new(HF2_N)
+    let re: Vec<f32> = Vec.filled(HF2_N, 0.0); let im: Vec<f32> = Vec.filled(HF2_N, 0.0)
+    let w_lo = std.f64.TAU * 0.8 * std.num.max(15.0, spec.lo_hz) / sr
+    let w_hi = std.f64.TAU * std.num.min(0.4599 * sr, std.num.max(spec.lo_hz, 1.15 * spec.hi_hz)) / sr
+    let s_lo = HF2_LN1000 / (std.num.max(0.01, spec.t60_max_s) * sr)
+    let s_hi = HF2_LN1000 / (sounds.clamp_f64(spec.t60_min_s, 0.0015, 2.0) * sr)
+    let ear = hf2_weights(plan, res.view_of(), sr, spec, mut re, mut im)
+    let picks: Vec<Hf2Pick> = []; let amps: Vec<(f64, f64)> = []
+    let want = std.num.min(spec.modes, sounds.HIT2_MAX_MODES)
+    let max_tries = want * 4 + 16; let tries: u64 = 0; let n_chirped: u64 = 0
+    while picks.len() < want && tries < max_tries {
+        tries += 1
+        let p = hf2_scan(plan, res.view_of(), sr, spec, ear.view_of(), mut re, mut im)
+        if !(p.e > 0.0) { break }
+        let q = hf2_refine_ws(res.view_of(), p, sr, 0.5, w_lo, w_hi, s_lo, s_hi)
+        let q_hz = q.w * sr / std.f64.TAU
+        if n_chirped < spec.chirp_modes && q_hz <= spec.chirp_max_hz && spec.chirp_max_dp > 0.01 {
+            let qc = hf2_fit_chirp(res.view_of(), q, sr, spec.chirp_max_dp, w_lo, w_hi, s_lo, s_hi)
+            if qc.dp > 0.001 { q = qc; n_chirped += 1 }
+        }
+        if spec.bloom_modes { q = hf2_fit_bloom(res.view_of(), q, sr) }
+        let fhz = q.w * sr / std.f64.TAU
+        if hf2_too_close(picks.view_of(), fhz, q.s, sr, spec, picks.len()) {
+            hf2_mask_gap(mut ear, p.w * sr / std.f64.TAU, sr, spec)
+            continue
+        }
+        let (_e, a, b) = hf2_project(res.view_of(), q, sr)
+        hf2_subtract(mut res, q, sr, a, b)
+        if !spec.two_stage { hf2_mask_gap(mut ear, fhz, sr, spec) }
+        picks.push(q); amps.push((a, b))
+    }
+    // Re-settle modes against neighbors.
+    for _ in 0..spec.cycles {
+        for i in 0..picks.len() {
+            let (a, b) = amps[i]
+            hf2_subtract(mut res, picks[i], sr, -a, -b)
+            let q = hf2_refine_ws(res.view_of(), picks[i], sr, 0.14, w_lo, w_hi, s_lo, s_hi)
+            let kept = if hf2_too_close(picks.view_of(), q.w * sr / std.f64.TAU, q.s, sr, spec, i) { picks[i] } else { q }
+            let (_e, c, d) = hf2_project(res.view_of(), kept, sr)
+            hf2_subtract(mut res, kept, sr, c, d)
+            picks[i] = kept; amps[i] = (c, d)
+        }
+    }
+    // Exact Gauss-Seidel joint amplitude solve on both L and R (handles chirps, bloom, and two-stage).
+    let rl = xl.clone(); let rr = xr.clone()
+    let al: Vec<(f64, f64)> = Vec.filled(picks.len(), (0.0, 0.0))
+    let ar: Vec<(f64, f64)> = Vec.filled(picks.len(), (0.0, 0.0))
+    for _ in 0..3 {
+        for i in 0..picks.len() {
+            let (la, lb) = al[i]
+            if la != 0.0 || lb != 0.0 { hf2_subtract(mut rl, picks[i], sr, -la, -lb) }
+            let (_el, nla, nlb) = hf2_project(rl.view_of(), picks[i], sr)
+            hf2_subtract(mut rl, picks[i], sr, nla, nlb); al[i] = (nla, nlb)
+            let (ra, rb) = ar[i]
+            if ra != 0.0 || rb != 0.0 { hf2_subtract(mut rr, picks[i], sr, -ra, -rb) }
+            let (_er, nra, nrb) = hf2_project(rr.view_of(), picks[i], sr)
+            hf2_subtract(mut rr, picks[i], sr, nra, nrb); ar[i] = (nra, nrb)
+        }
+    }
+    let modes: Vec<HitModeV2> = []
+    let dom_e: f64 = 0.0; let dom_hz: f64 = 100.0; let dom_t60: f64 = 0.2
+    for i in 0..picks.len() {
+        let (a, b) = al[i]; let (c, d) = ar[i]
+        let hz = picks[i].w * sr / std.f64.TAU
+        let t60 = HF2_LN1000 / (picks[i].s * sr)
+        let am_l = std.f64.sqrt(a * a + b * b); let am_r = std.f64.sqrt(c * c + d * d)
+        let me = (am_l * am_l + am_r * am_r) * t60
+        if me > dom_e { dom_e = me; dom_hz = hz; dom_t60 = t60 }
+        modes.push(HitModeV2 {
+            hz, t60_s: t60, amp: am_l, phase: std.f64.atan2(-b, a),
+            amp_r: am_r, phase_r: std.f64.atan2(-d, c),
+            dp: picks[i].dp, tau_p_s: picks[i].tau_p, atk_s: picks[i].atk,
+        })
+    }
+    let e0: f64 = 1.0e-20; let e_after_m: f64 = 0.0; let early: f64 = 0.0
+    let first = std.num.min(m, rate.frames(0.1))
+    for i in 0..m {
+        let e = 0.5 * (xl[i].to_f64() * xl[i].to_f64() + xr[i].to_f64() * xr[i].to_f64())
+        e0 += e
+        e_after_m += 0.5 * (rl[i].to_f64() * rl[i].to_f64() + rr[i].to_f64() * rr[i].to_f64())
+        if i < first { early += e }
+    }
+    let atoms = hf2_fit_atoms(mut rl, mut rr, use_r, sr, spec.atoms, spec.atom_win_ms)
+    let e_after_a: f64 = 0.0
+    for i in 0..m { e_after_a += 0.5 * (rl[i].to_f64() * rl[i].to_f64() + rr[i].to_f64() * rr[i].to_f64()) }
+    let (noise_db, icc, balance_db, cent) = hf2_analyze_noise(xl.view_of(), xr.view_of(), rl.view_of(), rr.view_of(), mut modes, rate, spec)
+    let (wm, wd, wam, wam_hz) = if spec.fit_wire { hf2_measure_wire(rl.view_of(), rr.view_of(), rate) } else { (0.0f64, 0.25f64, 0.0f64, 200.0f64) }
+    let (sh_a, sh_hz) = if spec.fit_shimmer { hf2_measure_shimmer(rl.view_of(), rr.view_of(), rate) } else { (0.0f64, 16.0f64) }
+    let loud_db = 10.0 * std.f64.log10(std.num.max(1.0e-12, early / std.num.max(1u64, first).to_f64()))
+    HitFitV2 {
+        modes, atoms, noise_db, icc, balance_db, loud_db,
+        tonal: sounds.clamp_f64(1.0 - e_after_m / e0, 0.0, 1.0),
+        atom_share: sounds.clamp_f64((e_after_m - e_after_a) / e0, 0.0, 1.0),
+        onset, wire_mix: wm, wire_dens: wd, wire_am: wam, wire_am_hz: wam_hz,
+        shimmer_amt: sh_a, shimmer_hz: sh_hz, centroid_hz: cent, dom_hz, dom_t60_s: dom_t60,
+    }
+}

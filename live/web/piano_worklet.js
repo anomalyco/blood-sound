@@ -524,8 +524,8 @@ class BloodPianoProcessor extends AudioWorkletProcessor {
       this._writeEvent(nev++, ev.offset, ev.kind, ev.data1, ev.data2, ev.flags, ev.value);
     }
 
-    const hasPerf = typeof performance !== "undefined" && typeof performance.now === "function";
-    const t0 = hasPerf ? performance.now() : 0;
+    const hasPerf = typeof globalThis.performance !== "undefined" && typeof globalThis.performance.now === "function";
+    const t0 = hasPerf ? globalThis.performance.now() : Date.now();
     let rc = 0;
     try {
       rc = this.ex.bs_piano_process(this.handle, this.evPtr, nev, this.lPtr, frames, this.rPtr, frames, this.pkPtr);
@@ -536,7 +536,8 @@ class BloodPianoProcessor extends AudioWorkletProcessor {
       this.port.postMessage({ type: "error", reason: String(err), trap: this._trapCode() });
       return true;
     }
-    const dt = hasPerf ? performance.now() - t0 : 0;
+    const rawDt = (hasPerf ? globalThis.performance.now() : Date.now()) - t0;
+    const dt = rawDt > 0 ? rawDt : 0;
     this._refreshViews();
     const trap = this._trapCode();
     if (rc !== 0 || trap !== 0) {
