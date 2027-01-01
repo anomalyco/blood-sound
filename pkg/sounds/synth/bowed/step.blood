@@ -32,13 +32,14 @@ priv fn ars_psync_gate4(
 @budget(max_heap_allocs: 0)
 priv fn ars_sum_mono_bw(
     mut v: ArsBowedVoice,
-    nq: u64,
+    nq_in: u64,
     vc_in: simd<f32, 4>,
     vs_in: simd<f32, 4>,
     c4: f32,
     s4: f32,
     fg: [simd<f32, 4>; 4],
 ) -> f32 {
+    let nq = if nq_in > 64u64 { 64u64 } else { nq_in }
     let r4c = std.simd.f32x4.splat(c4)
     let r4s = std.simd.f32x4.splat(s4)
     let c8 = c4 * c4 - s4 * s4
@@ -319,9 +320,140 @@ priv struct ArsChairMix {
     pan_rt: f32
 }
 
+/// Hoisted per-sub-block 4-band pitch-sync gate vectors (matches `ars_psync_gate4` bit-for-bit).
+priv struct ArsPsync4 {
+    pcr: simd<f32, 4>
+    pci: simd<f32, 4>
+    c2r: simd<f32, 4>
+    c2i: simd<f32, 4>
+    g1: simd<f32, 4>
+    g2: simd<f32, 4>
+    pn: simd<f32, 4>
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_psync4_load(v: ArsBowedVoice, base: u64) -> ArsPsync4 {
+    let pcr = std.simd.f32x4.from_array([v.ps_cr[base], v.ps_cr[base + 1], v.ps_cr[base + 2], v.ps_cr[base + 3]])
+    let pci = std.simd.f32x4.from_array([v.ps_ci[base], v.ps_ci[base + 1], v.ps_ci[base + 2], v.ps_ci[base + 3]])
+    ArsPsync4 {
+        pcr, pci,
+        c2r: pcr * pcr - pci * pci,
+        c2i: std.simd.f32x4.splat(2.0) * pcr * pci,
+        g1: std.simd.f32x4.from_array([v.ps1_g[base], v.ps1_g[base + 1], v.ps1_g[base + 2], v.ps1_g[base + 3]]),
+        g2: std.simd.f32x4.from_array([v.ps2_g[base], v.ps2_g[base + 1], v.ps2_g[base + 2], v.ps2_g[base + 3]]),
+        pn: std.simd.f32x4.from_array([v.pn_g[base], v.pn_g[base + 1], v.pn_g[base + 2], v.pn_g[base + 3]]),
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_psync4_eval(p: ArsPsync4, zr: f32, zi: f32, z2r: f32, z2i: f32) -> [f32; 4] {
+    let p1 = std.simd.f32x4.splat(zr) * p.pcr - std.simd.f32x4.splat(zi) * p.pci
+    let p2 = std.simd.f32x4.splat(z2r) * p.c2r - std.simd.f32x4.splat(z2i) * p.c2i
+    let g = std.simd.f32x4.splat(1.0) + p.g1 * p1 + p.g2 * p2
+    let fl = std.simd.f32x4.splat(0.02)
+    std.simd.f32x4.to_array(std.simd.f32x4.select(g > fl, g, fl) * p.pn)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_bow_trans_idle(v: ArsBowedVoice) -> bool {
+    !(v.bite_env > 1.0e-4 && v.bite_g > 1.0e-6)
+        && !(v.thump_env > 1.0e-4)
+        && !(v.bounce_g > 1.0e-6)
+        && !(v.lift_kiss > 2.0e-5)
+}
+
+/// Steps one sample inside a transient-idle `<= 16`-sample span where `h4_life_step_bw` (if due
+/// at `k == 0`) and `ars_nb_step_groups_block` have already run. Bit-identical to `ars_bow_step`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_bow_step_quiet(
+    mut v: ArsBowedVoice,
+    want_side: bool,
+    ps0: ArsPsync4,
+    ps4: ArsPsync4,
+    gs_buf: [f32; 128],
+    go: u64,
+    nq_in: u64,
+) -> (f32, f32, f32, f32) {
+    let nq_c = if nq_in > 64u64 { 64u64 } else { nq_in }
+    let c1 = v.rc; let s1 = v.rs
+    v.rc = c1 * v.dc - s1 * v.ds
+    v.rs = c1 * v.ds + s1 * v.dc
+    v.phi += v.dphi
+    if v.phi >= std.f64.TAU { v.phi -= std.f64.TAU }
+
+    let c2 = c1 * c1 - s1 * s1; let s2 = 2.0 * s1 * c1
+    let c3 = c2 * c1 - s2 * s1; let s3 = s2 * c1 + c2 * s1
+    let c4 = c2 * c2 - s2 * s2; let s4 = 2.0 * s2 * c2
+
+    let pg4 = ars_psync4_eval(ps4, c1, s1, c2, s2)
+    let vc = std.simd.f32x4.from_array([c1, c2, c3, c4])
+    let vs = std.simd.f32x4.from_array([s1, s2, s3, s4])
+    let tone: f32 = 0.0
+    let side: f32 = 0.0
+    if v.bw_on {
+        for bg in 0..H4_BW_GROUPS {
+            v.life.h4.bw_cur[bg] = v.life.h4.bw_cur[bg] + v.life.h4.bw_d[bg]
+        }
+        let fg: [simd<f32, 4>; 4] = [
+            std.simd.f32x4.splat(pg4[0]), std.simd.f32x4.splat(pg4[1]),
+            std.simd.f32x4.splat(pg4[2]), std.simd.f32x4.splat(pg4[3]),
+        ]
+        if !want_side {
+            tone = ars_sum_mono_bw(mut v, nq_c, vc, vs, c4, s4, fg)
+        } else {
+            let (tm_s, sd_s) = ars_sum_side_bw(mut v, nq_c, vc, vs, c4, s4, fg)
+            tone = tm_s; side = sd_s
+        }
+    } else {
+        let r4c = std.simd.f32x4.splat(c4); let r4s = std.simd.f32x4.splat(s4)
+        let z4 = std.simd.f32x4.splat(0.0)
+        let am = z4; let asd = z4
+        for q in 0..nq_c {
+            let ac = v.ac[q] + v.dac[q]; let as_ = v.as_[q] + v.das[q]
+            v.ac[q] = ac; v.as_[q] = as_
+            am = am + ft_mul_add4(ac, vc, as_ * vs)
+            if want_side { asd = ft_mul_add4(as_ * vc - ac * vs, v.sw[q], asd) }
+            let tvc = vc * r4c - vs * r4s
+            vs = ft_mul_add4(vc, r4s, vs * r4c)
+            vc = tvc
+        }
+        tone = std.simd.f32x4.reduce_add(am)
+        if want_side { side = std.simd.f32x4.reduce_add(asd) }
+    }
+
+    let pg0 = ars_psync4_eval(ps0, c1, s1, c2, s2)
+    let g0 = go & 120u64
+    let rosin = gs_buf[g0] * pg0[0] + gs_buf[g0 + 1] * pg0[1] + gs_buf[g0 + 2] * pg0[2] + gs_buf[g0 + 3] * pg0[3]
+        + gs_buf[g0 + 4] * pg4[0] + gs_buf[g0 + 5] * pg4[1] + gs_buf[g0 + 6] * pg4[2] + gs_buf[g0 + 7] * pg4[3]
+    let exc = if v.stac_body_g > 1.0e-4 { tone * v.stac_body_g } else { 0.0 }
+    let y = tone + rosin
+    v.last_y = y
+    let av = y.abs()
+    if av > v.level_est { v.level_est = av } else { v.level_est *= v.level_dec }
+    v.age = v.age.wrapping_add(1u64)
+    if v.releasing { v.rel_age = v.rel_age.wrapping_add(1u64) }
+    (tone, side, rosin, exc)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_bow_prep_quiet_chunk(mut v: ArsBowedVoice, rem: u64, mut gs_buf: [f32; 128]) -> u64 {
+    let lim = if v.bw_on {
+        let ph = v.age & 15u64
+        if ph == 0u64 { h4_life_step_bw(mut v.life.h4, mut v.rng); 16u64 } else { 16u64 - ph }
+    } else { 16u64 }
+    let cnt = if rem < lim { rem } else { lim }
+    ars_nb_step_groups_block(mut v.nbank, mut v.rng, cnt, mut gs_buf)
+    cnt
+}
+
 /// Renders `lo..hi` samples of one active ensemble chair into `(bl_l, bl_r, bl_ex)` so the voice's
-/// ~16 KB state stays resident in L1d across the full sub-block (exact same summation order as
-/// sample-outer rendering, preserving sub-block bit-identity).
+/// state stays resident in L1d across the full sub-block, using quad-outer 16-sample noise-bank
+/// chunks whenever transient exciters are idle (exact 0-bitdiff and sub-block bit-identical).
 @budget(max_heap_allocs: 0)
 priv fn ars_bow_add_chair_block(
     mut v: ArsBowedVoice,
@@ -338,22 +470,44 @@ priv fn ars_bow_add_chair_block(
     let sbm_h = mix.sbm * 0.5
     let g = mix.gain
     let lm: f32 = 0.0
-    for i in lo..hi {
-        let (m, _sd, r, ex) = ars_bow_step(mut v, false)
-        lm = m * 0.90 + r * 0.92
-        let y = lm * g
-        pl += (mix.pan_lt - pl) * mix.pan_a
-        pr += (mix.pan_rt - pr) * mix.pan_a
-        bl_l[i] += y * pl
-        bl_r[i] += y * pr
-        bl_ex[i] += (ex + m * mix.sbm + r * sbm_h) * g
+    let ps0 = ars_psync4_load(v, 0u64)
+    let ps4 = ars_psync4_load(v, 4u64)
+    let nq = if v.act_quads < v.n_quads { v.act_quads } else { v.n_quads }
+    let nq_c = if nq > 64u64 { 64u64 } else { nq }
+    let gs_buf: [f32; 128] = [0.0; 128]
+    let i = lo
+    while i < hi {
+        if ars_bow_trans_idle(v) {
+            let cnt = ars_bow_prep_quiet_chunk(mut v, hi - i, mut gs_buf)
+            for k in 0..cnt {
+                let (m, _sd, r, ex) = ars_bow_step_quiet(mut v, false, ps0, ps4, gs_buf, k * 8u64, nq_c)
+                lm = m * 0.90 + r * 0.92
+                let y = lm * g
+                pl += (mix.pan_lt - pl) * mix.pan_a
+                pr += (mix.pan_rt - pr) * mix.pan_a
+                bl_l[i + k] += y * pl
+                bl_r[i + k] += y * pr
+                bl_ex[i + k] += (ex + m * mix.sbm + r * sbm_h) * g
+            }
+            i += cnt
+        } else {
+            let (m, _sd, r, ex) = ars_bow_step(mut v, false)
+            lm = m * 0.90 + r * 0.92
+            let y = lm * g
+            pl += (mix.pan_lt - pl) * mix.pan_a
+            pr += (mix.pan_rt - pr) * mix.pan_a
+            bl_l[i] += y * pl
+            bl_r[i] += y * pr
+            bl_ex[i] += (ex + m * mix.sbm + r * sbm_h) * g
+            i += 1u64
+        }
     }
     pan_l = pl; pan_r = pr
     lm
 }
 
 /// Renders `lo..hi` samples of one active `SoloString` voice into `(bl_tm, bl_ts, bl_rn, bl_ex)`
-/// in voice-outer order, preserving exact `vi = 0..nv` summation order and sub-block bit-identity.
+/// in voice-outer order with quad-outer 16-sample noise-bank chunks when transient exciters are idle.
 @budget(max_heap_allocs: 0)
 priv fn ars_bow_add_solo_block(
     mut v: ArsBowedVoice,
@@ -365,9 +519,25 @@ priv fn ars_bow_add_solo_block(
     mut bl_rn: [f32; 64],
     mut bl_ex: [f32; 64],
 ) {
-    for i in lo..hi {
-        let (m, sd, r, e) = ars_bow_step(mut v, want_side)
-        bl_tm[i] += m; bl_ts[i] += sd; bl_rn[i] += r; bl_ex[i] += e
+    let ps0 = ars_psync4_load(v, 0u64)
+    let ps4 = ars_psync4_load(v, 4u64)
+    let nq = if v.act_quads < v.n_quads { v.act_quads } else { v.n_quads }
+    let nq_c = if nq > 64u64 { 64u64 } else { nq }
+    let gs_buf: [f32; 128] = [0.0; 128]
+    let i = lo
+    while i < hi {
+        if ars_bow_trans_idle(v) {
+            let cnt = ars_bow_prep_quiet_chunk(mut v, hi - i, mut gs_buf)
+            for k in 0..cnt {
+                let (m, sd, r, e) = ars_bow_step_quiet(mut v, want_side, ps0, ps4, gs_buf, k * 8u64, nq_c)
+                bl_tm[i + k] += m; bl_ts[i + k] += sd; bl_rn[i + k] += r; bl_ex[i + k] += e
+            }
+            i += cnt
+        } else {
+            let (m, sd, r, e) = ars_bow_step(mut v, want_side)
+            bl_tm[i] += m; bl_ts[i] += sd; bl_rn[i] += r; bl_ex[i] += e
+            i += 1u64
+        }
     }
 }
 

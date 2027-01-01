@@ -101,6 +101,17 @@ priv fn skb_ramp_tick(mut r: SkbRamp) -> f32 {
     r.cur
 }
 
+/// Advances `r` by `n` samples, returning immediately when already settled (exact `skb_ramp_tick` parity).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_ramp_skip(mut r: SkbRamp, n: u64) {
+    if r.left == 0u32 { return }
+    for _ in 0..n {
+        if r.left == 0u32 { break }
+        let _ = skb_ramp_tick(mut r)
+    }
+}
+
 /// 4-wide SIMD parallel bandpass body-mode bank (coupled-form resonator, plain `a * b + c`).
 /// Stereo weights allow subtle, mono-safe acoustic radiation spread across L and R.
 priv struct SkbMode4 {
@@ -308,18 +319,8 @@ priv fn skb_room_process(mut rm: SkbRoom, ctx: ProcessContext, mut out: StereoBl
     }
 }
 
-/// Exact phase delay (in samples) of one-pole LP `y[n] = (1 - p) x[n] + p y[n - 1]` at `omega`.
-@inline
-@budget(max_heap_allocs: 0)
-priv fn skb_pole_phase_delay(p: f32, omega: f64) -> f64 {
-    let pf = clamp_f64(p.to_f64(), 0.0, 0.9999)
-    if !(omega > 1.0e-9) { return pf / (1.0 - pf + 1.0e-12) }
-    let (sn, cs) = std.f64.sin_cos(omega)
-    std.f64.atan2(pf * sn, 1.0 - pf * cs) / omega
-}
-
 /// Tuning parameters passed to `skb_wg_tune` (32 bytes, `Copy`).
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct SkbWgTune {
     hz: f32 = 82.4
     t60_s: f32 = 4.5
@@ -331,20 +332,48 @@ priv struct SkbWgTune {
     mute: f32 = 0.0
 }
 
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_lin_tap(mask: u64, delay: f32) -> (u64, f32) {
+    let dc = clamp_f32(delay, 0.0, (mask - 1).to_f32())
+    let i = std.f32.floor(dc).to_u64()
+    (i, dc - i.to_f32())
+}
+
 /// Single phase-delay-compensated stiff-string digital waveguide with 2 first-order dispersion
 /// allpasses, frequency-dependent one-pole damping, and dual-pickup standing-wave comb taps.
+/// Precomputes exact Lagrange3 and linear-tap indices/weights on tune to avoid per-sample `floor`.
 priv struct SkbWg {
     dl: RateDelay = RateDelay.new()
     ap1: RateAllpass1 = RateAllpass1.new(0.0)
     ap2: RateAllpass1 = RateAllpass1.new(0.0)
     lp_z: f32 = 0.0
     lp_p: f32 = 0.2
+    lp_1mp: f32 = 0.8
     loop_g: f32 = 0.998
     delay_s: f64 = 400.0
     period_s: f64 = 400.0
     tap_n: f32 = 96.0
     tap_b: f32 = 34.0
     tap_ap: f32 = 4.0
+    lag_i: u64 = 2
+    lag_c0: f32 = 0.0
+    lag_c1: f32 = 1.0
+    lag_c2: f32 = 0.0
+    lag_c3: f32 = 0.0
+    tn_i: u64 = 1
+    tn_f: f32 = 0.0
+    tb_i: u64 = 1
+    tb_f: f32 = 0.0
+    tna_i: u64 = 1
+    tna_f: f32 = 0.0
+    tba_i: u64 = 1
+    tba_f: f32 = 0.0
+    lag_ok: bool = false
+    has_ap: bool = false
+    tuned: bool = false
+    last_sr: u32 = 0u32
+    last_cfg: SkbWgTune = SkbWgTune {}
     dc_z: f32 = 0.0
     energy: f32 = 0.0
 }
@@ -362,11 +391,15 @@ priv fn skb_wg_reset(mut w: SkbWg) {
     w.lp_z = 0.0
     w.dc_z = 0.0
     w.energy = 0.0
+    w.tuned = false
 }
 
 /// Recomputes exact loop delay, damping gain, dispersion, and pickup tap offsets for `cfg`.
 @budget(max_heap_allocs: 0)
 priv fn skb_wg_tune(mut w: SkbWg, rate: SampleRate, cfg: SkbWgTune) {
+    let sr_u = rate.hz_u32()
+    if w.tuned && w.last_sr == sr_u && cfg == w.last_cfg { return }
+    w.tuned = true; w.last_sr = sr_u; w.last_cfg = cfg
     let sr = rate.hz()
     let f = clamp_f64(cfg.hz.to_f64(), SKB_MIN_HZ.to_f64(), std.num.min(SKB_MAX_HZ.to_f64(), 0.22 * sr))
     let period = sr / f
@@ -378,8 +411,11 @@ priv fn skb_wg_tune(mut w: SkbWg, rate: SampleRate, cfg: SkbWgTune) {
     w.ap1.set(da)
     w.ap2.set(da)
     w.lp_p = p
+    w.lp_1mp = 1.0 - p
 
-    let pd_lp = skb_pole_phase_delay(p, omega)
+    let (sn, cs) = std.f64.sin_cos(omega)
+    let pfc = clamp_f64(p.to_f64(), 0.0, 0.9999)
+    let pd_lp = if !(omega > 1.0e-9) { pfc / (1.0 - pfc + 1.0e-12) } else { std.f64.atan2(pfc * sn, 1.0 - pfc * cs) / omega }
     let pd_ap = 2.0 * RateAllpass1.phase_delay(da, omega)
     let max_d = if w.dl.cap() > 8 { (w.dl.cap() - 6).to_f64() } else { 8.0 }
     // `read_lagrange3(d)` before `write` adds 1 sample of unit delay around the loop.
@@ -390,7 +426,6 @@ priv fn skb_wg_tune(mut w: SkbWg, rate: SampleRate, cfg: SkbWgTune) {
     let target_g = std.f64.exp(-6.907755278982137 / (t60 * f))
     // Compensate slight one-pole LP attenuation at f0 so fundamental T60 stays faithful.
     let pf = p.to_f64()
-    let (sn, cs) = std.f64.sin_cos(omega)
     let den = std.f64.sqrt((1.0 - pf * cs) * (1.0 - pf * cs) + (pf * sn) * (pf * sn))
     let lp_mag = (1.0 - pf) / (den + 1.0e-12)
     let g = if lp_mag > 0.25 { target_g / lp_mag } else { target_g }
@@ -400,16 +435,51 @@ priv fn skb_wg_tune(mut w: SkbWg, rate: SampleRate, cfg: SkbWgTune) {
     w.tap_n = clamp_f32(cfg.pos_neck * 0.95 * pf32, 1.0, pf32 - 2.0)
     w.tap_b = clamp_f32(cfg.pos_bridge * 0.95 * pf32, 1.0, pf32 - 2.0)
     w.tap_ap = clamp_f32(cfg.aperture * pf32, 0.0, 12.0)
+    w.has_ap = w.tap_ap > 0.35
+    let mask = w.dl.mask
+    if w.dl.buf.len() >= 4 && w.delay_s >= 1.0 {
+        let max_ld = (mask - 2).to_f64()
+        let dc = if w.delay_s > max_ld { max_ld } else { w.delay_s }
+        let li = std.f64.floor(dc).to_u64()
+        let lf = (dc - li.to_f64()).to_f32()
+        let fm1 = lf - 1.0; let fm2 = lf - 2.0; let fp1 = lf + 1.0
+        w.lag_i = li
+        w.lag_c0 = -lf * fm1 * fm2 * (1.0 / 6.0)
+        w.lag_c1 = fp1 * fm1 * fm2 * 0.5
+        w.lag_c2 = -fp1 * lf * fm2 * 0.5
+        w.lag_c3 = fp1 * lf * fm1 * (1.0 / 6.0)
+        let (ni, nf) = skb_lin_tap(mask, w.tap_n); w.tn_i = ni; w.tn_f = nf
+        let (bi, bf) = skb_lin_tap(mask, w.tap_b); w.tb_i = bi; w.tb_f = bf
+        if w.has_ap {
+            let (nai, naf) = skb_lin_tap(mask, w.tap_n + w.tap_ap); w.tna_i = nai; w.tna_f = naf
+            let (bai, baf) = skb_lin_tap(mask, w.tap_b + w.tap_ap); w.tba_i = bai; w.tba_f = baf
+        }
+        w.lag_ok = true
+    } else {
+        w.lag_ok = false
+    }
 }
 
 /// Steps the waveguide one sample, returning `(neck_pu, bridge_pu, raw_loop)`.
 /// `buzz_amt` and `buzz_gap` apply a smooth one-sided fingerboard/fret soft-contact reflection.
 @inline
+@overflow(wrap)
 @budget(max_heap_allocs: 0)
 priv fn skb_wg_step(mut w: SkbWg, exc: f32, buzz_amt: f32, buzz_gap: f32) -> (f32, f32, f32) {
-    let raw = w.dl.read_lagrange3(w.delay_s)
+    let mask = w.dl.mask
+    let h0 = w.dl.head
+    let raw = if w.lag_ok {
+        let li = w.lag_i
+        let x0 = w.dl.buf[(h0 - (li - 1)) & mask]
+        let x1 = w.dl.buf[(h0 - li) & mask]
+        let x2 = w.dl.buf[(h0 - (li + 1)) & mask]
+        let x3 = w.dl.buf[(h0 - (li + 2)) & mask]
+        w.lag_c0 * x0 + w.lag_c1 * x1 + w.lag_c2 * x2 + w.lag_c3 * x3
+    } else {
+        w.dl.read_lagrange3(w.delay_s)
+    }
     // One-pole loss filter + 2-stage dispersion allpass.
-    let lp = (1.0 - w.lp_p) * raw + w.lp_p * w.lp_z
+    let lp = w.lp_1mp * raw + w.lp_p * w.lp_z
     w.lp_z = lp
     let d1 = w.ap1.step(lp)
     let d2 = w.ap2.step(d1)
@@ -428,19 +498,31 @@ priv fn skb_wg_step(mut w: SkbWg, exc: f32, buzz_amt: f32, buzz_gap: f32) -> (f3
     // Ultra-gentle mean bleed prevents asymmetric barrier from latching DC inside the loop.
     w.dc_z = w.dc_z + 0.00008 * (out_s - w.dc_z)
     let clean = clamp_f32(out_s - w.dc_z, -2.5, 2.5)
-    w.dl.write(clean)
-
-    // Standing-wave pickup comb: difference between bridge-end and pickup-offset taps,
-    // with optional aperture averaging for wider soapbar/humbucking coils.
     let y0 = clean
-    let yn = y0 - 0.72 * w.dl.read_lin(w.tap_n)
-    let yb = y0 - 0.80 * w.dl.read_lin(w.tap_b)
-    let (pn, pb) = if w.tap_ap > 0.35 {
-        let yna = y0 - 0.72 * w.dl.read_lin(w.tap_n + w.tap_ap)
-        let yba = y0 - 0.80 * w.dl.read_lin(w.tap_b + w.tap_ap)
-        (0.5 * (yn + yna), 0.5 * (yb + yba))
+    let (pn, pb) = if w.lag_ok {
+        let h1 = (h0 + 1) & mask
+        w.dl.head = h1
+        w.dl.buf[h1] = clean
+        let n0 = w.dl.buf[(h1 - w.tn_i) & mask]; let n1 = w.dl.buf[(h1 - w.tn_i - 1) & mask]
+        let b0 = w.dl.buf[(h1 - w.tb_i) & mask]; let b1 = w.dl.buf[(h1 - w.tb_i - 1) & mask]
+        let yn = y0 - 0.72 * (n0 + w.tn_f * (n1 - n0))
+        let yb = y0 - 0.80 * (b0 + w.tb_f * (b1 - b0))
+        if w.has_ap {
+            let na0 = w.dl.buf[(h1 - w.tna_i) & mask]; let na1 = w.dl.buf[(h1 - w.tna_i - 1) & mask]
+            let ba0 = w.dl.buf[(h1 - w.tba_i) & mask]; let ba1 = w.dl.buf[(h1 - w.tba_i - 1) & mask]
+            let yna = y0 - 0.72 * (na0 + w.tna_f * (na1 - na0))
+            let yba = y0 - 0.80 * (ba0 + w.tba_f * (ba1 - ba0))
+            (0.5 * (yn + yna), 0.5 * (yb + yba))
+        } else { (yn, yb) }
     } else {
-        (yn, yb)
+        w.dl.write(clean)
+        let yn = y0 - 0.72 * w.dl.read_lin(w.tap_n)
+        let yb = y0 - 0.80 * w.dl.read_lin(w.tap_b)
+        if w.tap_ap > 0.35 {
+            let yna = y0 - 0.72 * w.dl.read_lin(w.tap_n + w.tap_ap)
+            let yba = y0 - 0.80 * w.dl.read_lin(w.tap_b + w.tap_ap)
+            (0.5 * (yn + yna), 0.5 * (yb + yba))
+        } else { (yn, yb) }
     }
     let e = clean * clean
     w.energy = w.energy * 0.9992 + e * 0.0008
