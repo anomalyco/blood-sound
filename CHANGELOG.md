@@ -4,7 +4,7 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
-Targets Blood `0.0.29`. Expands the catalog to 89 instruments across 11 families (79 in `Piece` and
+Targets Blood `0.0.29`. Expands the catalog to 90 instruments across 11 families (80 in `Piece` and
 10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
 notes.
 
@@ -25,6 +25,9 @@ notes.
 - **Erhu:** `erhu`, the Chinese two-string fiddle from D4 up, fitted from CC0 1.0 sfzinstruments
   erhu recordings (20 of 25 keys, parametric tables only). Slurs slide, the vibrato opens after the
   onset, and each new bow stroke scratches (`exc.tongue_hard` sets how much).
+- **Bagpipe:** `bagpipe` (`Bagpipe`), a bagpipe in G with a chanter and two drones on one bag. The
+  sound never stops while the bag is full, velocity does nothing, and grace notes separate repeated
+  notes. Fitted from the CC0 FreePats bagpipe recordings.
 - **Studio-grade pianos, keys, organs, guitars, bass, and amps (#11):** additive engines alongside
   the existing `0.1.0` catalog defaults: `StudioFeltUpright`, `StudioModalGrand`,
   `StudioWaveguideGrand`, `FeltGrand`, opt-in `FastJazzGrand`, `TinePiano`, `ReedPiano`,

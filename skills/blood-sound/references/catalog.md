@@ -3,7 +3,7 @@
 `./scripts/sounds instruments --json` prints the current list with descriptions. If this page and the
 command disagree, trust the command.
 
-## Instruments: 89 in 11 families
+## Instruments: 90 in 11 families
 
 | Family | Count | IDs |
 | --- | ---: | --- |
@@ -12,7 +12,7 @@ command disagree, trust the command.
 | Mallets | 10 | `celesta` `glockenspiel` `hand_chimes` `kalimba` `marimba` `music_box` `timpani` `tubular_bells` `vibraphone` `xylophone` |
 | Synths | 10 | `analog_sub` `braam` `cinema_boom` `fm_pluck` `glass` `modal_glass` `modal_metal` `modal_wood` `reese` `swell` |
 | Voices | 10 | `choir_alto` `choir_bass` `choir_cathedral` `choir_satb` `choir_soprano` `choir_tenor` `choir_whisper` `solo_singer` `throat_singer` `vocal_tract` |
-| Woodwinds | 8 | `bassoon` `clarinet` `concert_flute` `harmonica` `oboe` `ocarina` `piccolo` `recorder` |
+| Woodwinds | 9 | `bagpipe` `bassoon` `clarinet` `concert_flute` `harmonica` `oboe` `ocarina` `piccolo` `recorder` |
 | Pianos | 7 | `close_grand` `felt_upright` `jazz_grand` `modal_grand` `rhodes_mk1` `waveguide_grand` `wurlitzer_200` |
 | Keys | 6 | `accordion` `barrel_organ` `felt_grand` `harpsichord` `pipe_organ` `tonewheel_organ` |
 | Hybrids | 3 | `bowed_glass` `bowed_piano` `bowed_vibes` |
@@ -20,13 +20,13 @@ command disagree, trust the command.
 | Plates & Texture | 2 | `brushed_bronze` `brushed_piano` |
 
 The 10 Synths belong to `Score`. Render them with `Score` methods or `render_instrument_notes`. The
-other 79 work in `Piece`, `catalog_render` and `catalog_params`.
+other 80 work in `Piece`, `catalog_render` and `catalog_params`.
 
-`./scripts/sounds compose <id>` renders a short phrase for any of the 89. Add `--dyn` for soft, medium
+`./scripts/sounds compose <id>` renders a short phrase for any of the 90. Add `--dyn` for soft, medium
 and loud, or `--dry` to remove the room.
 
 Organ channels: on `pipe_organ`, channel 0 is Great, 1 is Swell and 2 is Pedal. On `accordion`, channel
-1 is the bass side.
+1 is the bass side. On `bagpipe`, channel 1 holds the drones, and so do keys below C4 on any channel.
 
 ## Drum kits: 10 styles, 41 pieces
 

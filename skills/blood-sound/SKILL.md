@@ -16,7 +16,7 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 89 instruments, and
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 90 instruments, and
    `./scripts/sounds sfx --list --json` lists the 143 procedural SFX presets.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
@@ -48,7 +48,7 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 79 of the 89 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
+`Piece` accepts 80 of the 90 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
 `braam`, `modal_wood`, `modal_metal`, `modal_glass` and `swell` are `Score` synths. `catalog_render`
 rejects them with an error pointing to `render_instrument_notes`.
 
@@ -67,6 +67,7 @@ Four lanes shape a note after it starts. Values run from 0 to 1.
 | Bowed cello, rubbed and brushed bodies | Loudness | Hand or bow speed | Vibrato depth |
 | Plucked strings and basses | Palm mute | Varies | Varies |
 | `tonewheel_organ` | Swell pedal | Rotary speaker, slow to fast | Not used |
+| `bagpipe` | Bag squeeze around 0.5, mostly pitch | Not used | Finger vibrato depth |
 | Voices (`choir_*`, `solo_singer`, `throat_singer`, `vocal_tract`) | Loudness (defaults to velocity) | Vibrato depth (fry above 0.7 on `vocal_tract`) | Vowel morph `Ah..Mm` (overtone on `throat_singer`) |
 
 `Bright` tilts the tone everywhere. On `tonewheel_organ`, a value above 0.5 also adds upper drawbars.
@@ -79,6 +80,8 @@ Four lanes shape a note after it starts. Values run from 0 to 1.
 - `HornPlayer` writes breath, articulation and vibrato for a whole phrase. Use it for solo horn lines.
 - Pianos have no touch lanes worth using. Use `PianoRig` for pedal, felt and lid.
 - On `tonewheel_organ`, channel 0 is the upper manual and other channels are the lower one.
+- `bagpipe` ignores velocity. Hold G2 and G3 (any key below C4, or channel 1) for its drones: while they
+  sound, the chanter rings through rests, and a repeated note is cut by a grace note.
 
 ## Check a render
 

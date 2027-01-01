@@ -55,11 +55,11 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
   64-voice `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
   `TactileSynth`, the 8-synth SFX pack, `FartSynth`, `BodyFoley`, `FireFoley`, `RainThunderFoley`,
   close-mic foley engines, and the 143-preset `sfx_catalog`), and `data/` (generated parametric tables).
-- **`synth/`**: sample-rate-aware composable synthesis (89 catalog instruments across 11 families), `exciter/`,
+- **`synth/`**: sample-rate-aware composable synthesis (90 catalog instruments across 11 families), `exciter/`,
   `horn/` (H+N+T v4 engine with bandwidth-enhanced partials, OU liveness, `HornFir`, dedicated
   Harmon table support, and `HarmonCavity`), `low_brass.blood`, `woodwinds.blood`, `bowed.blood`,
   and shared `wind_polish.blood`, `reeds/` (64-harmonic `Accordion`, `BarrelOrgan`, `PipeOrgan`,
-  and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 10 styles,
+  the `Bagpipe` with its chanter and drones on one bag, and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 10 styles,
   shared nonlinear cymbal plates, 2-hand 2D wire-brush snare), `bass/` (4-string 192-partial
   `UprightBass`, `DoubleBass`, `ElectricBass`), `keys/` (concert keys, organs, and rotary cabinet),
   `texture/` (18 cinema, modal, and friction texture synths), `vocal/` (glottis, vocal tract,

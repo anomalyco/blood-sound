@@ -20,8 +20,8 @@ result and draw it as a PNG without playing it.
 
 ## What's inside
 
-- **Instruments.** 89 catalog entries in 11 families (7 pianos, 20 strings, 10 horns, 10 voices,
-  8 woodwinds, 10 mallets, 6 keys and organs, 10 synths, 8 hybrids, plates and found objects), plus
+- **Instruments.** 90 catalog entries in 11 families (7 pianos, 20 strings, 10 horns, 10 voices,
+  9 woodwinds, 10 mallets, 6 keys and organs, 10 synths, 8 hybrids, plates and found objects), plus
   standalone studio-grade piano, key, organ, guitar, bass and texture engines, and 41 drum pieces in
   10 styles.
 - **Foley and SFX.** 143 named presets in `sfx_catalog` (explosions, impacts, shatter, liquids,
@@ -57,7 +57,7 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 89 instruments and 10 kits
+./scripts/sounds instruments                                     # 90 instruments and 10 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
 ./scripts/sounds drums --list                                    # 41 pieces, 10 styles
 ./scripts/sounds sfx --list                                      # 143 procedural SFX presets
