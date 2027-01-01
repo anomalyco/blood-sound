@@ -1,0 +1,407 @@
+/// Real-time zero-allocation infinite-rising / infinite-falling Shepard-style
+/// barberpole phaser and flanger (`Barberpole`, `BarberpoleSpec`,
+/// `BarberpoleMode`, `BarberpoleDir`, `BarberpoleStages`). Runs 4
+/// phase-staggered (`0, 0.25, 0.5, 0.75`) raised-cosine-windowed branches
+/// sweeping continuously in one direction with zero wrap clicks: SIMD `f32x4`
+/// (`ft_mul_add4`) 4/8/12-stage first-order allpass cascades in `Phaser` mode,
+/// or cubic-Hermite short-delay comb branches in `Flanger` mode, with
+/// `tanh7`-bounded bipolar `feedback` and `stereo_offset`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const BBP_IN_CLAMP: f32 = 16.0
+priv const BBP_MAX_STAGES: u64 = 12
+priv const BBP_MAX_DLY_S: f64 = 0.020
+priv const BBP_CTRL_STRIDE: u32 = 4u32
+
+/// Filter topology for [[Barberpole]].
+@derive(Copy, Eq, Show)
+pub enum BarberpoleMode {
+    /// 4-branch SIMD multi-stage allpass phaser.
+    Phaser
+    /// 4-branch short-delay cubic-Hermite comb flanger.
+    Flanger
+}
+
+/// Continuous sweep direction for [[Barberpole]].
+@derive(Copy, Eq, Show)
+pub enum BarberpoleDir {
+    /// Endlessly rising notches and peaks.
+    Up
+    /// Endlessly falling notches and peaks.
+    Down
+    /// Holds the current branch phases stationary.
+    Freeze
+}
+
+/// Allpass stage count per branch in `Phaser` mode.
+@derive(Copy, Eq, Show)
+pub enum BarberpoleStages {
+    /// 4 first-order allpass stages (2 notches per branch).
+    Four
+    /// 8 first-order allpass stages (4 notches per branch).
+    Eight
+    /// 12 first-order allpass stages (6 notches per branch).
+    Twelve
+}
+
+/// Configuration for [[Barberpole]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BarberpoleSpec {
+    /// Sweep cycle rate in Hz (`0.02..=4.0`).
+    pub rate_hz: f32 = 0.25
+    /// Geometric center frequency in Hz (`120..=4000`).
+    pub center_hz: f32 = 900.0
+    /// Total sweep span in octaves (`1.0..=5.0`).
+    pub span_oct: f32 = 3.0
+    /// Soft-limited bipolar feedback in `-0.85..=0.85`.
+    pub feedback: f32 = 0.45
+    /// Right-channel phase offset in `0..=1`.
+    pub stereo_offset: f32 = 0.25
+    /// Dry/wet mix in `0..=1` (`0.5` gives deepest notches).
+    pub mix: f32 = 0.5
+    /// Phaser or flanger topology.
+    pub mode: BarberpoleMode = .Phaser
+    /// Continuous sweep direction.
+    pub dir: BarberpoleDir = .Up
+    /// Allpass stage count (used in `Phaser` mode).
+    pub stages: BarberpoleStages = .Eight
+    /// When true, outputs the dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Smooth, endlessly ascending 8-stage stereo phaser.
+pub fn BarberpoleSpec.endless_rise_phaser() -> BarberpoleSpec {
+    BarberpoleSpec {
+        rate_hz: 0.22, center_hz: 850.0, span_oct: 3.5, feedback: 0.52,
+        stereo_offset: 0.30, mix: 0.5, mode: .Phaser, dir: .Up, stages: .Eight,
+    }
+}
+
+/// Continuously descending metallic comb flanger.
+pub fn BarberpoleSpec.sinking_jet_flanger() -> BarberpoleSpec {
+    BarberpoleSpec {
+        rate_hz: 0.18, center_hz: 700.0, span_oct: 3.0, feedback: 0.62,
+        stereo_offset: 0.35, mix: 0.5, mode: .Flanger, dir: .Down, stages: .Eight,
+    }
+}
+
+/// Rich, resonant 12-stage ascending spiral with wide stereo drift.
+pub fn BarberpoleSpec.deep_twelve_spiral() -> BarberpoleSpec {
+    BarberpoleSpec {
+        rate_hz: 0.14, center_hz: 1000.0, span_oct: 4.0, feedback: -0.60,
+        stereo_offset: 0.50, mix: 0.5, mode: .Phaser, dir: .Up, stages: .Twelve,
+    }
+}
+
+/// Stationary multi-branch resonant notch/comb coloration.
+pub fn BarberpoleSpec.frozen_comb_prism() -> BarberpoleSpec {
+    BarberpoleSpec {
+        rate_hz: 0.25, center_hz: 950.0, span_oct: 2.5, feedback: 0.55,
+        stereo_offset: 0.40, mix: 0.5, mode: .Phaser, dir: .Freeze, stages: .Four,
+    }
+}
+
+/// Infinite-sweep 4-branch barberpole phaser and flanger (`Module` + `Effect`).
+pub struct Barberpole {
+    priv spec: BarberpoleSpec
+    priv rate: SampleRate
+    priv ap_l: [simd<f32, 4>; 12]
+    priv ap_r: [simd<f32, 4>; 12]
+    priv a_l: simd<f32, 4>
+    priv a_r: simd<f32, 4>
+    priv w_l: simd<f32, 4>
+    priv w_r: simd<f32, 4>
+    priv dl_l: RateDelay
+    priv dl_r: RateDelay
+    priv d_l: [f32; 4]
+    priv d_r: [f32; 4]
+    priv fb_l: f32
+    priv fb_r: f32
+    priv ph: f64
+    priv ph_inc: f64
+    priv st_off: f64
+    priv center_hz: f32
+    priv span_oct: f32
+    priv fb: f32
+    priv n_stages: u64
+    priv ctrl_cnt: u32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bbp_zero4() -> simd<f32, 4> {
+    std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bbp_flush4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x4.from_array([
+        cl_flush_f32(a[0]), cl_flush_f32(a[1]),
+        cl_flush_f32(a[2]), cl_flush_f32(a[3]),
+    ])
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bbp_wrap01(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bbp_hann(p: f32) -> f32 {
+    let q = p + 0.25
+    let qw = if q >= 1.0 { q - 1.0 } else { q }
+    0.5 - 0.5 * fast_sin01(qw)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bbp_update_coeffs(mut e: Barberpole) {
+    let sr = e.rate.hz()
+    let sr32 = sr.to_f32()
+    let max_f = (sr * 0.44).to_f32()
+    let pi_inv_sr = std.f64.PI / sr
+    let ctr = e.center_hz
+    let span = e.span_oct
+    let is_fl = e.spec.mode is .Flanger
+    let max_d = if e.dl_l.cap() > 8 { (e.dl_l.cap() - 4).to_f32() } else { 4.0 }
+
+    let al: [f32; 4] = [0.0; 4]
+    let ar: [f32; 4] = [0.0; 4]
+    let wl: [f32; 4] = [0.0; 4]
+    let wr: [f32; 4] = [0.0; 4]
+    let ph_l = e.ph
+    let ph_r = bbp_wrap01(ph_l + e.st_off)
+
+    for b in 0..4 {
+        let off = b.to_f64() * 0.25
+        let pl = bbp_wrap01(ph_l + off).to_f32()
+        let pr = bbp_wrap01(ph_r + off).to_f32()
+        // Sum of 4 staggered raised cosines is identically 2.0; scale by 0.5.
+        wl[b] = 0.5 * bbp_hann(pl)
+        wr[b] = 0.5 * bbp_hann(pr)
+        if is_fl {
+            let fl = clamp_f32(ctr * fast_exp2((pl - 0.5) * span), 80.0, 8000.0)
+            let fr = clamp_f32(ctr * fast_exp2((pr - 0.5) * span), 80.0, 8000.0)
+            e.d_l[b] = clamp_f32(sr32 / fl, 2.0, max_d)
+            e.d_r[b] = clamp_f32(sr32 / fr, 2.0, max_d)
+        } else {
+            let fl = clamp_f32(ctr * fast_exp2((pl - 0.5) * span), 40.0, max_f)
+            let fr = clamp_f32(ctr * fast_exp2((pr - 0.5) * span), 40.0, max_f)
+            let gl = std.f64.tan(pi_inv_sr * fl.to_f64())
+            let gr = std.f64.tan(pi_inv_sr * fr.to_f64())
+            al[b] = ((gl - 1.0) / (gl + 1.0)).to_f32()
+            ar[b] = ((gr - 1.0) / (gr + 1.0)).to_f32()
+        }
+    }
+    e.a_l = std.simd.f32x4.from_array(al)
+    e.a_r = std.simd.f32x4.from_array(ar)
+    e.w_l = std.simd.f32x4.from_array(wl)
+    e.w_r = std.simd.f32x4.from_array(wr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bbp_recalc(mut e: Barberpole) {
+    let sp = e.spec
+    let sr = e.rate.hz()
+    let rhz = peq_san_f32(sp.rate_hz, 0.25, 0.02, 4.0).to_f64()
+    e.ph_inc = match sp.dir {
+        .Up => rhz / sr
+        .Down => -rhz / sr
+        .Freeze => 0.0
+    }
+    e.center_hz = peq_san_f32(sp.center_hz, 900.0, 120.0, std.f32.min(4000.0, (sr * 0.35).to_f32()))
+    e.span_oct = peq_san_f32(sp.span_oct, 3.0, 1.0, 5.0)
+    e.fb = peq_san_f32(sp.feedback, 0.45, -0.85, 0.85)
+    e.st_off = peq_san_f32(sp.stereo_offset, 0.25, 0.0, 1.0).to_f64() * 0.5
+    e.n_stages = match sp.stages { .Four => 4, .Eight => 8, .Twelve => 12 }
+    e.mix_tgt = peq_san_f32(sp.mix, 0.5, 0.0, 1.0)
+    e.sm_a = e.rate.smooth_alpha(10.0, 1)
+    bbp_update_coeffs(mut e)
+}
+
+/// Creates a new [[Barberpole]]; call `prepare` before `process`.
+pub fn Barberpole.new(spec: BarberpoleSpec) -> Barberpole {
+    let z = bbp_zero4()
+    let e = Barberpole {
+        spec, rate: SampleRate.studio(),
+        ap_l: [z; 12], ap_r: [z; 12],
+        a_l: z, a_r: z, w_l: z, w_r: z,
+        dl_l: RateDelay.new(), dl_r: RateDelay.new(),
+        d_l: [32.0; 4], d_r: [32.0; 4],
+        fb_l: 0.0, fb_r: 0.0,
+        ph: 0.0, ph_inc: 0.0, st_off: 0.125,
+        center_hz: 900.0, span_oct: 3.0, fb: 0.45,
+        n_stages: 8, ctrl_cnt: 0u32,
+        mix_tgt: 0.5, mix_cur: 0.5, sm_a: 0.002,
+        ready: false,
+    }
+    bbp_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn Barberpole.set_spec(mut e: Barberpole, spec: BarberpoleSpec) {
+    e.spec = spec
+    bbp_recalc(mut e)
+}
+
+/// Returns the current [[BarberpoleSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Barberpole.spec(e: Barberpole) -> BarberpoleSpec {
+    e.spec
+}
+
+impl Module for Barberpole {
+    fn prepare(mut e: Barberpole, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dl_l.prepare(spec.rate, BBP_MAX_DLY_S)
+        e.dl_r.prepare(spec.rate, BBP_MAX_DLY_S)
+        e.ready = true
+        bbp_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: Barberpole, _seed: u64) {
+        let z = bbp_zero4()
+        for s in 0..BBP_MAX_STAGES {
+            e.ap_l[s] = z
+            e.ap_r[s] = z
+        }
+        e.dl_l.reset(); e.dl_r.reset()
+        e.fb_l = 0.0; e.fb_r = 0.0
+        e.ph = 0.0; e.ctrl_cnt = 0u32
+        e.mix_cur = e.mix_tgt
+        bbp_update_coeffs(mut e)
+    }
+
+    fn describe(e: Barberpole, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        let mv = match s.mode { .Phaser => 0.0, .Flanger => 1.0 }
+        let dv = match s.dir { .Up => 0.0, .Down => 1.0, .Freeze => 2.0 }
+        let sv = match s.stages { .Four => 0.0, .Eight => 1.0, .Twelve => 2.0 }
+        rows.push(ParamDesc { key: "rate_hz", label: "Rate", lo: 0.02, hi: 4.0, nominal: s.rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "center_hz", label: "Center", lo: 120.0, hi: 4000.0, nominal: s.center_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "span_oct", label: "Span", lo: 1.0, hi: 5.0, nominal: s.span_oct, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: -0.85, hi: 0.85, nominal: s.feedback, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_offset", label: "Stereo", lo: 0.0, hi: 1.0, nominal: s.stereo_offset, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: mv, scale: .Choice, choices: "Phaser|Flanger", role: .Mix })
+        rows.push(ParamDesc { key: "dir", label: "Direction", lo: 0.0, hi: 2.0, nominal: dv, scale: .Choice, choices: "Up|Down|Freeze", role: .Mix })
+        rows.push(ParamDesc { key: "stages", label: "Stages", lo: 0.0, hi: 2.0, nominal: sv, scale: .Choice, choices: "4|8|12", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: Barberpole, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.rate_hz = v[0]; s.center_hz = v[1]; s.span_oct = v[2]
+        s.feedback = v[3]; s.stereo_offset = v[4]; s.mix = v[5]
+        s.mode = if v[6] < 0.5 { .Phaser } else { .Flanger }
+        s.dir = if v[7] < 0.5 { .Up } else if v[7] < 1.5 { .Down } else { .Freeze }
+        s.stages = if v[8] < 0.5 { .Four } else if v[8] < 1.5 { .Eight } else { .Twelve }
+        s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for Barberpole {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: Barberpole, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            for s in 0..BBP_MAX_STAGES {
+                e.ap_l[s] = bbp_flush4(e.ap_l[s])
+                e.ap_r[s] = bbp_flush4(e.ap_r[s])
+            }
+            e.fb_l = cl_flush_f32(e.fb_l)
+            e.fb_r = cl_flush_f32(e.fb_r)
+        }
+
+        let is_fl = e.spec.mode is .Flanger
+        let ns = e.n_stages
+        let fb = e.fb
+        let inc = e.ph_inc
+        let mtgt = e.mix_tgt; let sa = e.sm_a
+        let bypass = e.spec.bypass
+        let z0 = bbp_zero4()
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let cl = clamp_f32(xl, -BBP_IN_CLAMP, BBP_IN_CLAMP)
+            let cr = clamp_f32(xr, -BBP_IN_CLAMP, BBP_IN_CLAMP)
+
+            if e.ctrl_cnt == 0u32 { bbp_update_coeffs(mut e) }
+            e.ctrl_cnt += 1u32
+            if e.ctrl_cnt >= BBP_CTRL_STRIDE { e.ctrl_cnt = 0u32 }
+            e.ph = bbp_wrap01(e.ph + inc)
+
+            let in_l = cl + fb * tanh7(e.fb_l)
+            let in_r = cr + fb * tanh7(e.fb_r)
+
+            let wl: f32 = 0.0
+            let wr: f32 = 0.0
+            if is_fl {
+                e.dl_l.write(in_l)
+                e.dl_r.write(in_r)
+                let wla = std.simd.f32x4.to_array(e.w_l)
+                let wra = std.simd.f32x4.to_array(e.w_r)
+                for b in 0..4 {
+                    wl = wl + e.dl_l.read_hermite(e.d_l[b]) * wla[b]
+                    wr = wr + e.dl_r.read_hermite(e.d_r[b]) * wra[b]
+                }
+            } else {
+                let al = e.a_l; let nal = z0 - al
+                let ar = e.a_r; let nar = z0 - ar
+                let vl = std.simd.f32x4.from_array([in_l, in_l, in_l, in_l])
+                let vr = std.simd.f32x4.from_array([in_r, in_r, in_r, in_r])
+                for s in 0..ns {
+                    let yl = ft_mul_add4(al, vl, e.ap_l[s])
+                    e.ap_l[s] = ft_mul_add4(nal, yl, vl)
+                    vl = yl
+                    let yr = ft_mul_add4(ar, vr, e.ap_r[s])
+                    e.ap_r[s] = ft_mul_add4(nar, yr, vr)
+                    vr = yr
+                }
+                wl = std.simd.f32x4.reduce_add(vl * e.w_l)
+                wr = std.simd.f32x4.reduce_add(vr * e.w_r)
+            }
+            e.fb_l = wl
+            e.fb_r = wr
+
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: Barberpole) -> u32 { 0u32 }
+    fn tail_s(_e: Barberpole) -> f32 { 0.08 }
+}

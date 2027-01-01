@@ -16,8 +16,8 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 124 instruments, and
-   `./scripts/sounds sfx --list --json` lists the 143 procedural SFX presets.
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 209 instruments (and 16 drum kits), and
+   `./scripts/sounds sfx --list --json` lists the 240 procedural SFX presets.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
 2. **Copy the nearest example** into `examples/scores/`. The runner finds any file there with a
@@ -42,6 +42,8 @@ request.
 | Exact gestures for one instrument | `Timeline` with `catalog_render` | seconds (`over_ms` for `ramp_param`, `ramp_key`, `recall`) |
 | One of the 10 `Score` synths as a melodic part | `render_instrument_notes` | seconds |
 | Keyboard, interface or movement sounds | `SfxTimeline` with a `FoleyModel` | seconds in helpers, frames in cues |
+| A Standard MIDI File (Type 0/1) | `render-midi` / `render_midi_file` | MIDI ticks (optional beat-map JSON) |
+| A JSON cue list of notes, drums and SFX | `render-cues` / `CueSheet` | seconds (optional `SyncReport` JSON) |
 
 Do not mix time units by hand. `BeatClock.beat_to_s` converts beats, and `ms_to_ns` converts
 milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch`, `touch_all`,
@@ -49,18 +51,18 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 114 of the 124 catalog IDs, including all 16 playable poly/drum synths from
-`poly_synth_entries()` (such as `warm_poly_pad`, `fm_tine_keys` and `analog_drum_kit`). The other 10
+`Piece` accepts 199 of the 209 catalog IDs, including all 49 playable `Synths` entries (poly, modern,
+experimental and `theremin`, such as `warm_poly_pad`, `fm_tine_keys`, `tape_strings`, `gran_cloud_pad` and `analog_drum_kit`). The other 10
 `Synths` entries (`analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`, `braam`, `modal_wood`,
 `modal_metal`, `modal_glass` and `swell`) are `Score` synths; `catalog_render` rejects them with an
 error pointing to `render_instrument_notes`. `catalog_render` and `lab compose` default to
 `EngineGen.Studio`; pass `--classic` (or `engine: .Classic`) for `0.1.0` A/B comparison. `Chain`
-provides 59 rate-aware effects, and `plugins/` builds 40 DAW plugins (12 instruments, 28 effects;
+provides 130 rate-aware effects, and `plugins/` builds 130 DAW plugins (31 instruments, 99 effects;
 `./scripts/sounds plugins-build`).
 
 Read [first-piece.md](references/first-piece.md) to write a `Piece` or `Score`,
 [foley-and-voice.md](references/foley-and-voice.md) for foley and speech,
-[sfx-pack.md](references/sfx-pack.md) for the 143-preset SFX catalog, and
+[sfx-pack.md](references/sfx-pack.md) for the 240-preset SFX catalog, and
 [catalog.md](references/catalog.md) for every instrument, kit and preset ID.
 
 ## Touch lanes

@@ -2,32 +2,147 @@
 
 All notable changes to `blood-sound` are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2027-01-01
+
+Targets Blood `0.0.30`. Expands the engine to 209 catalog instruments across 11 families (199
+playable in `Piece` and `catalog_render`, plus 10 `Score` synths), 240 procedural SFX presets
+across 27 categories, 16 drum kit styles (41 pieces), 130 `Chain` effects (119 compact 64-byte
+`Fx` variants plus 11 `FxExt`-only variants), 130 DAW plugins (31 instruments and 99 audio
+effects), 34 `band` charts, all 7 live MIDI/WebAssembly pianos, and 11 `CleanPreset` voice-repair
+chains, with no sampled notes.
 
 ### Added
 
-- **Steel drum:** `steel_drum`, a hand-made C tenor pan with all 24 notes from C4 to B5, fitted from
-  public domain recordings (parametric partial tables only). Each note keeps its own octave bloom,
-  hard strokes start sharp and settle, and repeated strokes ring into each other, so it can roll.
-  `StruckSpec.adds_up` turns that on. Everywhere else a new stroke stops the note, as before.
+- **DAW plugin suite: 130 plugins (#101, #110, #119, #137, #149):** expanded `plugins/`
+  (`sounds.plugins`, `caps: []`, zero `unsafe`, `--rt-prefix bs_plug_rt`) from 40 to 130 plugins
+  (31 instruments and 99 audio effects) across CLAP, VST3, AUv2 (macOS arm64), and LV2 (Linux,
+  optional macOS), keeping `BSP1` state compatibility and existing plugin indices intact. Added
+  live `set_spec` wiring for poly synths and keys, new instrument bundles including `Blood World`
+  (14 presets), `Blood Heritage` (7), `Blood Atlas` (7), and `Blood Luthier` (8), and grew
+  `Blood Drums` to 16 kits, `Blood Bass` to 10 models, and `Blood SFX` to 24 banks (212 presets),
+  plus split oversized wrapper files.
+- **130 `Chain` effects (#91, #96, #99, #102, #106, #115, #123, #127, #132, #144, #147):** added
+  61 new real-time, zero-allocation, sample-rate-aware studio, mastering, spectral, 3D spatial,
+  modulation, creative, vocal, and audio-repair effects, and wired them alongside the 10 prior
+  streaming vocal/repair effects into `Chain` (59 to 130 total: 119 compact `Fx` variants keeping
+  `size_of<Fx>() == 64`, plus 11 `FxExt`-only variants across `chain_ext.blood`,
+  `chain_ext_b.blood`, and `chain_wave3.blood`..`chain_wave10.blood`). The latest 10 additions
+  include `SlowTime`, `BloomReverb`, `EnsembleChorus`, `SpectralPan`, `RhythmPump`,
+  `PseudoStereo`, `DualFilter`, `TransformerSat`, `HarmonicFeedback`, and `AcousticBody`.
+- **World, orchestral, folk, heritage, and atlas instruments (#86, #89, #100, #105, #114, #125, #126, #150, #151):**
+  added five 8-instrument acoustic families (40 engines total) and wired 36 into the main catalog
+  with 3D stage routing, seats, and original solo audition phrases:
+  - `world/` (6 of 8): `shakuhachi`, `duduk`, `pan_flute`, `didgeridoo`, `singing_bowl`, `taiko`
+    (`tabla` and `steelpan` remain standalone).
+  - `orch/` (8 of 8): `tangent_clav`, `hammered_dulcimer`, `hurdy_gurdy`, `theremin`, `djembe`,
+    `cajon`, `bass_clarinet`, `english_horn`.
+  - `folk/` (8 of 8): `soprano_sax`, `flugelhorn`, `contrabassoon`, `alto_flute`, `harmonium`,
+    `melodica`, `toy_piano`, `shamisen`.
+  - `heritage/` (7 of 8): `bandoneon`, `tin_whistle`, `bansuri`, `bouzouki`, `guzheng`, `tam_tam`,
+    `crotales` (`glass_armonica` remains standalone).
+  - `atlas/` (7 of 8): `kora`, `pipa`, `lute`, `nyckelharpa`, `euphonium`, `bass_trombone`,
+    `concertina` (`gamelan` remains standalone).
+- **Luthier guitars, studio basses, and specialty keyboards (#97, #104, #116, #126, #142, #151):**
+  added and wired 8 acoustic and electric `luthier/` guitars (`flamenco_guitar`, `parlor_guitar`,
+  `manouche_guitar`, `twelve_string_electric`, `soapbar_guitar`, `octave_bass_guitar`,
+  `surf_trem_guitar`, `doom_fuzz_guitar`), 8 `studio_keys/` basses and keyboards (`fretless_bass`,
+  `slap_bass`, `five_string_bass`, `acoustic_bass_guitar`, `electric_grand`, `combo_organ`,
+  `clavichord`, `tack_piano`), and promoted `single_coil_twang` into the main catalog (`banjo`
+  remains standalone).
+- **Modern and experimental polyphonic synths (#98, #109, #126):** added and wired 5 vintage and
+  modern synth engines (`StringMachine`, `TapeKeys`, `PhaseDistSynth`, `AdditiveSynth`,
+  `VectorSynth`; 16 catalog IDs) and 4 experimental synth engines (`GranularSynth`, `ChipSynth`,
+  `PolyModalSynth`, `WaveguideSynth`; 16 catalog IDs), bringing playable `Piece` entries in `Synths` to 49
+  (including `theremin`, alongside the 10 `Score` synths).
+- **Steel drum (#94, thanks `@santissimoo`):** `steel_drum`, a hand-made C tenor pan with all 24
+  notes from C4 to B5, fitted from public domain recordings (parametric partial tables only). Each
+  note keeps its own octave bloom, hard strokes start sharp and settle, and repeated strokes ring
+  into each other, so it can roll (`StruckSpec.adds_up`).
+- **Tanpura (#107, thanks `@nrynss`):** standalone `Tanpura` four-string drone with a physically
+  modeled curved jawari bridge (`pkg/sounds/synth/tanpura.blood`) and `tanpura_lab`, fitted from a
+  CC0 1.0 recording (parametric scalars only). Kept outside the main catalog pending dedicated
+  catalog wiring.
+- **16 drum kit styles (#133, #151):** added 6 new `DrumKitStyle` voicings (`lofi_dusty`,
+  `vintage_dry`, `breakbeat`, `afro_latin`, `industrial`, `dub_reggae`) across `DrumKit`, 3D stage
+  routing, `lab drums`, and `Blood Drums` (10 to 16 styles, 41 pieces).
+- **240 procedural SFX presets (#92, #93, #112, #120, #121, #126, #134, #138, #143, #151):** added
+  everyday props (`PropFoley`), sci-fi (`SciFiFoley`), cinema (`CinemaFoley`), arcane
+  (`ArcaneFoley`), workshop (`WorkshopFoley`), household (`HouseholdFoley`), earth elements
+  (`ElementsFoley`), crowd (`CrowdFoley`, upgraded with a multi-voice SIMD formant engine), sports
+  (`SportsFoley`), and suspense (`SuspenseFoley`) engines, and wired 97 new presets (including
+  combat, fauna, vehicle, and 4 `RainThunderFoley` thunder/storm presets) into `sfx_catalog()`
+  (143 to 240 across 27 categories: 212 rate-aware plus 18 tactile and 10 whoosh).
+- **`CueSheet` and GM MIDI renderer (#128, #151):** added JSON-serializable `CueSheet` and
+  `render_cue_sheet` (batched offline notes, drums, and SFX with pre-master stems and `SyncReport`
+  JSON), a 128-program General MIDI Standard MIDI File Type 0/1 renderer (`render_midi_bytes`,
+  `render_midi_file`, with 11 GM slots upgraded to newly wired instruments and CC4 hi-hat pedal
+  support), and `./scripts/sounds render-midi` / `./scripts/sounds render-cues`.
+- **Offline voice-repair suite, diagnosis, and 11 presets (#145):** added latency-compensated
+  offline wrappers (`voice_mouth_declick`, `voice_mouth_declick_delta`, `voice_derustle`,
+  `voice_debuzz`, `voice_dewhine`, `voice_spectral_deess`, `voice_azimuth_align`),
+  `voice_diagnose` (`VoiceDiagnosis` JSON), tail-safe trailing-sibilance adaptive de-essing, 3 new
+  `CleanPreset`s (`close_mic_dry`, `podcast_broadcast`, `field_rescue`, bringing the total from 8
+  to 11), and `voice-clean` flags `--diagnose`, `--auto`, `--mouth-declick` (with
+  `mouth_clicks.wav` under `--removed`), `--derustle`, `--debuzz`, `--dewhine`,
+  `--spectral-deess`, and `--azimuth`.
+- **6 new `band` charts (#139):** added `basalt_pass`, `iron_milonga`, `rain_on_copper`,
+  `salt_vespers`, `cold_telemetry`, and `monsoon_courtyard` (28 to 34 charts total, keeping all
+  prior chart IDs and reference hashes intact).
+- **7th live piano model (#122):** added `close_grand` (model `6`) to `sounds.live`,
+  `blood-piano`, `Blood Piano.app`, and the freestanding `wasm32` `AudioWorklet` (`bs_piano.wasm`),
+  so all 7 procedural pianos run live with zero allocations.
+- **Repository guards (#99, #118):** added a tracked-file git conflict-marker guard and a raw
+  `f32x4.fma` guard (enforcing `ft_mul_add4`), and split `tools/sounds_ctl/guards_code.blood`.
 
 ### Changed
 
-- **Toolchain:** bump the pinned Blood compiler from `0.0.29` to `0.0.30` (requires Apple Clang 17+
-  on macOS arm64 and Clang 18+ on Linux arm64; Clang 16+ on x86_64).
-- **Solo violin with a measured bow stroke (#22):** `solo_violin` takes over a string that still moves.
-  After a slow, calm stroke the upper partials are back first and the lower ones fill up as the bow
-  gathers speed. In quicker or vibrated playing everything returns together, with more grain in the hair
-  and a short lift at the end of quick strokes. Vibrato carries over from note to note, held notes move,
-  no key is almost a pure tone any more, and a slur no longer pops when it lands at the end of a block.
-  The stroke is fitted from five notes of an openly licensed recording (parametric table only, 808
-  bytes). `BowStrokeSpec` holds the controls, neutral by default. `bowed_cello` and
-  `chamber_strings` sound as before.
-- **Viola with the same kind of bow:** `viola` stops a string when the next stroke starts on it, speaks
-  at once after a short pause, and has its vibrato from the first moment of a phrase. The hair is its own,
-  from its own table, under a catch that rises and clears. The keys around E4 and F#5 are no longer almost
-  a pure tone. Slow strokes turn with less scrape, and without vibrato they start softly and their hair
-  keeps moving. No new data.
+- **Toolchain (#108):** bumped the pinned Blood compiler from `0.0.29` to `0.0.30` (requires Apple
+  Clang 17+ on macOS arm64 and Clang 18+ on Linux arm64; Clang 16+ on x86_64).
+- **Solo violin with a measured bow stroke (#22, thanks `@santissimoo`):** `solo_violin` takes over
+  a string that still moves. After a slow, calm stroke the upper partials return first and the
+  lower ones fill in as the bow gathers speed; in quicker or vibrated playing everything returns
+  together with more grain and a short lift at the end of quick strokes. Vibrato carries across
+  notes, held notes move, and a slur no longer pops at a block boundary. Fitted from five notes of
+  an openly licensed recording (parametric table only, 808 bytes); `BowStrokeSpec` holds the
+  controls, neutral by default. `bowed_cello` and `chamber_strings` sound as before.
+- **Viola with the new bow stroke (#113, thanks `@santissimoo`):** `viola` stops a string when the
+  next stroke starts on it, speaks at once after a short pause, and carries vibrato from the first
+  moment of a phrase, with its own bow-hair table and fuller tone around E4 and F#5. No new data.
+- **Instrument, drum, and vocal voicing refinements (#97, #103, #114, #116, #124, #129, #140, #141, #150):**
+  refined guitars and world plucks, non-jazz drum kits and percussion, choirs and solo voices (plus
+  7 dedicated choir audition phrases), electric-guitar audition phrases and raw gain, 6 studio
+  horn/wind presets (`tenor_sax`, `scream_sax`, `bari_sax`, `ocarina`, `brass_section`,
+  `trombone`), texture and hybrid engines, `koto`, `tonewheel_organ`, `pedal_steel`, `tam_tam`,
+  `tubular_bells`, `bass_clarinet`, `hurdy_gurdy`, `contrabassoon`, and `tabla`.
+- **Agent skill links (#146, thanks `@timmo001`):** switched links in `skills/blood-sound/` pointing
+  outside the skill directory to full GitHub URLs so the skill works standalone when copied out of
+  the repository.
+- **`inspect` default title (#151):** defaulted `lab inspect` sheet titles to the input WAV
+  basename instead of its full filesystem path (explicit `--title` is preserved).
+
+### Performance
+
+- **Full-engine `wasm32` FMA sweep (#95, #111, #118):** replaced raw `std.simd.f32x4.fma` calls
+  with `ft_mul_add4` across DSP, `live/`, and `plugins/` for faster WebAssembly rendering with zero
+  native bit-diff.
+- **Lossless synth and DSP speedups (#95, #111, #118, #136, #148):** accelerated choirs (including
+  whisper choir), wavetable, FM, IR reverb, modern synths, combo organ, bowed strings, studio
+  basses, `nyckelharpa`, horns, winds, drums, and bass bi-amp with fixed-array hot paths and SIMD
+  while keeping reference renders bit-identical.
+- **CI test sharding (#135, #151):** switched Linux CI to disjoint exact test shards instead of
+  file shards, and updated the aggregator job condition to `!cancelled()`.
+
+### Fixed
+
+- **Catalog audit (209/209 OK) (#117, #131, #140):** cleared all 10 poly-synth audit flags, 15
+  extended-catalog audit flags (and lifted `single_coil_twang` gain), texture/hybrid QA flags, and
+  `brass_section` low-end warmth (`THIN` flag) with zero audit-threshold edits.
+- **Latched per-note horn growl and sax headroom (#129):** cleared per-note `TouchAxis.Speed` growl
+  on the next `NoteOn` (while keeping channel-global `Speed` sticky for DAW CC control), tamed
+  growl flutter spikes, and added a zero-allocation soft-knee ceiling on studio tenor, bari, and
+  scream sax.
+- **SFX sub-block flush and peak headroom (#112, #134, #138):** gated sub-block flush on refined
+  SFX presets and tightened peak headroom across newly refined foley and weather presets.
 
 ## [0.2.0] - 2027-01-01
 

@@ -1,0 +1,368 @@
+/// Real-time zero-allocation mastering-grade independent Mid/Side lookahead
+/// limiter (`MidSideLimiter`, `MidSideLimiterSpec`). Encodes stereo to M/S,
+/// applies independent `mid_drive_db` / `side_drive_db` and O(1)
+/// monotonic-deque sliding-window lookahead limiting (`MblPeakWin`) against
+/// `mid_ceiling_db` and `side_ceiling_db` with variable `link` (`0..=1`) and
+/// optional adaptive `auto_release`, then decodes back to L/R through a
+/// coupled lookahead + brickwall safety ceiling (`out_ceiling_db`) so neither
+/// `L` nor `R` ever exceeds `out_ceiling_db`. Total latency equals exact
+/// `lookahead_ms` (constant across live `set_spec`) with `DryLine`-aligned
+/// `mix` (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const MSL_IN_CLAMP: f32 = 32.0
+priv const MSL_MIN_LA_MS: f32 = 0.5
+priv const MSL_MAX_LA_MS: f32 = 10.0
+
+/// Configuration for [[MidSideLimiter]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct MidSideLimiterSpec {
+    /// Pre-limiter Mid gain in dB (`-12..=24`).
+    pub mid_drive_db: f32 = 0.0
+    /// Pre-limiter Side gain in dB (`-12..=24`).
+    pub side_drive_db: f32 = 0.0
+    /// Mid peak ceiling in dBFS (`-24..=0`).
+    pub mid_ceiling_db: f32 = -1.0
+    /// Side peak ceiling in dBFS (`-24..=0`).
+    pub side_ceiling_db: f32 = -1.0
+    /// Mid/Side gain-reduction link in `0..=1` (`0` independent, `1` linked).
+    pub link: f32 = 0.0
+    /// Total lookahead in ms (`0.5..=10`; applies on `prepare`).
+    pub lookahead_ms: f32 = 3.0
+    /// Base release time in ms (`10..=1000`).
+    pub release_ms: f32 = 80.0
+    /// Final coupled L/R safety ceiling in dBFS (`-24..=0`).
+    pub out_ceiling_db: f32 = -0.3
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Enables program-dependent dual-rate adaptive release.
+    pub auto_release: bool = true
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Open, unlinked mastering limiter with gentle final safety ceiling.
+pub fn MidSideLimiterSpec.transparent_ms_master() -> MidSideLimiterSpec {
+    MidSideLimiterSpec {
+        mid_drive_db: 3.0, side_drive_db: 3.0,
+        mid_ceiling_db: -1.0, side_ceiling_db: -1.5,
+        link: 0.25, lookahead_ms: 3.0, release_ms: 90.0,
+        out_ceiling_db: -0.3, auto_release: true, mix: 1.0,
+    }
+}
+
+/// Controls stray wide Side peaks without pumping the center image.
+pub fn MidSideLimiterSpec.wide_side_tame() -> MidSideLimiterSpec {
+    MidSideLimiterSpec {
+        mid_drive_db: 0.0, side_drive_db: 4.0,
+        mid_ceiling_db: -0.5, side_ceiling_db: -6.0,
+        link: 0.0, lookahead_ms: 3.0, release_ms: 70.0,
+        out_ceiling_db: -0.3, auto_release: true, mix: 1.0,
+    }
+}
+
+/// Pushes the center channel forward while keeping stereo width disciplined.
+pub fn MidSideLimiterSpec.loud_center_punch() -> MidSideLimiterSpec {
+    MidSideLimiterSpec {
+        mid_drive_db: 6.5, side_drive_db: 2.0,
+        mid_ceiling_db: -1.0, side_ceiling_db: -3.0,
+        link: 0.15, lookahead_ms: 2.5, release_ms: 60.0,
+        out_ceiling_db: -0.5, auto_release: true, mix: 1.0,
+    }
+}
+
+/// Fully linked M/S limiter for strict stereo-image preservation.
+pub fn MidSideLimiterSpec.linked_safety_bus() -> MidSideLimiterSpec {
+    MidSideLimiterSpec {
+        mid_drive_db: 2.0, side_drive_db: 2.0,
+        mid_ceiling_db: -1.0, side_ceiling_db: -1.0,
+        link: 1.0, lookahead_ms: 4.0, release_ms: 120.0,
+        out_ceiling_db: -0.5, auto_release: true, mix: 1.0,
+    }
+}
+
+/// Independent Mid/Side lookahead mastering limiter (`Module` + `Effect`).
+pub struct MidSideLimiter {
+    priv spec: MidSideLimiterSpec
+    priv rate: SampleRate
+    priv ms_la: u64
+    priv out_la: u64
+    priv d_m: RateDelay
+    priv d_s: RateDelay
+    priv pw_m: MblPeakWin
+    priv pw_s: MblPeakWin
+    priv od_l: RateDelay
+    priv od_r: RateDelay
+    priv pw_o: MblPeakWin
+    priv dry: DryLine
+    priv m_drv_tgt: f64
+    priv m_drv_cur: f64
+    priv s_drv_tgt: f64
+    priv s_drv_cur: f64
+    priv m_ceil: f64
+    priv s_ceil: f64
+    priv o_ceil: f64
+    priv link: f64
+    priv g_m: f64
+    priv g_s: f64
+    priv g_o: f64
+    priv slow_m: f64
+    priv slow_s: f64
+    priv slow_o: f64
+    priv ms_att: f64
+    priv ms_drop: f64
+    priv out_att: f64
+    priv out_drop: f64
+    priv rel_fast: f64
+    priv rel_slow: f64
+    priv out_rel: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f64
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn msl_split_la(rate: SampleRate, la_ms: f32) -> (u64, u64) {
+    let ms = peq_san_f32(la_ms, 3.0, MSL_MIN_LA_MS, MSL_MAX_LA_MS)
+    let total = std.num.max(4, rate.frames_ms(ms))
+    let max_o = std.num.max(2, std.f64.round(0.001 * rate.hz()).to_u64())
+    let out_la = std.num.min(std.num.max(1, total / 4), max_o)
+    let ms_la = if total > out_la { total - out_la } else { 1 }
+    (ms_la, out_la)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msl_recalc(mut e: MidSideLimiter) {
+    let sp = e.spec
+    let r = e.rate
+    e.m_drv_tgt = db_to_lin(peq_san_f32(sp.mid_drive_db, 0.0, -12.0, 24.0)).to_f64()
+    e.s_drv_tgt = db_to_lin(peq_san_f32(sp.side_drive_db, 0.0, -12.0, 24.0)).to_f64()
+    e.m_ceil = db_to_lin(peq_san_f32(sp.mid_ceiling_db, -1.0, -24.0, 0.0)).to_f64()
+    e.s_ceil = db_to_lin(peq_san_f32(sp.side_ceiling_db, -1.0, -24.0, 0.0)).to_f64()
+    e.o_ceil = db_to_lin(peq_san_f32(sp.out_ceiling_db, -0.3, -24.0, 0.0)).to_f64()
+    e.link = peq_san_f32(sp.link, 0.0, 0.0, 1.0).to_f64()
+
+    let rel_ms = peq_san_f32(sp.release_ms, 80.0, 10.0, 1000.0)
+    if sp.auto_release {
+        e.rel_fast = r.smooth_alpha(std.f32.max(5.0, rel_ms * 0.45), 1).to_f64()
+        e.rel_slow = r.smooth_alpha(std.f32.min(2000.0, rel_ms * 2.4), 1).to_f64()
+    } else {
+        let ra = r.smooth_alpha(rel_ms, 1).to_f64()
+        e.rel_fast = ra
+        e.rel_slow = ra
+    }
+    e.out_rel = r.smooth_alpha(std.f32.max(10.0, rel_ms * 0.5), 1).to_f64()
+
+    let mla = std.num.max(1, e.ms_la).to_f64()
+    let ola = std.num.max(1, e.out_la).to_f64()
+    e.ms_drop = 1.05 / mla
+    e.ms_att = clamp_f64(3.0 / mla, 0.005, 1.0)
+    e.out_drop = 1.05 / ola
+    e.out_att = clamp_f64(3.0 / ola, 0.01, 1.0)
+
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(10.0, 1).to_f64()
+}
+
+/// Creates a new [[MidSideLimiter]]; call `prepare` before `process`.
+pub fn MidSideLimiter.new(spec: MidSideLimiterSpec) -> MidSideLimiter {
+    let rate = SampleRate.studio()
+    let (ms_la, out_la) = msl_split_la(rate, spec.lookahead_ms)
+    let e = MidSideLimiter {
+        spec, rate, ms_la, out_la,
+        d_m: RateDelay.new(), d_s: RateDelay.new(),
+        pw_m: mbl_pw_new(), pw_s: mbl_pw_new(),
+        od_l: RateDelay.new(), od_r: RateDelay.new(),
+        pw_o: mbl_pw_new(),
+        dry: DryLine.new(),
+        m_drv_tgt: 1.0, m_drv_cur: 1.0,
+        s_drv_tgt: 1.0, s_drv_cur: 1.0,
+        m_ceil: 0.891, s_ceil: 0.891, o_ceil: 0.966,
+        link: 0.0,
+        g_m: 1.0, g_s: 1.0, g_o: 1.0,
+        slow_m: 0.0, slow_s: 0.0, slow_o: 0.0,
+        ms_att: 0.03, ms_drop: 0.01, out_att: 0.08, out_drop: 0.03,
+        rel_fast: 0.0005, rel_slow: 0.0001, out_rel: 0.0005,
+        mix_tgt: 1.0, mix_cur: 1.0, sm_a: 0.002,
+        ready: false,
+    }
+    msl_recalc(mut e)
+    e.m_drv_cur = e.m_drv_tgt
+    e.s_drv_cur = e.s_drv_tgt
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates live limiter parameters without allocating; `lookahead_ms` applies on `prepare`.
+@budget(max_heap_allocs: 0)
+pub fn MidSideLimiter.set_spec(mut e: MidSideLimiter, spec: MidSideLimiterSpec) {
+    e.spec = spec
+    msl_recalc(mut e)
+}
+
+/// Returns the current [[MidSideLimiterSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MidSideLimiter.spec(e: MidSideLimiter) -> MidSideLimiterSpec {
+    e.spec
+}
+
+impl Module for MidSideLimiter {
+    fn prepare(mut e: MidSideLimiter, spec: StreamSpec) {
+        e.rate = spec.rate
+        let (ms_la, out_la) = msl_split_la(spec.rate, e.spec.lookahead_ms)
+        e.ms_la = ms_la
+        e.out_la = out_la
+        e.d_m.prepare_samples(ms_la + 4)
+        e.d_s.prepare_samples(ms_la + 4)
+        mbl_pw_prepare(mut e.pw_m, ms_la)
+        mbl_pw_prepare(mut e.pw_s, ms_la)
+        e.od_l.prepare_samples(out_la + 4)
+        e.od_r.prepare_samples(out_la + 4)
+        mbl_pw_prepare(mut e.pw_o, out_la)
+        e.dry.prepare((ms_la + out_la).to_u32())
+        e.ready = true
+        msl_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: MidSideLimiter, _seed: u64) {
+        e.d_m.reset(); e.d_s.reset()
+        mbl_pw_reset(mut e.pw_m); mbl_pw_reset(mut e.pw_s)
+        e.od_l.reset(); e.od_r.reset()
+        mbl_pw_reset(mut e.pw_o)
+        e.dry.reset()
+        e.g_m = 1.0; e.g_s = 1.0; e.g_o = 1.0
+        e.slow_m = 0.0; e.slow_s = 0.0; e.slow_o = 0.0
+        e.m_drv_cur = e.m_drv_tgt
+        e.s_drv_cur = e.s_drv_tgt
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: MidSideLimiter, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "mid_drive_db", label: "Mid Drive", lo: -12.0, hi: 24.0, nominal: s.mid_drive_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "side_drive_db", label: "Side Drive", lo: -12.0, hi: 24.0, nominal: s.side_drive_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mid_ceiling_db", label: "Mid Ceil", lo: -24.0, hi: 0.0, nominal: s.mid_ceiling_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "side_ceiling_db", label: "Side Ceil", lo: -24.0, hi: 0.0, nominal: s.side_ceiling_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "link", label: "M/S Link", lo: 0.0, hi: 1.0, nominal: s.link, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "lookahead_ms", label: "Lookahead", lo: MSL_MIN_LA_MS, hi: MSL_MAX_LA_MS, nominal: s.lookahead_ms, unit: .Ms, role: .Mix, apply: .Rebuild })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 1000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "out_ceiling_db", label: "Out Ceil", lo: -24.0, hi: 0.0, nominal: s.out_ceiling_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "auto_release", label: "Auto Rel", lo: 0.0, hi: 1.0, nominal: if s.auto_release { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: MidSideLimiter, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.mid_drive_db = v[0]; s.side_drive_db = v[1]
+        s.mid_ceiling_db = v[2]; s.side_ceiling_db = v[3]
+        s.link = v[4]; s.lookahead_ms = v[5]; s.release_ms = v[6]
+        s.out_ceiling_db = v[7]; s.mix = v[8]
+        s.auto_release = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MidSideLimiter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MidSideLimiter, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            if e.slow_m < 1.0e-18 { e.slow_m = 0.0 }
+            if e.slow_s < 1.0e-18 { e.slow_s = 0.0 }
+            if e.slow_o < 1.0e-18 { e.slow_o = 0.0 }
+        }
+
+        let mla = e.ms_la; let ola = e.out_la
+        let mc = e.m_ceil; let sc = e.s_ceil; let oc = e.o_ceil
+        let lnk = e.link
+        let ma = e.ms_att; let md = e.ms_drop
+        let oa = e.out_att; let od = e.out_drop
+        let rf = e.rel_fast; let rs = e.rel_slow; let orl = e.out_rel
+        let sa = e.sm_a; let sa32 = sa.to_f32()
+        let mtgt = e.mix_tgt; let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let cl = clamp_f32(xl, -MSL_IN_CLAMP, MSL_IN_CLAMP).to_f64()
+            let cr = clamp_f32(xr, -MSL_IN_CLAMP, MSL_IN_CLAMP).to_f64()
+
+            e.m_drv_cur = e.m_drv_cur + sa * (e.m_drv_tgt - e.m_drv_cur)
+            e.s_drv_cur = e.s_drv_cur + sa * (e.s_drv_tgt - e.s_drv_cur)
+            let mid_in = (0.5 * (cl + cr) * e.m_drv_cur).to_f32()
+            let sid_in = (0.5 * (cl - cr) * e.s_drv_cur).to_f32()
+
+            e.d_m.write(mid_in)
+            e.d_s.write(sid_in)
+            let dm = e.d_m.read_int(mla).to_f64()
+            let ds = e.d_s.read_int(mla).to_f64()
+
+            let pk_m = mbl_pw_push(mut e.pw_m, mid_in.abs()).to_f64()
+            let pk_s = mbl_pw_push(mut e.pw_s, sid_in.abs()).to_f64()
+            let rm = if pk_m > mc { mc / pk_m } else { 1.0 }
+            let rs_g = if pk_s > sc { sc / pk_s } else { 1.0 }
+            let rmin = std.f64.min(rm, rs_g)
+            let req_m = rm + lnk * (rmin - rm)
+            let req_s = rs_g + lnk * (rmin - rs_g)
+
+            e.g_m = mbl_step_gain(e.g_m, req_m, mut e.slow_m, ma, md, rf, rs)
+            e.g_s = mbl_step_gain(e.g_s, req_s, mut e.slow_s, ma, md, rf, rs)
+            let adm = dm.abs(); let ads = ds.abs()
+            if adm * e.g_m > mc { e.g_m = mc / adm }
+            if ads * e.g_s > sc { e.g_s = sc / ads }
+
+            let ym = dm * e.g_m
+            let ys = ds * e.g_s
+            let dec_l = (ym + ys).to_f32()
+            let dec_r = (ym - ys).to_f32()
+
+            // Final coupled L/R lookahead + brickwall safety ceiling.
+            e.od_l.write(dec_l)
+            e.od_r.write(dec_r)
+            let sl = e.od_l.read_int(ola).to_f64()
+            let sr_s = e.od_r.read_int(ola).to_f64()
+            let pk_o = mbl_pw_push(mut e.pw_o, std.f32.max(dec_l.abs(), dec_r.abs())).to_f64()
+            let req_o = if pk_o > oc { oc / pk_o } else { 1.0 }
+            e.g_o = mbl_step_gain(e.g_o, req_o, mut e.slow_o, oa, od, orl, orl)
+            let apk = std.f64.max(sl.abs(), sr_s.abs())
+            if apk * e.g_o > oc { e.g_o = oc / apk }
+
+            let wl = (sl * e.g_o).to_f32()
+            let wr = (sr_s * e.g_o).to_f32()
+            let g_tot = std.f64.min(std.f64.min(e.g_m, e.g_s), e.g_o)
+            if g_tot < 0.9999 {
+                let gr_db = -6.0205999 * fast_log2(std.f32.max(g_tot.to_f32(), 1.0e-4))
+                m.record(i, gr_db)
+            }
+
+            e.mix_cur = e.mix_cur + sa32 * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: MidSideLimiter) -> u32 { (e.ms_la + e.out_la).to_u32() }
+    fn tail_s(e: MidSideLimiter) -> f32 { ((e.ms_la + e.out_la).to_f64() / e.rate.hz()).to_f32() }
+}

@@ -8,7 +8,7 @@
 </div>
 
 > [!WARNING]
-> **blood-sound is early (`0.2.0`) and will change a lot, with no backward compatibility before `1.0`.**
+> **blood-sound is early (`0.3.0`) and will change a lot, with no backward compatibility before `1.0`.**
 > It targets Blood `0.0.30`.
 
 Physically modeled instruments, pianos, horns, guitars, synths, keyboard clicks, whooshes, foley,
@@ -20,26 +20,34 @@ result and draw it as a PNG without playing it.
 
 ## What's inside
 
-- **Instruments.** 124 catalog entries in 11 families (7 pianos, 36 strings, 26 synths with 16
-  playable in `Piece` and 10 `Score` synths, 10 horns, 10 voices, 12 mallets, 9 woodwinds, 6 keys
-  and organs, and 8 hybrids, plates and found objects), defaulting to promoted studio engines
-  (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 2 standalone guitar-family engines
-  (`single_coil_twang`, `banjo`) via `guitar_family_entries()`, and 41 drum pieces in 10 styles.
-- **Foley and SFX.** 143 named presets in `sfx_catalog` (explosions, impacts, shatter, liquids,
-  footsteps, cloth, mechanical, ambience, farts, body foley, fire, weather, tactile UI and
-  whooshes), plus `MechKeyboard` (10 switch presets), close-mic foley engines, and 24 standalone combat, fauna and vehicle presets.
-- **Rooms and FX.** 59 rate-aware `Chain` effects (EQ, dynamic EQ, linear-phase EQ, dynamics,
-  multiband, saturation, modulation, delays, reverbs, IR reverb, pitch/formant/subharmonic,
-  pedalboard, tube amps, studio bus FX, preamps and tape) and 10 standalone streaming vocal and audio-repair effects, plus `Room3d` and hybrid room capture
-  with 3D early reflections, a 32-line reverb, 4 measured room IRs and 9 short speaker-cabinet IRs.
-- **DAW plugins.** 40 plugins (12 instruments and 28 audio effects) built from one zero-allocation
-  pure-Blood static library as CLAP, VST3, AUv2 (macOS arm64) and LV2 (Linux).
-- **Voice.** Physically modeled speech (`speak`) and cascade-formant choirs, 8 repair presets
-  (`voice-clean`) plus de-clip, de-crackle, de-wind, spectral gate, resonance tamer, harmonic
-  de-click and adaptive de-ess, 10 voice effects (`voice-mod`), transcription, and prosody with
-  word alignment.
-- **Composition.** `Piece` for beat-based songs, `Score` for cues, loops and trailers, 28 finished
-  `band` charts, and 7 solo-piano pieces with hand, finger and pedal cues.
+- **Instruments.** 209 catalog entries in 11 families (59 synths with 49 playable in `Piece` and
+  10 `Score` synths, 58 strings, 19 woodwinds, 18 mallets, 16 keys and organs, 14 horns, 10 voices,
+  7 pianos, and 8 hybrids, plates and found objects), defaulting to promoted studio engines
+  (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 6 standalone engines outside the main
+  catalog (`banjo`, `tabla`, `steelpan`, `glass_armonica`, `gamelan`, `tanpura`), and 41 drum pieces
+  in 16 kit styles.
+- **Foley and SFX.** 240 named presets in `sfx_catalog` across 27 categories (explosions, impacts,
+  shatter, liquids, footsteps, cloth, mechanical, ambience, body foley, fire, weather, combat,
+  fauna, vehicles, everyday props, sci-fi, cinema, arcane, workshop, household, earth elements,
+  crowd, sports, suspense, tactile UI and whooshes), plus `MechKeyboard` (10 switch presets) and
+  close-mic foley engines.
+- **Rooms and FX.** 130 rate-aware `Chain` effects (119 compact 64-byte `Fx` variants plus 11
+  `FxExt`-only variants: EQ, dynamic and linear-phase EQ, dynamics, multiband, saturation,
+  modulation, delays, reverbs, IR reverb, spectral, 3D spatial, pitch/formant/subharmonic,
+  pedalboard, tube amps, studio bus FX, mastering, streaming vocal and audio-repair, preamps and
+  tape), plus `Room3d` and hybrid room capture with 3D early reflections, a 32-line reverb, 4
+  measured room IRs and 9 short speaker-cabinet IRs.
+- **DAW plugins.** 130 plugins (31 instruments and 99 audio effects) built from one zero-allocation
+  pure-Blood static library as CLAP, VST3, AUv2 (macOS arm64) and LV2 (Linux), with prebuilt macOS
+  arm64 and Linux x86_64 release zips.
+- **Voice.** Physically modeled speech (`speak`) and cascade-formant choirs, 11 repair presets
+  (`voice-clean`) with `--diagnose` and `--auto` plus de-clip, de-crackle, de-wind, de-rustle,
+  de-buzz, de-whine, mouth de-click, spectral and tail-safe adaptive de-ess, azimuth alignment,
+  spectral gate and resonance tamer, 10 voice effects (`voice-mod`, plus studio vocal FX presets),
+  transcription, and prosody with word alignment.
+- **Composition.** `Piece` for beat-based songs, `Score` for cues, loops and trailers, JSON
+  `CueSheet` rendering (`render-cues`) and 128-program GM MIDI rendering (`render-midi`), 34
+  finished `band` charts, and 7 solo-piano pieces with hand, finger and pedal cues.
 - **Checks.** Loudness, true peak, clicks, stereo, loop seams and per-check failure reasons in
   `QaReport`, plus `1440x900` PNG sheets.
 
@@ -65,13 +73,15 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 124 instruments and 10 kits
+./scripts/sounds instruments                                     # 209 instruments and 16 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
-./scripts/sounds drums --list                                    # 41 pieces, 10 styles
-./scripts/sounds sfx --list                                      # 143 procedural SFX presets
+./scripts/sounds drums --list                                    # 41 pieces, 16 styles
+./scripts/sounds sfx --list                                      # 240 procedural SFX presets
 ./scripts/sounds sfx cinematic_boom target/boom.wav --seed 42
 ./scripts/sounds speak "hello from blood" target/hello.wav
-./scripts/sounds band list                                       # 28 charts
+./scripts/sounds render-midi song.mid target/song.wav            # 128-program GM MIDI to WAV
+./scripts/sounds render-cues cues.json target/cues.wav           # JSON CueSheet to WAV + stems
+./scripts/sounds band list                                       # 34 charts
 ./scripts/sounds band still_brass target/still_brass.wav
 ./scripts/sounds qa target/combo.wav --lufs -16.5 --json
 ```
@@ -89,11 +99,11 @@ Package {
     deps: [
         Dep {
             name: "sounds"
-            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.2.0", path: "pkg/sounds" }
+            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.3.0", path: "pkg/sounds" }
         }
         Dep {
             name: "sounds.io"
-            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.2.0", path: "pkg/sounds/io" }
+            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.3.0", path: "pkg/sounds/io" }
             caps: [.Fs]
         }
     ]
@@ -124,17 +134,19 @@ See [first-piece.md](skills/blood-sound/references/first-piece.md) for a walkthr
 ## Foley and voice
 
 ```sh
+./scripts/sounds voice-clean take.wav --diagnose --json
+./scripts/sounds voice-clean take.wav target/clean.wav --auto
 ./scripts/sounds voice-clean take.wav target/clean.wav --preset narrator
 ./scripts/sounds prosody target/clean.wav --text "the words you said" --sheet target/prosody.png
 ```
 
-Blood examples, presets and flags for `SfxTimeline` foley, the 143-preset SFX catalog, and the
+Blood examples, presets and flags for `SfxTimeline` foley, the 240-preset SFX catalog, and the
 voice suite are in [foley-and-voice.md](skills/blood-sound/references/foley-and-voice.md) and
 [sfx-pack.md](skills/blood-sound/references/sfx-pack.md).
 
 ## DAW plugins
 
-40 plugins (12 instruments and 28 audio effects) compile from `sounds.plugins` (`caps: []`, zero
+130 plugins (31 instruments and 99 audio effects) compile from `sounds.plugins` (`caps: []`, zero
 `unsafe`) into CLAP, VST3, AUv2 (macOS arm64, 15.0+) and LV2 (Linux x86_64 and arm64, optional
 macOS). Prebuilt release zips are attached to GitHub Releases; macOS binaries are ad-hoc signed and
 not yet Apple-notarized. Windows x86_64 and Intel macOS are waiting on upstream Blood
@@ -149,8 +161,8 @@ install paths, and DAW notes.
 
 ## Live piano and Studio
 
-Every piano but `close_grand` shares one allocation-free C ABI engine and a freestanding `wasm32`
-`AudioWorklet`.
+All 7 procedural pianos (including `close_grand`) share one allocation-free C ABI engine and a
+freestanding `wasm32` `AudioWorklet`.
 [live/README.md](live/README.md) has the browser snippet, C ABI, MIDI map, knobs and latency.
 
 ```sh

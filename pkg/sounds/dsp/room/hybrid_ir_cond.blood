@@ -1,0 +1,242 @@
+/// Measured-IR conditioning and [[HybridRoom]] hybrid-IR attachment API
+/// (split from `dsp/room/hybrid_ir.blood`; prefix `arr_` / `ARR_`).
+namespace sounds
+
+/// Conditions a stereo measured IR buffer for hybrid blending at `rate`:
+/// optional rate resampling, leading predelay, smooth `sin^2` early-to-late crossover,
+/// isolated specular-ER despiking, optional RT60 envelope scaling, baked `f64` EQ,
+/// 24 dB/oct mono-safe side HP, and exact target diffuse-field coherence calibration.
+priv fn arr_hyb_condition_ir(
+    ir_in: AudioBuffer, rate: SampleRate, hs: HybridIrSpec,
+    nom_rt60_s: f32, room_side_hp_hz: f32,
+) -> AudioBuffer {
+    let dst_sr = rate.hz_u32()
+    let src = if ir_in.frames() > 0 && ir_in.sample_rate != 0u32 && ir_in.sample_rate != dst_sr
+        && ir_in.sample_rate >= 4000u32 && ir_in.sample_rate <= 384000u32 {
+        rir_resample_sinc32(ir_in.clone(), rate)
+    } else { ir_in.clone() }
+    let n = src.frames()
+    if n < 16 { return AudioBuffer.silent(dst_sr, 0) }
+    let sr = rate.hz()
+    let pre_ms = if hs.skip_predelay && std.f32.is_finite(hs.ir_predelay_ms) { clamp_f32(hs.ir_predelay_ms, 0.0, 60.0) } else { 0.0 }
+    let pre_f = rate.frames_ms(pre_ms)
+    let fi_click = std.num.min(n / 4, std.num.max(8u64, rate.frames_ms(1.5)))
+    let fade_ms = clamp_f32(if std.f32.is_finite(hs.fade_in_ms) { hs.fade_in_ms } else { 1.5 }, 0.5, 80.0)
+    let fi_xo = std.num.min(n / 2, std.num.max(fi_click, rate.frames_ms(fade_ms)))
+    let ek = clamp_f64(if std.f32.is_finite(hs.early_keep) { hs.early_keep.to_f64() } else { 1.0 }, 0.0, 1.0)
+    let ts = clamp_f64(if std.f32.is_finite(hs.t60_scale) { hs.t60_scale.to_f64() } else { 1.0 }, 0.45, 1.25)
+    let rt0 = clamp_f64(if std.f32.is_finite(nom_rt60_s) && nom_rt60_s > 0.1 { nom_rt60_s.to_f64() } else { 1.0 }, 0.15, 6.0)
+    // exp(-ln(1000) * t * (1/(rt0*ts) - 1/rt0)) reshapes T60 cleanly in prepare.
+    let env_k = if (ts - 1.0).abs() > 0.01 { ARR_LN_1000 * (1.0 / (rt0 * ts) - 1.0 / rt0) / sr } else { 0.0 }
+    let fo = std.num.min(n / 8, std.num.max(32u64, rate.frames_ms(25.0)))
+
+    let wl: Vec<f64> = Vec.filled(n, 0.0)
+    let wr: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let gc = if i < fi_click {
+            let s = std.f64.sin(0.5 * std.f64.PI * i.to_f64() / fi_click.to_f64())
+            s * s
+        } else { 1.0 }
+        let gx = if i < fi_xo && ek < 0.999 {
+            let s = std.f64.sin(0.5 * std.f64.PI * i.to_f64() / fi_xo.to_f64())
+            ek + (1.0 - ek) * (s * s)
+        } else { 1.0 }
+        let ge = if env_k != 0.0 { std.f64.exp(-env_k * i.to_f64()) } else { 1.0 }
+        let gt = if i + fo > n {
+            let u = (n - 1 - i).to_f64() / fo.to_f64()
+            let s = std.f64.sin(0.5 * std.f64.PI * u)
+            s * s
+        } else { 1.0 }
+        let g = gc * gx * ge * gt
+        wl[i] = arr_clean(src.samples[i * 2]).to_f64() * g
+        wr[i] = arr_clean(src.samples[i * 2 + 1]).to_f64() * g
+    }
+
+    // Optional soft-taming of isolated specular spikes in 0..45 ms (e.g. a single strong wall slap).
+    let dsp = if std.f32.is_finite(hs.er_despike) { hs.er_despike.to_f64() } else { 0.0 }
+    if dsp > 0.5 {
+        let lim_f = std.num.min(n, rate.frames_ms(45.0))
+        let hw = std.num.max(16u64, rate.frames_ms(3.0))
+        let cl = wl.clone(); let cr = wr.clone()
+        for i in 0..lim_f {
+            let a = if i > hw { i - hw } else { 0 }
+            let b = std.num.min(n, i + hw)
+            let s2: f64 = 0.0
+            for j in a..b { s2 += cl[j] * cl[j] + cr[j] * cr[j] }
+            let rms = std.f64.sqrt(s2 / std.f64.max(1.0, (2 * (b - a)).to_f64()))
+            let thr = rms * dsp
+            if thr > 1.0e-12 {
+                let al = cl[i].abs()
+                if al > thr {
+                    let y = thr + thr * 0.35 * std.f64.tanh((al - thr) / (thr * 0.7))
+                    wl[i] = if cl[i] < 0.0 { -y } else { y }
+                }
+                let ar = cr[i].abs()
+                if ar > thr {
+                    let y = thr + thr * 0.35 * std.f64.tanh((ar - thr) / (thr * 0.7))
+                    wr[i] = if cr[i] < 0.0 { -y } else { y }
+                }
+            }
+        }
+    }
+
+    // Baked f64 conditioning EQ (zero runtime cost!).
+    let hp_hz = if std.f32.is_finite(hs.hp_hz) { clamp_f32(hs.hp_hz, 0.0, 500.0) } else { 0.0 }
+    let lp_hz = if std.f32.is_finite(hs.lp_hz) { clamp_f32(hs.lp_hz, 2500.0, 22000.0) } else { 22000.0 }
+    let hpl = if hp_hz > 12.0 { RateBiquad64.highpass(rate, hp_hz, 0.68) } else { RateBiquad64.identity() }
+    let hpr = hpl
+    let lsl = RateBiquad64.low_shelf(rate, clamp_f32(if std.f32.is_finite(hs.low_hz) { hs.low_hz } else { 190.0 }, 60.0, 500.0), 0.65, clamp_f32(if std.f32.is_finite(hs.low_db) { hs.low_db } else { 0.0 }, -12.0, 6.0))
+    let lsr = lsl
+    let mdl = RateBiquad64.peak(rate, clamp_f32(if std.f32.is_finite(hs.mid_hz) { hs.mid_hz } else { 1800.0 }, 200.0, 6000.0), 0.70, clamp_f32(if std.f32.is_finite(hs.mid_db) { hs.mid_db } else { 0.0 }, -6.0, 6.0))
+    let mdr = mdl
+    let hsl = RateBiquad64.high_shelf(rate, clamp_f32(if std.f32.is_finite(hs.high_hz) { hs.high_hz } else { 5500.0 }, 1500.0, 14000.0), 0.65, clamp_f32(if std.f32.is_finite(hs.high_db) { hs.high_db } else { 0.0 }, -12.0, 6.0))
+    let hsr = hsl
+    let lpl = if lp_hz < 19500.0 { RateBiquad64.lowpass(rate, std.f32.min(lp_hz, (0.44 * sr).to_f32()), 0.65) } else { RateBiquad64.identity() }
+    let lpr = lpl
+    let has_eq = hp_hz > 12.0 || lp_hz < 19500.0
+        || (std.f32.is_finite(hs.low_db) && hs.low_db.abs() > 0.02)
+        || (std.f32.is_finite(hs.mid_db) && hs.mid_db.abs() > 0.02)
+        || (std.f32.is_finite(hs.high_db) && hs.high_db.abs() > 0.02)
+    if has_eq {
+        for i in 0..n {
+            wl[i] = lpl.step_f64(hsl.step_f64(mdl.step_f64(lsl.step_f64(hpl.step_f64(wl[i])))))
+            wr[i] = lpr.step_f64(hsr.step_f64(mdr.step_f64(lsr.step_f64(hpr.step_f64(wr[i])))))
+        }
+    }
+
+    // Optional baked 24 dB/oct side HP + exact target diffuse-field coherence calibration.
+    // For any stereo IR with mid energy Em and side energy Es (above side_hp_hz),
+    // rho = (Em - Es) / (Em + Es). Scaling side by ks yields target rho_t cleanly with zero phase warp.
+    let want_coh = std.f32.is_finite(hs.target_coherence) && hs.target_coherence >= 0.0
+    if want_coh || hs.direct_tone {
+        let skip_bake = std.f32.is_finite(hs.side_hp_hz) && hs.side_hp_hz < 0.0
+        let shp_hz = if std.f32.is_finite(hs.side_hp_hz) && hs.side_hp_hz > 15.0 {
+            clamp_f32(hs.side_hp_hz, 40.0, 400.0)
+        } else if std.f32.is_finite(room_side_hp_hz) && room_side_hp_hz > 15.0 {
+            clamp_f32(room_side_hp_hz, 40.0, 400.0)
+        } else { 150.0 }
+        let sh1 = RateBiquad64.highpass(rate, shp_hz, 0.70710678)
+        let sh2 = sh1
+        let em: f64 = 0.0; let es: f64 = 0.0
+        let f_late = std.num.min(n / 4, rate.frames_ms(12.0))
+        for i in 0..n {
+            let m = 0.5 * (wl[i] + wr[i])
+            let s_raw = 0.5 * (wl[i] - wr[i])
+            let s_hp = sh2.step_f64(sh1.step_f64(s_raw))
+            wl[i] = m; wr[i] = if skip_bake { s_raw } else { s_hp }
+            if i >= f_late { em += m * m; es += s_hp * s_hp }
+        }
+        let (km, ks): (f64, f64) = if want_coh && em > 1.0e-20 && es > 1.0e-20 {
+            let rt = clamp_f64(hs.target_coherence.to_f64(), 0.0, 0.85)
+            let want_ratio = (1.0 - rt) / std.f64.max(1.0e-6, 1.0 + rt)
+            let cur_ratio = es / em
+            let max_b = clamp_f64(if std.f32.is_finite(hs.side_max_boost) { hs.side_max_boost.to_f64() } else { 2.0 }, 1.0, 3.0)
+            let k = clamp_f64(std.f64.sqrt(want_ratio / cur_ratio), 0.25, max_b)
+            // Preserve total (Em + Es) energy.
+            let nrm = std.f64.sqrt((em + es) / std.f64.max(1.0e-20, em + k * k * es))
+            (nrm, k * nrm)
+        } else { (1.0, 1.0) }
+        let extra_shp = !skip_bake && ks > 1.25
+        let sh3 = if extra_shp { RateBiquad64.highpass(rate, shp_hz, 0.70710678) } else { RateBiquad64.identity() }
+        for i in 0..n {
+            let m = wl[i] * km
+            let s = if extra_shp { sh3.step_f64(wr[i] * ks) } else { wr[i] * ks }
+            wl[i] = m + s; wr[i] = m - s
+        }
+    }
+
+    // Smooth final 64-frame guard so baked IIR filters never leave a tail step.
+    let g_end = std.num.min(64u64, n)
+    for i in 0..g_end {
+        let idx = n - g_end + i
+        let c = std.f64.cos(0.5 * std.f64.PI * (i + 1).to_f64() / g_end.to_f64())
+        let g = c * c
+        wl[idx] *= g; wr[idx] *= g
+    }
+    let out = AudioBuffer.silent(dst_sr, pre_f + n)
+    for i in 0..n {
+        let o = (pre_f + i) * 2
+        out.samples[o] = wl[i].to_f32()
+        out.samples[o + 1] = wr[i].to_f32()
+    }
+    out
+}
+
+/// Estimates the unit-impulse RMS energy (dB) of a procedural [[HybridRoom]]'s late field
+/// so `auto_match_energy` keeps `mix = 0`, `mix = 0.5`, and `mix = 1.0` smoothly level-matched
+/// across both short (`0.45 s`, ~`-18 dB`) and long (`2.6 s`, ~`-13 dB`) rooms.
+priv fn arr_hyb_proc_energy_db(s: HybridRoomSpec) -> f32 {
+    let tm = clamp_f64(if std.f32.is_finite(s.t60_mid_s) { s.t60_mid_s.to_f64() } else { 1.0 }, 0.12, 8.0)
+    let sz = clamp_f64(if std.f32.is_finite(s.size) { s.size.to_f64() } else { 1.0 }, 0.30, 2.0)
+    // Mean FDN loop delay ~ 39 ms * sz; total impulse energy scales as T60 / (mean_delay) * const.
+    // Calibrated against measured 48 kHz HybridRoom IRs:
+    //   wood_club (0.52s, 0.86) -> -18.1 dB, int_wood (0.50s, 0.80) -> -17.8 dB,
+    //   lw_studio (1.42s, 1.10) -> -14.6 dB, chamber (1.56s, 1.00) -> -13.6 dB,
+    //   sanctuary (2.65s, 1.38) -> -12.9 dB.
+    let e_db = -15.8 + 10.0 * std.f64.log10(tm / sz)
+    clamp_f64(e_db, -22.0, -9.0).to_f32()
+}
+
+/// Reports whether a hybrid measured or custom IR is currently active (false after a rate-changing `prepare` drops a custom buffer).
+pub fn HybridRoom.has_hybrid_ir(r: HybridRoom) -> bool { r.has_ir }
+
+/// Enables hybrid mode blending an embedded [[MeasuredIr]] with smooth onset and 24 dB/oct side HP.
+pub fn HybridRoom.set_hybrid_ir(mut r: HybridRoom, id: MeasuredIr, mix: f32, trim_db: f32) {
+    let hs = HybridIrSpec { mix, trim_db }
+    r.set_hybrid_ir_with(id, hs)
+}
+
+/// Enables hybrid mode from a custom stereo IR buffer with a 1.5 ms `sin^2` onset fade (zero pre-ring).
+/// Automatically resamples `ir` if its sample rate differs from the room's prepared rate.
+pub fn HybridRoom.set_hybrid_ir_buffer(mut r: HybridRoom, ir: AudioBuffer, mix: f32, gain_db: f32) {
+    let hs = HybridIrSpec { mix, trim_db: gain_db }
+    r.set_hybrid_ir_buffer_with(ir, hs, 1.0, 0.0)
+}
+
+/// Drops any cached hybrid IR and restores neutral procedural ER/velvet scaling.
+priv fn arr_hyb_drop(mut r: HybridRoom) {
+    r.has_ir = false; r.ir_mix = 0.0; r.ir_er_scale = 1.0; r.ir_vn_scale = 1.0
+    arr_sync_ir_gains(mut r)
+    r.ir_direct = false; r.ir_skip_pre = false; r.ir_side_k = 1.0
+    r.ir_src_id = .None; r.ir_src_cfg = .None; r.ir_conv = arr_fconv_new()
+}
+
+/// Enables physically cohesive hybrid mode for an embedded [[MeasuredIr]] using [[HybridIrSpec]].
+/// Rebuilt automatically if `HybridRoom.prepare` is later called at a different sample rate.
+pub fn HybridRoom.set_hybrid_ir_with(mut r: HybridRoom, id: MeasuredIr, hs: HybridIrSpec) {
+    let m = clamp_f32(if std.f32.is_finite(hs.mix) { hs.mix } else { 0.0 }, 0.0, 1.0)
+    if m <= 0.0001 { arr_hyb_drop(mut r); return }
+    let hs_save = hs.clone()
+    let ir = load_measured_ir(id, r.rate)
+    let base_db = if hs.auto_match_energy { arr_hyb_proc_energy_db(r.spec) } else { id.room_gain_db() + 3.5 }
+    r.set_hybrid_ir_buffer_with(ir, hs, id.nominal_rt60_s(), base_db)
+    if r.has_ir { r.ir_src_id = .Some(id); r.ir_src_cfg = .Some(hs_save) }
+}
+
+/// Enables physically cohesive hybrid mode from a custom stereo IR buffer using [[HybridIrSpec]].
+/// `base_gain_db` is added to `hs.trim_db` (pass `0.0` for direct dB gain in `hs.trim_db`).
+/// Dropped on a subsequent `HybridRoom.prepare` at a different sample rate (re-supply the buffer).
+pub fn HybridRoom.set_hybrid_ir_buffer_with(
+    mut r: HybridRoom, ir: AudioBuffer, hs: HybridIrSpec, nom_rt60_s: f32, base_gain_db: f32,
+) {
+    r.ir_src_id = .None; r.ir_src_cfg = .None
+    let m = clamp_f32(if std.f32.is_finite(hs.mix) { hs.mix } else { 0.0 }, 0.0, 1.0)
+    if m <= 0.0001 || ir.frames() < 16 { arr_hyb_drop(mut r); return }
+    let clean = arr_hyb_condition_ir(ir, r.rate, hs, nom_rt60_s, r.spec.side_hp_hz)
+    if clean.frames() < 16 { arr_hyb_drop(mut r); return }
+    arr_fconv_prepare(mut r.ir_conv, clean, true, -108.0)
+    let tr = if std.f32.is_finite(hs.trim_db) { hs.trim_db } else { 0.0 }
+    let bg = if std.f32.is_finite(base_gain_db) { base_gain_db } else { 0.0 }
+    let ek = clamp_f32(if std.f32.is_finite(hs.er_keep) { hs.er_keep } else { 0.40 }, 0.0, 1.5)
+    let vk = clamp_f32(if std.f32.is_finite(hs.vn_keep) { hs.vn_keep } else { 0.28 }, 0.0, 1.5)
+    let xf = clamp_f32(if std.f32.is_finite(hs.xfeed) { hs.xfeed } else { 0.0 }, 0.0, 1.0)
+    r.has_ir = r.ir_conv.active
+    r.ir_mix = if r.has_ir { m } else { 0.0 }
+    r.ir_gain = db_to_lin(clamp_f32(bg + tr, -48.0, 24.0))
+    r.ir_er_scale = 1.0 - (1.0 - ek) * r.ir_mix
+    r.ir_vn_scale = 1.0 - (1.0 - vk) * r.ir_mix
+    arr_sync_ir_gains(mut r)
+    r.ir_side_k = 1.0 - xf
+    r.ir_direct = hs.direct_tone || (std.f32.is_finite(hs.target_coherence) && hs.target_coherence >= 0.0)
+    r.ir_skip_pre = hs.skip_predelay
+}
