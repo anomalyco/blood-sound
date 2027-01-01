@@ -38,7 +38,7 @@
 #define BS_LV2_URI_PREFIX "https://anoma.ly/plugins/blood-sound/"
 #define BS_CLAP_ID_PREFIX "ly.anoma.blood-sound."
 #define BS_FEAT_HAS_LATENCY 1048576u
-#define BS_LV2_MAX_PLUGINS 64
+#define BS_LV2_MAX_PLUGINS 128
 #define BS_LV2_MAX_PARAMS 48
 #define BS_LV2_MAX_EVENTS 512
 #define BS_LV2_SCRATCH 4096

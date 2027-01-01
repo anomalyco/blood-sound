@@ -117,7 +117,7 @@ int main(int argc, char **argv) {
         }
         d->activate(h);
         float peak = 0.0f;
-        for (int b = 0; b < 4; ++b) {
+        for (int b = 0; b < 8; ++b) {
             if (inst && b == 1) d->connect_port(h, 0, &empty_seq);
             d->run(h, 256);
             for (int s = 0; s < 256; ++s) {
