@@ -1,0 +1,509 @@
+/// Setup-time physical calibration and table-conditioning helpers for `StudioDrums`:
+/// 1. Physical RR bounds (fixes encoder `dom_hz` mode-hop clamping to 1.2% / 10%).
+/// 2. Exact piecewise-exponential deconvolution of `hf2_band_power_zp`'s `+-0.18*t`
+///    boxcar-mean window bias on rapidly decaying noise tails (closed hats, snare, kick, toms).
+/// 3. Optional runaway-T60 soft/hard cap (for modes pinned near the 16 s analyzer ceiling).
+/// 4. Optional equal-width velocity-stratum centering and rendered 100 ms RMS calibration.
+namespace sounds
+
+priv const ARD_LN10_OVER_10: f64 = 0.23025850929940458
+
+@inline
+priv fn ard_phi(u: f64) -> f64 {
+    if u.abs() < 1.0e-4 { 1.0 + 0.5 * u + u * u / 6.0 }
+    else if u > 40.0 { std.f64.exp(40.0) / 40.0 }
+    else { (std.f64.exp(u) - 1.0) / u }
+}
+
+/// Exact integral of `10^(y(t)/10)` over `[a, z]` assuming `y(t)` is piecewise-linear
+/// in dB across the 16 `HV2_KNOT_MS` knots (matching `hv2_levels` extrapolation past knot 15).
+priv fn ard_boxcar_mean_db(y: [f64; 16], a: f64, z: f64) -> f64 {
+    if z <= a + 1.0e-9 { return y[0] }
+    let sum: f64 = 0.0
+    for j in 0..15 {
+        let t0 = hit2_knot_s(j)
+        let t1 = hit2_knot_s(j + 1)
+        let s0 = std.num.max(a, t0)
+        let s1 = if j == 14 { z } else { std.num.min(z, t1) }
+        if s1 <= s0 { continue }
+        let dt = std.num.max(1.0e-6, t1 - t0)
+        let slope = (y[j + 1] - y[j]) / dt
+        let y0 = y[j] + slope * (s0 - t0)
+        let y1 = y[j] + slope * (s1 - t0)
+        let ym = std.num.max(y0, y1)
+        if ym < -150.0 { continue }
+        let len = s1 - s0
+        // Factor out exp(ym) to avoid overflow/underflow on steep decays.
+        let u = ARD_LN10_OVER_10 * (std.num.min(y0, y1) - ym)
+        let seg = len * std.f64.exp(ARD_LN10_OVER_10 * clamp_f64(ym, -150.0, 40.0)) * ard_phi(u)
+        sum += seg
+    }
+    10.0 * std.f64.log10(std.num.max(1.0e-16, sum / (z - a)))
+}
+
+/// Precomputed `(ln(10)/10) * half / (t[k] - t[k-1])` for `k = 4..15` (`fc >= 400 Hz`).
+/// For every `k >= 4`, `[t[k] - half, t[k] + half]` stays strictly inside `[t[k-1], t[k+1]]`
+/// (and `k = 15` linearly extrapolates segment 14, `2.596 s < 2.73 s`), so the exact boxcar
+/// integral collapses from a 15-segment scan to a closed-form 3-tap `0.5*(phi(uL)+phi(uR))`.
+priv const ARD_DEB_WL: [f32; 12] = [
+    0.08289306, 0.08289306, 0.09670857, 0.09947168,
+    0.10361633, 0.09670857, 0.09947168, 0.09670857,
+    0.09947168, 0.09473493, 0.09345787, 0.08684035,
+]
+priv const ARD_DEB_WR: [f32; 12] = [
+    0.04144653, 0.05526204, 0.05802514, 0.06216980,
+    0.05526204, 0.05802514, 0.05526204, 0.05802514,
+    0.05328840, 0.05201133, 0.04539382, 0.0,
+]
+priv const ARD_DEB_WL4_LO: f32 = 0.16118096
+priv const ARD_DEB_WR4_LO: f32 = 0.08059048
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ard_phi_f32(u: f32) -> f32 {
+    if u.abs() < 0.25 {
+        1.0 + u * (0.5 + u * (0.16666667 + u * 0.04166667))
+    } else if u < -12.0 {
+        -1.0 / u
+    } else {
+        (fast_exp(u) - 1.0) / u
+    }
+}
+
+/// Fast `10 * log10(x)` for `x >= 1.0` (max error < 6e-6 dB, zero libm calls).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ard_fast_db10(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    let e = ((bits >> 23u32) & 0xFFu32).to_i32() - 127i32
+    let m = std.f32.from_bits((bits & 0x7F_FFFFu32) | 0x3F80_0000u32)
+    let t = (m - 1.41421356) / (m + 1.41421356)
+    let t2 = t * t
+    3.01029996 * (e.to_f32() + 0.5) + 8.68588964 * t * (1.0 + t2 * (0.33333334 + t2 * 0.2))
+}
+
+/// Closed-form 3-tap boxcar deconvolution for `mode == 1` and `mode == 3` (`k = 4..15`).
+@budget(max_heap_allocs: 0)
+priv fn ard_debias_fast(mut t: HitTableV2, iters: u64, relax: f32, sc: f32) {
+    let nl = t.layers.len()
+    for l in 0..nl {
+        let base = l * 768
+        for b in 0..HIT2_BANDS {
+            let off = base + b * 16
+            let m: [f32; 16] = [0.0; 16]
+            let y: [f32; 16] = [0.0; 16]
+            let any_live = false
+            for k in 3..16 {
+                let v = t.noise[off + k]
+                m[k] = v; y[k] = v
+                if k >= 4 && v > -132.0 { any_live = true }
+            }
+            if !any_live { continue }
+            // Only bands 0..=13 have fc < 400 Hz (min_half = 1.4 ms > 0.18 * 4 ms = 0.72 ms).
+            let lo_band = b <= 13u64
+            let wl0 = if lo_band { ARD_DEB_WL4_LO } else { ARD_DEB_WL[0] }
+            let wr0 = if lo_band { ARD_DEB_WR4_LO } else { ARD_DEB_WR[0] }
+            for _ in 0..iters {
+                let nxt = y
+                let max_d: f32 = 0.0
+                for j in 0..12 {
+                    let k = j + 4
+                    let mk = m[k]
+                    if mk <= -132.0 { continue }
+                    let yk = y[k]
+                    let wl = if j == 0 { wl0 } else { ARD_DEB_WL[j] }
+                    let ul = wl * (y[k - 1] - yk)
+                    let ur = if j == 11 { -ul } else { (if j == 0 { wr0 } else { ARD_DEB_WR[j] }) * (y[k + 1] - yk) }
+                    let raw_bias: f32 = if ul >= 7.5 || ur >= 7.5 {
+                        20.0
+                    } else if ul <= 0.0 && ur <= 0.0 {
+                        0.0
+                    } else {
+                        let avg = 0.5 * (ard_phi_f32(ul) + ard_phi_f32(ur))
+                        if avg <= 1.0 { 0.0 } else { std.num.min(20.0, ard_fast_db10(avg)) }
+                    }
+                    let want = clamp_f32(mk - raw_bias * sc, -140.0, mk)
+                    let d = relax * (want - yk)
+                    if d.abs() > max_d { max_d = d.abs() }
+                    nxt[k] = yk + d
+                }
+                y = nxt
+                if max_d < 0.002 { break }
+            }
+            for k in 4..16 {
+                t.noise[off + k] = y[k]
+            }
+        }
+    }
+}
+
+/// Deconvolve the `+-max(min_half, 0.18*t)` linear-power boxcar averaging bias
+/// introduced by `hf2_band_power_zp` on one `HitTableV2`'s 48x16 noise envelope.
+/// `mode == 1`: exact damped fixed-point (decay-only bias >= 0, fast 3-tap kernel);
+/// `mode == 2`: exact two-sided (also sharpens fast rises);
+/// `mode == 3`: single-pass analytical `sinh(u)/u` (no iteration).
+priv fn ard_debias_noise(mut t: HitTableV2, mode: u8, strength: f32) {
+    if mode == 0u8 || strength <= 0.001 { return }
+    if mode == 1u8 || mode == 3u8 {
+        let sc = clamp_f32(strength, 0.0, 1.5)
+        let iters: u64 = if mode == 3u8 { 1u64 } else { 6u64 }
+        let relax: f32 = if mode == 3u8 { 1.0 } else { 0.65 }
+        ard_debias_fast(mut t, iters, relax, sc)
+        return
+    }
+    let sc = clamp_f64(strength.to_f64(), 0.0, 1.5)
+    let nl = t.layers.len()
+    let iters: u64 = 6u64
+    let relax: f64 = 0.65
+    for l in 0..nl {
+        let base = l * 768
+        for b in 0..HIT2_BANDS {
+            let fc = hit2_band_hz(b)
+            let min_half = if fc >= 1200.0 { 0.00028 } else if fc >= 400.0 { 0.0006 } else { 0.0014 }
+            let m: [f64; 16] = [0.0; 16]
+            let y: [f64; 16] = [0.0; 16]
+            for k in 0..16 {
+                let v = t.noise[base + b * 16 + k].to_f64()
+                m[k] = v; y[k] = v
+            }
+            for _ in 0..iters {
+                let nxt = y
+                for k in 1..16 {
+                    if m[k] <= -132.0 { nxt[k] = m[k]; continue }
+                    let tk = hit2_knot_s(k)
+                    let half = std.num.max(min_half, 0.18 * tk)
+                    let a = std.num.max(0.0, tk - half)
+                    let z = std.num.min(2.73, tk + half)
+                    let pred = ard_boxcar_mean_db(y, a, z)
+                    let raw_bias = pred - y[k]
+                    let bias = clamp_f64(raw_bias, -4.0, 20.0) * sc
+                    let want = clamp_f64(m[k] - bias, -140.0, m[k] + 4.0)
+                    nxt[k] = y[k] + relax * (want - y[k])
+                }
+                y = nxt
+            }
+            for k in 0..16 {
+                t.noise[base + b * 16 + k] = y[k].to_f32()
+            }
+        }
+    }
+}
+
+/// Center distinct velocity strata of `t` at `(i + 0.5) / n` (preserving RR twins).
+priv fn ard_center_vel(mut t: HitTableV2) {
+    let nl = t.layers.len()
+    if nl <= 1 { return }
+    let starts: Vec<u64> = []
+    for i in 0..nl {
+        if starts.is_empty() || t.layers[i].vel - t.layers[starts[starts.len() - 1]].vel > 0.025 {
+            starts.push(i)
+        }
+    }
+    let ng = starts.len()
+    if ng <= 1 { return }
+    starts.push(nl)
+    for g in 0..ng {
+        let vc = ((g.to_f64() + 0.5) / ng.to_f64()).to_f32()
+        for i in starts[g]..starts[g + 1] { t.layers[i].vel = vc }
+    }
+}
+
+@derive(Copy)
+priv struct ARD_TuneFlags { already_debiased: bool, allow_cache: bool }
+
+/// Apply optional soft-knee or hard-ceiling T60 cap and optional subtle plate shimmer.
+priv fn ard_tune_slot(mut metal: MrgRig, s: u64, cfg: StudioDrumConfig, mut bank: Hv2Bank, mut bank_ready: bool, flags: ARD_TuneFlags) {
+    if s >= metal.tables.len() || metal.tables[s].is_empty() { return }
+    let plate = ard_is_plate_slot(s)
+    let hat = ard_is_hat_slot(s)
+    let nm = metal.tables[s].modes
+    let nl = metal.tables[s].layers.len()
+    if cfg.phys_rr > 0u8 {
+        // Bronze plates stay pitch-locked within ~0.04%; drumheads vary ~0.18-0.22%.
+        let p_cap: f32 = if plate { 0.0004 } else if s == MRG_KICK { 0.0018 } else { 0.0022 }
+        let d_cap: f32 = if hat { 0.035 } else if plate { 0.030 } else { 0.040 }
+        let a_cap: f32 = if plate { 0.065 } else { 0.075 }
+        for l in 0..nl {
+            metal.tables[s].layers[l].rr_pitch = std.num.min(metal.tables[s].layers[l].rr_pitch, p_cap) * cfg.rr_scale
+            metal.tables[s].layers[l].rr_decay = std.num.min(metal.tables[s].layers[l].rr_decay, d_cap) * cfg.rr_scale
+            metal.tables[s].layers[l].rr_amp = std.num.min(metal.tables[s].layers[l].rr_amp, a_cap) * cfg.rr_scale
+        }
+    }
+    if cfg.center_vel { ard_center_vel(mut metal.tables[s]) }
+    if !flags.already_debiased && cfg.debias_noise > 0u8 {
+        if !(flags.allow_cache && ard_deb_try_cached(mut metal.tables[s], cfg.debias_noise, cfg.debias_gain)) {
+            ard_debias_noise(mut metal.tables[s], cfg.debias_noise, cfg.debias_gain)
+        }
+    }
+    let cap = if plate { cfg.plate_t60_cap } else { cfg.shell_t60_cap }
+    if cap > 0.01 {
+        let knee = 0.75 * cap; let span = cap - knee
+        for l in 0..nl {
+            for m in 0..nm {
+                let k = (l * nm + m) * 9 + 2
+                let t60 = metal.tables[s].mode[k]
+                if t60 > knee {
+                    let x = (t60 - knee) / std.num.max(0.01, span)
+                    metal.tables[s].mode[k] = knee + span * (x / (1.0 + x))
+                }
+            }
+        }
+    }
+    if cfg.hat_mode_cap > 0.01 && (s == MRG_HAT_CLOSED || s == MRG_HAT_TIGHT || s == MRG_HAT_PEDAL) {
+        let knee = 0.6 * cfg.hat_mode_cap; let span = cfg.hat_mode_cap - knee
+        for l in 0..nl {
+            for m in 0..nm {
+                let k = (l * nm + m) * 9 + 2
+                let t60 = metal.tables[s].mode[k]
+                if t60 > knee {
+                    let x = (t60 - knee) / std.num.max(0.01, span)
+                    metal.tables[s].mode[k] = knee + span * (x / (1.0 + x))
+                }
+            }
+        }
+    }
+    if cfg.plate_shimmer > 0.001 && plate && !hat {
+        for l in 0..nl {
+            if metal.tables[s].layers[l].shimmer_amt < cfg.plate_shimmer {
+                metal.tables[s].layers[l].shimmer_amt = cfg.plate_shimmer
+                metal.tables[s].layers[l].shimmer_hz = if s == MRG_RIDE || s == MRG_RIDE_BELL { 11.5 } else if s == MRG_CHINA { 23.0 } else { 15.5 }
+            }
+        }
+    }
+    if cfg.snare_wire_mix > 0.001 && (s == MRG_SNARE1 || s == MRG_SNARE2) {
+        for l in 0..nl {
+            let v = metal.tables[s].layers[l].vel
+            let wm = clamp_f32(cfg.snare_wire_mix * (0.65 + 0.45 * v), 0.0, 0.85)
+            metal.tables[s].layers[l].wire_mix = std.num.max(metal.tables[s].layers[l].wire_mix, wm)
+            metal.tables[s].layers[l].wire_dens = clamp_f32(0.14 + 0.14 * v, 0.06, 0.40)
+            if cfg.snare_wire_am > 0.001 {
+                metal.tables[s].layers[l].wire_am = std.num.max(metal.tables[s].layers[l].wire_am, cfg.snare_wire_am)
+                metal.tables[s].layers[l].wire_am_hz = if s == MRG_SNARE1 { 196.0 } else { 172.0 }
+            }
+        }
+    }
+    if cfg.plate_prom_db > 0.5 && (s == MRG_RIDE || s == MRG_CRASH2) {
+        ard_tame_hv2_plate(mut metal.tables[s], cfg.plate_prom_hz, cfg.plate_prom_db, 0.35)
+    }
+    if s == MRG_SNARE1 {
+        ard_tune_hv2_snare(mut metal.tables[s], cfg.sn_ring_mul, cfg.sn_sub_t60, cfg.sn_mud_db, cfg.sn_tail_db, cfg.sn_ring_hi_mul, cfg.sn_ring_275_db)
+    } else if s == MRG_SNARE2 {
+        let rm2 = if cfg.sn2_ring_mul > 0.05 { cfg.sn2_ring_mul } else { cfg.sn_ring_mul }
+        let td2 = if cfg.sn2_tail_db.abs() > 0.05 { cfg.sn2_tail_db } else { cfg.sn_tail_db }
+        ard_tune_hv2_snare(mut metal.tables[s], rm2, cfg.sn_sub_t60, cfg.sn_mud_db, td2, 0.0, 0.0)
+    }
+    if cfg.cal_loud > 0u8 {
+        ard_cal_apply(mut metal.tables[s], cfg.cal_loud, 1009u64 + s * 37u64, 1u64, flags.allow_cache, mut bank, mut bank_ready)
+    }
+}
+
+/// Same-piece re-strike damping with selectable physical tightness.
+@budget(max_heap_allocs: 0)
+priv fn ard_damp_same(mut r: MrgRig, piece: DrumPiece, mode: u8) {
+    if mode == 0u8 { mrg_damp_same(mut r, piece); return }
+    let is_kick = piece is .Kick || piece is .KickSub
+    let is_snare = piece is .Snare || piece is .Rimshot || piece is .SnareGhost
+    let is_tom = piece is .TomHigh || piece is .TomMid || piece is .TomLow
+    let is_cym = piece is .Crash || piece is .Gong || piece is .Splash
+    if !is_kick && !is_snare && !is_tom && !is_cym { return }
+    let same_cnt: u64 = 0
+    for i in 0..r.slots.len() {
+        if !r.slots[i].active { continue }
+        let sp = r.slots[i].piece
+        let hit_same = if is_kick { sp is .Kick || sp is .KickSub }
+            else if is_snare { sp is .Snare || sp is .Rimshot || sp is .SnareGhost }
+            else { sp == piece }
+        if !hit_same { continue }
+        same_cnt += 1
+        if mode == 1u8 || (mode == 3u8 && !is_cym) {
+            if is_kick {
+                let t60: f32 = if r.slots[i].age > r.rate.frames(0.05).to_u32() { 0.36 } else { 0.48 }
+                hv2_stop(mut r.slots[i].voice, r.bank, t60)
+            } else if is_snare && same_cnt >= 2 {
+                hv2_stop(mut r.slots[i].voice, r.bank, 0.48)
+            } else if is_tom {
+                hv2_stop(mut r.slots[i].voice, r.bank, 1.15)
+            } else if is_cym && same_cnt >= 3 {
+                hv2_stop(mut r.slots[i].voice, r.bank, 1.8)
+            }
+        } else {
+            // mode 2: let acoustic pairs ring freely; only guard runaway >=3-voice stacking.
+            if is_kick && same_cnt >= 3 { hv2_stop(mut r.slots[i].voice, r.bank, 0.65) }
+            else if is_snare && same_cnt >= 3 { hv2_stop(mut r.slots[i].voice, r.bank, 0.75) }
+            else if is_tom && same_cnt >= 3 { hv2_stop(mut r.slots[i].voice, r.bank, 1.6) }
+            else if is_cym && same_cnt >= 4 { hv2_stop(mut r.slots[i].voice, r.bank, 2.2) }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ard_cal_mix(h: u64, x: u64) -> u64 {
+    let z = (h ^ x) * 0x9E37_79B9_7F4A_7C15u64
+    z ^ (z >> 30u64)
+}
+
+/// Content-addressed signature of a conditioned `HitTableV2` and its RMS100
+/// calibration recipe so `drum_studio_cal.blood` can never return a stale offset.
+@overflow(wrap)
+priv fn ard_cal_sig(t: HitTableV2, cal_mode: u8, seed_base: u64, seed_step: u64) -> u64 {
+    let nl = t.layers.len()
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = ard_cal_mix(h, cal_mode.to_u64() | (nl << 8u64) | (t.modes << 20u64) | (t.atoms << 36u64))
+    h = ard_cal_mix(h, seed_base)
+    h = ard_cal_mix(h, seed_step)
+    for l in 0..nl {
+        let ly = t.layers[l]
+        h = ard_cal_mix(h, std.f32.to_bits(ly.vel).to_u64() | (std.f32.to_bits(ly.loud_db).to_u64() << 32u64))
+        h = ard_cal_mix(h, std.f32.to_bits(ly.wire_mix).to_u64() | (std.f32.to_bits(ly.wire_dens).to_u64() << 32u64))
+        h = ard_cal_mix(h, std.f32.to_bits(ly.wire_am).to_u64() | (std.f32.to_bits(ly.wire_am_hz).to_u64() << 32u64))
+        h = ard_cal_mix(h, std.f32.to_bits(ly.shimmer_amt).to_u64() | (std.f32.to_bits(ly.shimmer_hz).to_u64() << 32u64))
+        h = ard_cal_mix(h, ly.n_chirp)
+        let nb = l * 768
+        let k: u64 = 0
+        while k < 768 {
+            h = ard_cal_mix(h, std.f32.to_bits(t.noise[nb + k]).to_u64())
+            k += 31
+        }
+        let mb = l * t.modes * 9
+        let mn = t.modes * 9
+        let m: u64 = 0
+        while m < mn {
+            let w = std.f32.to_bits(t.mode[mb + m + 1]).to_u64() | (std.f32.to_bits(t.mode[mb + m + 2]).to_u64() << 32u64)
+            h = ard_cal_mix(h, w)
+            m += 9
+        }
+        let ab = l * t.atoms * 7
+        let an = t.atoms * 7
+        let a: u64 = 0
+        while a < an {
+            h = ard_cal_mix(h, std.f32.to_bits(t.atom[ab + a]).to_u64())
+            a += 17
+        }
+    }
+    for b in 0..HIT2_BANDS {
+        if (b & 3u64) == 0u64 {
+            h = ard_cal_mix(h, std.f32.to_bits(t.icc[b]).to_u64() | (std.f32.to_bits(t.left[b]).to_u64() << 32u64))
+        }
+    }
+    h
+}
+
+priv fn ard_cal_measure(t: HitTableV2, cal_mode: u8, seed_base: u64, seed_step: u64, bank: Hv2Bank) -> Vec<u32> {
+    let nl = t.layers.len()
+    let out: Vec<u32> = Vec.with_capacity(nl)
+    let n100 = SampleRate.studio().frames(0.1)
+    for l in 0..nl {
+        let one = ard_single_layer(t, l)
+        let v = Hv2Voice {}
+        let orig = one.layers[0].loud_db
+        let g_off = 36.0 * std.num.max(0.0, 0.22 - one.layers[0].vel)
+        hv2_strike(mut v, bank, one, Hv2Strike {
+            vel: one.layers[0].vel, seed: seed_base + l * seed_step,
+            level_db: orig + g_off, dyn_db: 0.0, rr_scale: 0.0,
+        })
+        let es: f64 = 1.0e-20; let em: f64 = 1.0e-20
+        for _ in 0..n100 {
+            let (sl, sr_v) = hv2_step(mut v, bank)
+            let dl = sl.to_f64(); let dr = sr_v.to_f64(); let dm = 0.5 * (dl + dr)
+            es += 0.5 * (dl * dl + dr * dr); em += dm * dm
+        }
+        let meas = (10.0 * std.f64.log10((if cal_mode == 2u8 { em } else { es }) / n100.to_f64())).to_f32()
+        out.push(std.f32.to_bits(clamp_f32(meas - orig, -9.0, 6.0)))
+    }
+    out
+}
+
+priv fn ard_cal_apply(
+    mut t: HitTableV2, cal_mode: u8, seed_base: u64, seed_step: u64,
+    allow_cache: bool, mut bank: Hv2Bank, mut bank_ready: bool,
+) {
+    if cal_mode == 0u8 || t.is_empty() { return }
+    let nl = t.layers.len()
+    if allow_cache {
+        let sig = ard_cal_sig(t, cal_mode, seed_base, seed_step)
+        for i in 0..ARD_CAL_SIGS.len() {
+            if ARD_CAL_SIGS[i] == sig && ARD_CAL_LENS[i] == nl {
+                let off = ARD_CAL_OFFS[i]
+                for l in 0..nl {
+                    t.layers[l].loud_db = t.layers[l].loud_db + std.f32.from_bits(ARD_CAL_BITS[off + l])
+                }
+                return
+            }
+        }
+    }
+    if !bank_ready {
+        hv2_prepare(mut bank, SampleRate.studio())
+        bank_ready = true
+    }
+    let bits = ard_cal_measure(t, cal_mode, seed_base, seed_step, bank)
+    for l in 0..nl {
+        t.layers[l].loud_db = t.layers[l].loud_db + std.f32.from_bits(bits[l])
+    }
+}
+
+priv const ARD_DEB_QSCALE: f32 = 30.0 / 65025.0
+
+@overflow(wrap)
+priv fn ard_deb_sig(t: HitTableV2, mode: u8, strength: f32) -> u64 {
+    let nl = t.layers.len()
+    let h: u64 = 0x517C_C1B7_2722_0A95u64
+    h = ard_cal_mix(h, mode.to_u64() | (nl << 8u64) | (std.f32.to_bits(strength).to_u64() << 32u64))
+    for l in 0..nl {
+        let nb = l * 768
+        let k: u64 = 0
+        while k < 768 {
+            h = ard_cal_mix(h, std.f32.to_bits(t.noise[nb + k]).to_u64())
+            k += 29
+        }
+    }
+    h
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ard_deb_sub_byte(mut t: HitTableV2, idx: u64, w: u64, sh: u64) {
+    let q = (w >> sh) & 0xFFu64
+    if q != 0u64 {
+        let qf = q.to_f32()
+        t.noise[idx] = t.noise[idx] - qf * qf * ARD_DEB_QSCALE
+    }
+}
+
+/// Apply pre-baked sqrt-quantized u8 boxcar-debias deltas (72 u64 words per layer).
+@budget(max_heap_allocs: 0)
+priv fn ard_deb_try_cached(mut t: HitTableV2, mode: u8, strength: f32) -> bool {
+    if mode != 1u8 || ARD_DEB_SIGS.len() == 0 { return false }
+    let nl = t.layers.len()
+    let sig = ard_deb_sig(t, mode, strength)
+    let hit = ARD_DEB_SIGS.len()
+    for i in 0..ARD_DEB_SIGS.len() {
+        if ARD_DEB_SIGS[i] == sig && ARD_DEB_LENS[i] == nl { hit = i; break }
+    }
+    if hit >= ARD_DEB_SIGS.len() { return false }
+    let wp = ARD_DEB_OFFS[hit]
+    for l in 0..nl {
+        let base = l * 768
+        let bp: u64 = 0
+        while bp < 48 {
+            let w0 = ARD_DEB_WORDS[wp]
+            let w1 = ARD_DEB_WORDS[wp + 1]
+            let w2 = ARD_DEB_WORDS[wp + 2]
+            wp += 3
+            let o0 = base + bp * 16 + 4
+            let o1 = o0 + 16
+            if w0 != 0u64 {
+                for j in 0..8 { ard_deb_sub_byte(mut t, o0 + j, w0, j * 8) }
+            }
+            if w1 != 0u64 {
+                for j in 0..4 { ard_deb_sub_byte(mut t, o0 + 8 + j, w1, j * 8) }
+                for j in 0..4 { ard_deb_sub_byte(mut t, o1 + j, w1, (j + 4) * 8) }
+            }
+            if w2 != 0u64 {
+                for j in 0..8 { ard_deb_sub_byte(mut t, o1 + 4 + j, w2, j * 8) }
+            }
+            bp += 2
+        }
+    }
+    true
+}
