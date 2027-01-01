@@ -16,7 +16,7 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 74 instruments.
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 77 instruments.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
 2. **Copy the nearest example** into `examples/scores/`. The runner finds any file there with a
@@ -47,7 +47,7 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 64 of the 74 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
+`Piece` accepts 67 of the 77 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
 `braam`, `modal_wood`, `modal_metal`, `modal_glass` and `swell` are `Score` synths. `catalog_render`
 rejects them with an error pointing to `render_instrument_notes`.
 

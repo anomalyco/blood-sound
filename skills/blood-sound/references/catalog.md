@@ -3,11 +3,11 @@
 `./scripts/sounds instruments --json` prints the current list with descriptions. If this page and the
 command disagree, trust the command.
 
-## Instruments: 74 in 10 families
+## Instruments: 77 in 10 families
 
 | Family | Count | IDs |
 | --- | ---: | --- |
-| Strings | 16 | `acoustic_guitar` `bowed_cello` `chamber_strings` `coil_guitar` `concert_harp` `electric_bass` `folk_harp` `fuzz_bass` `jazz_guitar` `mandolin` `nylon_guitar` `pizzicato_strings` `psaltery` `solo_violin` `upright_bass` `viola` |
+| Strings | 19 | `acoustic_guitar` `bowed_cello` `chamber_strings` `coil_guitar` `concert_harp` `electric_bass` `folk_harp` `fuzz_bass` `high_gain_guitar` `jazz_guitar` `lead_guitar` `mandolin` `nylon_guitar` `picked_bass` `pizzicato_strings` `psaltery` `solo_violin` `upright_bass` `viola` |
 | Horns | 10 | `alto_sax` `bari_sax` `brass_section` `french_horn` `muted_trumpet` `scream_sax` `tenor_sax` `trombone` `trumpet` `tuba` |
 | Mallets | 10 | `celesta` `glockenspiel` `hand_chimes` `kalimba` `marimba` `music_box` `timpani` `tubular_bells` `vibraphone` `xylophone` |
 | Synths | 10 | `analog_sub` `braam` `cinema_boom` `fm_pluck` `glass` `modal_glass` `modal_metal` `modal_wood` `reese` `swell` |
@@ -19,18 +19,18 @@ command disagree, trust the command.
 | Plates & Texture | 2 | `brushed_bronze` `brushed_piano` |
 
 The 10 Synths belong to `Score`. Render them with `Score` methods or `render_instrument_notes`. The
-other 64 work in `Piece`, `catalog_render` and `catalog_params`.
+other 67 work in `Piece`, `catalog_render` and `catalog_params`.
 
-`./scripts/sounds compose <id>` renders a short phrase for any of the 74. Add `--dyn` for soft, medium
+`./scripts/sounds compose <id>` renders a short phrase for any of the 77. Add `--dyn` for soft, medium
 and loud, or `--dry` to remove the room.
 
 Organ channels: on `pipe_organ`, channel 0 is Great, 1 is Swell and 2 is Pedal. On `accordion`, channel
 1 is the bass side.
 
-## Drum kits: 9 styles, 41 pieces
+## Drum kits: 10 styles, 41 pieces
 
 Styles: `studio_tight` `jazz_brush` `jazz_stick` `punchy_funk` `electronic` `cinematic` `hyper_tight`
-`orchestral` `chamber_folk`
+`orchestral` `chamber_folk` `metal`
 
 Pieces, written as `DrumPiece` variants:
 

@@ -1,0 +1,330 @@
+/// Parametric acoustic drum and cymbal voice v2 (`HitTableV2`, zero raw PCM samples).
+/// Extends `HitTable` with per-mode membrane pitch-drop `(dp, tau_p)`, per-mode attack/bloom,
+/// phase-coherent short transient atoms (0..12 ms), 48 sixth-octave noise bands across 16 dense
+/// log-spaced knots with 4-sample attack interpolation, kurtosis-matched sparse velvet wire
+/// rattle with shell-coupled AM, subtle metallic shimmer, and fitted round-robin variance.
+/// Strictly additive and opt-in so all existing `HitTable` kits remain bit-identical.
+namespace sounds
+
+/// Format tag at word 0 of an encoded `HitTableV2` (`"H2"`).
+pub const HIT2_MAGIC: u16 = 0x4832u16
+/// Sixth-octave noise bands spanning roughly 80 Hz to 20 kHz.
+pub const HIT2_BANDS: u64 = 48
+/// Dense log-spaced envelope knots per noise band.
+pub const HIT2_KNOTS: u64 = 16
+/// Maximum damped modes per layer (64 SIMD quads).
+pub const HIT2_MAX_MODES: u64 = 384
+/// Maximum chirping (pitch-dropping) modes per layer (16 SIMD quads, stored first).
+pub const HIT2_MAX_CHIRP: u64 = 64
+/// Maximum parametric transient atoms per layer (0..12 ms stick/beater impact).
+pub const HIT2_MAX_ATOMS: u64 = 32
+/// Header words: magic, layers, modes, atoms, then 48 ICC and 48 L/R balance words.
+pub const HIT2_TABLE_HEAD: u64 = 100
+/// Per-layer header words before modes, atoms, and noise.
+pub const HIT2_LAYER_HEAD: u64 = 12
+/// Words per mode: hz, amp, t60, phase, r_db, r_phase, dp, tau_p, atk.
+pub const HIT2_MODE_WORDS: u64 = 9
+/// Words per transient atom: t0_us, hz, t60_10us, amp, phase, r_db, r_phase.
+pub const HIT2_ATOM_WORDS: u64 = 7
+/// Fixed causal attack time constant (seconds) for transient atoms (avoids 1-sample step clicks).
+pub const HIT2_ATOM_ATK_S: f64 = 0.00008
+
+priv const HV2_QUADS: u64 = 96
+priv const HV2_CQUADS: u64 = 16
+priv const HV2_NQUADS: u64 = 12
+priv const HV2_FAST_STEP: u32 = 4u32
+priv const HV2_SLOW_STEP: u32 = 16u32
+priv const HV2_LN1000: f64 = 6.907755278982137
+priv const HV2_LOG2_10_OVER_20: f32 = 0.16609640474436813
+priv const HV2_KNOT_MS: [f32; 16] = [
+    0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 14.0, 24.0,
+    40.0, 70.0, 120.0, 210.0, 360.0, 640.0, 1150.0, 2200.0,
+]
+
+/// Center frequency (Hz) of sixth-octave noise band `b` (`0..48`).
+pub fn hit2_band_hz(b: u64) -> f64 { 80.0 * std.f64.pow(2.0, b.to_f64() / 5.9) }
+
+/// Time (seconds) of noise envelope knot `k` (`0..16`).
+pub fn hit2_knot_s(k: u64) -> f64 {
+    let i = std.num.min(k, HIT2_KNOTS - 1)
+    HV2_KNOT_MS[i].to_f64() * 0.001
+}
+
+/// Q of each of the two cascaded SVF band-pass stages for band `b`, pre-warped near Nyquist.
+pub fn hit2_band_q(b: u64, rate: SampleRate) -> f64 {
+    let a = std.f64.PI * std.num.min(0.47, hit2_band_hz(b) / rate.hz())
+    let t = std.f64.tan(a)
+    std.num.max(0.35, 5.6 * t / (a * (1.0 + t * t)))
+}
+
+/// Encodes a mode T60 in seconds: 0.1 ms steps up to 1.0 s, then 1 ms steps up to 56.5 s.
+pub fn hit2_t60_code(t60_s: f64) -> u16 {
+    let s = clamp_f64(t60_s, 0.0005, 56.5)
+    let x = if s < 1.0 { s * 10000.0 } else { 10000.0 + (s - 1.0) * 1000.0 }
+    std.f64.round(clamp_f64(x, 1.0, 65535.0)).to_u16()
+}
+
+/// Decodes a mode T60 in seconds from [[hit2_t60_code]].
+pub fn hit2_code_t60(code: u16) -> f64 {
+    let x = code.to_f64()
+    if x < 10000.0 { x * 0.0001 } else { 1.0 + (x - 10000.0) * 0.001 }
+}
+
+@derive(Copy)
+priv struct Hv2Layer {
+    vel: f32 = 0.8
+    loud_db: f32 = -24.0
+    wire_mix: f32 = 0.0
+    wire_dens: f32 = 0.25
+    wire_am: f32 = 0.0
+    wire_am_hz: f32 = 200.0
+    shimmer_amt: f32 = 0.0
+    shimmer_hz: f32 = 16.0
+    n_chirp: u64 = 0
+    rr_pitch: f32 = 0.003
+    rr_amp: f32 = 0.12
+    rr_decay: f32 = 0.04
+}
+
+/// Decoded parametric v2 measurements of one acoustic drum or cymbal.
+pub struct HitTableV2 {
+    priv layers: Vec<Hv2Layer> = []
+    priv modes: u64 = 0
+    priv atoms: u64 = 0
+    /// 9 floats per mode: hz, amp, t60_s, turns, xr, xi, dp, tau_p_s, atk_s.
+    priv mode: Vec<f32> = []
+    /// 7 floats per atom: t0_s, hz, t60_s, amp, turns, xr, xi.
+    priv atom: Vec<f32> = []
+    /// Noise level in dB, `layer * (48 * 16) + band * 16 + knot`.
+    priv noise: Vec<f32> = []
+    priv icc: [f32; 48] = [1.0; 48]
+    priv left: [f32; 48] = [1.0; 48]
+    priv right: [f32; 48] = [1.0; 48]
+}
+
+/// Empty `HitTableV2` that renders silence.
+pub fn HitTableV2.empty() -> HitTableV2 { HitTableV2 {} }
+
+/// Whether the table contains zero decoded layers.
+pub fn HitTableV2.is_empty(t: HitTableV2) -> bool { t.layers.is_empty() }
+
+/// Number of velocity/round-robin layers in `t`.
+pub fn HitTableV2.layer_count(t: HitTableV2) -> u64 { t.layers.len() }
+
+/// Decodes a flat `u16` slice produced by `hit2_encode_table`.
+pub fn HitTableV2.decode(raw: [u16]) -> HitTableV2 {
+    let t = HitTableV2 {}
+    if raw.len() < HIT2_TABLE_HEAD || raw[0] != HIT2_MAGIC { return t }
+    let nl = raw[1].to_u64()
+    let raw_m = raw[2].to_u64()
+    let raw_a = raw[3].to_u64()
+    let n_noise = HIT2_BANDS * HIT2_KNOTS
+    let step = HIT2_LAYER_HEAD + raw_m * HIT2_MODE_WORDS + raw_a * HIT2_ATOM_WORDS + n_noise
+    if nl == 0 || raw.len() < HIT2_TABLE_HEAD + nl * step { return t }
+    t.modes = std.num.min(raw_m, HIT2_MAX_MODES)
+    t.atoms = std.num.min(raw_a, HIT2_MAX_ATOMS)
+    for b in 0..HIT2_BANDS {
+        t.icc[b] = clamp_f32(raw[4 + b].to_f32() * 0.01 - 1.0, -1.0, 1.0)
+        let r = db_to_lin(0.2 * (raw[52 + b].to_f32() - 500.0))
+        t.left[b] = std.f32.sqrt(2.0 * r / (1.0 + r))
+        t.right[b] = std.f32.sqrt(2.0 / (1.0 + r))
+    }
+    for l in 0..nl {
+        let at = HIT2_TABLE_HEAD + l * step
+        let nc = std.num.min(raw[at + 8].to_u64(), std.num.min(t.modes, HIT2_MAX_CHIRP))
+        t.layers.push(Hv2Layer {
+            vel: clamp_f32(raw[at].to_f32() * 0.001, 0.0, 1.0),
+            loud_db: -0.1 * raw[at + 1].to_f32(),
+            wire_mix: clamp_f32(raw[at + 2].to_f32() * 0.001, 0.0, 1.0),
+            wire_dens: clamp_f32(raw[at + 3].to_f32() * 0.001, 0.01, 1.0),
+            wire_am: clamp_f32(raw[at + 4].to_f32() * 0.001, 0.0, 1.0),
+            wire_am_hz: raw[at + 5].to_f32() * 0.1,
+            shimmer_amt: clamp_f32(raw[at + 6].to_f32() * 0.001, 0.0, 1.0),
+            shimmer_hz: clamp_f32(raw[at + 7].to_f32() * 0.1, 1.0, 120.0),
+            n_chirp: nc,
+            rr_pitch: clamp_f32(raw[at + 9].to_f32() * 1.0e-5, 0.0, 0.04),
+            rr_amp: clamp_f32(raw[at + 10].to_f32() * 0.005, 0.0, 0.45),
+            rr_decay: clamp_f32(raw[at + 11].to_f32() * 0.001, 0.0, 0.25),
+        })
+        let mb = at + HIT2_LAYER_HEAD
+        for m in 0..t.modes {
+            let q = mb + m * HIT2_MODE_WORDS
+            let g = db_to_lin(0.1 * raw[q + 4].to_f32() - 50.0)
+            let (sn, cs) = std.f64.sin_cos(std.f64.PI * raw[q + 5].to_f64() / 180.0)
+            t.mode.push(hit_code_hz(raw[q]).to_f32())
+            t.mode.push(db_to_lin(12.0 - 0.1 * raw[q + 1].to_f32()))
+            t.mode.push(hit2_code_t60(raw[q + 2]).to_f32())
+            t.mode.push(raw[q + 3].to_f32() / 360.0)
+            t.mode.push(g * cs.to_f32())
+            t.mode.push(g * sn.to_f32())
+            t.mode.push(raw[q + 6].to_f32() * 0.001)
+            t.mode.push(std.num.max(0.0005, raw[q + 7].to_f32() * 0.00005))
+            t.mode.push(raw[q + 8].to_f32() * 0.00002)
+        }
+        let ab = mb + raw_m * HIT2_MODE_WORDS
+        for a in 0..t.atoms {
+            let q = ab + a * HIT2_ATOM_WORDS
+            let g = db_to_lin(0.1 * raw[q + 5].to_f32() - 50.0)
+            let (sn, cs) = std.f64.sin_cos(std.f64.PI * raw[q + 6].to_f64() / 180.0)
+            t.atom.push(raw[q].to_f32() * 1.0e-6)
+            t.atom.push(hit_code_hz(raw[q + 1]).to_f32())
+            t.atom.push(std.num.max(0.0001, raw[q + 2].to_f32() * 1.0e-5))
+            t.atom.push(db_to_lin(12.0 - 0.1 * raw[q + 3].to_f32()))
+            t.atom.push(raw[q + 4].to_f32() / 360.0)
+            t.atom.push(g * cs.to_f32())
+            t.atom.push(g * sn.to_f32())
+        }
+        let nb = ab + raw_a * HIT2_ATOM_WORDS
+        for i in 0..n_noise { t.noise.push(20.0 - 0.25 * raw[nb + i].to_f32()) }
+    }
+    t
+}
+
+/// Per-strike voicing parameters for `Hv2Voice`.
+@derive(Copy)
+priv struct Hv2Strike {
+    vel: f32 = 0.85
+    seed: u64 = 1
+    tune: f32 = 1.0
+    ring: f32 = 1.0
+    tail: f32 = 1.0
+    body: f32 = 1.0
+    air: f32 = 1.0
+    snap: f32 = 1.0
+    tilt: f32 = 0.0
+    level_db: f32 = -24.0
+    dyn_db: f32 = 26.0
+    zone: f32 = -1.0
+    /// Scales fitted round-robin variation (`0.0` = exact fit, `1.0` = natural).
+    rr_scale: f32 = 1.0
+    /// Scales snare-wire rattle depth (`1.0` = as fitted, `0.0` = smooth noise).
+    wire_scale: f32 = 1.0
+}
+
+/// Shared rate-prepared 48-band SVF filter coefficients and warm-state RMS.
+priv struct Hv2Bank {
+    rate: SampleRate = SampleRate.studio()
+    c1: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    c2: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    c3: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    warm: [simd<f32, 4>; 24] = [std.simd.f32x4.splat(0.0); 24]
+    unit: [f32; 48] = [0.0; 48]
+    fast_end: u32 = 1152u32
+    atom_ad: f32 = 0.77
+}
+
+/// Runtime state of one sounding transient atom (32 bytes, `Copy`).
+@derive(Copy)
+priv struct Hv2Atom {
+    t0: u32 = 0u32
+    end: u32 = 0u32
+    re: f32 = 0.0
+    im: f32 = 0.0
+    rc: f32 = 0.0
+    rs: f32 = 0.0
+    xr: f32 = 1.0
+    xi: f32 = 0.0
+    am: f32 = 1.0
+}
+
+/// Fixed-storage, zero-allocation state of one sounding `HitTableV2` hit.
+priv struct Hv2Voice {
+    live: bool = false
+    wide: bool = false
+    n: u32 = 0u32
+    seed: u64 = 1
+    quads: u64 = 0
+    cquads: u64 = 0
+    chirp_end: u32 = 0u32
+    atk_end: u32 = 0u32
+    re: [simd<f32, 4>; 96] = [std.simd.f32x4.splat(0.0); 96]
+    im: [simd<f32, 4>; 96] = [std.simd.f32x4.splat(0.0); 96]
+    rc: [simd<f32, 4>; 96] = [std.simd.f32x4.splat(0.0); 96]
+    rs: [simd<f32, 4>; 96] = [std.simd.f32x4.splat(0.0); 96]
+    xr: [simd<f32, 4>; 96] = [std.simd.f32x4.splat(0.0); 96]
+    xi: [simd<f32, 4>; 96] = [std.simd.f32x4.splat(0.0); 96]
+    am: [simd<f32, 4>; 96] = [std.simd.f32x4.splat(0.0); 96]
+    ad: [simd<f32, 4>; 96] = [std.simd.f32x4.splat(0.0); 96]
+    ends: [u32; 96] = [0u32; 96]
+    // Chirp parameters for the first `cquads` quads (updated every 4 samples until `chirp_end`).
+    c_w0: [f32; 64] = [0.0; 64]
+    c_rad: [f32; 64] = [0.0; 64]
+    c_dp: [f32; 64] = [0.0; 64]
+    c_dec4: [f32; 64] = [0.0; 64]
+    // Parametric transient atoms (active only for `n < atom_end`).
+    atoms: u64 = 0
+    atom_end: u32 = 0u32
+    atom: [Hv2Atom; 32] = [Hv2Atom {}; 32]
+    // 48-band noise filters: 2 channels * 2 stages * 12 quads = 48 quads.
+    s1: [simd<f32, 4>; 48] = [std.simd.f32x4.splat(0.0); 48]
+    s2: [simd<f32, 4>; 48] = [std.simd.f32x4.splat(0.0); 48]
+    gain: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    slope: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    same: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(1.0); 12]
+    own: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    level: [f32; 768] = [-140.0; 768]
+    knot: [f32; 16] = [0.0; 16]
+    seg: u64 = 0
+    drop: f32 = 0.0
+    fall_per_s: f32 = 0.0
+    stop: f32 = 0.0
+    noise_end: u32 = 0u32
+    // Wire-rattle (sparse velvet noise) + shell-coupled AM + metallic shimmer.
+    w_smooth: f32 = 1.0
+    w_velvet: f32 = 0.0
+    w_thresh: u32 = 0u32
+    w_scale: f32 = 0.0
+    am_depth: f32 = 0.0
+    am_dec: f32 = 1.0
+    am_ph: f32 = 0.0
+    am_inc: f32 = 0.0
+    sh_amt: f32 = 0.0
+    sh_ph: f32 = 0.0
+    sh_inc: f32 = 0.0
+}
+
+@inline
+priv fn hv2_bell(mut seed: u64) -> f32 {
+    rng_bipolar(mut seed) + rng_bipolar(mut seed) + rng_bipolar(mut seed)
+}
+
+@inline
+priv fn hv2_noise4(mut seed: u64) -> simd<f32, 4> {
+    let w = splitmix64_next(mut seed)
+    let k: f32 = 3.0517578125e-5
+    std.simd.f32x4.from_array([
+        (w & 0xFFFFu64).to_f32() * k - 1.0,
+        ((w >> 16) & 0xFFFFu64).to_f32() * k - 1.0,
+        ((w >> 32) & 0xFFFFu64).to_f32() * k - 1.0,
+        (w >> 48).to_f32() * k - 1.0,
+    ])
+}
+
+/// Sparse bipolar micro-impulse noise with exact variance 1/3 (matching uniform `[-1, 1]`).
+@inline
+priv fn hv2_velvet4(mut seed: u64, thresh: u32, scale: f32) -> simd<f32, 4> {
+    let w = splitmix64_next(mut seed)
+    let a: [f32; 4] = [0.0; 4]
+    for l in 0..4 {
+        let lane = ((w >> (l * 16)) & 0xFFFFu64).to_u32()
+        let mag_bits = lane & 0x7FFFu32
+        if mag_bits < thresh {
+            let sgn: f32 = if (lane & 0x8000u32) != 0u32 { 1.0 } else { -1.0 }
+            let u = (mag_bits & 0xFFu32).to_f32() * (1.0 / 255.0)
+            a[l] = sgn * (0.55 + 0.90 * u) * scale
+        }
+    }
+    std.simd.f32x4.from_array(a)
+}
+
+@inline
+priv fn hv2_contour(seed: u64, hz: f32) -> f32 {
+    let x = 10.0 * std.f32.log2(std.num.max(20.0, hz) / 20.0)
+    let c = std.f32.floor(x)
+    let u = x - c
+    let sa = seed ^ (c.to_u64() + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    let sb = seed ^ (c.to_u64() + 2).wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    let a = rng_bipolar(mut sa)
+    let b = rng_bipolar(mut sb)
+    a + (b - a) * u * u * (3.0 - 2.0 * u)
+}
