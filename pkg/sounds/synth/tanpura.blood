@@ -1,0 +1,437 @@
+/// One string of a tanpura, the long-necked Indian drone lute (`TanpuraSpec`, `Tanpura`).
+///
+/// The string is a bank of decaying modes. Two things touch it near the bridge end:
+/// - a cotton thread, modeled as a spring and damper that always holds the string;
+/// - the flat bridge (jawari), a one-sided stiff spring that only pushes back.
+///
+/// Each swing closes the string onto the bridge, and that contact moves energy from low partials
+/// into high ones. The overtones therefore rise after the pluck and then fall as the string loses
+/// energy. Nothing schedules this: it follows from the contact force.
+///
+/// Equations and the closed-form contact step follow van Walstijn, Bridges and Mehes, "A Real-Time
+/// Synthesis Oriented Tanpura Model", DAFx-16, 2016. The step conserves energy apart from the modeled
+/// losses, so it stays stable at every sample rate. The body filter is a plausible shape, not a
+/// measured one.
+namespace sounds
+
+priv const TNP_QUADS: u64 = 64           // room for 256 modes
+priv const TNP_TOP_HZ: f64 = 18000.0     // same mode count at 44.1, 48 and 96 kHz
+priv const TNP_TENSION_N: f64 = 33.1
+/// Width and stiffness of the strip of bridge the string meets, 10 mm from the string end.
+priv const TNP_BRIDGE_M: f64 = 0.010
+priv const TNP_BRIDGE_W_M: f64 = 0.002
+priv const TNP_BRIDGE_K: f64 = 4.39e8
+priv const TNP_THREAD_W_M: f64 = 0.0012
+priv const TNP_THREAD_K: f64 = 1.2e5
+priv const TNP_THREAD_R: f64 = 1.2
+/// Modal decay rate `s0 + s1 * b + s3 * b^3` for wave number `b`, in 1/s.
+priv const TNP_LOSS_0: f64 = 0.6
+priv const TNP_LOSS_1: f64 = 6.5e-3
+priv const TNP_LOSS_3: f64 = 5.0e-6
+/// Gap under the string at rest when `jawari` is just above 0, in meters.
+priv const TNP_GAP_M: f64 = 2.0e-5
+/// Width of the side of the finger that pulls the string.
+priv const TNP_FINGER_W_M: f64 = 0.06
+priv const TNP_SNAP: f64 = 10.0
+priv const TNP_BODY: u64 = 4
+priv const TNP_BODY_GAIN: f32 = 0.12
+/// Full scale per newton on the bridge. The hardest pluck peaks near -4 dBFS.
+priv const TNP_LEVEL: f32 = 1.4
+priv const TNP_BIAS: f32 = 1.0e-18
+
+/// Recipe for [[Tanpura]] (`Copy`). The string is one meter long.
+@derive(Copy, Eq, Show)
+pub struct TanpuraSpec {
+    /// How close the string sits to the bridge (`0..1`): `0` never touches it, `1` rests on it. Close
+    /// to `1` the contact also raises the pitch by up to 4 cents.
+    pub jawari: f32 = 0.85
+    /// Distance from the string end to the cotton thread in mm (`3..8`). Farther opens the overtones
+    /// more slowly.
+    pub thread_mm: f32 = 7.0
+    /// Where the finger pulls the string, as a fraction of its length from the bridge (`0.1..0.5`).
+    pub pluck_at: f32 = 0.42
+    /// Body amount (`0..1`): `0` is the bare force on the bridge, `1` is the radiated sound.
+    pub body: f32 = 1.0
+    /// Output gain in dB (`-36..24`).
+    pub gain_db: f32 = 0.0
+}
+
+/// Four modes: displacement `y`, scaled momentum `q`, and their coefficients.
+priv struct TnpQuad {
+    y: simd<f32, 4>
+    q: simd<f32, 4>
+    a: simd<f32, 4>      // scaled elasticity
+    j2: simd<f32, 4>     // 2 / (1 + a + b)
+    gb: simd<f32, 4>     // weight of the mode at the bridge
+    gc: simd<f32, 4>     // weight of the mode at the thread
+    eb: simd<f32, 4>     // step per newton at the bridge
+    ec: simd<f32, 4>     // step per newton at the thread
+    ee: simd<f32, 4>     // step per newton at the finger
+    u: simd<f32, 4>      // free step of the current sample
+}
+
+/// Scalar contact state and constants, in SI units.
+priv struct TnpContact {
+    touch: bool = false
+    hb: f64 = 0.0        // bridge height relative to the string at rest
+    yb: f64 = 0.0
+    yc: f64 = 0.0
+    tbc: f64 = 0.0
+    tcc: f64 = 0.0
+    th: f64 = 1.0
+    ph: f64 = 1.0
+    phc: f64 = 0.0
+    bc: f64 = 0.0
+    den: f64 = 1.0
+}
+
+/// One physically modeled tanpura string (`Playable`).
+///
+/// A new note plucks the same string again and retunes it when the key changes. The finger quiets
+/// what still rings as it lands, so fast plucks do not pile up. A note that arrives while the finger
+/// is still pulling (8 to 30 ms) is dropped. Pitch is clamped to 40..500 Hz, so keys outside that
+/// range sound at its edge. `NoteOff` is ignored because tanpura strings ring on, and `AllNotesOff`
+/// damps the string.
+pub struct Tanpura {
+    priv spec: TanpuraSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch: f64 = 1.0
+    priv hz: f64 = 0.0
+    priv active: bool = false
+    priv quads: Vec<TnpQuad> = []
+    priv used: u64 = 0
+    priv c: TnpContact = TnpContact {}
+    priv pull_n: u64 = 0
+    priv pull_len: u64 = 0
+    priv pull_force: f64 = 0.0
+    /// Per-sample loss of a palm laid on the string by `AllNotesOff`; `1.0` is no palm.
+    priv palm: f32 = 1.0
+    /// Samples for which the landing finger still quiets a string that was already ringing.
+    priv land_n: u64 = 0
+    priv land: f32 = 1.0
+    priv dc: RateDc = RateDc.new()
+    priv hp: RateSvf = RateSvf.new()
+    priv lp: RatePole = RatePole.new()
+    priv modes: [RateSvf; 4] = [RateSvf.new(); 4]
+}
+
+priv fn tnp_quad_idle() -> TnpQuad {
+    let z = std.simd.f32x4.splat(0.0)
+    // Unused lanes get strong losses, so the denormal bias cannot build up in them.
+    let one = std.simd.f32x4.splat(1.0)
+    TnpQuad { y: z, q: z, a: one, j2: std.simd.f32x4.splat(0.5), gb: z, gc: z, eb: z, ec: z, ee: z, u: z }
+}
+
+/// Creates a new [[Tanpura]] from `spec`. Out-of-range values are clamped, and non-finite values
+/// take their defaults.
+pub fn Tanpura.new(spec: TanpuraSpec) -> Tanpura {
+    let d = TanpuraSpec {}
+    Tanpura {
+        spec: TanpuraSpec {
+            jawari: clamp_f32(tnp_or(spec.jawari, d.jawari), 0.0, 1.0),
+            thread_mm: clamp_f32(tnp_or(spec.thread_mm, d.thread_mm), 3.0, 8.0),
+            pluck_at: clamp_f32(tnp_or(spec.pluck_at, d.pluck_at), 0.1, 0.5),
+            body: clamp_f32(tnp_or(spec.body, d.body), 0.0, 1.0),
+            gain_db: clamp_f32(tnp_or(spec.gain_db, d.gain_db), -36.0, 24.0),
+        },
+    }
+}
+
+/// Sets the global tuning ratio (`1.0` = A440). It takes effect at the next pluck.
+pub fn Tanpura.set_pitch(mut t: Tanpura, ratio: f64) {
+    t.pitch = if std.f64.is_finite(ratio) { clamp_f64(ratio, 0.5, 2.0) } else { 1.0 }
+}
+
+@inline
+priv fn tnp_or(x: f32, fallback: f32) -> f32 { if std.f32.is_finite(x) { x } else { fallback } }
+
+/// Weight of wave number `b` under a contact of width `w` centered at `x`.
+priv fn tnp_weight(b: f64, x: f64, w: f64) -> f64 {
+    let pi = std.f64.PI
+    let d = pi * pi - b * b * w * w
+    if d.abs() < 1.0e-6 { return 0.25 * pi * std.f64.sin(b * x) }
+    pi * pi * std.f64.sin(b * x) * std.f64.cos(0.5 * b * w) / d
+}
+
+/// Mass per meter and bending stiffness of a string tuned to `hz` at the shared tension. Strings
+/// below 100 Hz are bronze, higher ones are steel.
+priv fn tnp_wire(hz: f64) -> (f64, f64) {
+    let mass = TNP_TENSION_N / (4.0 * hz * hz)
+    (mass, (if hz < 100.0 { 115.6 } else { 258.5 }) * mass * mass)
+}
+
+/// Ratio by which the thread raises the fundamental of a string tuned to `hz`. Uses the same modes
+/// and the same time-step stiffness as [[tnp_step]], so the result holds at every sample rate.
+@budget(max_heap_allocs: 0)
+priv fn tnp_thread_ratio(hz: f64, thread_m: f64, dt: f64, top: f64) -> f64 {
+    let (mass, ei) = tnp_wire(hz)
+    let m = 0.5 * mass
+    let w1: f64 = 0.0
+    let g1: f64 = 0.0
+    let flex: f64 = 1.0 / TNP_THREAD_K
+    for i in 1..=(TNP_QUADS * 4) {
+        let b = i.to_f64() * std.f64.PI
+        let w = b * std.f64.sqrt((ei * b * b + TNP_TENSION_N) / mass)
+        if w > top { break }
+        let g = tnp_weight(b, thread_m, TNP_THREAD_W_M)
+        if i == 1 { w1 = w; g1 = g; continue }
+        let stepped = 2.0 / dt * std.f64.tan(0.5 * w * dt)
+        flex += g * g / (m * (stepped * stepped - w1 * w1))
+    }
+    std.f64.sqrt(1.0 + g1 * g1 / (m * w1 * w1 * flex))
+}
+
+/// Recomputes every coefficient for a string that sounds at `hz`. Keeps the motion of the string.
+@budget(max_heap_allocs: 0)
+priv fn tnp_tune(mut t: Tanpura, hz: f64) {
+    let thread_m = t.spec.thread_mm.to_f64() * 0.001
+    let dt = t.rate.dt()
+    let top = std.f64.TAU * std.num.min(TNP_TOP_HZ, 0.45 * t.rate.hz())
+    let (mass, ei) = tnp_wire(hz / tnp_thread_ratio(hz, thread_m, dt, top))
+    let m = 0.5 * mass
+    let xi = dt * dt / (2.0 * m)
+    let tbb: f64 = 0.0
+    let tbc: f64 = 0.0
+    let tcc: f64 = 0.0
+    let live = true
+    t.used = 0
+    for qi in 0..t.quads.len() {
+        let a: [f32; 4] = [1.0; 4]
+        let j2: [f32; 4] = [0.5; 4]
+        let gb: [f32; 4] = [0.0; 4]
+        let gc: [f32; 4] = [0.0; 4]
+        let eb: [f32; 4] = [0.0; 4]
+        let ec: [f32; 4] = [0.0; 4]
+        let ee: [f32; 4] = [0.0; 4]
+        for k in 0..4 {
+            if !live { continue }
+            let b = (qi * 4 + k + 1).to_f64() * std.f64.PI
+            let loss = TNP_LOSS_0 + TNP_LOSS_1 * b + TNP_LOSS_3 * b * b * b
+            let w2 = b * b * (ei * b * b + TNP_TENSION_N) / mass - loss * loss
+            let w = std.f64.sqrt(std.num.max(w2, 0.0))
+            if w > top { live = false; continue }
+            // Coefficients that make the discrete mode ring at exactly `w` and decay at `loss`.
+            let r = std.f64.exp(-loss * dt)
+            let cw = std.f64.cos(w * dt)
+            let d = 1.0 + 2.0 * r * cw + r * r
+            let am = (1.0 - 2.0 * r * cw + r * r) / d
+            let j = 1.0 + am + 2.0 * (1.0 - r * r) / d
+            let wb = tnp_weight(b, TNP_BRIDGE_M, TNP_BRIDGE_W_M)
+            let wc = tnp_weight(b, thread_m, TNP_THREAD_W_M)
+            let we = tnp_weight(b, t.spec.pluck_at.to_f64(), TNP_FINGER_W_M)
+            a[k] = am.to_f32()
+            j2[k] = (2.0 / j).to_f32()
+            gb[k] = wb.to_f32()
+            gc[k] = wc.to_f32()
+            eb[k] = (xi * wb / j).to_f32()
+            ec[k] = (xi * wc / j).to_f32()
+            ee[k] = (xi * we / j).to_f32()
+            tbb += xi * wb * wb / j
+            tbc += xi * wb * wc / j
+            tcc += xi * wc * wc / j
+            t.used = qi + 1
+        }
+        t.quads[qi] = TnpQuad {
+            y: t.quads[qi].y, q: t.quads[qi].q, u: t.quads[qi].u,
+            a: std.simd.f32x4.from_array(a), j2: std.simd.f32x4.from_array(j2),
+            gb: std.simd.f32x4.from_array(gb), gc: std.simd.f32x4.from_array(gc),
+            eb: std.simd.f32x4.from_array(eb), ec: std.simd.f32x4.from_array(ec),
+            ee: std.simd.f32x4.from_array(ee),
+        }
+    }
+    let phc = 0.5 * TNP_THREAD_K + TNP_THREAD_R / dt
+    let den = 1.0 / (1.0 + phc * tcc)
+    let bc = phc * tbc * den
+    let th = tbb - bc * tbc
+    let jaw = t.spec.jawari.to_f64()
+    t.c = TnpContact {
+        touch: jaw > 0.0, hb: -TNP_GAP_M * (1.0 - jaw), yb: t.c.yb, yc: t.c.yc,
+        tbc, tcc, th, ph: 0.5 * th * TNP_BRIDGE_K, phc, bc, den,
+    }
+    t.hz = hz
+}
+
+/// Motion of the string at the bridge over one sample, from the free motion `-u`. Solves the contact
+/// equation exactly in each of its four cases: staying off, landing, staying on, and lifting off.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tnp_contact_step(c: TnpContact, u: f64) -> f64 {
+    if !c.touch { return -u }
+    let dy = c.hb - c.yb
+    let ph = c.ph
+    if dy <= 0.0 {
+        if u <= -dy { return -u }
+        let disc = u * u - 4.0 * ph * dy * (u + dy)
+        return (2.0 * ph * dy - u - std.f64.sqrt(std.num.max(disc, 0.0))) / (2.0 * (1.0 + ph))
+    }
+    if u >= dy * (ph - 1.0) { return (2.0 * ph * dy - u) / (1.0 + ph) }
+    0.5 * (std.f64.sqrt(u * u + 4.0 * ph * dy * dy) - u)
+}
+
+/// Finger force at the current sample: a slow pull that ends in a quick release.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tnp_pull(mut t: Tanpura) -> f64 {
+    if t.pull_n >= t.pull_len { return 0.0 }
+    let x = (t.pull_n.to_f64() + 0.5) / t.pull_len.to_f64()
+    t.pull_n += 1
+    let warp = (std.f64.exp(TNP_SNAP * (x - 1.0)) - std.f64.exp(-TNP_SNAP * (x + 1.0))) / (1.0 - std.f64.exp(-2.0 * TNP_SNAP))
+    let s = std.f64.sin(0.5 * std.f64.PI * (x + warp))
+    t.pull_force * s * s
+}
+
+/// Advances the string by one sample and returns the force on the bridge in newtons.
+@budget(max_heap_allocs: 0)
+priv fn tnp_step(mut t: Tanpura) -> f32 {
+    let fe = std.simd.f32x4.splat(tnp_pull(mut t).to_f32())
+    let bias = std.simd.f32x4.splat(TNP_BIAS)
+    let sb = std.simd.f32x4.splat(0.0)
+    let sc = sb
+    for qi in 0..t.used {
+        let u = t.quads[qi].j2 * (t.quads[qi].q - t.quads[qi].a * t.quads[qi].y) + t.quads[qi].ee * fe + bias
+        t.quads[qi].u = u
+        sb = sb + t.quads[qi].gb * u
+        sc = sc + t.quads[qi].gc * u
+    }
+    let ub = std.simd.f32x4.reduce_add(sb).to_f64()
+    let uc = std.simd.f32x4.reduce_add(sc).to_f64()
+    let vc = -(TNP_THREAD_K * t.c.yc + t.c.phc * uc) * t.c.den
+    let u = -ub - t.c.tbc * vc
+    let step_b = tnp_contact_step(t.c, u)
+    let fb = if t.c.touch { (step_b + u) / t.c.th } else { 0.0 }
+    let fc = vc - t.c.bc * fb
+    t.c.yb += step_b
+    t.c.yc = t.c.yc + uc + t.c.tbc * fb + t.c.tcc * fc
+    let fb4 = std.simd.f32x4.splat(fb.to_f32())
+    let fc4 = std.simd.f32x4.splat(fc.to_f32())
+    for qi in 0..t.used {
+        let s = t.quads[qi].u + t.quads[qi].eb * fb4 + t.quads[qi].ec * fc4
+        t.quads[qi].y = t.quads[qi].y + s
+        t.quads[qi].q = s - t.quads[qi].q
+    }
+    if t.land_n > 0 {
+        t.land_n -= 1
+        tnp_damp(mut t, t.land * t.palm)
+    } else if t.palm < 1.0 {
+        tnp_damp(mut t, t.palm)
+    }
+    (-(fb + fc)).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tnp_damp(mut t: Tanpura, keep: f32) {
+    let k = std.simd.f32x4.splat(keep)
+    for qi in 0..t.used {
+        t.quads[qi].y = t.quads[qi].y * k
+        t.quads[qi].q = t.quads[qi].q * k
+    }
+    t.c.yb *= keep.to_f64()
+    t.c.yc *= keep.to_f64()
+}
+
+/// Once per quantum: reads the contact positions back from the modes, and idles a silent string.
+@budget(max_heap_allocs: 0)
+priv fn tnp_settle(mut t: Tanpura) {
+    let sb = std.simd.f32x4.splat(0.0)
+    let sc = sb
+    let size = sb
+    for qi in 0..t.used {
+        sb = sb + t.quads[qi].gb * t.quads[qi].y
+        sc = sc + t.quads[qi].gc * t.quads[qi].y
+        size = size + std.simd.f32x4.abs(t.quads[qi].y) + std.simd.f32x4.abs(t.quads[qi].q)
+    }
+    let total = std.simd.f32x4.reduce_add(size)
+    // A plucked string moves about 1 mm, so 1 nm is 120 dB down.
+    if !std.f32.is_finite(total) || (total < 1.0e-9 && t.pull_n >= t.pull_len) {
+        tnp_still(mut t)
+        return
+    }
+    t.c.yb = std.simd.f32x4.reduce_add(sb).to_f64()
+    t.c.yc = std.simd.f32x4.reduce_add(sc).to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tnp_still(mut t: Tanpura) {
+    let z = std.simd.f32x4.splat(0.0)
+    for qi in 0..t.quads.len() {
+        t.quads[qi].y = z
+        t.quads[qi].q = z
+    }
+    t.c.yb = 0.0
+    t.c.yc = 0.0
+    t.pull_n = 0
+    t.pull_len = 0
+    t.palm = 1.0
+    t.land_n = 0
+    t.active = false
+}
+
+impl Playable for Tanpura {
+    fn prepare(mut t: Self, spec: StreamSpec) {
+        t.rate = spec.rate
+        t.quads.clear()
+        for _ in 0..TNP_QUADS { t.quads.push(tnp_quad_idle()) }
+        t.land = spec.rate.radius(0.020)
+        t.dc.prepare(spec.rate, 20.0)
+        // A gourd body radiates little below its first resonances and softens the very top.
+        t.hp.set(spec.rate, 220.0, 0.7071)
+        t.lp.set_lp(spec.rate, 7500.0)
+        let (hz, q): ([f32; 4], [f32; 4]) = ([155.0, 290.0, 480.0, 860.0], [7.0, 7.0, 6.0, 5.0])
+        for i in 0..TNP_BODY { t.modes[i].set(spec.rate, hz[i], q[i]) }
+        t.reset(spec.seed)
+    }
+
+    fn reset(mut t: Self, _seed: u64) {
+        tnp_still(mut t)
+        t.hz = 0.0
+        t.dc.reset()
+        t.hp.reset()
+        t.lp.reset()
+        for i in 0..TNP_BODY { t.modes[i].reset() }
+    }
+
+    fn send(mut t: Self, g: Gesture, _frame: u64) {
+        match g {
+            .NoteOn { note, vel } => {
+                let v = vel.raw()
+                // The finger is still on the string, so a second pluck this soon has no effect.
+                if !std.f32.is_finite(v) || v <= 0.0 || t.quads.is_empty() || t.pull_n < t.pull_len { return }
+                let hz = clamp_f64(midi_to_hz(note.key.to_f32()).to_f64() * t.pitch, 40.0, 500.0)
+                if hz != t.hz { tnp_tune(mut t, hz) }
+                t.pull_n = 0
+                t.pull_len = std.num.max(t.rate.frames(clamp_f64(2.6 / hz, 0.008, 0.030)), 8)
+                t.land_n = if t.active { t.pull_len * 2 / 5 } else { 0 }
+                t.pull_force = -(0.06 + 0.44 * clamp_f32(v, 0.0, 1.0).to_f64())
+                t.palm = 1.0
+                t.active = true
+            }
+            .AllNotesOff => { if t.active { t.palm = t.rate.radius(0.10) } }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut t: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        let wet = t.spec.body
+        let gain = TNP_LEVEL * db_to_lin(t.spec.gain_db)
+        for i in ctx.lo..hi {
+            let f = t.dc.step((if t.active { tnp_step(mut t) } else { 0.0 }) + TNP_BIAS)
+            let air = t.hp.step_hp(f)
+            for k in 0..TNP_BODY { air += TNP_BODY_GAIN * t.modes[k].step_bp(f) }
+            let y = clamp_f32(gain * (f + wet * (t.lp.step_lp(air) - f)), -0.99, 0.99)
+            out.l[i] = y
+            out.r[i] = y
+        }
+        if hi == QUANTUM {
+            if t.active { tnp_settle(mut t) }
+            t.dc.flush()
+            t.hp.flush()
+            t.lp.flush()
+            for k in 0..TNP_BODY { t.modes[k].flush() }
+        }
+    }
+
+    fn tail_s(_t: Self) -> f32 { 12.0 }
+}
