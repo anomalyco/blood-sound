@@ -20,12 +20,12 @@ result and draw it as a PNG without playing it.
 
 ## What's inside
 
-- **Instruments.** 209 catalog entries in 11 families (59 synths with 49 playable in `Piece` and
-  10 `Score` synths, 58 strings, 19 woodwinds, 18 mallets, 16 keys and organs, 14 horns, 10 voices,
+- **Instruments.** 210 catalog entries in 11 families (59 synths with 49 playable in `Piece` and
+  10 `Score` synths, 59 strings, 19 woodwinds, 18 mallets, 16 keys and organs, 14 horns, 10 voices,
   7 pianos, and 8 hybrids, plates and found objects), defaulting to promoted studio engines
-  (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 6 standalone engines outside the main
-  catalog (`banjo`, `tabla`, `steelpan`, `glass_armonica`, `gamelan`, `tanpura`), and 41 drum pieces
-  in 16 kit styles.
+  (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 5 standalone engines outside the main
+  catalog (`banjo`, `tabla`, `steelpan`, `glass_armonica`, `gamelan`), and 41 drum pieces in 16 kit
+  styles.
 - **Foley and SFX.** 240 named presets in `sfx_catalog` across 27 categories (explosions, impacts,
   shatter, liquids, footsteps, cloth, mechanical, ambience, body foley, fire, weather, combat,
   fauna, vehicles, everyday props, sci-fi, cinema, arcane, workshop, household, earth elements,
@@ -73,7 +73,7 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 209 instruments and 16 kits
+./scripts/sounds instruments                                     # 210 instruments and 16 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
 ./scripts/sounds drums --list                                    # 41 pieces, 16 styles
 ./scripts/sounds sfx --list                                      # 240 procedural SFX presets
