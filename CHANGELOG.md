@@ -18,6 +18,13 @@ All notable changes to `blood-sound` are documented in this file.
   `orchestral` kit, is refitted from seven recorded strengths, so its deep notes ring on longer, closer
   to the real drum. A `zone` above 0.55 strikes it with a wooden snare stick instead of the soft beater: a hard
   click on the head, then the same drum.
+- **Orchestral pizzicato:** `pizzicato_strings` is a section now. Three to five players take every note, and each
+  one plucks a measured string of their own, at their own moment and with their own touch, so a repeated note is never
+  the same pluck again. The groups of a chord start a little apart, violas and violins let single fingers go just before
+  the others, and the hands come down one by one. Real double basses play from E1 up to the cellos, and violas have a
+  range of their own between cellos and violins. By default the pitch decides who plays; `note.channel` 1 to 4 asks for
+  double basses, cellos, violas or violins. The beat falls 28 ms after the note (`PizzicatoSpec.beat_ms`). The
+  solo phrase is new, for all four groups. `upright_bass` is unchanged.
 - **Concert snare drum and closed rolls:** `Snare`, `SnareGhost` and `Rimshot` of the `orchestral` kit
   now play a concert snare with its wires on, fitted from CC0 recordings, instead of the field drum
   `RopeSnare`, which keeps its own piece. `DrumPartBuilder.roll` and `push_closed_roll` play a closed
