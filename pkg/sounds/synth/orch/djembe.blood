@@ -1,0 +1,497 @@
+/// Physically modeled carved-wood West African goblet drum (`Djembe`, `djembe`):
+/// - 12-mode SIMD circular goatskin membrane coupled to a Helmholtz goblet air cavity and neck,
+///   with velocity-dependent nonlinear tension pitch-drop on impact.
+/// - Distinct strokes mapped cleanly across MIDI keys (and velocity-playable):
+///   - `Bass` (C, C#): deep Helmholtz-coupled center-palm thump (60-100 Hz).
+///   - `Tone` (D, G#, A): warm ringing open edge-finger tone (180-260 Hz + crisp skin harmonics).
+///   - `Slap` (E, B): crackling high rim/skin slap (sharp dual-band transient + high rim modes).
+///   - `MutedTone` (D#, A#) and `MutedSlap` (F): resting-hand damped, slightly raised pitch.
+///   - `Ghost` (F#, G, or any key at `vel < 0.18`): soft fingertip tap.
+/// - `TouchAxis.Pressure` applies resting-hand mute, `TouchAxis.Bright` tilts skin/transient
+///   brightness, and `TouchAxis.Place` nudges center-to-rim excitation.
+namespace sounds
+
+priv const OHD_DJ_VOICES: u64 = 8
+priv const OHD_DJ_QUADS: u64 = 3     // 12 coupled membrane + goblet-cavity modes
+priv const OHD_DJ_PARAMS: u64 = 5
+priv const OHD_DENORM: f32 = 1.0e-18
+priv const OHD_LN_T60: f32 = 6.907755
+
+/// Articulation stroke for [[Djembe]].
+@derive(Copy, Eq, Show)
+pub enum DjembeStroke {
+    Bass
+    Tone
+    Slap
+    MutedTone
+    MutedSlap
+    Ghost
+}
+
+/// Maps a MIDI key and normalized velocity to a [[DjembeStroke]].
+/// Pitch-class layout repeats across octaves (`C/C#` bass, `D/G#/A` tone, `D#/A#` muted tone,
+/// `E/B` slap, `F` muted slap, `F#/G` ghost); very soft hits (`vel < 0.18`) become `Ghost`.
+pub fn djembe_stroke_for_key(key: u8, vel: f32) -> DjembeStroke {
+    if vel < 0.18 { return .Ghost }
+    match key % 12u8 {
+        0u8 | 1u8 => .Bass
+        2u8 | 8u8 | 9u8 => .Tone
+        3u8 | 10u8 => .MutedTone
+        4u8 | 11u8 => .Slap
+        5u8 => .MutedSlap
+        _ => .Ghost
+    }
+}
+
+/// Declarative configuration for [[Djembe]] (`Copy`, <= 64 bytes).
+@derive(Copy, Eq, Show)
+pub struct DjembeSpec {
+    pub dry: bool = false
+    /// Global tuning offset in semitones (`-12..12`).
+    pub tuning_st: f32 = 0.0
+    /// Goatskin head tension in `[0, 1]` (shifts upper membrane modes and crispness).
+    pub skin_tension: f32 = 0.55
+    /// Spectral brightness in `[0, 1]`. Modulated by `TouchAxis.Bright`.
+    pub brightness: f32 = 0.60
+    /// Room send in `[0, 0.5]`.
+    pub room_mix: f32 = 0.22
+    /// Output gain trim in dB (`-24..12`).
+    pub gain_db: f32 = 1.8
+}
+
+/// Returns the default calibrated [[DjembeSpec]].
+pub fn DjembeSpec.standard(dry: bool) -> DjembeSpec {
+    DjembeSpec { dry }
+}
+
+priv fn ohd_dj_param_descs(s: DjembeSpec) -> Vec<ParamDesc> {
+    [
+        ParamDesc { key: "djembe.tuning_st", label: "Tuning", lo: -12.0, hi: 12.0, nominal: s.tuning_st, role: .Macro, smooth_ms: 15.0 },
+        ParamDesc { key: "djembe.tension", label: "Skin Tension", lo: 0.0, hi: 1.0, nominal: s.skin_tension, role: .Physics, smooth_ms: 20.0 },
+        ParamDesc { key: "djembe.brightness", label: "Brightness", lo: 0.0, hi: 1.0, nominal: s.brightness, role: .Macro, smooth_ms: 15.0 },
+        ParamDesc { key: "djembe.room_mix", label: "Room Mix", lo: 0.0, hi: 0.5, nominal: s.room_mix, role: .Mix, smooth_ms: 25.0 },
+        ParamDesc { key: "djembe.gain_db", label: "Output Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db, unit: .Db, scale: .Db, role: .Mix, smooth_ms: 15.0 },
+    ]
+}
+
+/// 4-wide SIMD damped modal oscillator quad with per-mode frequency and pitch-drop weight.
+priv struct OhdQuad {
+    re: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    im: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    cr: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    ci: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    hz: [f32; 4] = [0.0; 4]
+    rad: [f32; 4] = [0.99; 4]
+    mute_rad: [f32; 4] = [0.98; 4]
+    drop_w: [f32; 4] = [0.0; 4]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ohd_step_quad(mut q: OhdQuad) -> simd<f32, 4> {
+    let nr = q.re * q.cr - q.im * q.ci
+    let ni = q.re * q.ci + q.im * q.cr
+    q.re = nr; q.im = ni
+    nr
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ohd_flush_quad(mut q: OhdQuad) {
+    let e = std.simd.f32x4.reduce_add(q.re * q.re + q.im * q.im)
+    if !std.f32.is_finite(e) || e < OHD_DENORM {
+        let z = std.simd.f32x4.splat(0.0)
+        q.re = z; q.im = z
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ohd_tune_quad(mut q: OhdQuad, drop_amt: f32, mute_u: f32, inv_sr: f32) {
+    let cra: [f32; 4] = [0.0; 4]; let cia: [f32; 4] = [0.0; 4]
+    let nyq = 0.45 / inv_sr
+    for k in 0..4 {
+        let f0 = q.hz[k]
+        if f0 <= 1.0 { continue }
+        let f = f0 * (1.0 + drop_amt * q.drop_w[k]) * (1.0 + 0.06 * mute_u)
+        if f >= nyq { continue }
+        let r = q.rad[k] + mute_u * (q.mute_rad[k] - q.rad[k])
+        let (sn, cs) = std.f64.sin_cos((TAU_F32 * f * inv_sr).to_f64())
+        cra[k] = r * cs.to_f32(); cia[k] = r * sn.to_f32()
+    }
+    q.cr = std.simd.f32x4.from_array(cra)
+    q.ci = std.simd.f32x4.from_array(cia)
+}
+
+priv struct OhdDjVoice {
+    active: bool = false
+    started: u64 = 0
+    age_s: f32 = 0.0
+    max_s: f32 = 0.8
+    atk_env: f32 = 0.0
+    atk_k: f32 = 0.5
+    drop_env: f32 = 0.0
+    drop_dec: f32 = 0.99
+    pan: f32 = 0.0
+    last_y: f32 = 0.0
+    // Dual-band palm/finger/skin-slap contact transient.
+    n1_env: f32 = 0.0
+    n1_dec: f32 = 0.95
+    n2_env: f32 = 0.0
+    n2_dec: f32 = 0.92
+    n1_svf: RateSvf = RateSvf.new()
+    n2_svf: RateSvf = RateSvf.new()
+    rng: u64 = 1
+    q: [OhdQuad; 3] = [OhdQuad {}, OhdQuad {}, OhdQuad {}]
+    last_drop: f32 = -1.0
+    last_mute: f32 = -1.0
+}
+
+/// 8-voice physically modeled West African djembe (`Playable`).
+pub struct Djembe {
+    priv spec: DjembeSpec
+    priv init_spec: DjembeSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv sr: f32 = 48000.0
+    priv inv_sr: f32 = 0.000020833333
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1
+    priv hit_count: u32 = 0u32
+    priv steal_y: f32 = 0.0
+    priv steal_dec: f32 = 0.96
+    priv g_mute: RdRamp = RdRamp {}
+    priv g_bright: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    priv g_place: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    // Shared carved-wood goblet shell resonance and tone tilt.
+    priv shell1: RateBiquad = RateBiquad.identity()
+    priv shell2: RateBiquad = RateBiquad.identity()
+    priv tone_lp: RateSvf = RateSvf.new()
+    priv last_br: f32 = -1.0
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv room: Chain
+    priv voices: Vec<OhdDjVoice> = []
+    priv table: ParamTable
+    priv last_phys: [f32; 5] = [0.0; 5]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+}
+
+/// Creates a new [[Djembe]] from `spec`.
+pub fn Djembe.new(spec: DjembeSpec) -> Djembe {
+    let rs = ChainSpec.new()
+    if !spec.dry {
+        rs.then(.Room(RoomSpec { t60_s: 0.68, damp: 0.50, size: 0.56, predelay_ms: 5.0, width: 0.82, hp_hz: 85.0 }))
+    }
+    let table = ParamTable.new()
+    let rows = ohd_dj_param_descs(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => ParamGroup {} }
+    let last_phys: [f32; 5] = [0.0; 5]
+    for i in 0..std.num.min(OHD_DJ_PARAMS, table.len()) { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    Djembe { spec, init_spec: spec, room: Chain.from_spec(rs), table, last_phys }
+}
+
+/// Sets the global tuning ratio (`1.0` = nominal).
+pub fn Djembe.set_pitch(mut d: Djembe, ratio: f64) {
+    d.pitch = if std.f64.is_finite(ratio) && ratio > 0.25 && ratio < 4.0 { ratio } else { 1.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ohd_dj_sync_params(mut d: Djembe) {
+    d.pending_sync = false
+    for i in 0..std.num.min(OHD_DJ_PARAMS, d.table.len()) {
+        let v = d.table.physical_at(i)
+        if v == d.last_phys[i] { continue }
+        d.last_phys[i] = v
+        match i {
+            0 => { d.spec.tuning_st = clamp_f32(v, -12.0, 12.0) }
+            1 => { d.spec.skin_tension = clamp_f32(v, 0.0, 1.0) }
+            2 => { d.spec.brightness = clamp_f32(v, 0.0, 1.0) }
+            3 => { d.spec.room_mix = clamp_f32(v, 0.0, 0.5) }
+            4 => { d.spec.gain_db = clamp_f32(v, -24.0, 12.0) }
+            _ => {}
+        }
+    }
+    d.table.clear_dirty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ohd_dj_pick(d: Djembe) -> u64 {
+    for i in 0..d.voices.len() { if !d.voices[i].active { return i } }
+    let best: u64 = 0; let old: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0..d.voices.len() { if d.voices[i].started < old { old = d.voices[i].started; best = i } }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ohd_dj_start(mut d: Djembe, note: NoteRef, vel: f32, frame: u64) {
+    if d.voices.is_empty() { return }
+    let vi = ohd_dj_pick(d)
+    if d.voices[vi].active { d.steal_y += d.voices[vi].last_y }
+    d.hit_count = d.hit_count.wrapping_add(1u32)
+    let vrng = hash_event_seed(d.seed ^ 0xD1E4_BE01u64, d.hit_count, note.key.to_u32() ^ (frame & 0xFFFFu64).to_u32())
+    let stroke = djembe_stroke_for_key(note.key, vel)
+    // Gentle octave-based pitch inflection (+-2 st around octave 4/5) so keys feel expressive.
+    let oct = (note.key / 12u8).to_i32()
+    let oct_st = clamp_f32((oct - 4).to_f32() * 0.65, -2.0, 2.5)
+    let tune = fast_exp2((d.spec.tuning_st + oct_st) / 12.0) * d.pitch.to_f32()
+    let tens = 0.86 + 0.28 * clamp_f32(d.spec.skin_tension, 0.0, 1.0)
+    let rim_u = clamp_f32(d.g_place.val, 0.0, 1.0)
+    let br = clamp_f32(d.spec.brightness + (d.g_bright.val - 0.5) * 0.7, 0.0, 1.0)
+
+    // 12 modes: [Helmholtz(0,1), neck, (1,1), (2,1), (0,2), (3,1), (1,2), (4,1), (2,2), rim1, rim2, rim3].
+    let base_f: [f32; 12] = [73.0, 148.0, 238.0, 355.0, 462.0, 592.0, 748.0, 960.0, 1220.0, 1620.0, 2280.0, 3150.0]
+    let drop_w: [f32; 12] = [1.0, 0.55, 0.65, 0.45, 0.40, 0.30, 0.25, 0.18, 0.14, 0.10, 0.06, 0.04]
+    let (amps, t60s, drop0, drop_ms, n1_hz, n1_q, n1_g, n1_ms, n2_hz, n2_q, n2_g, n2_ms, atk_ms, p_mul):
+        ([f32; 12], [f32; 12], f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) = match stroke {
+        .Bass => (
+            [0.96, 0.09, 0.24, 0.08, 0.05, 0.03, 0.015, 0.01, 0.005, 0.0, 0.0, 0.0],
+            [0.40, 0.14, 0.16, 0.10, 0.07, 0.05, 0.04, 0.03, 0.025, 0.02, 0.02, 0.02],
+            0.24 + 0.14 * vel, 22.0,
+            240.0, 1.3, 0.28 + 0.22 * vel, 8.5,
+            1350.0, 1.5, 0.06 + 0.10 * vel, 2.8,
+            1.6, 1.0,
+        )
+        .Tone => (
+            [0.14, 0.20, 0.86, 0.44, 0.32, 0.22, 0.15, 0.10, 0.06, 0.035, 0.018, 0.008],
+            [0.16, 0.14, 0.31, 0.24, 0.19, 0.14, 0.11, 0.08, 0.06, 0.045, 0.03, 0.02],
+            0.09 + 0.08 * vel, 13.0,
+            920.0, 1.4, 0.22 + 0.26 * vel, 4.2,
+            2850.0, 1.6, 0.10 + 0.18 * vel, 2.2,
+            0.85, 1.0 + 0.04 * (if note.key % 12u8 == 9u8 { 1.0 } else { 0.0 }),
+        )
+        .Slap => (
+            [0.12, 0.10, 0.46, 0.56, 0.48, 0.54, 0.44, 0.34, 0.24, 0.18, 0.12, 0.07],
+            [0.10, 0.08, 0.14, 0.16, 0.14, 0.13, 0.11, 0.09, 0.075, 0.055, 0.038, 0.024],
+            0.14 + 0.12 * vel, 9.5,
+            1950.0, 1.4, 0.44 + 0.46 * vel, 3.0,
+            4600.0, 1.6, 0.18 + 0.26 * vel, 1.6,
+            0.40, 1.08,
+        )
+        .MutedTone => (
+            [0.12, 0.18, 0.68, 0.28, 0.16, 0.09, 0.05, 0.03, 0.015, 0.0, 0.0, 0.0],
+            [0.065, 0.055, 0.075, 0.055, 0.045, 0.035, 0.028, 0.02, 0.015, 0.01, 0.01, 0.01],
+            0.08 + 0.05 * vel, 8.0,
+            780.0, 1.5, 0.20 + 0.18 * vel, 3.5,
+            2200.0, 1.7, 0.08 + 0.10 * vel, 1.8,
+            0.75, 1.11,
+        )
+        .MutedSlap => (
+            [0.06, 0.08, 0.22, 0.32, 0.28, 0.36, 0.30, 0.24, 0.18, 0.14, 0.10, 0.06],
+            [0.045, 0.04, 0.052, 0.050, 0.044, 0.040, 0.034, 0.028, 0.022, 0.018, 0.014, 0.010],
+            0.12 + 0.08 * vel, 6.5,
+            2600.0, 1.5, 0.42 + 0.40 * vel, 2.4,
+            6200.0, 1.5, 0.26 + 0.34 * vel, 1.4,
+            0.38, 1.16,
+        )
+        .Ghost => (
+            [0.10, 0.14, 0.42, 0.22, 0.12, 0.06, 0.03, 0.015, 0.0, 0.0, 0.0, 0.0],
+            [0.09, 0.08, 0.11, 0.08, 0.06, 0.045, 0.035, 0.025, 0.02, 0.015, 0.015, 0.015],
+            0.04, 7.0,
+            1150.0, 1.6, 0.16 + 0.14 * vel, 3.0,
+            3400.0, 1.8, 0.06 + 0.08 * vel, 1.6,
+            0.9, 1.03,
+        )
+    }
+
+    let dyn_g = (if stroke is .Ghost { 0.09 + 0.32 * vel } else { 0.18 + 0.82 * std.f32.pow(vel, 1.35) })
+    let nyq = 0.44 * d.sr
+    let zero_v = std.simd.f32x4.splat(0.0)
+    let nsum: f32 = 0.0
+    let scaled_a: [f32; 12] = [0.0; 12]
+    for m in 0..12 {
+        let hi_boost = if m >= 4 { 0.65 + 0.65 * br + 0.25 * (rim_u - 0.5) } else { 1.0 - 0.15 * (rim_u - 0.5) }
+        let a = amps[m] * hi_boost * (1.0 + 0.08 * rng_bipolar(mut vrng))
+        scaled_a[m] = a; nsum += a * a
+    }
+    let sc = if nsum > 1.0e-8 { 0.62 * dyn_g / std.f32.sqrt(nsum) } else { 0.0 }
+    let max_t: f32 = 0.15
+    for qi in 0..OHD_DJ_QUADS {
+        let ima: [f32; 4] = [0.0; 4]; let hza: [f32; 4] = [0.0; 4]
+        let rda: [f32; 4] = [0.0; 4]; let mra: [f32; 4] = [0.0; 4]; let dwa: [f32; 4] = [0.0; 4]
+        for k in 0..4 {
+            let m = qi * 4 + k
+            let tm_scale = if m < 2 { 1.0 } else { tens }
+            let jit = 1.0 + 0.016 * rng_bipolar(mut vrng)
+            let f = base_f[m] * tune * p_mul * tm_scale * jit
+            if f >= nyq || scaled_a[m] <= 1.0e-5 { continue }
+            let t60 = t60s[m] * (0.90 + 0.20 * rng_u01(mut vrng))
+            if t60 > max_t { max_t = t60 }
+            hza[k] = f
+            rda[k] = fast_exp(-OHD_LN_T60 * d.inv_sr / std.num.max(t60, 0.008))
+            mra[k] = fast_exp(-OHD_LN_T60 * d.inv_sr / std.num.max(t60 * 0.22, 0.006))
+            dwa[k] = drop_w[m]
+            ima[k] = scaled_a[m] * sc
+        }
+        d.voices[vi].q[qi] = OhdQuad { re: zero_v, im: std.simd.f32x4.from_array(ima), hz: hza, rad: rda, mute_rad: mra, drop_w: dwa }
+    }
+    let ceil_hz = 0.43 * d.sr
+    d.voices[vi].n1_svf.set(d.rate, clamp_f32(n1_hz * (0.92 + 0.16 * rng_u01(mut vrng)), 100.0, ceil_hz), n1_q)
+    d.voices[vi].n1_svf.reset()
+    d.voices[vi].n1_dec = fast_exp(-d.inv_sr / (n1_ms * 0.001))
+    d.voices[vi].n1_env = n1_g * dyn_g * (0.75 + 0.45 * br)
+    d.voices[vi].n2_svf.set(d.rate, clamp_f32(n2_hz * (0.92 + 0.16 * rng_u01(mut vrng)), 200.0, ceil_hz), n2_q)
+    d.voices[vi].n2_svf.reset()
+    d.voices[vi].n2_dec = fast_exp(-d.inv_sr / (n2_ms * 0.001))
+    d.voices[vi].n2_env = n2_g * dyn_g * (0.60 + 0.70 * br)
+    d.voices[vi].active = true; d.voices[vi].started = frame; d.voices[vi].age_s = 0.0
+    d.voices[vi].max_s = max_t * 1.45 + 0.05
+    d.voices[vi].atk_env = 0.0; d.voices[vi].atk_k = 1.0 - fast_exp(-d.inv_sr / (atk_ms * 0.001))
+    d.voices[vi].drop_env = drop0; d.voices[vi].drop_dec = fast_exp(-d.inv_sr / (drop_ms * 0.001))
+    let hand = if (d.hit_count & 1u32) == 0u32 { -1.0 } else { 1.0 }
+    d.voices[vi].pan = if stroke is .Bass { 0.0 } else { hand * (0.08 + 0.06 * rng_u01(mut vrng)) }
+    d.voices[vi].last_y = 0.0; d.voices[vi].rng = vrng
+    let mu = clamp_f32(d.g_mute.val, 0.0, 1.0)
+    d.voices[vi].last_drop = drop0; d.voices[vi].last_mute = mu
+    for qi in 0..OHD_DJ_QUADS { ohd_tune_quad(mut d.voices[vi].q[qi], drop0, mu, d.inv_sr) }
+}
+
+impl Playable for Djembe {
+    fn prepare(mut d: Self, spec: StreamSpec) {
+        d.rate = spec.rate; d.sr = spec.rate.hz_f32(); d.inv_sr = 1.0 / d.sr
+        d.steal_dec = spec.rate.radius(0.004)
+        d.voices.clear()
+        for _ in 0..OHD_DJ_VOICES { d.voices.push(OhdDjVoice {}) }
+        let ceil_hz = (0.44 * spec.rate.hz()).to_f32()
+        d.shell1 = RateBiquad.peak(spec.rate, clamp_f32(195.0, 60.0, ceil_hz), 1.8, 2.2)
+        d.shell2 = RateBiquad.peak(spec.rate, clamp_f32(640.0, 120.0, ceil_hz), 1.6, 1.8)
+        d.dc_l.prepare(spec.rate, 24.0); d.dc_r.prepare(spec.rate, 24.0)
+        d.room.prepare(spec); d.table.prepare(spec.rate)
+        d.reset(spec.seed)
+    }
+
+    fn reset(mut d: Self, seed: u64) {
+        if d.touched {
+            d.spec = d.init_spec
+            for i in 0..std.num.min(OHD_DJ_PARAMS, d.table.len()) {
+                let desc = d.table.descs_view()[i]
+                d.table.snap_idx(i, desc.to_norm(desc.nominal))
+                d.last_phys[i] = d.table.physical_at(i)
+            }
+            d.table.clear_dirty(); d.touched = false; d.pending_sync = false
+        }
+        d.seed = if seed == 0 { 1 } else { seed }
+        d.hit_count = 0u32; d.steal_y = 0.0; d.last_br = -1.0
+        d.g_mute = RdRamp {}
+        d.g_bright = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+        d.g_place = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+        for i in 0..d.voices.len() { d.voices[i].active = false; d.voices[i].last_y = 0.0 }
+        d.shell1.reset(); d.shell2.reset(); d.tone_lp.reset()
+        d.dc_l.reset(); d.dc_r.reset(); d.room.reset(d.seed ^ 0x44u64)
+    }
+
+    fn send(mut d: Self, ev: Gesture, frame: u64) {
+        match ev {
+            .NoteOn { note, vel } => {
+                if d.touched && d.pending_sync { ohd_dj_sync_params(mut d) }
+                let vr = vel.raw()
+                if !std.f32.is_finite(vr) || vr <= 0.0 { return }
+                ohd_dj_start(mut d, note, clamp_f32(vr, 0.03, 1.0), frame)
+            }
+            .Touch { axis, to, over_ms, .. } => {
+                let u = clamp_f32(to.raw(), 0.0, 1.0)
+                let ms = if !std.f32.is_finite(over_ms) || over_ms <= 0.05 { 0.0 } else { over_ms }
+                match axis {
+                    .Pressure => rd_ramp_aim(mut d.g_mute, u, ms, d.sr)
+                    .Bright => rd_ramp_aim(mut d.g_bright, u, ms, d.sr)
+                    .Place => rd_ramp_aim(mut d.g_place, u, ms, d.sr)
+                    _ => {}
+                }
+            }
+            .SetParam { id, to } => { if d.table.aim(id, to) { d.touched = true; d.pending_sync = true } }
+            .RampParam { id, to, over_ms } => { if d.table.aim_over(id, to, over_ms) { d.touched = true; d.pending_sync = true } }
+            .AllNotesOff => {
+                for i in 0..d.voices.len() { d.voices[i].active = false; d.voices[i].last_y = 0.0 }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut d: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        let nv = d.voices.len()
+        if ctx.lo == 0 {
+            if d.touched {
+                let ch = d.table.step_quantum()
+                if ch || d.pending_sync { ohd_dj_sync_params(mut d) }
+            }
+            let br = clamp_f32(d.spec.brightness + (d.g_bright.val - 0.5) * 0.75, 0.0, 1.0)
+            if (br - d.last_br).abs() > 1.0e-3 {
+                d.last_br = br
+                let fc = clamp_f32(3800.0 + 11500.0 * br * br, 1200.0, (0.45 * d.rate.hz()).to_f32())
+                d.tone_lp.set(d.rate, fc, 0.72)
+            }
+            let mu = clamp_f32(d.g_mute.val, 0.0, 1.0)
+            for vi in 0..nv {
+                if !d.voices[vi].active { continue }
+                let dr = d.voices[vi].drop_env
+                if (dr - d.voices[vi].last_drop).abs() > 0.002 || (mu - d.voices[vi].last_mute).abs() > 1.0e-3 {
+                    d.voices[vi].last_drop = dr; d.voices[vi].last_mute = mu
+                    for qi in 0..OHD_DJ_QUADS { ohd_tune_quad(mut d.voices[vi].q[qi], dr, mu, d.inv_sr) }
+                }
+            }
+        }
+        let zero_v = std.simd.f32x4.splat(0.0)
+        for i in ctx.lo..hi {
+            let _ = rd_ramp_step(mut d.g_mute)
+            let _ = rd_ramp_step(mut d.g_bright)
+            let _ = rd_ramp_step(mut d.g_place)
+            let sl = d.steal_y * 0.707; let sr_s = d.steal_y * 0.707
+            d.steal_y *= d.steal_dec
+            for vi in 0..nv {
+                if !d.voices[vi].active { continue }
+                d.voices[vi].age_s += d.inv_sr
+                if d.voices[vi].age_s > d.voices[vi].max_s { d.voices[vi].active = false; continue }
+                d.voices[vi].atk_env += d.voices[vi].atk_k * (1.0 - d.voices[vi].atk_env)
+                d.voices[vi].drop_env *= d.voices[vi].drop_dec
+                let acc = zero_v
+                for qi in 0..OHD_DJ_QUADS { acc = acc + ohd_step_quad(mut d.voices[vi].q[qi]) }
+                let body = std.simd.f32x4.reduce_add(acc)
+                let tr: f32 = if d.voices[vi].n1_env > 1.0e-4 || d.voices[vi].n2_env > 1.0e-4 {
+                    let wn = rng_bipolar(mut d.voices[vi].rng)
+                    let s1 = d.voices[vi].n1_svf.step_bp(wn) * d.voices[vi].n1_env
+                    let s2 = d.voices[vi].n2_svf.step_bp(wn) * d.voices[vi].n2_env
+                    d.voices[vi].n1_env *= d.voices[vi].n1_dec
+                    d.voices[vi].n2_env *= d.voices[vi].n2_dec
+                    s1 + s2
+                } else { 0.0 }
+                let y = tanh7((body + tr) * 1.15) * d.voices[vi].atk_env
+                d.voices[vi].last_y = y
+                let p = d.voices[vi].pan
+                sl += y * (0.74 - 0.30 * p)
+                sr_s += y * (0.74 + 0.30 * p)
+            }
+            let m = 0.5 * (sl + sr_s)
+            let sd = 0.5 * (sl - sr_s)
+            let sh = d.tone_lp.step_lp(d.shell2.step(d.shell1.step(m + OHD_DENORM)))
+            out.l[i] = sh + sd; out.r[i] = sh - sd
+        }
+        if !d.spec.dry && d.spec.room_mix > 1.0e-4 {
+            let quiet = StereoBlock {}; let wet = StereoBlock {}
+            for i in ctx.lo..hi { wet.l[i] = out.l[i]; wet.r[i] = out.r[i] }
+            d.room.process(ctx, quiet, mut wet)
+            let rm = d.spec.room_mix
+            for i in ctx.lo..hi { out.l[i] += rm * wet.l[i]; out.r[i] += rm * wet.r[i] }
+        }
+        let gl = db_to_lin(d.spec.gain_db)
+        for i in ctx.lo..hi {
+            out.l[i] = clamp_f32(d.dc_l.step(tanh7(out.l[i] * gl * 0.90) * 0.96), -0.99, 0.99)
+            out.r[i] = clamp_f32(d.dc_r.step(tanh7(out.r[i] * gl * 0.90) * 0.96), -0.99, 0.99)
+        }
+        if hi == QUANTUM {
+            if !(d.steal_y.abs() > OHD_DENORM) { d.steal_y = 0.0 }
+            d.shell1.flush(); d.shell2.flush(); d.tone_lp.flush(); d.dc_l.flush(); d.dc_r.flush()
+            for vi in 0..nv {
+                if !d.voices[vi].active { continue }
+                d.voices[vi].n1_svf.flush(); d.voices[vi].n2_svf.flush()
+                for qi in 0..OHD_DJ_QUADS { ohd_flush_quad(mut d.voices[vi].q[qi]) }
+            }
+        }
+    }
+
+    fn latency(_d: Self) -> u32 { 0u32 }
+    fn tail_s(d: Self) -> f32 { 0.55 + (if d.spec.dry { 0.0 } else { d.room.tail_s() }) }
+}
