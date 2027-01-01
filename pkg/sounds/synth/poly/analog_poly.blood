@@ -1,0 +1,704 @@
+/// 16-voice virtual-analog polyphonic and mono/legato synthesizer (`AnalogPoly`) with
+/// PolyBLEP/PolyBLAMP oscillators, BLEP-corrected hard sync, up to 7-voice stereo unison,
+/// per-voice analog drift, ZDF resonant filters, dual curved ADSRs, dual LFOs, and stereo chorus.
+namespace sounds
+
+priv const ANP_MAX_VOICES: u64 = 16
+priv const ANP_MAX_UNISON: u64 = 7
+priv const ANP_PARAMS: u64 = 8
+priv const ANP_UNI_POS: [f32; 7] = [0.0, -1.0, 1.0, -0.58, 0.58, -0.26, 0.26]
+
+priv struct AnpVoice {
+    active: bool = false
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 60u8 }
+    vel: f32 = 0.8
+    age: u64 = 0
+    cur_key: f32 = 60.0
+    tgt_key: f32 = 60.0
+    p1: [f32; 7] = [0.0; 7]
+    p2: [f32; 7] = [0.0; 7]
+    p_sub: f32 = 0.0
+    // Per-voice component tolerance and slow random-walk drift.
+    tol_cents: f32 = 0.0
+    tol_cut_oct: f32 = 0.0
+    tol_env: f32 = 1.0
+    drift_val: f32 = 0.0
+    drift_tgt: f32 = 0.0
+    drift_cnt: u32 = 0u32
+    // Paul Kellet 3-pole pink noise state.
+    pk0: f32 = 0.0
+    pk1: f32 = 0.0
+    pk2: f32 = 0.0
+    rng: u64 = 1
+    // Envelopes and per-voice LFO.
+    amp_env: AnpAdsr = AnpAdsr {}
+    mod_env: AnpAdsr = AnpAdsr {}
+    lfo1_p: f32 = 0.0
+    lfo1_age_s: f32 = 0.0
+    // Stereo ZDF filter.
+    filt: AnpFilterPair = AnpFilterPair {}
+    filt_cnt: u32 = 0u32
+    // Expressive ramps (per-sample for sub-block bit-identity).
+    bright: AnpRamp = AnpRamp { cur: 0.5, goal: 0.5 }
+    pressure: AnpRamp = AnpRamp {}
+    place: AnpRamp = AnpRamp {}
+    speed: AnpRamp = AnpRamp {}
+    bend_st: AnpRamp = AnpRamp {}
+    last_l: f32 = 0.0
+    last_r: f32 = 0.0
+}
+
+/// 16-voice polyphonic (and mono/legato) virtual-analog synthesizer.
+pub struct AnalogPoly {
+    priv spec: AnalogPolySpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch_ratio: f32 = 1.0
+    priv voices: Vec<AnpVoice> = []
+    priv mono_stack: [NoteRef; 16] = [NoteRef { key: 0u8 }; 16]
+    priv mono_len: u64 = 0
+    priv sustain: bool = false
+    priv seq: u64 = 0
+    priv seed: u64 = 1
+    priv lfo2_p: f32 = 0.0
+    priv lfo2_age_s: f32 = 0.0
+    priv g_bright: f32 = 0.5
+    priv g_pressure: f32 = 0.0
+    priv g_place: f32 = 0.0
+    priv g_speed: f32 = 0.0
+    priv g_bend_st: f32 = 0.0
+    priv spill_l: f32 = 0.0
+    priv spill_r: f32 = 0.0
+    priv spill_mul: f32 = 0.99
+    priv ch_l: RateDelay = RateDelay.new()
+    priv ch_r: RateDelay = RateDelay.new()
+    priv ch_lp_l: RatePole = RatePole.new()
+    priv ch_lp_r: RatePole = RatePole.new()
+    priv ch_p: f32 = 0.0
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv table: ParamTable
+    priv last_phys: [f32; 8] = [0.0; 8]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+}
+
+/// Creates a new [[AnalogPoly]] configured from `spec`. Call `prepare` (or `Stream.open`) before rendering.
+pub fn AnalogPoly.new(spec: AnalogPolySpec) -> AnalogPoly {
+    let table = ParamTable.new()
+    let rows = analog_poly_param_descs(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => { assert false; ParamGroup {} } }
+    let last_phys: [f32; 8] = [0.0; 8]
+    let n = std.num.min(ANP_PARAMS, table.len())
+    for i in 0..n { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    let voices: Vec<AnpVoice> = Vec.with_capacity(ANP_MAX_VOICES)
+    for _ in 0..ANP_MAX_VOICES { voices.push(AnpVoice {}) }
+    AnalogPoly { spec: spec.clone(), voices, table, last_phys }
+}
+
+/// Creates a new [[AnalogPoly]] from a curated [[AnalogPolyPreset]].
+pub fn AnalogPoly.from_preset(p: AnalogPolyPreset) -> AnalogPoly {
+    AnalogPoly.new(AnalogPolySpec.preset(p))
+}
+
+/// Sets the global tuning multiplier (for example `2^(cents / 1200)`), clamped to `0.5..=2.0`.
+pub fn AnalogPoly.set_pitch(mut s: AnalogPoly, ratio: f64) {
+    let r = if std.f64.is_finite(ratio) { clamp_f64(ratio, 0.5, 2.0) } else { 1.0 }
+    s.pitch_ratio = r.to_f32()
+}
+
+priv fn anp_prepare_impl(mut s: AnalogPoly, spec: StreamSpec) {
+    s.rate = spec.rate
+    s.ch_l.prepare(spec.rate, 0.030)
+    s.ch_r.prepare(spec.rate, 0.030)
+    s.ch_lp_l.set_lp(spec.rate, 9500.0)
+    s.ch_lp_r.set_lp(spec.rate, 9500.0)
+    s.dc_l.prepare(spec.rate, 12.0)
+    s.dc_r.prepare(spec.rate, 12.0)
+    s.spill_mul = fast_exp(-1.0 / std.num.max(1.0, 0.004 * spec.rate.hz_f32()))
+    s.table.prepare(spec.rate)
+    anp_reset_impl(mut s, spec.seed)
+}
+
+priv fn anp_reset_impl(mut s: AnalogPoly, seed: u64) {
+    s.seed = if seed == 0 { 0xA5A5_5A5A_1234_5678u64 } else { seed }
+    s.seq = 0
+    s.mono_len = 0
+    s.sustain = false
+    s.lfo2_p = 0.0
+    s.lfo2_age_s = 0.0
+    s.g_bright = 0.5
+    s.g_pressure = 0.0
+    s.g_place = 0.0
+    s.g_speed = 0.0
+    s.g_bend_st = 0.0
+    s.spill_l = 0.0
+    s.spill_r = 0.0
+    s.ch_l.reset(); s.ch_r.reset()
+    s.ch_lp_l.reset(); s.ch_lp_r.reset()
+    s.ch_p = 0.0
+    s.dc_l.reset(); s.dc_r.reset()
+    for i in 0..ANP_MAX_VOICES {
+        let st = hash_event_seed(s.seed, 0x4150u32, i.to_u32())
+        let v = AnpVoice {}
+        v.tol_cents = rng_bipolar(mut st) * 5.0
+        v.tol_cut_oct = rng_bipolar(mut st) * 0.09
+        v.tol_env = 1.0 + rng_bipolar(mut st) * 0.06
+        for u in 0..ANP_MAX_UNISON {
+            v.p1[u] = rng_u01(mut st)
+            v.p2[u] = rng_u01(mut st)
+        }
+        v.p_sub = rng_u01(mut st)
+        v.rng = st
+        s.voices[i] = v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_sync_params(mut s: AnalogPoly) {
+    s.pending_sync = false
+    let n = std.num.min(ANP_PARAMS, s.table.len())
+    for i in 0..n {
+        let v = s.table.physical_at(i)
+        if v == s.last_phys[i] { continue }
+        s.last_phys[i] = v
+        if i == 0 { s.spec.cutoff_hz = v }
+        else if i == 1 { s.spec.resonance = v }
+        else if i == 2 { s.spec.drive = v }
+        else if i == 3 { s.spec.env_to_filter_oct = v }
+        else if i == 4 { s.spec.unison_detune_cents = v }
+        else if i == 5 { s.spec.chorus_mix = v }
+        else if i == 6 { s.spec.amp_env.release_s = v }
+        else if i == 7 { s.spec.gain_db = v }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_pick_voice(s: AnalogPoly, note: NoteRef) -> u64 {
+    for i in 0..ANP_MAX_VOICES {
+        if s.voices[i].active && s.voices[i].note == note { return i }
+    }
+    for i in 0..ANP_MAX_VOICES {
+        if !s.voices[i].active { return i }
+    }
+    // Prefer quietest releasing voice, else oldest active voice.
+    let best: u64 = 0
+    let best_score: f32 = 1.0e9
+    for i in 0..ANP_MAX_VOICES {
+        let held_pen = if s.voices[i].held || s.voices[i].sustained { 10.0 } else { 0.0 }
+        let sc = held_pen + s.voices[i].amp_env.val + 1.0e-6 * (s.voices[i].age & 0xFFFFu64).to_f32()
+        if sc < best_score { best_score = sc; best = i }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_start_voice(mut s: AnalogPoly, idx: u64, note: NoteRef, vel: f32, legato_slur: bool) {
+    let sr = s.rate.hz_f32()
+    let sp = s.spec.clone()
+    let was_active = s.voices[idx].active
+    if was_active && !legato_slur {
+        s.spill_l += s.voices[idx].last_l
+        s.spill_r += s.voices[idx].last_r
+    }
+    s.seq += 1
+    s.voices[idx].active = true
+    s.voices[idx].held = true
+    s.voices[idx].sustained = false
+    s.voices[idx].note = note
+    s.voices[idx].vel = clamp_f32(vel, 0.01, 1.0)
+    s.voices[idx].age = s.seq
+    let kf = note.key.to_f32()
+    s.voices[idx].tgt_key = kf
+    if !(sp.glide_ms > 0.5) || !was_active {
+        s.voices[idx].cur_key = kf
+    }
+    if !legato_slur {
+        if sp.retrig_phase {
+            for u in 0..ANP_MAX_UNISON {
+                s.voices[idx].p1[u] = 0.0
+                s.voices[idx].p2[u] = 0.0
+            }
+            s.voices[idx].p_sub = 0.0
+        }
+        let drift_amt = clamp_f32(sp.drift, 0.0, 1.0)
+        let env_sc = 1.0 + (s.voices[idx].tol_env - 1.0) * drift_amt
+        anp_adsr_gate_on(mut s.voices[idx].amp_env, sp.amp_env, sr, env_sc, !was_active)
+        anp_adsr_gate_on(mut s.voices[idx].mod_env, sp.mod_env, sr, env_sc, !was_active)
+        if !was_active {
+            s.voices[idx].filt = AnpFilterPair {}
+            s.voices[idx].last_l = 0.0
+            s.voices[idx].last_r = 0.0
+        }
+        s.voices[idx].lfo1_age_s = 0.0
+        s.voices[idx].filt_cnt = 0u32
+        s.voices[idx].bright = AnpRamp { cur: s.g_bright, goal: s.g_bright }
+        s.voices[idx].pressure = AnpRamp { cur: s.g_pressure, goal: s.g_pressure }
+        s.voices[idx].place = AnpRamp { cur: s.g_place, goal: s.g_place }
+        s.voices[idx].speed = AnpRamp { cur: s.g_speed, goal: s.g_speed }
+        s.voices[idx].bend_st = AnpRamp { cur: s.g_bend_st, goal: s.g_bend_st }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_note_on(mut s: AnalogPoly, note: NoteRef, vel: f32) {
+    if s.spec.mono {
+        let had_held = s.mono_len > 0 && s.voices[0].active && s.voices[0].held
+        // Remove duplicate if already on stack, then push.
+        let dst: u64 = 0
+        for i in 0..s.mono_len {
+            if s.mono_stack[i] != note {
+                s.mono_stack[dst] = s.mono_stack[i]
+                dst += 1
+            }
+        }
+        if dst < ANP_MAX_VOICES {
+            s.mono_stack[dst] = note
+            dst += 1
+        } else {
+            for i in 1..ANP_MAX_VOICES { s.mono_stack[i - 1] = s.mono_stack[i] }
+            s.mono_stack[ANP_MAX_VOICES - 1] = note
+        }
+        s.mono_len = dst
+        let slur = s.spec.legato && had_held
+        anp_start_voice(mut s, 0, note, vel, slur)
+        return
+    }
+    let idx = anp_pick_voice(s, note)
+    anp_start_voice(mut s, idx, note, vel, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_release_voice(mut v: AnpVoice, sp: AnalogPolySpec, sr: f32) {
+    anp_adsr_gate_off(mut v.amp_env, sp.amp_env.release_s, sp.amp_env.curve, sr)
+    anp_adsr_gate_off(mut v.mod_env, sp.mod_env.release_s, sp.mod_env.curve, sr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_note_off(mut s: AnalogPoly, note: NoteRef) {
+    let sr = s.rate.hz_f32()
+    if s.spec.mono {
+        let dst: u64 = 0
+        for i in 0..s.mono_len {
+            if s.mono_stack[i] != note {
+                s.mono_stack[dst] = s.mono_stack[i]
+                dst += 1
+            }
+        }
+        s.mono_len = dst
+        if s.mono_len > 0 {
+            let prev = s.mono_stack[s.mono_len - 1]
+            if s.voices[0].note != prev {
+                let vel = s.voices[0].vel
+                anp_start_voice(mut s, 0, prev, vel, s.spec.legato)
+            }
+            return
+        }
+        s.voices[0].held = false
+        if s.sustain { s.voices[0].sustained = true }
+        else { anp_release_voice(mut s.voices[0], s.spec, sr) }
+        return
+    }
+    for i in 0..ANP_MAX_VOICES {
+        if s.voices[i].active && s.voices[i].held && s.voices[i].note == note {
+            s.voices[i].held = false
+            if s.sustain { s.voices[i].sustained = true }
+            else { anp_release_voice(mut s.voices[i], s.spec, sr) }
+        }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn anp_lfo_fade(age_s: f32, delay_s: f32, fade_s: f32) -> f32 {
+    if age_s <= delay_s { return 0.0 }
+    if !(fade_s > 1.0e-4) { return 1.0 }
+    clamp_f32((age_s - delay_s) / fade_s, 0.0, 1.0)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn anp_step_osc_pair(
+    mut p1: f32,
+    mut p2: f32,
+    dt1: f32,
+    dt2_base: f32,
+    sp: AnalogPolySpec,
+    pw1: f32,
+    pw2: f32,
+) -> f32 {
+    let t1 = p1
+    let o1 = anp_osc_eval(sp.osc1_wave, t1, dt1, pw1)
+    let next1 = t1 + dt1
+    let wrapped = next1 >= 1.0
+    p1 = if wrapped { next1 - 1.0 } else { next1 }
+
+    let dt2 = if sp.cross_mod > 1.0e-4 {
+        clamp_f32(dt2_base * (1.0 + o1 * sp.cross_mod * 1.8), 1.0e-6, 0.44)
+    } else {
+        dt2_base
+    }
+
+    let o2 = if sp.hard_sync {
+        let t2 = p2
+        let y2 = anp_osc_eval(sp.osc2_wave, t2, dt2, pw2)
+        if wrapped && dt1 > 1.0e-7 {
+            let sub = clamp_f32(p1 / dt1, 0.0, 0.9999)
+            let p2_pre = wrap01(t2 + (1.0 - sub) * dt2)
+            let y_pre = anp_osc_raw(sp.osc2_wave, p2_pre, pw2)
+            let y_post = anp_osc_raw(sp.osc2_wave, 0.0, pw2)
+            let jump = y_post - y_pre
+            p2 = wrap01(sub * dt2)
+            let u = 1.0 - sub
+            // Pre-reset half of 2-sample BLEP pulls sample toward transition midpoint.
+            y2 + 0.5 * jump * (1.0 - u) * (1.0 - u)
+        } else {
+            let next2 = t2 + dt2
+            p2 = if next2 >= 1.0 { next2 - 1.0 } else { next2 }
+            // Post-reset correction when osc1 just wrapped on the previous sample.
+            if t1 < dt1 && dt1 > 1.0e-7 {
+                let sub = t1 / dt1
+                let u = 1.0 - sub
+                let y_post = anp_osc_raw(sp.osc2_wave, 0.0, pw2)
+                let est_jump = y_post - y2
+                y2 - 0.25 * est_jump * u * u
+            } else {
+                y2
+            }
+        }
+    } else {
+        let t2 = p2
+        let y2 = anp_osc_eval(sp.osc2_wave, t2, dt2, pw2)
+        let next2 = t2 + dt2
+        p2 = if next2 >= 1.0 { next2 - 1.0 } else { next2 }
+        y2
+    }
+
+    let mix = o1 * sp.osc1_level + o2 * sp.osc2_level
+    if sp.ring_mod > 1.0e-4 { mix + o1 * o2 * sp.ring_mod } else { mix }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_step_voice(
+    mut v: AnpVoice,
+    sp: AnalogPolySpec,
+    rate: SampleRate,
+    pitch_ratio: f32,
+    glide_a: f32,
+    lfo2_v: f32,
+    uni_n: u64,
+    uni_norm: f32,
+) -> (f32, f32) {
+    let sr = rate.hz_f32()
+    let dt = rate.dt_f32()
+    let ae = anp_adsr_tick(mut v.amp_env)
+    let me = anp_adsr_tick(mut v.mod_env)
+    if v.amp_env.stage is .Idle && ae <= 0.0 {
+        v.last_l = 0.0; v.last_r = 0.0
+        return (0.0, 0.0)
+    }
+
+    // Portamento glide.
+    if glide_a >= 1.0 { v.cur_key = v.tgt_key }
+    else { v.cur_key += glide_a * (v.tgt_key - v.cur_key) }
+
+    // Slow seeded random-walk analog drift (updated every 256 samples).
+    let drift_amt = clamp_f32(sp.drift, 0.0, 1.0)
+    if drift_amt > 1.0e-4 {
+        if v.drift_cnt == 0u32 {
+            v.drift_tgt = rng_bipolar(mut v.rng) * 3.5
+            v.drift_cnt = 256u32
+        }
+        v.drift_cnt -= 1u32
+        v.drift_val += 0.0004 * (v.drift_tgt - v.drift_val)
+    }
+
+    let br = anp_ramp_tick(mut v.bright)
+    let pr = anp_ramp_tick(mut v.pressure)
+    let pl = anp_ramp_tick(mut v.place)
+    let sd = anp_ramp_tick(mut v.speed)
+    let bd = anp_ramp_tick(mut v.bend_st)
+
+    // Per-voice LFO 1.
+    let l1_fade = anp_lfo_fade(v.lfo1_age_s, sp.lfo1_delay_s, sp.lfo1_fade_s)
+    let l1 = anp_lfo_eval(sp.lfo1_wave, v.lfo1_p) * l1_fade
+    v.lfo1_p = wrap01(v.lfo1_p + clamp_f32(sp.lfo1_hz, 0.01, 30.0) * dt)
+    v.lfo1_age_s += dt
+
+    let vib_cents = l1 * (sp.lfo1_pitch_cents + pr * 10.0 + pl * 14.0) + lfo2_v * sp.lfo2_pitch_cents
+    let drift_cents = (v.tol_cents + v.drift_val) * drift_amt
+    let base_st = bd + (vib_cents + drift_cents) * 0.01
+    // When hard_sync is active, pitch envelope sweeps osc2 only for classic sync bite.
+    let pe1 = if sp.hard_sync { 0.0 } else { me * sp.env_to_pitch_st }
+    let pe2 = me * sp.env_to_pitch_st
+
+    let hz1_base = anp_pitch_hz(v.cur_key, pitch_ratio, base_st + sp.osc1_semi + sp.osc1_detune_cents * 0.01 + pe1)
+    let hz2_base = anp_pitch_hz(v.cur_key, pitch_ratio, base_st + sp.osc2_semi + sp.osc2_detune_cents * 0.01 + pe2)
+
+    let pwm_mod = l1 * sp.lfo1_pwm + lfo2_v * sp.lfo2_pwm + me * sp.env_to_pwm + pl * 0.16
+    let pw1 = clamp_f32(sp.osc1_pw + pwm_mod, 0.06, 0.94)
+    let pw2 = clamp_f32(sp.osc2_pw - pwm_mod * 0.7, 0.06, 0.94)
+
+    let sum_l: f32 = 0.0
+    let sum_r: f32 = 0.0
+    let det_c = clamp_f32(sp.unison_detune_cents, 0.0, 60.0)
+    let spread = clamp_f32(sp.unison_spread, 0.0, 1.0)
+    let blend = clamp_f32(sp.unison_blend, 0.0, 1.0)
+
+    if uni_n == 1 {
+        let dt1 = clamp_f32(hz1_base * dt, 1.0e-6, 0.44)
+        let dt2 = clamp_f32(hz2_base * dt, 1.0e-6, 0.44)
+        let p1 = v.p1[0]; let p2 = v.p2[0]
+        let s_out = anp_step_osc_pair(mut p1, mut p2, dt1, dt2, sp, pw1, pw2)
+        v.p1[0] = p1; v.p2[0] = p2
+        sum_l = s_out; sum_r = s_out
+    } else {
+        for u in 0..uni_n {
+            let pos = if uni_n == 2 { if u == 0 { -0.7 } else { 0.7 } } else { ANP_UNI_POS[u] }
+            let ratio = fast_exp2(pos * det_c * (1.0 / 1200.0))
+            let dt1 = clamp_f32(hz1_base * ratio * dt, 1.0e-6, 0.44)
+            let dt2 = clamp_f32(hz2_base * ratio * dt, 1.0e-6, 0.44)
+            let p1 = v.p1[u]; let p2 = v.p2[u]
+            let s_out = anp_step_osc_pair(mut p1, mut p2, dt1, dt2, sp, pw1, pw2)
+            v.p1[u] = p1; v.p2[u] = p2
+            let w = if u == 0 && uni_n > 2 { 1.0 } else { 0.35 + 0.65 * blend }
+            let pan = pos * spread
+            let gl = 0.7071 * (1.0 - 0.55 * pan)
+            let gr = 0.7071 * (1.0 + 0.55 * pan)
+            sum_l += s_out * w * gl
+            sum_r += s_out * w * gr
+        }
+        sum_l *= uni_norm
+        sum_r *= uni_norm
+    }
+
+    // Sub oscillator (-1 or -2 octaves, centered for tight mono low end).
+    if sp.sub_level > 1.0e-4 {
+        let div = if sp.sub_oct >= 2u32 { 0.25 } else { 0.5 }
+        let dts = clamp_f32(hz1_base * div * dt, 1.0e-6, 0.40)
+        let ts = v.p_sub
+        v.p_sub = wrap01(ts + dts)
+        let sub_y = match sp.sub_wave {
+            .Sine => fast_sin01(ts)
+            .Square => (if ts < 0.5 { 1.0 } else { -1.0 }) + poly_blep(ts, dts) - poly_blep(wrap01(ts + 0.5), dts)
+            .Triangle => if ts < 0.5 { 4.0 * ts - 1.0 } else { 3.0 - 4.0 * ts }
+        }
+        let sv = sub_y * sp.sub_level
+        sum_l += sv; sum_r += sv
+    }
+
+    // White + pink noise.
+    if sp.white_noise > 1.0e-4 || sp.pink_noise > 1.0e-4 {
+        let wn = rng_bipolar(mut v.rng)
+        v.pk0 = 0.99765 * v.pk0 + wn * 0.099046
+        v.pk1 = 0.96300 * v.pk1 + wn * 0.2965164
+        v.pk2 = 0.57000 * v.pk2 + wn * 1.0526913
+        let pn = (v.pk0 + v.pk1 + v.pk2 + wn * 0.1848) * 0.22
+        let ns = wn * sp.white_noise + pn * sp.pink_noise
+        sum_l += ns; sum_r += ns
+    }
+
+    // Refresh filter coefficients every 8 samples (counter is per-voice, so sub-block invariant!).
+    if v.filt_cnt == 0u32 {
+        let kt_oct = (v.cur_key - 60.0) * (1.0 / 12.0) * clamp_f32(sp.key_track, 0.0, 1.0)
+        let vel_oct = (v.vel - 0.5) * 2.0 * clamp_f32(sp.vel_to_filter, 0.0, 1.0) * 1.4
+        let br_oct = (br - 0.5) * 3.0
+        let pr_oct = pr * 1.4
+        let mod_oct = me * sp.env_to_filter_oct + l1 * sp.lfo1_cutoff_oct + lfo2_v * sp.lfo2_cutoff_oct
+        let tol_oct = v.tol_cut_oct * drift_amt
+        let fc = sp.cutoff_hz * fast_exp2(clamp_f32(kt_oct + vel_oct + br_oct + pr_oct + mod_oct + tol_oct, -6.0, 6.0))
+        let res = clamp_f32(sp.resonance + sd * 0.30, 0.0, 1.0)
+        anp_filter_set(mut v.filt, sp.filter_kind, rate, clamp_f32(fc, 20.0, 0.42 * sr), sp.hp_hz, res, sp.bass_comp)
+        v.filt_cnt = 8u32
+    }
+    v.filt_cnt -= 1u32
+
+    let drv = clamp_f32(sp.drive + sd * 0.35, 0.0, 1.0)
+    let (fl, fr) = anp_filter_step(mut v.filt, sp.filter_kind, sum_l * 0.55, sum_r * 0.55, drv)
+    let vs = clamp_f32(sp.vel_sens, 0.0, 1.0)
+    let v_gain = (1.0 - vs) + vs * (v.vel * (0.35 + 0.65 * v.vel))
+    let yl = fl * ae * v_gain
+    let yr = fr * ae * v_gain
+    v.last_l = yl; v.last_r = yr
+    (yl, yr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_apply_touch(mut s: AnalogPoly, note: Option<NoteRef>, axis: TouchAxis, to: f32, over_ms: f32) {
+    let sr = s.rate.hz_f32()
+    if note is .None {
+        match axis {
+            .Bright => s.g_bright = to
+            .Pressure => s.g_pressure = to
+            .Place => s.g_place = to
+            .Speed => s.g_speed = to
+        }
+    }
+    for i in 0..ANP_MAX_VOICES {
+        if !s.voices[i].active { continue }
+        let hit = match note { .None => true, .Some(nr) => s.voices[i].note == nr }
+        if !hit { continue }
+        match axis {
+            .Bright => anp_ramp_set(mut s.voices[i].bright, to, over_ms, sr)
+            .Pressure => anp_ramp_set(mut s.voices[i].pressure, to, over_ms, sr)
+            .Place => anp_ramp_set(mut s.voices[i].place, to, over_ms, sr)
+            .Speed => anp_ramp_set(mut s.voices[i].speed, to, over_ms, sr)
+        }
+    }
+}
+
+impl Module for AnalogPoly {
+    fn prepare(mut m: Self, spec: StreamSpec) { anp_prepare_impl(mut m, spec) }
+    fn reset(mut m: Self, seed: u64) { anp_reset_impl(mut m, seed) }
+    fn describe(m: Self, mut rows: Vec<ParamDesc>) {
+        for d in analog_poly_param_descs(m.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut m: Self, v: [f32]) {
+        if v.len() > 0 { m.spec.cutoff_hz = clamp_f32(v[0], 30.0, 18000.0) }
+        if v.len() > 1 { m.spec.resonance = clamp_f32(v[1], 0.0, 1.0) }
+        if v.len() > 2 { m.spec.drive = clamp_f32(v[2], 0.0, 1.0) }
+        if v.len() > 3 { m.spec.env_to_filter_oct = clamp_f32(v[3], -4.0, 5.0) }
+        if v.len() > 4 { m.spec.unison_detune_cents = clamp_f32(v[4], 0.0, 50.0) }
+        if v.len() > 5 { m.spec.chorus_mix = clamp_f32(v[5], 0.0, 1.0) }
+        if v.len() > 6 { m.spec.amp_env.release_s = clamp_f32(v[6], 0.01, 6.0) }
+        if v.len() > 7 { m.spec.gain_db = clamp_f32(v[7], -36.0, 12.0) }
+    }
+}
+
+impl Playable for AnalogPoly {
+    fn prepare(mut s: Self, spec: StreamSpec) { anp_prepare_impl(mut s, spec) }
+    fn reset(mut s: Self, seed: u64) { anp_reset_impl(mut s, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut s: Self, g: Gesture, _frame: u64) {
+        let sr = s.rate.hz_f32()
+        match g {
+            .NoteOn { note, vel } => {
+                if vel.raw() <= 0.0 { anp_note_off(mut s, note) }
+                else { anp_note_on(mut s, note, vel.raw()) }
+            }
+            .NoteOff { note, .. } => anp_note_off(mut s, note)
+            .Touch { note, axis, to, over_ms } => anp_apply_touch(mut s, note, axis, to.raw(), over_ms)
+            .Bend { note, semitones, over_ms } => {
+                let st = clamp_f32(semitones, -24.0, 24.0)
+                if note is .None { s.g_bend_st = st }
+                for i in 0..ANP_MAX_VOICES {
+                    if !s.voices[i].active { continue }
+                    let hit = match note { .None => true, .Some(nr) => s.voices[i].note == nr }
+                    if hit { anp_ramp_set(mut s.voices[i].bend_st, st, over_ms, sr) }
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    s.sustain = down
+                    if !down {
+                        for i in 0..ANP_MAX_VOICES {
+                            if s.voices[i].active && s.voices[i].sustained && !s.voices[i].held {
+                                s.voices[i].sustained = false
+                                anp_release_voice(mut s.voices[i], s.spec, sr)
+                            }
+                        }
+                    }
+                }
+            }
+            .SetParam { id, to } => {
+                if s.table.aim(id, to) { s.touched = true; s.pending_sync = true }
+            }
+            .RampParam { id, to, over_ms } => {
+                if s.table.aim_over(id, to, over_ms) { s.touched = true; s.pending_sync = true }
+            }
+            .AllNotesOff => {
+                s.sustain = false
+                s.mono_len = 0
+                for i in 0..ANP_MAX_VOICES {
+                    if s.voices[i].active {
+                        s.voices[i].held = false
+                        s.voices[i].sustained = false
+                        anp_release_voice(mut s.voices[i], s.spec, sr)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut s: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 && s.touched {
+            let changed = s.table.step_quantum()
+            if changed || s.pending_sync { anp_sync_params(mut s) }
+        }
+        let sp = s.spec.clone()
+        let sr = s.rate.hz_f32()
+        let dt = s.rate.dt_f32()
+        let glide_a = if sp.glide_ms > 0.5 {
+            1.0 - fast_exp(-1.0 / std.num.max(1.0, sp.glide_ms * 0.001 * sr * 0.45))
+        } else { 1.0 }
+        let uni_raw = sp.unison_voices.to_u64()
+        let uni_n = if uni_raw < 1 { 1 } else if uni_raw > ANP_MAX_UNISON { ANP_MAX_UNISON } else { uni_raw }
+        let uni_norm = if uni_n == 1 { 1.0 } else { 1.35 / std.f32.sqrt(uni_n.to_f32()) }
+        let ch_mix = if sp.dry { 0.0 } else { clamp_f32(sp.chorus_mix, 0.0, 1.0) }
+        let ch_rate = clamp_f32(sp.chorus_rate_hz, 0.05, 6.0)
+        let ch_depth_samp = clamp_f32(sp.chorus_depth_ms, 0.2, 8.0) * 0.001 * sr
+        let ch_base_samp = 0.009 * sr
+        let gain = db_to_lin(clamp_f32(sp.gain_db, -36.0, 12.0)) * (if sp.mono { 0.68 } else { 0.44 })
+        let l2_hz = clamp_f32(sp.lfo2_hz, 0.01, 20.0)
+
+        for i in ctx.lo..hi {
+            let l2_fade = anp_lfo_fade(s.lfo2_age_s, sp.lfo2_delay_s, sp.lfo2_fade_s)
+            let l2 = anp_lfo_eval(sp.lfo2_wave, s.lfo2_p) * l2_fade
+            s.lfo2_p = wrap01(s.lfo2_p + l2_hz * dt)
+            s.lfo2_age_s += dt
+
+            let sl = s.spill_l
+            let sr_s = s.spill_r
+            s.spill_l *= s.spill_mul
+            s.spill_r *= s.spill_mul
+            for vi in 0..ANP_MAX_VOICES {
+                if !s.voices[vi].active { continue }
+                let (vl, vr) = anp_step_voice(mut s.voices[vi], sp, s.rate, s.pitch_ratio, glide_a, l2, uni_n, uni_norm)
+                sl += vl; sr_s += vr
+            }
+
+            let yl = s.dc_l.step(sl * gain)
+            let yr = s.dc_r.step(sr_s * gain)
+            if ch_mix > 1.0e-4 {
+                s.ch_l.write(yl)
+                s.ch_r.write(yr)
+                let ml = fast_sin01(s.ch_p)
+                let mr = fast_sin01(wrap01(s.ch_p + 0.5))
+                s.ch_p = wrap01(s.ch_p + ch_rate * dt)
+                let wl = s.ch_lp_l.step_lp(s.ch_l.read_lin(ch_base_samp + ml * ch_depth_samp))
+                let wr = s.ch_lp_r.step_lp(s.ch_r.read_lin(ch_base_samp + mr * ch_depth_samp))
+                let dry_g = 1.0 - 0.35 * ch_mix
+                yl = yl * dry_g + wl * ch_mix * 0.78
+                yr = yr * dry_g + wr * ch_mix * 0.78
+            }
+            out.l[i] = anp_soft_stage(yl)
+            out.r[i] = anp_soft_stage(yr)
+        }
+
+        if hi == QUANTUM {
+            s.spill_l = denorm_guard(s.spill_l)
+            s.spill_r = denorm_guard(s.spill_r)
+            s.dc_l.flush(); s.dc_r.flush()
+            s.ch_lp_l.flush(); s.ch_lp_r.flush()
+            for vi in 0..ANP_MAX_VOICES {
+                if !s.voices[vi].active { continue }
+                anp_filter_flush(mut s.voices[vi].filt)
+                if !s.voices[vi].held && !s.voices[vi].sustained && s.voices[vi].amp_env.stage is .Idle {
+                    s.voices[vi].active = false
+                }
+            }
+        }
+    }
+
+    fn tail_s(s: Self) -> f32 {
+        clamp_f32(s.spec.amp_env.release_s, 0.01, 8.0) + 0.08
+    }
+}

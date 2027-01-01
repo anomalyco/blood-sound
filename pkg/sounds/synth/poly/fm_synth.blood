@@ -1,0 +1,624 @@
+/// 16-voice 6-operator phase-modulation FM synthesizer (`FmSynth`) with 32 acyclic routing
+/// algorithms, 2-sample-averaged self-feedback, dB-domain operator envelopes, pitch envelope,
+/// optional 2x stereo detune unison, and warm tone lowpass.
+namespace sounds
+
+priv const FM6_MAX_VOICES: u64 = 16
+priv const FM6_PARAMS: u64 = 6
+/// Phase-modulation depth (in cycles, since `fast_sin01` takes `[0, 1)`) for unit operator level.
+priv const FM6_PM_CYCLES: f32 = 0.62
+
+@derive(Copy, Eq)
+priv enum Fm6Stage {
+    Idle
+    Delay
+    Attack
+    Decay
+    Sustain
+    Release
+}
+
+/// Exponential/dB-domain delay+ADSR operator envelope.
+@derive(Copy)
+priv struct Fm6Env {
+    stage: Fm6Stage = .Idle
+    delay_rem: u32 = 0u32
+    val: f32 = 0.0
+    att_a: f32 = 0.05
+    dec_mul: f32 = 0.9999
+    rel_mul: f32 = 0.9998
+    sus: f32 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fm6_env_start(mut e: Fm6Env, sp: Fm6EnvSpec, sr: f32, rate_mul: f32, from_zero: bool) {
+    let rm = clamp_f32(rate_mul, 0.25, 4.0)
+    let dly = clamp_f32(sp.delay_s, 0.0, 4.0)
+    e.delay_rem = (dly * sr).to_u32()
+    let att_s = clamp_f32(sp.attack_s / rm, 0.0005, 12.0)
+    let dec_s = clamp_f32(sp.decay_s / rm, 0.002, 20.0)
+    let rel_s = clamp_f32(sp.release_s / rm, 0.004, 20.0)
+    e.att_a = 1.0 - fast_exp(-1.0 / std.num.max(1.0, att_s * sr * 0.45))
+    // True dB-linear (exponential) decay to -60 dB over `dec_s` / `rel_s`.
+    e.dec_mul = fast_exp(-6.907755 / std.num.max(1.0, dec_s * sr))
+    e.rel_mul = fast_exp(-6.907755 / std.num.max(1.0, rel_s * sr))
+    e.sus = clamp_f32(sp.sustain, 0.0, 1.0)
+    if from_zero { e.val = 0.0 }
+    e.stage = if e.delay_rem > 0u32 { .Delay } else { .Attack }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fm6_env_release(mut e: Fm6Env) {
+    if e.stage is .Idle { return }
+    e.stage = .Release
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fm6_env_tick(mut e: Fm6Env) -> f32 {
+    match e.stage {
+        .Idle => 0.0
+        .Delay => {
+            if e.delay_rem > 0u32 { e.delay_rem -= 1u32 }
+            if e.delay_rem == 0u32 { e.stage = .Attack }
+            0.0
+        }
+        .Attack => {
+            e.val += e.att_a * (1.20 - e.val)
+            if e.val >= 1.0 { e.val = 1.0; e.stage = .Decay }
+            e.val
+        }
+        .Decay => {
+            e.val *= e.dec_mul
+            if e.val <= e.sus + 1.0e-5 {
+                e.val = e.sus
+                e.stage = if e.sus <= 1.0e-5 { .Idle } else { .Sustain }
+            }
+            e.val
+        }
+        .Sustain => e.sus
+        .Release => {
+            e.val *= e.rel_mul
+            if e.val <= 1.0e-5 { e.val = 0.0; e.stage = .Idle }
+            e.val
+        }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fm6_wave_eval(w: Fm6Wave, p: f32) -> f32 {
+    let u = wrap01(p)
+    match w {
+        .Sine => fast_sin01(u)
+        .HalfSine => if u < 0.5 { fast_sin01(u) } else { 0.0 }
+        .AbsSine => fast_sin01(u).abs() * 2.0 - 1.0
+        .EvenSine => if u < 0.5 { fast_sin01(u * 2.0) } else { 0.0 }
+        .SoftTri => {
+            let s1 = fast_sin01(u)
+            let s3 = fast_sin01(wrap01(u * 3.0))
+            0.88 * s1 - 0.12 * s3
+        }
+    }
+}
+
+priv struct Fm6Voice {
+    active: bool = false
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 60u8 }
+    age: u64 = 0
+    ph_l: [f32; 6] = [0.0; 6]
+    ph_r: [f32; 6] = [0.0; 6]
+    op_gain: [f32; 6] = [0.0; 6]
+    env: [Fm6Env; 6] = [Fm6Env {}; 6]
+    fb_l1: f32 = 0.0
+    fb_l2: f32 = 0.0
+    fb_r1: f32 = 0.0
+    fb_r2: f32 = 0.0
+    pe_val: f32 = 0.0
+    pe_mul: f32 = 0.999
+    lfo_p: f32 = 0.0
+    lfo_age_s: f32 = 0.0
+    bright: AnpRamp = AnpRamp { cur: 0.5, goal: 0.5 }
+    pressure: AnpRamp = AnpRamp {}
+    place: AnpRamp = AnpRamp {}
+    bend_st: AnpRamp = AnpRamp {}
+    last_l: f32 = 0.0
+    last_r: f32 = 0.0
+}
+
+/// 16-voice 6-operator phase-modulation FM synthesizer.
+pub struct FmSynth {
+    priv spec: FmSynthSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch_ratio: f32 = 1.0
+    priv voices: Vec<Fm6Voice> = []
+    priv sustain: bool = false
+    priv seq: u64 = 0
+    priv g_bright: f32 = 0.5
+    priv g_pressure: f32 = 0.0
+    priv g_place: f32 = 0.0
+    priv g_bend_st: f32 = 0.0
+    priv spill_l: f32 = 0.0
+    priv spill_r: f32 = 0.0
+    priv spill_mul: f32 = 0.99
+    priv tone_l: RateSvf = RateSvf.new()
+    priv tone_r: RateSvf = RateSvf.new()
+    priv last_tone_hz: f32 = -1.0
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv table: ParamTable
+    priv last_phys: [f32; 6] = [0.0; 6]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+}
+
+/// Creates a new [[FmSynth]] configured from `spec`.
+pub fn FmSynth.new(spec: FmSynthSpec) -> FmSynth {
+    let table = ParamTable.new()
+    let rows = fm_synth_param_descs(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => { assert false; ParamGroup {} } }
+    let last_phys: [f32; 6] = [0.0; 6]
+    let n = std.num.min(FM6_PARAMS, table.len())
+    for i in 0..n { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    let voices: Vec<Fm6Voice> = Vec.with_capacity(FM6_MAX_VOICES)
+    for _ in 0..FM6_MAX_VOICES { voices.push(Fm6Voice {}) }
+    FmSynth { spec: spec.clone(), voices, table, last_phys }
+}
+
+/// Creates a new [[FmSynth]] from a curated [[FmSynthPreset]].
+pub fn FmSynth.from_preset(p: FmSynthPreset) -> FmSynth {
+    FmSynth.new(FmSynthSpec.preset(p))
+}
+
+/// Sets the global tuning multiplier (for example `2^(cents / 1200)`), clamped to `0.5..=2.0`.
+pub fn FmSynth.set_pitch(mut s: FmSynth, ratio: f64) {
+    let r = if std.f64.is_finite(ratio) { clamp_f64(ratio, 0.5, 2.0) } else { 1.0 }
+    s.pitch_ratio = r.to_f32()
+}
+
+priv fn fm6_prepare_impl(mut s: FmSynth, spec: StreamSpec) {
+    s.rate = spec.rate
+    let fc = clamp_f32(s.spec.tone_hz, 200.0, 0.44 * spec.rate.hz_f32())
+    s.tone_l.set(spec.rate, fc, 0.707)
+    s.tone_r.set(spec.rate, fc, 0.707)
+    s.last_tone_hz = fc
+    s.dc_l.prepare(spec.rate, 12.0)
+    s.dc_r.prepare(spec.rate, 12.0)
+    s.spill_mul = fast_exp(-1.0 / std.num.max(1.0, 0.004 * spec.rate.hz_f32()))
+    s.table.prepare(spec.rate)
+    fm6_reset_impl(mut s, spec.seed)
+}
+
+priv fn fm6_reset_impl(mut s: FmSynth, _seed: u64) {
+    s.seq = 0
+    s.sustain = false
+    s.g_bright = 0.5
+    s.g_pressure = 0.0
+    s.g_place = 0.0
+    s.g_bend_st = 0.0
+    s.spill_l = 0.0
+    s.spill_r = 0.0
+    s.tone_l.reset(); s.tone_r.reset()
+    s.dc_l.reset(); s.dc_r.reset()
+    for i in 0..FM6_MAX_VOICES { s.voices[i] = Fm6Voice {} }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm6_sync_params(mut s: FmSynth) {
+    s.pending_sync = false
+    let n = std.num.min(FM6_PARAMS, s.table.len())
+    for i in 0..n {
+        let v = s.table.physical_at(i)
+        if v == s.last_phys[i] { continue }
+        s.last_phys[i] = v
+        if i == 0 { s.spec.mod_index_scale = v }
+        else if i == 1 { s.spec.feedback = v }
+        else if i == 2 { s.spec.tone_hz = v }
+        else if i == 3 { s.spec.unison_detune_cents = v }
+        else if i == 4 { s.spec.lfo_hz = v }
+        else if i == 5 { s.spec.gain_db = v }
+    }
+    let fc = clamp_f32(s.spec.tone_hz, 200.0, 0.44 * s.rate.hz_f32())
+    if (fc - s.last_tone_hz).abs() > 0.5 {
+        s.tone_l.set(s.rate, fc, 0.707)
+        s.tone_r.set(s.rate, fc, 0.707)
+        s.last_tone_hz = fc
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fm6_carrier_norm(carriers: u8) -> f32 {
+    let cnt: u64 = 0
+    for k in 0..6 {
+        if (carriers & (1u8 << k.to_u8())) != 0u8 { cnt += 1 }
+    }
+    if cnt == 0 { 0.0 } else { 1.0 / cnt.to_f32() }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fm6_voice_level(v: Fm6Voice, carriers: u8) -> f32 {
+    let pk: f32 = 0.0
+    for k in 0..6 {
+        if (carriers & (1u8 << k.to_u8())) != 0u8 {
+            if v.env[k].val > pk { pk = v.env[k].val }
+        }
+    }
+    pk
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm6_pick_voice(s: FmSynth, note: NoteRef, carriers: u8) -> u64 {
+    for i in 0..FM6_MAX_VOICES {
+        if s.voices[i].active && s.voices[i].note == note { return i }
+    }
+    for i in 0..FM6_MAX_VOICES {
+        if !s.voices[i].active { return i }
+    }
+    let best: u64 = 0
+    let best_sc: f32 = 1.0e9
+    for i in 0..FM6_MAX_VOICES {
+        let pen = if s.voices[i].held || s.voices[i].sustained { 10.0 } else { 0.0 }
+        let sc = pen + fm6_voice_level(s.voices[i], carriers) + 1.0e-6 * (s.voices[i].age & 0xFFFFu64).to_f32()
+        if sc < best_sc { best_sc = sc; best = i }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm6_note_on(mut s: FmSynth, note: NoteRef, vel_raw: f32) {
+    let ai = (s.spec.algo.to_u64()) & 31
+    let algo = FM6_ALGOS[ai]
+    let idx = fm6_pick_voice(s, note, algo.carriers)
+    let was_active = s.voices[idx].active
+    if was_active {
+        s.spill_l += s.voices[idx].last_l
+        s.spill_r += s.voices[idx].last_r
+    }
+    s.seq += 1
+    let sr = s.rate.hz_f32()
+    let vel = clamp_f32(vel_raw, 0.01, 1.0)
+    let v = Fm6Voice {}
+    v.active = true
+    v.held = true
+    v.note = note
+    v.age = s.seq
+    let kf = note.key.to_f32()
+    for k in 0..6 {
+        let op = s.spec.ops[k]
+        let vs = clamp_f32(op.vel_sens, 0.0, 1.0)
+        let vg = (1.0 - vs) + vs * (vel * (0.25 + 0.75 * vel))
+        let oct = (kf - op.key_bp.to_f32()) * (1.0 / 12.0)
+        let ks_db = if oct < 0.0 { (-oct) * op.key_left_db_oct } else { oct * op.key_right_db_oct }
+        let ks = db_to_lin(clamp_f32(ks_db, -48.0, 12.0))
+        v.op_gain[k] = clamp_f32(op.level, 0.0, 2.0) * vg * ks
+        let rate_mul = fast_exp2(clamp_f32(oct * clamp_f32(op.key_rate_scale, 0.0, 1.0) * 0.45, -1.5, 2.0))
+        fm6_env_start(mut v.env[k], op.env, sr, rate_mul, true)
+    }
+    v.pe_val = clamp_f32(s.spec.pitch_env_st, -24.0, 24.0)
+    let pe_d = clamp_f32(s.spec.pitch_env_decay_s, 0.002, 4.0)
+    v.pe_mul = fast_exp(-1.0 / std.num.max(1.0, pe_d * sr * 0.35))
+    v.bright = AnpRamp { cur: s.g_bright, goal: s.g_bright }
+    v.pressure = AnpRamp { cur: s.g_pressure, goal: s.g_pressure }
+    v.place = AnpRamp { cur: s.g_place, goal: s.g_place }
+    v.bend_st = AnpRamp { cur: s.g_bend_st, goal: s.g_bend_st }
+    s.voices[idx] = v
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fm6_eval_layer(
+    mut ph: [f32; 6],
+    mut fb1: f32,
+    mut fb2: f32,
+    env_lvl: [f32; 6],
+    sp: FmSynthSpec,
+    algo: Fm6Algo,
+    base_hz: f32,
+    dt: f32,
+    mod_scale: f32,
+    fb_gain: f32,
+    c_norm: f32,
+) -> f32 {
+    let outs: [f32; 6] = [0.0; 6]
+    let sum: f32 = 0.0
+    let fb_idx = algo.fb_op.to_u64()
+    let k_rev: u64 = 0
+    while k_rev < 6 {
+        let k = 5 - k_rev
+        k_rev += 1
+        let lvl = env_lvl[k]
+        let op = sp.ops[k]
+        let hz = if op.fixed_hz > 0.0 {
+            clamp_f32(op.fixed_hz, 0.5, 20000.0)
+        } else {
+            let det = fast_exp2(clamp_f32(op.detune_cents, -100.0, 100.0) * (1.0 / 1200.0))
+            clamp_f32(base_hz * clamp_f32(op.ratio, 0.0625, 32.0) * det, 0.5, 22000.0)
+        }
+        let inc = clamp_f32(hz * dt, 0.0, 0.48)
+        let p0 = ph[k]
+        ph[k] = wrap01(p0 + inc)
+        if lvl <= 1.0e-6 {
+            if k == fb_idx { fb2 = fb1; fb1 = 0.0 }
+            continue
+        }
+        let pm: f32 = 0.0
+        let mask = algo.mod_mask[k]
+        if mask != 0u8 {
+            for src in (k + 1)..6 {
+                if (mask & (1u8 << src.to_u8())) != 0u8 {
+                    pm += outs[src]
+                }
+            }
+            pm *= mod_scale * FM6_PM_CYCLES
+        }
+        if k == fb_idx && fb_gain > 1.0e-5 {
+            // 2-sample-averaged self-feedback suppresses Nyquist hunting at high feedback.
+            pm += 0.5 * (fb1 + fb2) * fb_gain
+        }
+        let raw = fm6_wave_eval(op.wave, p0 + pm)
+        let y = raw * lvl
+        if k == fb_idx {
+            fb2 = fb1
+            fb1 = clamp_f32(y, -1.5, 1.5)
+        }
+        outs[k] = y
+        if (algo.carriers & (1u8 << k.to_u8())) != 0u8 {
+            sum += y
+        }
+    }
+    sum * c_norm
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm6_step_voice(
+    mut v: Fm6Voice,
+    sp: FmSynthSpec,
+    algo: Fm6Algo,
+    c_norm: f32,
+    dt: f32,
+    pitch_ratio: f32,
+    fb_gain: f32,
+    uni_ratio: f32,
+) -> (f32, f32) {
+    let env_lvl: [f32; 6] = [0.0; 6]
+    let any_car = false
+    for k in 0..6 {
+        let e = fm6_env_tick(mut v.env[k])
+        env_lvl[k] = e * v.op_gain[k]
+        if (algo.carriers & (1u8 << k.to_u8())) != 0u8 && !(v.env[k].stage is .Idle) {
+            any_car = true
+        }
+    }
+    if !any_car {
+        v.last_l = 0.0; v.last_r = 0.0
+        return (0.0, 0.0)
+    }
+
+    let br = anp_ramp_tick(mut v.bright)
+    let pr = anp_ramp_tick(mut v.pressure)
+    let pl = anp_ramp_tick(mut v.place)
+    let bd = anp_ramp_tick(mut v.bend_st)
+
+    let l_fade = anp_lfo_fade(v.lfo_age_s, sp.lfo_delay_s, 0.30)
+    let lfo = fast_sin01(v.lfo_p) * l_fade
+    v.lfo_p = wrap01(v.lfo_p + clamp_f32(sp.lfo_hz, 0.02, 24.0) * dt)
+    v.lfo_age_s += dt
+
+    let pe = v.pe_val
+    v.pe_val *= v.pe_mul
+    let vib_c = lfo * (sp.lfo_pitch_cents + pr * 10.0 + pl * 14.0)
+    let base_hz = anp_pitch_hz(v.note.key.to_f32(), pitch_ratio, bd + pe + vib_c * 0.01)
+
+    let br_mul = fast_exp2((br - 0.5) * 2.2)
+    let mod_scale = clamp_f32(sp.mod_index_scale * br_mul * (1.0 + pr * 0.55 + lfo * sp.lfo_mod), 0.0, 4.0)
+    let amp_mod = clamp_f32(1.0 + lfo * sp.lfo_amp, 0.2, 1.4)
+
+    if sp.stereo_unison && !sp.dry {
+        let ph_l = v.ph_l; let fbl1 = v.fb_l1; let fbl2 = v.fb_l2
+        let yl = fm6_eval_layer(mut ph_l, mut fbl1, mut fbl2, env_lvl, sp, algo, base_hz / uni_ratio, dt, mod_scale, fb_gain, c_norm) * amp_mod
+        v.ph_l = ph_l; v.fb_l1 = fbl1; v.fb_l2 = fbl2
+        let ph_r = v.ph_r; let fbr1 = v.fb_r1; let fbr2 = v.fb_r2
+        let yr = fm6_eval_layer(mut ph_r, mut fbr1, mut fbr2, env_lvl, sp, algo, base_hz * uni_ratio, dt, mod_scale, fb_gain, c_norm) * amp_mod
+        v.ph_r = ph_r; v.fb_r1 = fbr1; v.fb_r2 = fbr2
+        // Mono-safe stereo blend (not hard-panned).
+        let ol = 0.78 * yl + 0.22 * yr
+        let or_s = 0.22 * yl + 0.78 * yr
+        v.last_l = ol; v.last_r = or_s
+        (ol, or_s)
+    } else {
+        let ph_l = v.ph_l; let fbl1 = v.fb_l1; let fbl2 = v.fb_l2
+        let y = fm6_eval_layer(mut ph_l, mut fbl1, mut fbl2, env_lvl, sp, algo, base_hz, dt, mod_scale, fb_gain, c_norm) * amp_mod
+        v.ph_l = ph_l; v.fb_l1 = fbl1; v.fb_l2 = fbl2
+        v.last_l = y; v.last_r = y
+        (y, y)
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fm6_release_voice(mut v: Fm6Voice) {
+    for k in 0..6 { fm6_env_release(mut v.env[k]) }
+}
+
+impl Module for FmSynth {
+    fn prepare(mut m: Self, spec: StreamSpec) { fm6_prepare_impl(mut m, spec) }
+    fn reset(mut m: Self, seed: u64) { fm6_reset_impl(mut m, seed) }
+    fn describe(m: Self, mut rows: Vec<ParamDesc>) {
+        for d in fm_synth_param_descs(m.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut m: Self, v: [f32]) {
+        if v.len() > 0 { m.spec.mod_index_scale = clamp_f32(v[0], 0.0, 2.5) }
+        if v.len() > 1 { m.spec.feedback = clamp_f32(v[1], 0.0, 1.0) }
+        if v.len() > 2 { m.spec.tone_hz = clamp_f32(v[2], 400.0, 20000.0) }
+        if v.len() > 3 { m.spec.unison_detune_cents = clamp_f32(v[3], 0.0, 25.0) }
+        if v.len() > 4 { m.spec.lfo_hz = clamp_f32(v[4], 0.05, 16.0) }
+        if v.len() > 5 { m.spec.gain_db = clamp_f32(v[5], -36.0, 12.0) }
+    }
+}
+
+impl Playable for FmSynth {
+    fn prepare(mut s: Self, spec: StreamSpec) { fm6_prepare_impl(mut s, spec) }
+    fn reset(mut s: Self, seed: u64) { fm6_reset_impl(mut s, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut s: Self, g: Gesture, _frame: u64) {
+        let sr = s.rate.hz_f32()
+        match g {
+            .NoteOn { note, vel } => {
+                if vel.raw() <= 0.0 {
+                    for i in 0..FM6_MAX_VOICES {
+                        if s.voices[i].active && s.voices[i].held && s.voices[i].note == note {
+                            s.voices[i].held = false
+                            if s.sustain { s.voices[i].sustained = true } else { fm6_release_voice(mut s.voices[i]) }
+                        }
+                    }
+                } else {
+                    fm6_note_on(mut s, note, vel.raw())
+                }
+            }
+            .NoteOff { note, .. } => {
+                for i in 0..FM6_MAX_VOICES {
+                    if s.voices[i].active && s.voices[i].held && s.voices[i].note == note {
+                        s.voices[i].held = false
+                        if s.sustain { s.voices[i].sustained = true } else { fm6_release_voice(mut s.voices[i]) }
+                    }
+                }
+            }
+            .Touch { note, axis, to, over_ms } => {
+                let tv = to.raw()
+                if note is .None {
+                    match axis {
+                        .Bright => s.g_bright = tv
+                        .Pressure => s.g_pressure = tv
+                        .Place => s.g_place = tv
+                        _ => {}
+                    }
+                }
+                for i in 0..FM6_MAX_VOICES {
+                    if !s.voices[i].active { continue }
+                    let hit = match note { .None => true, .Some(nr) => s.voices[i].note == nr }
+                    if !hit { continue }
+                    match axis {
+                        .Bright => anp_ramp_set(mut s.voices[i].bright, tv, over_ms, sr)
+                        .Pressure => anp_ramp_set(mut s.voices[i].pressure, tv, over_ms, sr)
+                        .Place => anp_ramp_set(mut s.voices[i].place, tv, over_ms, sr)
+                        _ => {}
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                let st = clamp_f32(semitones, -24.0, 24.0)
+                if note is .None { s.g_bend_st = st }
+                for i in 0..FM6_MAX_VOICES {
+                    if !s.voices[i].active { continue }
+                    let hit = match note { .None => true, .Some(nr) => s.voices[i].note == nr }
+                    if hit { anp_ramp_set(mut s.voices[i].bend_st, st, over_ms, sr) }
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    s.sustain = down
+                    if !down {
+                        for i in 0..FM6_MAX_VOICES {
+                            if s.voices[i].active && s.voices[i].sustained && !s.voices[i].held {
+                                s.voices[i].sustained = false
+                                fm6_release_voice(mut s.voices[i])
+                            }
+                        }
+                    }
+                }
+            }
+            .SetParam { id, to } => {
+                if s.table.aim(id, to) { s.touched = true; s.pending_sync = true }
+            }
+            .RampParam { id, to, over_ms } => {
+                if s.table.aim_over(id, to, over_ms) { s.touched = true; s.pending_sync = true }
+            }
+            .AllNotesOff => {
+                s.sustain = false
+                for i in 0..FM6_MAX_VOICES {
+                    if s.voices[i].active {
+                        s.voices[i].held = false
+                        s.voices[i].sustained = false
+                        fm6_release_voice(mut s.voices[i])
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut s: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 && s.touched {
+            let changed = s.table.step_quantum()
+            if changed || s.pending_sync { fm6_sync_params(mut s) }
+        }
+        let sp = s.spec.clone()
+        let algo = FM6_ALGOS[sp.algo.to_u64() & 31]
+        let c_norm = fm6_carrier_norm(algo.carriers)
+        let dt = s.rate.dt_f32()
+        let fb = clamp_f32(sp.feedback, 0.0, 1.0)
+        // Up to 0.34 cycles (~2.14 rad) of 2-sample-averaged self-feedback.
+        let fb_gain = fb * fb * 0.34
+        let uni_ratio = fast_exp2(clamp_f32(sp.unison_detune_cents, 0.0, 30.0) * (0.5 / 1200.0))
+        let gain = db_to_lin(clamp_f32(sp.gain_db, -36.0, 12.0)) * 0.52
+
+        for i in ctx.lo..hi {
+            let sl = s.spill_l
+            let sr_s = s.spill_r
+            s.spill_l *= s.spill_mul
+            s.spill_r *= s.spill_mul
+            for vi in 0..FM6_MAX_VOICES {
+                if !s.voices[vi].active { continue }
+                let (vl, vr) = fm6_step_voice(mut s.voices[vi], sp, algo, c_norm, dt, s.pitch_ratio, fb_gain, uni_ratio)
+                sl += vl; sr_s += vr
+            }
+            let yl = s.dc_l.step(s.tone_l.step_lp(sl * gain))
+            let yr = s.dc_r.step(s.tone_r.step_lp(sr_s * gain))
+            out.l[i] = anp_soft_stage(yl)
+            out.r[i] = anp_soft_stage(yr)
+        }
+
+        if hi == QUANTUM {
+            s.spill_l = denorm_guard(s.spill_l)
+            s.spill_r = denorm_guard(s.spill_r)
+            s.tone_l.flush(); s.tone_r.flush()
+            s.dc_l.flush(); s.dc_r.flush()
+            for vi in 0..FM6_MAX_VOICES {
+                if !s.voices[vi].active { continue }
+                if !s.voices[vi].held && !s.voices[vi].sustained {
+                    let live = false
+                    for k in 0..6 {
+                        if (algo.carriers & (1u8 << k.to_u8())) != 0u8 && !(s.voices[vi].env[k].stage is .Idle) {
+                            live = true
+                        }
+                    }
+                    if !live { s.voices[vi].active = false }
+                }
+            }
+        }
+    }
+
+    fn tail_s(s: Self) -> f32 {
+        let algo = FM6_ALGOS[s.spec.algo.to_u64() & 31]
+        let mx: f32 = 0.05
+        for k in 0..6 {
+            if (algo.carriers & (1u8 << k.to_u8())) != 0u8 {
+                let r = s.spec.ops[k].env.release_s
+                if r > mx { mx = r }
+            }
+        }
+        clamp_f32(mx, 0.05, 8.0) + 0.05
+    }
+}
