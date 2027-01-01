@@ -23,7 +23,7 @@ One concept gets one word. If a name needs a note saying what it is not, change 
 
 | Term | Meaning |
 | --- | --- |
-| Catalog | The 88 named instruments. 78 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
+| Catalog | The 89 named instruments. 79 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
 | Instrument ID | The stable name of a catalog entry, such as `jazz_grand`. Saved projects depend on it. |
 | Family | One of the 11 catalog groups, such as Strings, Mallets or Voices. |
 | `Patch` | A recipe for a composed instrument: exciter, resonator, body and effects. It is data, not a running instrument. |

@@ -4,7 +4,7 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
-Targets Blood `0.0.29`. Expands the catalog to 88 instruments across 11 families (78 in `Piece` and
+Targets Blood `0.0.29`. Expands the catalog to 89 instruments across 11 families (79 in `Piece` and
 10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
 notes.
 
@@ -22,6 +22,9 @@ notes.
 - **Close-miked grand piano (#7, thanks `@santissimoo`):** `close_grand` (`CloseGrand`), a
   seven-foot grand fitted from CC0 1.0 VCSL recordings (34 of 42 keys, parametric modal tables
   only). Playable in `Piece` and `catalog_render` (not yet in the `live/` C ABI engine).
+- **Erhu:** `erhu`, the Chinese two-string fiddle from D4 up, fitted from CC0 1.0 sfzinstruments
+  erhu recordings (20 of 25 keys, parametric tables only). Slurs slide, the vibrato opens after the
+  onset, and each new bow stroke scratches (`exc.tongue_hard` sets how much).
 - **Studio-grade pianos, keys, organs, guitars, bass, and amps (#11):** additive engines alongside
   the existing `0.1.0` catalog defaults: `StudioFeltUpright`, `StudioModalGrand`,
   `StudioWaveguideGrand`, `FeltGrand`, opt-in `FastJazzGrand`, `TinePiano`, `ReedPiano`,
