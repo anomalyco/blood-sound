@@ -1,0 +1,719 @@
+/// Filter, pitch, and dynamics stompboxes ([[WahPedal]], [[OctavePedal]], [[PedalComp]],
+/// [[PedalGate]]) plus declarative [[Pedal]] and typed-pool zero-alloc [[Pedalboard]]
+/// (up to 12 ordered slots with per-slot bypass, summed latency/tail, and rig presets).
+namespace sounds
+
+/// Maximum ordered slots supported by [[Pedalboard]].
+pub const PEDALBOARD_MAX_SLOTS: u64 = 12
+priv const FPB_OCT_WIN_S: f64 = 0.045
+priv const FPB_OCT_BUF_S: f64 = 0.065
+
+/// Configuration for [[WahPedal]].
+@derive(Copy, Eq, Show)
+pub struct WahSpec {
+    /// Treadle position in `0..=1` (~380 Hz heel to ~2100 Hz toe at `range = 1.0`).
+    pub position: f32 = 0.5
+    /// Resonant peak Q (`1.5..=12.0`).
+    pub q: f32 = 4.8
+    /// Sweep-range scale in `0.25..=1.25`.
+    pub range: f32 = 1.0
+    /// Optional envelope-driven treadle amount in `0..=1`.
+    pub auto_env: f32 = 0.0
+    /// Optional LFO-driven treadle amount in `0..=1`.
+    pub auto_lfo: f32 = 0.0
+    pub lfo_hz: f32 = 1.2
+    pub mix: f32 = 1.0
+}
+
+/// Resonant inductor-style bandpass/peak wah pedal with optional envelope and LFO sweep.
+pub struct WahPedal {
+    priv spec: WahSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv svf_l: RateSvf = RateSvf.new()
+    priv svf_r: RateSvf = RateSvf.new()
+    priv env: f32 = 0.0
+    priv att_a: f32 = 0.02
+    priv rel_a: f32 = 0.001
+    priv ph: f64 = 0.0
+}
+
+pub fn WahPedal.new(spec: WahSpec) -> WahPedal { WahPedal { spec } }
+pub fn WahPedal.set_spec(mut w: WahPedal, spec: WahSpec) { w.spec = spec }
+
+impl Module for WahPedal {
+    fn prepare(mut w: Self, spec: StreamSpec) {
+        w.rate = spec.rate
+        w.att_a = w.rate.smooth_alpha(4.0, 1)
+        w.rel_a = w.rate.smooth_alpha(90.0, 1)
+        w.reset(spec.seed)
+    }
+    fn reset(mut w: Self, _seed: u64) {
+        w.svf_l.reset(); w.svf_r.reset()
+        w.env = 0.0; w.ph = 0.0
+    }
+    fn describe(w: Self, mut rows: Vec<ParamDesc>) {
+        let s = w.spec
+        rows.push(ParamDesc { key: "position", label: "Position", lo: 0.0, hi: 1.0, nominal: s.position, role: .Macro })
+        rows.push(ParamDesc { key: "q", label: "Q", lo: 1.5, hi: 12.0, nominal: s.q, role: .Mix })
+        rows.push(ParamDesc { key: "range", label: "Range", lo: 0.25, hi: 1.25, nominal: s.range, role: .Mix })
+        rows.push(ParamDesc { key: "auto_env", label: "Auto Env", lo: 0.0, hi: 1.0, nominal: s.auto_env, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "auto_lfo", label: "Auto LFO", lo: 0.0, hi: 1.0, nominal: s.auto_lfo, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+    fn configure(mut w: Self, v: [f32]) {
+        if v.len() < 6 { return }
+        let s = w.spec
+        s.position = v[0]; s.q = v[1]; s.range = v[2]; s.auto_env = v[3]; s.auto_lfo = v[4]; s.mix = v[5]
+        w.spec = s
+    }
+}
+
+impl Effect for WahPedal {
+    @budget(max_heap_allocs: 0)
+    fn process(mut w: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 { w.svf_l.flush(); w.svf_r.flush(); w.env = cl_flush_f32(w.env) }
+        let s = w.spec
+        let nyq = std.f32.max(w.rate.hz_f32() * 0.44, 500.0)
+        let base_pos = clamp_f32(s.position, 0.0, 1.0)
+        let q = clamp_f32(s.q, 1.5, 12.0)
+        let rng = clamp_f32(s.range, 0.25, 1.25)
+        let ae = clamp_f32(s.auto_env, 0.0, 1.0)
+        let al = clamp_f32(s.auto_lfo, 0.0, 1.0)
+        let inc = clamp_f32(s.lfo_hz, 0.05, 12.0).to_f64() * w.rate.dt()
+        let mix = clamp_f32(s.mix, 0.0, 1.0)
+        let dry_g = 1.0 - mix
+        // 380 * 2^2.466 ~= 2100 Hz.
+        let oct_span = 2.466 * rng
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let det = clamp_f32(std.f32.max(xl.abs(), xr.abs()) * 2.5, 0.0, 1.0)
+            let a = if det > w.env { w.att_a } else { w.rel_a }
+            w.env += a * (det - w.env)
+            let lfo = 0.5 + 0.5 * fast_sin01(w.ph.to_f32())
+            w.ph = fmd_advance(w.ph, inc)
+            let pos = clamp_f32(base_pos + ae * w.env + al * (lfo - 0.5), 0.0, 1.0)
+            let fc = clamp_f32(380.0 * fast_exp2(pos * oct_span), 200.0, nyq)
+            w.svf_l.set(w.rate, fc, q)
+            w.svf_r.set(w.rate, fc, q)
+            let wl = tanh7((w.svf_l.step_bp(xl) * 1.45 + 0.12 * xl) * 0.5) * 2.0
+            let wr = tanh7((w.svf_r.step_bp(xr) * 1.45 + 0.12 * xr) * 0.5) * 2.0
+            io.l[i] = dry_g * xl + mix * wl
+            io.r[i] = dry_g * xr + mix * wr
+        }
+    }
+    fn tail_s(_w: Self) -> f32 { 0.03 }
+}
+
+/// Tracking engine for [[OctavePedal]].
+@derive(Copy, Eq, Show)
+pub enum OctaveMode {
+    /// Low-latency dual-window raised-cosine pitch shifter suitable for chords.
+    Poly
+    /// Zero-crossing flip-flop sub-divider plus filtered full-wave rectifier for gritty mono lines.
+    AnalogMono
+}
+
+/// Configuration for [[OctavePedal]].
+@derive(Copy, Eq, Show)
+pub struct OctaveSpec {
+    pub mode: OctaveMode = .Poly
+    pub sub1: f32 = 0.5
+    pub sub2: f32 = 0.0
+    pub up1: f32 = 0.0
+    pub dry: f32 = 1.0
+    pub tone_hz: f32 = 6000.0
+}
+
+/// Polyphonic and analog-mono sub/upper octave stompbox.
+pub struct OctavePedal {
+    priv spec: OctaveSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv dl: RateDelay = RateDelay.new()
+    priv dr: RateDelay = RateDelay.new()
+    priv ph_s1: f64 = 0.0
+    priv ph_s2: f64 = 0.17
+    priv ph_u1: f64 = 0.33
+    priv pre_lp: RatePole = RatePole.new()
+    priv sub_lp: RatePole = RatePole.new()
+    priv up_dc: RateDc = RateDc.new()
+    priv tone_l: RatePole = RatePole.new()
+    priv tone_r: RatePole = RatePole.new()
+    priv prev_pos: bool = false
+    priv ff1: f32 = 1.0
+    priv ff2: f32 = 1.0
+    priv env: f32 = 0.0
+    priv env_a: f32 = 0.01
+}
+
+priv fn fpb_oct_recalc(mut o: OctavePedal) {
+    let nyq = std.f32.max(o.rate.hz_f32() * 0.45, 300.0)
+    let fc = clamp_f32(o.spec.tone_hz, 200.0, nyq)
+    o.tone_l.set_lp(o.rate, fc)
+    o.tone_r.set_lp(o.rate, fc)
+    o.pre_lp.set_lp(o.rate, clamp_f32(650.0, 100.0, nyq))
+    o.sub_lp.set_lp(o.rate, clamp_f32(480.0, 80.0, nyq))
+    o.env_a = o.rate.smooth_alpha(8.0, 1)
+}
+
+pub fn OctavePedal.new(spec: OctaveSpec) -> OctavePedal {
+    let o = OctavePedal { spec }
+    fpb_oct_recalc(mut o)
+    o
+}
+
+pub fn OctavePedal.set_spec(mut o: OctavePedal, spec: OctaveSpec) {
+    o.spec = spec
+    fpb_oct_recalc(mut o)
+}
+
+impl Module for OctavePedal {
+    fn prepare(mut o: Self, spec: StreamSpec) {
+        o.rate = spec.rate
+        o.dl.prepare(o.rate, FPB_OCT_BUF_S)
+        o.dr.prepare(o.rate, FPB_OCT_BUF_S)
+        o.up_dc.prepare(o.rate, 30.0)
+        fpb_oct_recalc(mut o)
+        o.reset(spec.seed)
+    }
+    fn reset(mut o: Self, _seed: u64) {
+        o.dl.reset(); o.dr.reset()
+        o.ph_s1 = 0.0; o.ph_s2 = 0.17; o.ph_u1 = 0.33
+        o.pre_lp.reset(); o.sub_lp.reset(); o.up_dc.reset()
+        o.tone_l.reset(); o.tone_r.reset()
+        o.prev_pos = false; o.ff1 = 1.0; o.ff2 = 1.0; o.env = 0.0
+    }
+    fn describe(o: Self, mut rows: Vec<ParamDesc>) {
+        let s = o.spec
+        let mv = match s.mode { .Poly => 0.0, .AnalogMono => 1.0 }
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: mv, scale: .Choice, role: .Mix, choices: "Poly|AnalogMono" })
+        rows.push(ParamDesc { key: "sub1", label: "Sub -1", lo: 0.0, hi: 1.0, nominal: s.sub1, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sub2", label: "Sub -2", lo: 0.0, hi: 1.0, nominal: s.sub2, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "up1", label: "Oct +1", lo: 0.0, hi: 1.0, nominal: s.up1, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "dry", label: "Dry", lo: 0.0, hi: 1.0, nominal: s.dry, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Tone", lo: 300.0, hi: 16000.0, nominal: s.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+    }
+    fn configure(mut o: Self, v: [f32]) {
+        if v.len() < 6 { return }
+        let mode = if v[0] < 0.5 { OctaveMode.Poly } else { OctaveMode.AnalogMono }
+        o.set_spec(OctaveSpec { mode, sub1: v[1], sub2: v[2], up1: v[3], dry: v[4], tone_hz: v[5] })
+    }
+}
+
+impl Effect for OctavePedal {
+    @budget(max_heap_allocs: 0)
+    fn process(mut o: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            o.pre_lp.flush(); o.sub_lp.flush(); o.up_dc.flush()
+            o.tone_l.flush(); o.tone_r.flush()
+            o.env = cl_flush_f32(o.env)
+        }
+        let s = o.spec
+        let g_s1 = clamp_f32(s.sub1, 0.0, 1.0)
+        let g_s2 = clamp_f32(s.sub2, 0.0, 1.0)
+        let g_u1 = clamp_f32(s.up1, 0.0, 1.0)
+        let g_dry = clamp_f32(s.dry, 0.0, 1.0)
+        let sr = o.rate.hz_f32()
+        let win = FPB_OCT_WIN_S.to_f32() * sr
+        let max_d = std.f32.max(FPB_OCT_BUF_S.to_f32() * sr - 4.0, 8.0)
+        let inv_w = 1.0 / win.to_f64()
+        let inc_s1 = 0.5 * inv_w    // 1 - 0.5
+        let inc_s2 = 0.75 * inv_w   // 1 - 0.25
+        let inc_u1 = -1.0 * inv_w   // 1 - 2.0
+        let is_poly = s.mode is .Poly
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            if is_poly {
+                o.dl.write(xl); o.dr.write(xr)
+                let p1 = o.ph_s1.to_f32()
+                let p2 = o.ph_s2.to_f32()
+                let pu = o.ph_u1.to_f32()
+                o.ph_s1 = fmd_advance(o.ph_s1, inc_s1)
+                o.ph_s2 = fmd_advance(o.ph_s2, inc_s2)
+                o.ph_u1 = fmd_advance(o.ph_u1, inc_u1)
+                let wl: f32 = 0.0
+                let wr: f32 = 0.0
+                if g_s1 > 0.001 { wl += g_s1 * fcv_ps_read(o.dl, p1, win, max_d); wr += g_s1 * fcv_ps_read(o.dr, p1, win, max_d) }
+                if g_s2 > 0.001 { wl += g_s2 * fcv_ps_read(o.dl, p2, win, max_d); wr += g_s2 * fcv_ps_read(o.dr, p2, win, max_d) }
+                if g_u1 > 0.001 { wl += g_u1 * fcv_ps_read(o.dl, pu, win, max_d); wr += g_u1 * fcv_ps_read(o.dr, pu, win, max_d) }
+                io.l[i] = tanh7((g_dry * xl + o.tone_l.step_lp(wl)) * 0.5) * 2.0
+                io.r[i] = tanh7((g_dry * xr + o.tone_r.step_lp(wr)) * 0.5) * 2.0
+            } else {
+                let mono = 0.5 * (xl + xr)
+                o.env += o.env_a * (mono.abs() - o.env)
+                let trk = o.pre_lp.step_lp(mono)
+                let now_pos = if o.prev_pos { trk > -1.0e-4 } else { trk > 1.0e-4 }
+                if now_pos && !o.prev_pos {
+                    o.ff1 = -o.ff1
+                    if o.ff1 > 0.0 { o.ff2 = -o.ff2 }
+                }
+                o.prev_pos = now_pos
+                let sub = o.sub_lp.step_lp((g_s1 * o.ff1 + g_s2 * o.ff2) * o.env * 1.3)
+                let up = g_u1 * o.up_dc.step(mono.abs()) * 1.6
+                let wet = o.tone_l.step_lp(sub + up)
+                io.l[i] = tanh7((g_dry * xl + wet) * 0.5) * 2.0
+                io.r[i] = tanh7((g_dry * xr + wet) * 0.5) * 2.0
+            }
+        }
+    }
+    fn tail_s(o: Self) -> f32 { if o.spec.mode is .Poly { 0.05 } else { 0.01 } }
+}
+
+/// Configuration for [[PedalComp]].
+@derive(Copy, Eq, Show)
+pub struct PedalCompSpec {
+    /// Sustain/compression amount in `0..=1`.
+    pub sustain: f32 = 0.5
+    pub attack_ms: f32 = 8.0
+    /// Parallel wet blend in `0..=1`.
+    pub blend: f32 = 0.85
+    pub level_db: f32 = 0.0
+}
+
+/// Smooth sustaining guitar-front-end compressor with parallel blend and GR metering.
+@derive(Copy)
+pub struct PedalComp {
+    priv spec: PedalCompSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv env: f32 = 0.0
+    priv att_a: f32 = 0.01
+    priv rel_a: f32 = 0.0005
+    priv out_g: f32 = 1.0
+}
+
+priv fn fpb_comp_recalc(mut c: PedalComp) {
+    c.att_a = c.rate.smooth_alpha(clamp_f32(c.spec.attack_ms, 0.5, 80.0), 1)
+    c.rel_a = c.rate.smooth_alpha(180.0, 1)
+    c.out_g = db_to_lin(clamp_f32(c.spec.level_db, -24.0, 12.0))
+}
+
+pub fn PedalComp.new(spec: PedalCompSpec) -> PedalComp {
+    let c = PedalComp { spec }
+    fpb_comp_recalc(mut c)
+    c
+}
+
+pub fn PedalComp.set_spec(mut c: PedalComp, spec: PedalCompSpec) {
+    c.spec = spec
+    fpb_comp_recalc(mut c)
+}
+
+impl Module for PedalComp {
+    fn prepare(mut c: Self, spec: StreamSpec) {
+        c.rate = spec.rate
+        fpb_comp_recalc(mut c)
+        c.reset(spec.seed)
+    }
+    fn reset(mut c: Self, _seed: u64) { c.env = 0.0 }
+    fn describe(c: Self, mut rows: Vec<ParamDesc>) {
+        let s = c.spec
+        rows.push(ParamDesc { key: "sustain", label: "Sustain", lo: 0.0, hi: 1.0, nominal: s.sustain, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.5, hi: 80.0, nominal: s.attack_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "blend", label: "Blend", lo: 0.0, hi: 1.0, nominal: s.blend, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "level_db", label: "Level", lo: -24.0, hi: 12.0, nominal: s.level_db, unit: .Db, role: .Mix })
+    }
+    fn configure(mut c: Self, v: [f32]) {
+        if v.len() < 4 { return }
+        c.set_spec(PedalCompSpec { sustain: v[0], attack_ms: v[1], blend: v[2], level_db: v[3] })
+    }
+}
+
+impl Effect for PedalComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut c: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 { c.env = cl_flush_f32(c.env) }
+        let s = c.spec
+        let sus = clamp_f32(s.sustain, 0.0, 1.0)
+        let thr_db = -8.0 - 28.0 * sus
+        let slope = 1.0 - 1.0 / (2.0 + 6.0 * sus)
+        let makeup_db = 8.0 * sus
+        let blend = clamp_f32(s.blend, 0.0, 1.0)
+        let dry_g = 1.0 - blend
+        let out_g = c.out_g
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let pk = std.f32.max(xl.abs(), xr.abs())
+            let a = if pk > c.env { c.att_a } else { c.rel_a }
+            c.env += a * (pk - c.env)
+            let lvl_db = lin_to_db(std.f32.max(c.env, 1.0e-6).to_f64())
+            let over = lvl_db - thr_db
+            let gr_db = if over > 0.0 { over * slope } else { 0.0 }
+            let cg = fast_exp((makeup_db - gr_db) * 0.11512925)
+            let g = (dry_g + blend * cg) * out_g
+            io.l[i] = tanh7(xl * g * 0.5) * 2.0
+            io.r[i] = tanh7(xr * g * 0.5) * 2.0
+            if (i & 15) == 0 && gr_db > 0.01 { m.record(i, gr_db) }
+        }
+    }
+}
+
+/// Configuration for [[PedalGate]].
+@derive(Copy, Eq, Show)
+pub struct PedalGateSpec {
+    pub thresh_db: f32 = -48.0
+    pub release_ms: f32 = 45.0
+    /// `.External` enables 4-cable-style gating keyed off the clean front-end signal.
+    pub key: KeySource = .Internal
+}
+
+/// Fast, tight high-gain noise gate stompbox with external sidechain key support.
+@derive(Copy)
+pub struct PedalGate {
+    priv spec: PedalGateSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv gain: f32 = 0.0
+    priv att_a: f32 = 0.3
+    priv rel_a: f32 = 0.001
+    priv open: bool = false
+}
+
+priv fn fpb_gate_recalc(mut g: PedalGate) {
+    g.att_a = g.rate.smooth_alpha(0.6, 1)
+    g.rel_a = g.rate.smooth_alpha(clamp_f32(g.spec.release_ms, 3.0, 500.0), 1)
+}
+
+pub fn PedalGate.new(spec: PedalGateSpec) -> PedalGate {
+    let g = PedalGate { spec }
+    fpb_gate_recalc(mut g)
+    g
+}
+
+pub fn PedalGate.set_spec(mut g: PedalGate, spec: PedalGateSpec) {
+    g.spec = spec
+    fpb_gate_recalc(mut g)
+}
+
+impl Module for PedalGate {
+    fn prepare(mut g: Self, spec: StreamSpec) {
+        g.rate = spec.rate
+        fpb_gate_recalc(mut g)
+        g.reset(spec.seed)
+    }
+    fn reset(mut g: Self, _seed: u64) { g.gain = 0.0; g.open = false }
+    fn describe(g: Self, mut rows: Vec<ParamDesc>) {
+        let s = g.spec
+        rows.push(ParamDesc { key: "thresh_db", label: "Thresh", lo: -80.0, hi: -6.0, nominal: s.thresh_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 3.0, hi: 500.0, nominal: s.release_ms, unit: .Ms, role: .Mix })
+    }
+    fn configure(mut g: Self, v: [f32]) {
+        if v.len() < 2 { return }
+        g.set_spec(PedalGateSpec { thresh_db: v[0], release_ms: v[1], key: g.spec.key })
+    }
+}
+
+impl Effect for PedalGate {
+    @budget(max_heap_allocs: 0)
+    fn process(mut g: Self, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 { g.gain = cl_flush_f32(g.gain) }
+        let thr_open = db_to_lin(clamp_f32(g.spec.thresh_db, -80.0, 0.0))
+        let thr_close = thr_open * 0.707 // 3 dB hysteresis prevents chatter.
+        let ext = g.spec.key is .External
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let kl = if ext { fmd_safe(key.l[i]) } else { xl }
+            let kr = if ext { fmd_safe(key.r[i]) } else { xr }
+            let lvl = std.f32.max(kl.abs(), kr.abs())
+            if g.open {
+                if lvl < thr_close { g.open = false }
+            } else {
+                if lvl >= thr_open { g.open = true }
+            }
+            let tgt: f32 = if g.open { 1.0 } else { 0.0 }
+            let a = if tgt > g.gain { g.att_a } else { g.rel_a }
+            g.gain += a * (tgt - g.gain)
+            io.l[i] = xl * g.gain
+            io.r[i] = xr * g.gain
+            if (i & 15) == 0 && g.gain < 0.99 {
+                m.record(i, -lin_to_db(std.f32.max(g.gain, 1.0e-4).to_f64()))
+            }
+        }
+    }
+}
+
+/// Declarative stompbox recipe for [[Pedalboard]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub enum Pedal {
+    Boost(CleanBoostSpec)
+    Overdrive(OverdriveSpec)
+    Distortion(DistortionSpec)
+    Fuzz(FuzzSpec)
+    Wah(WahSpec)
+    Octave(OctaveSpec)
+    Comp(PedalCompSpec)
+    Gate(PedalGateSpec)
+    Chorus(ChorusSpec)
+    Phaser(PhaserSpec)
+    Delay(StereoDelaySpec)
+    Shimmer(ShimmerReverbSpec)
+}
+
+@derive(Copy, Eq)
+priv enum FpbTag {
+    Boost
+    Overdrive
+    Distortion
+    Fuzz
+    Wah
+    Octave
+    Comp
+    Gate
+    Chorus
+    Phaser
+    Delay
+    Shimmer
+}
+
+@derive(Copy)
+priv struct FpbEntry {
+    tag: FpbTag
+    idx: u64
+    bypassed: bool
+}
+
+/// Ordered, typed-pool zero-allocation pedalboard (up to [[PEDALBOARD_MAX_SLOTS]] = 12 slots).
+pub struct Pedalboard {
+    priv boosts: Vec<CleanBoost> = []
+    priv ods: Vec<OverdrivePedal> = []
+    priv dists: Vec<DistortionPedal> = []
+    priv fuzzes: Vec<FuzzPedal> = []
+    priv wahs: Vec<WahPedal> = []
+    priv octs: Vec<OctavePedal> = []
+    priv comps: Vec<PedalComp> = []
+    priv gates: Vec<PedalGate> = []
+    priv choruses: Vec<Chorus> = []
+    priv phasers: Vec<Phaser> = []
+    priv delays: Vec<StereoDelay> = []
+    priv shimmers: Vec<ShimmerReverb> = []
+    priv order: Vec<FpbEntry> = []
+}
+
+pub fn Pedalboard.new() -> Pedalboard {
+    Pedalboard { order: Vec.with_capacity(PEDALBOARD_MAX_SLOTS) }
+}
+
+/// Appends a pedal slot if fewer than [[PEDALBOARD_MAX_SLOTS]] are mounted; returns true on success.
+pub fn Pedalboard.push(mut pb: Pedalboard, pedal: Pedal) -> bool {
+    if pb.order.len() >= PEDALBOARD_MAX_SLOTS { return false }
+    let (tag, idx) = match pedal {
+        .Boost(s) => { let k = pb.boosts.len(); pb.boosts.push(CleanBoost.new(s)); (FpbTag.Boost, k) }
+        .Overdrive(s) => { let k = pb.ods.len(); pb.ods.push(OverdrivePedal.new(s)); (FpbTag.Overdrive, k) }
+        .Distortion(s) => { let k = pb.dists.len(); pb.dists.push(DistortionPedal.new(s)); (FpbTag.Distortion, k) }
+        .Fuzz(s) => { let k = pb.fuzzes.len(); pb.fuzzes.push(FuzzPedal.new(s)); (FpbTag.Fuzz, k) }
+        .Wah(s) => { let k = pb.wahs.len(); pb.wahs.push(WahPedal.new(s)); (FpbTag.Wah, k) }
+        .Octave(s) => { let k = pb.octs.len(); pb.octs.push(OctavePedal.new(s)); (FpbTag.Octave, k) }
+        .Comp(s) => { let k = pb.comps.len(); pb.comps.push(PedalComp.new(s)); (FpbTag.Comp, k) }
+        .Gate(s) => { let k = pb.gates.len(); pb.gates.push(PedalGate.new(s)); (FpbTag.Gate, k) }
+        .Chorus(s) => { let k = pb.choruses.len(); pb.choruses.push(Chorus.new(s)); (FpbTag.Chorus, k) }
+        .Phaser(s) => { let k = pb.phasers.len(); pb.phasers.push(Phaser.new(s)); (FpbTag.Phaser, k) }
+        .Delay(s) => { let k = pb.delays.len(); pb.delays.push(StereoDelay.new(s)); (FpbTag.Delay, k) }
+        .Shimmer(s) => { let k = pb.shimmers.len(); pb.shimmers.push(ShimmerReverb.new(s)); (FpbTag.Shimmer, k) }
+    }
+    pb.order.push(FpbEntry { tag, idx, bypassed: false })
+    true
+}
+
+@inline
+pub fn Pedalboard.len(pb: Pedalboard) -> u64 { pb.order.len() }
+
+@inline
+pub fn Pedalboard.is_empty(pb: Pedalboard) -> bool { pb.order.is_empty() }
+
+pub fn Pedalboard.set_bypass(mut pb: Pedalboard, slot: u64, bypassed: bool) {
+    if slot >= pb.order.len() { return }
+    pb.order[slot].bypassed = bypassed
+}
+
+pub fn Pedalboard.is_bypassed(pb: Pedalboard, slot: u64) -> bool {
+    if slot >= pb.order.len() { return true }
+    pb.order[slot].bypassed
+}
+
+pub fn Pedalboard.clean_shimmer_rig() -> Pedalboard {
+    let pb = Pedalboard.new()
+    let _ = pb.push(.Comp(PedalCompSpec { sustain: 0.42, attack_ms: 12.0, blend: 0.7, level_db: 0.0 }))
+    let _ = pb.push(.Chorus(ChorusSpec.subtle_wide()))
+    let _ = pb.push(.Delay(StereoDelaySpec.warm_tape()))
+    let _ = pb.push(.Shimmer(ShimmerReverbSpec.octave_halo()))
+    pb
+}
+
+pub fn Pedalboard.blues_edge() -> Pedalboard {
+    let pb = Pedalboard.new()
+    let _ = pb.push(.Comp(PedalCompSpec { sustain: 0.35, attack_ms: 15.0, blend: 0.65, level_db: 0.0 }))
+    let _ = pb.push(.Overdrive(OverdriveSpec { voice: .WarmBlues, drive: 0.48, tone: 0.52, level_db: 0.0 }))
+    let _ = pb.push(.Boost(CleanBoostSpec { voice: .Mid, gain_db: 3.5, headroom: 1.5 }))
+    let _ = pb.push(.Delay(StereoDelaySpec.slapback()))
+    pb
+}
+
+pub fn Pedalboard.tight_metal_front() -> Pedalboard {
+    let pb = Pedalboard.new()
+    let _ = pb.push(.Gate(PedalGateSpec { thresh_db: -44.0, release_ms: 28.0, key: .Internal }))
+    let _ = pb.push(.Overdrive(OverdriveSpec { voice: .MidHump, drive: 0.25, tone: 0.68, level_db: 4.0 }))
+    let _ = pb.push(.Distortion(DistortionSpec { voice: .Tight, gain: 0.78, tone: 0.60, level_db: -2.0 }))
+    let _ = pb.push(.Gate(PedalGateSpec { thresh_db: -52.0, release_ms: 35.0, key: .External }))
+    pb
+}
+
+pub fn Pedalboard.doom_fuzz() -> Pedalboard {
+    let pb = Pedalboard.new()
+    let _ = pb.push(.Octave(OctaveSpec { mode: .AnalogMono, sub1: 0.65, sub2: 0.2, up1: 0.0, dry: 0.9, tone_hz: 2400.0 }))
+    let _ = pb.push(.Fuzz(FuzzSpec { voice: .ThickWall, sustain: 0.88, tone: 0.38, bias: 0.35, level_db: -2.0 }))
+    let _ = pb.push(.Phaser(PhaserSpec.slow_pad()))
+    pb
+}
+
+pub fn Pedalboard.funk_wah() -> Pedalboard {
+    let pb = Pedalboard.new()
+    let _ = pb.push(.Wah(WahSpec { position: 0.25, q: 5.5, range: 1.0, auto_env: 0.75, auto_lfo: 0.0, mix: 1.0 }))
+    let _ = pb.push(.Comp(PedalCompSpec { sustain: 0.62, attack_ms: 5.0, blend: 0.85, level_db: 1.0 }))
+    let _ = pb.push(.Boost(CleanBoostSpec { voice: .Treble, gain_db: 2.5, headroom: 1.6 }))
+    pb
+}
+
+pub fn Pedalboard.shoegaze_wall() -> Pedalboard {
+    let pb = Pedalboard.new()
+    let _ = pb.push(.Shimmer(ShimmerReverbSpec.fifth_bloom()))
+    let _ = pb.push(.Fuzz(FuzzSpec { voice: .ThickWall, sustain: 0.75, tone: 0.52, bias: 0.25, level_db: -3.0 }))
+    let _ = pb.push(.Chorus(ChorusSpec.lush_dual()))
+    let _ = pb.push(.Delay(StereoDelaySpec.dark_bbd()))
+    pb
+}
+
+pub fn Pedalboard.bass_grit() -> Pedalboard {
+    let pb = Pedalboard.new()
+    let _ = pb.push(.Comp(PedalCompSpec { sustain: 0.55, attack_ms: 10.0, blend: 0.75, level_db: 0.0 }))
+    let _ = pb.push(.Octave(OctaveSpec { mode: .Poly, sub1: 0.35, sub2: 0.0, up1: 0.12, dry: 1.0, tone_hz: 3200.0 }))
+    let _ = pb.push(.Overdrive(OverdriveSpec { voice: .Transparent, drive: 0.45, tone: 0.42, level_db: 0.0 }))
+    let _ = pb.push(.Chorus(ChorusSpec.dark_bass()))
+    pb
+}
+
+impl Module for Pedalboard {
+    fn prepare(mut pb: Self, spec: StreamSpec) {
+        for i in 0..pb.boosts.len() { pb.boosts[i].prepare(spec) }
+        for i in 0..pb.ods.len() { pb.ods[i].prepare(spec) }
+        for i in 0..pb.dists.len() { pb.dists[i].prepare(spec) }
+        for i in 0..pb.fuzzes.len() { pb.fuzzes[i].prepare(spec) }
+        for i in 0..pb.wahs.len() { pb.wahs[i].prepare(spec) }
+        for i in 0..pb.octs.len() { pb.octs[i].prepare(spec) }
+        for i in 0..pb.comps.len() { pb.comps[i].prepare(spec) }
+        for i in 0..pb.gates.len() { pb.gates[i].prepare(spec) }
+        for i in 0..pb.choruses.len() { pb.choruses[i].prepare(spec) }
+        for i in 0..pb.phasers.len() { pb.phasers[i].prepare(spec) }
+        for i in 0..pb.delays.len() { pb.delays[i].prepare(spec) }
+        for i in 0..pb.shimmers.len() { pb.shimmers[i].prepare(spec) }
+    }
+
+    @overflow(wrap)
+    fn reset(mut pb: Self, seed: u64) {
+        for i in 0..pb.order.len() {
+            let e = pb.order[i]
+            let sd = seed ^ (i * 0x9E37_79B9_7F4A_7C15u64)
+            match e.tag {
+                .Boost => pb.boosts[e.idx].reset(sd)
+                .Overdrive => pb.ods[e.idx].reset(sd)
+                .Distortion => pb.dists[e.idx].reset(sd)
+                .Fuzz => pb.fuzzes[e.idx].reset(sd)
+                .Wah => pb.wahs[e.idx].reset(sd)
+                .Octave => pb.octs[e.idx].reset(sd)
+                .Comp => pb.comps[e.idx].reset(sd)
+                .Gate => pb.gates[e.idx].reset(sd)
+                .Chorus => pb.choruses[e.idx].reset(sd)
+                .Phaser => pb.phasers[e.idx].reset(sd)
+                .Delay => pb.delays[e.idx].reset(sd)
+                .Shimmer => pb.shimmers[e.idx].reset(sd)
+            }
+        }
+    }
+}
+
+impl Effect for Pedalboard {
+    @budget(max_heap_allocs: 0)
+    fn process(mut pb: Self, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let n = pb.order.len()
+        for i in 0..n {
+            let e = pb.order[i]
+            if e.bypassed { continue }
+            match e.tag {
+                .Boost => pb.boosts[e.idx].process(ctx, key, mut io, mut m)
+                .Overdrive => pb.ods[e.idx].process(ctx, key, mut io, mut m)
+                .Distortion => pb.dists[e.idx].process(ctx, key, mut io, mut m)
+                .Fuzz => pb.fuzzes[e.idx].process(ctx, key, mut io, mut m)
+                .Wah => pb.wahs[e.idx].process(ctx, key, mut io, mut m)
+                .Octave => pb.octs[e.idx].process(ctx, key, mut io, mut m)
+                .Comp => pb.comps[e.idx].process(ctx, key, mut io, mut m)
+                .Gate => pb.gates[e.idx].process(ctx, key, mut io, mut m)
+                .Chorus => pb.choruses[e.idx].process(ctx, key, mut io, mut m)
+                .Phaser => pb.phasers[e.idx].process(ctx, key, mut io, mut m)
+                .Delay => pb.delays[e.idx].process(ctx, key, mut io, mut m)
+                .Shimmer => pb.shimmers[e.idx].process(ctx, key, mut io, mut m)
+            }
+        }
+    }
+
+    fn latency(pb: Self) -> u32 {
+        let total: u32 = 0u32
+        for i in 0..pb.order.len() {
+            let e = pb.order[i]
+            if e.bypassed { continue }
+            total += match e.tag {
+                .Boost => pb.boosts[e.idx].latency()
+                .Overdrive => pb.ods[e.idx].latency()
+                .Distortion => pb.dists[e.idx].latency()
+                .Fuzz => pb.fuzzes[e.idx].latency()
+                .Wah => pb.wahs[e.idx].latency()
+                .Octave => pb.octs[e.idx].latency()
+                .Comp => pb.comps[e.idx].latency()
+                .Gate => pb.gates[e.idx].latency()
+                .Chorus => pb.choruses[e.idx].latency()
+                .Phaser => pb.phasers[e.idx].latency()
+                .Delay => pb.delays[e.idx].latency()
+                .Shimmer => pb.shimmers[e.idx].latency()
+            }
+        }
+        total
+    }
+
+    fn tail_s(pb: Self) -> f32 {
+        let total: f32 = 0.0
+        for i in 0..pb.order.len() {
+            let e = pb.order[i]
+            if e.bypassed { continue }
+            total += match e.tag {
+                .Boost => pb.boosts[e.idx].tail_s()
+                .Overdrive => pb.ods[e.idx].tail_s()
+                .Distortion => pb.dists[e.idx].tail_s()
+                .Fuzz => pb.fuzzes[e.idx].tail_s()
+                .Wah => pb.wahs[e.idx].tail_s()
+                .Octave => pb.octs[e.idx].tail_s()
+                .Comp => pb.comps[e.idx].tail_s()
+                .Gate => pb.gates[e.idx].tail_s()
+                .Chorus => pb.choruses[e.idx].tail_s()
+                .Phaser => pb.phasers[e.idx].tail_s()
+                .Delay => pb.delays[e.idx].tail_s()
+                .Shimmer => pb.shimmers[e.idx].tail_s()
+            }
+        }
+        total
+    }
+}

@@ -1,0 +1,564 @@
+/// Rate-aware stereo modulation effects: multi-voice bucket-brigade-inspired [[Chorus]]
+/// (classic and dual-LFO ensemble modes), classic and through-zero [[Flanger]] with exact
+/// latency, and pitch-only [[Vibrato]], plus shared [[LfoShape]].
+namespace sounds
+
+priv const FMD_CHORUS_MAX_S: f64 = 0.065
+priv const FMD_CHORUS_BASE_MS: f32 = 14.0
+priv const FMD_CHORUS_SWEEP_MS: f32 = 6.5
+priv const FMD_FLANGER_MAX_S: f64 = 0.045
+priv const FMD_VIBRATO_MAX_S: f64 = 0.095
+priv const FMD_MAX_VOICES: u64 = 6
+priv const FMD_DEG_TO_TURN: f32 = 1.0 / 360.0
+
+/// Low-frequency oscillator waveform shared by modulation and filter effects.
+@derive(Copy, Eq, Show)
+pub enum LfoShape {
+    Sine
+    Triangle
+    SawDown
+    SawUp
+    Square
+    SampleHold
+}
+
+/// Evaluates `shape` at normalized phase `phase01` in `[0, 1)`, returning `[-1, 1]`.
+/// `sh_val` supplies the latched sample-and-hold value when `shape` is `.SampleHold`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fmd_lfo_eval(shape: LfoShape, phase01: f32, sh_val: f32) -> f32 {
+    let p = wrap01(phase01)
+    match shape {
+        .Sine => fast_sin01(p)
+        .Triangle => {
+            if p < 0.25 { 4.0 * p }
+            else if p < 0.75 { 2.0 - 4.0 * p }
+            else { 4.0 * p - 4.0 }
+        }
+        .SawDown => 1.0 - 2.0 * p
+        .SawUp => 2.0 * p - 1.0
+        .Square => if p < 0.5 { 1.0 } else { -1.0 }
+        .SampleHold => sh_val
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fmd_safe(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fmd_advance(ph: f64, inc: f64) -> f64 {
+    let n = ph + inc
+    if n >= 1.0 || n < 0.0 { n - std.f64.floor(n) } else { n }
+}
+
+/// Voicing mode for [[Chorus]].
+@derive(Copy, Eq, Show)
+pub enum ChorusMode {
+    Classic
+    Ensemble
+}
+
+/// Configuration for [[Chorus]].
+@derive(Copy, Eq, Show)
+pub struct ChorusSpec {
+    pub mode: ChorusMode = .Classic
+    /// Active modulated delay voices, clamped to `1..=6`.
+    pub voices: u32 = 2u32
+    /// Primary (slow) LFO rate in Hz.
+    pub rate_hz: f32 = 0.85
+    /// Secondary (fast) LFO rate in Hz, active in `.Ensemble` mode.
+    pub fast_hz: f32 = 5.4
+    /// Modulation depth in `0..=1`.
+    pub depth: f32 = 0.5
+    /// Base delay time in ms (`3..=35`).
+    pub delay_ms: f32 = FMD_CHORUS_BASE_MS
+    /// Stereo spread across voices in `0..=1`.
+    pub spread: f32 = 0.85
+    /// Wet-path highpass cutoff in Hz to keep low end tight.
+    pub hp_hz: f32 = 110.0
+    /// Wet-path warm lowpass cutoff in Hz.
+    pub lp_hz: f32 = 7500.0
+    /// Subtle bipolar feedback (`-0.65..=0.65`).
+    pub feedback: f32 = 0.12
+    /// Dry/wet blend in `0..=1`.
+    pub mix: f32 = 0.5
+}
+
+pub fn ChorusSpec.subtle_wide() -> ChorusSpec {
+    ChorusSpec {
+        mode: .Classic, voices: 2u32, rate_hz: 0.45, fast_hz: 4.8,
+        depth: 0.30, delay_ms: 12.0, spread: 0.90,
+        hp_hz: 140.0, lp_hz: 9500.0, feedback: 0.05, mix: 0.32,
+    }
+}
+
+pub fn ChorusSpec.lush_dual() -> ChorusSpec {
+    ChorusSpec {
+        mode: .Classic, voices: 4u32, rate_hz: 0.72, fast_hz: 5.2,
+        depth: 0.62, delay_ms: 16.0, spread: 0.95,
+        hp_hz: 100.0, lp_hz: 6800.0, feedback: 0.22, mix: 0.50,
+    }
+}
+
+pub fn ChorusSpec.string_ensemble() -> ChorusSpec {
+    ChorusSpec {
+        mode: .Ensemble, voices: 6u32, rate_hz: 0.62, fast_hz: 5.8,
+        depth: 0.70, delay_ms: 18.0, spread: 1.0,
+        hp_hz: 120.0, lp_hz: 6200.0, feedback: 0.18, mix: 0.58,
+    }
+}
+
+pub fn ChorusSpec.dark_bass() -> ChorusSpec {
+    ChorusSpec {
+        mode: .Classic, voices: 2u32, rate_hz: 0.55, fast_hz: 4.0,
+        depth: 0.42, delay_ms: 15.0, spread: 0.75,
+        hp_hz: 260.0, lp_hz: 3600.0, feedback: 0.10, mix: 0.38,
+    }
+}
+
+/// 1-to-6 voice stereo chorus and dual-LFO ensemble with 4-point Hermite interpolation.
+pub struct Chorus {
+    priv spec: ChorusSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv dl: RateDelay = RateDelay.new()
+    priv dr: RateDelay = RateDelay.new()
+    priv hp_l: RatePole = RatePole.new()
+    priv hp_r: RatePole = RatePole.new()
+    priv lp_l: RatePole = RatePole.new()
+    priv lp_r: RatePole = RatePole.new()
+    priv fb_l: f32 = 0.0
+    priv fb_r: f32 = 0.0
+    priv ph_slow: f64 = 0.0
+    priv ph_fast: f64 = 0.0
+}
+
+priv fn fmd_chorus_recalc(mut c: Chorus) {
+    let nyq = std.f32.max(c.rate.hz_f32() * 0.45, 200.0)
+    let hp = clamp_f32(c.spec.hp_hz, 10.0, nyq * 0.5)
+    let lp = clamp_f32(c.spec.lp_hz, 200.0, nyq)
+    c.hp_l.set_lp(c.rate, hp)
+    c.hp_r.set_lp(c.rate, hp)
+    c.lp_l.set_lp(c.rate, lp)
+    c.lp_r.set_lp(c.rate, lp)
+}
+
+pub fn Chorus.new(spec: ChorusSpec) -> Chorus {
+    let c = Chorus { spec }
+    fmd_chorus_recalc(mut c)
+    c
+}
+
+pub fn Chorus.set_spec(mut c: Chorus, spec: ChorusSpec) {
+    c.spec = spec
+    fmd_chorus_recalc(mut c)
+}
+
+impl Module for Chorus {
+    fn prepare(mut c: Self, spec: StreamSpec) {
+        c.rate = spec.rate
+        c.dl.prepare(c.rate, FMD_CHORUS_MAX_S)
+        c.dr.prepare(c.rate, FMD_CHORUS_MAX_S)
+        fmd_chorus_recalc(mut c)
+        c.reset(spec.seed)
+    }
+
+    fn reset(mut c: Self, _seed: u64) {
+        c.dl.reset()
+        c.dr.reset()
+        c.hp_l.reset()
+        c.hp_r.reset()
+        c.lp_l.reset()
+        c.lp_r.reset()
+        c.fb_l = 0.0
+        c.fb_r = 0.0
+        c.ph_slow = 0.0
+        c.ph_fast = 0.17
+    }
+
+    fn describe(c: Self, mut rows: Vec<ParamDesc>) {
+        let s = c.spec
+        let mv = match s.mode { .Classic => 0.0, .Ensemble => 1.0 }
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: mv, scale: .Choice, role: .Mix, choices: "Classic|Ensemble" })
+        rows.push(ParamDesc { key: "voices", label: "Voices", lo: 1.0, hi: 6.0, nominal: s.voices.to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "rate_hz", label: "Rate", lo: 0.05, hi: 8.0, nominal: s.rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "depth", label: "Depth", lo: 0.0, hi: 1.0, nominal: s.depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "spread", label: "Spread", lo: 0.0, hi: 1.0, nominal: s.spread, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "hp_hz", label: "Wet HP", lo: 20.0, hi: 1000.0, nominal: s.hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lp_hz", label: "Wet LP", lo: 800.0, hi: 18000.0, nominal: s.lp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: -0.65, hi: 0.65, nominal: s.feedback, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut c: Self, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = c.spec
+        s.mode = if v[0] < 0.5 { ChorusMode.Classic } else { ChorusMode.Ensemble }
+        s.voices = clamp_f32(v[1] + 0.5, 1.0, 6.0).to_u32()
+        s.rate_hz = v[2]
+        s.depth = v[3]
+        s.spread = v[4]
+        s.hp_hz = v[5]
+        s.lp_hz = v[6]
+        s.feedback = v[7]
+        s.mix = v[8]
+        c.set_spec(s)
+    }
+}
+
+impl Effect for Chorus {
+    @budget(max_heap_allocs: 0)
+    fn process(mut c: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            c.hp_l.flush(); c.hp_r.flush()
+            c.lp_l.flush(); c.lp_r.flush()
+            c.fb_l = cl_flush_f32(c.fb_l)
+            c.fb_r = cl_flush_f32(c.fb_r)
+        }
+        let s = c.spec
+        let nv_u32 = if s.voices < 1u32 { 1u32 } else if s.voices > 6u32 { 6u32 } else { s.voices }
+        let nv = std.num.min(nv_u32.to_u64(), FMD_MAX_VOICES)
+        let inv_nv = 1.0 / nv.to_f32()
+        let norm_g = 1.0 / std.f32.sqrt(nv.to_f32())
+        let sr = c.rate.hz_f32()
+        let dt = c.rate.dt()
+        let inc_slow = clamp_f32(s.rate_hz, 0.01, 12.0).to_f64() * dt
+        let inc_fast = clamp_f32(s.fast_hz, 0.5, 16.0).to_f64() * dt
+        let depth = clamp_f32(s.depth, 0.0, 1.0)
+        let base_ms = clamp_f32(s.delay_ms, 3.0, 35.0)
+        let sweep_ms = FMD_CHORUS_SWEEP_MS * depth
+        let fast_ms = if s.mode is .Ensemble { 1.35 * depth } else { 0.0 }
+        let spread = clamp_f32(s.spread, 0.0, 1.0)
+        let fb = clamp_f32(s.feedback, -0.65, 0.65)
+        let mix = clamp_f32(s.mix, 0.0, 1.0)
+        let dry_g = 1.0 - mix
+        let ms_to_samp = sr * 0.001
+        let max_d = std.f32.max(FMD_CHORUS_MAX_S.to_f32() * sr - 4.0, 4.0)
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let in_l = tanh7(c.hp_l.step_hp(xl) + fb * c.fb_l)
+            let in_r = tanh7(c.hp_r.step_hp(xr) + fb * c.fb_r)
+            c.dl.write(in_l)
+            c.dr.write(in_r)
+
+            let ps = c.ph_slow.to_f32()
+            let pf = c.ph_fast.to_f32()
+            c.ph_slow = fmd_advance(c.ph_slow, inc_slow)
+            c.ph_fast = fmd_advance(c.ph_fast, inc_fast)
+
+            let sum_l: f32 = 0.0
+            let sum_r: f32 = 0.0
+            for v in 0..nv {
+                let vf = v.to_f32()
+                let ph_off = vf * inv_nv
+                let st_off = 0.25 * spread * (if (v & 1) == 0 { 1.0 } else { -1.0 })
+                let v_base = base_ms + vf * 2.1
+                let mod_l = fast_sin01(ps + ph_off) * sweep_ms + fast_sin01(pf + ph_off * 1.37) * fast_ms
+                let mod_r = fast_sin01(ps + ph_off + 0.5 * spread + st_off) * sweep_ms + fast_sin01(pf + ph_off * 1.37 + 0.33 * spread) * fast_ms
+                let dl_s = clamp_f32((v_base + mod_l) * ms_to_samp, 2.0, max_d)
+                let dr_s = clamp_f32((v_base + mod_r) * ms_to_samp, 2.0, max_d)
+                let tl = c.dl.read_hermite(dl_s)
+                let tr = c.dr.read_hermite(dr_s)
+                let pan = if nv == 1 { 0.0 } else { (2.0 * vf / (nv - 1).to_f32() - 1.0) * spread }
+                let gl = 0.5 * (1.0 - 0.65 * pan)
+                let gr = 0.5 * (1.0 + 0.65 * pan)
+                sum_l += tl * (gl + 0.5) + tr * (0.5 - gl) * 0.35
+                sum_r += tr * (gr + 0.5) + tl * (0.5 - gr) * 0.35
+            }
+            let wl = c.lp_l.step_lp(sum_l * norm_g)
+            let wr = c.lp_r.step_lp(sum_r * norm_g)
+            c.fb_l = wl
+            c.fb_r = wr
+            io.l[i] = dry_g * xl + mix * wl
+            io.r[i] = dry_g * xr + mix * wr
+        }
+    }
+
+    fn tail_s(c: Self) -> f32 {
+        let fb = clamp_f32(c.spec.feedback.abs(), 0.0, 0.65)
+        let base_s = clamp_f32(c.spec.delay_ms, 3.0, 35.0) * 0.001 + 0.02
+        if fb < 0.01 { base_s } else { base_s * (1.0 + 6.9 / std.f32.max(-std.f32.ln(fb), 0.1)) }
+    }
+}
+
+/// Configuration for [[Flanger]].
+@derive(Copy, Eq, Show)
+pub struct FlangerSpec {
+    /// Enables through-zero flanging using a delayed dry reference (reports exact `latency()`).
+    pub through_zero: bool = false
+    pub rate_hz: f32 = 0.35
+    pub depth: f32 = 0.75
+    /// Center delay in ms (`0.2..=15.0`). Also sets the dry reference delay when `through_zero` is true.
+    pub manual_ms: f32 = 2.5
+    /// Bipolar feedback in `-0.95..=0.95`.
+    pub feedback: f32 = 0.55
+    /// Right-channel LFO phase offset in degrees.
+    pub stereo_phase_deg: f32 = 90.0
+    /// Feedback/wet damping lowpass in Hz.
+    pub damp_hz: f32 = 10000.0
+    pub mix: f32 = 0.5
+}
+
+/// Classic and through-zero stereo flanger with 4-point Hermite interpolation and exact latency.
+pub struct Flanger {
+    priv spec: FlangerSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv dl: RateDelay = RateDelay.new()
+    priv dr: RateDelay = RateDelay.new()
+    priv ref_l: RateDelay = RateDelay.new()
+    priv ref_r: RateDelay = RateDelay.new()
+    priv damp_l: RatePole = RatePole.new()
+    priv damp_r: RatePole = RatePole.new()
+    priv fb_l: f32 = 0.0
+    priv fb_r: f32 = 0.0
+    priv ph: f64 = 0.0
+    priv ref_samp: u64 = 0
+}
+
+priv fn fmd_flanger_recalc(mut f: Flanger) {
+    let sr = f.rate.hz_f32()
+    let damp = clamp_f32(f.spec.damp_hz, 300.0, std.f32.max(sr * 0.45, 300.0))
+    f.damp_l.set_lp(f.rate, damp)
+    f.damp_r.set_lp(f.rate, damp)
+    if f.spec.through_zero {
+        let man_ms = clamp_f32(f.spec.manual_ms, 0.5, 15.0)
+        let n = std.f32.floor(man_ms * sr * 0.001 + 0.5).to_u64()
+        f.ref_samp = if n < 4 { 4 } else { n }
+    } else {
+        f.ref_samp = 0
+    }
+}
+
+pub fn Flanger.new(spec: FlangerSpec) -> Flanger {
+    let f = Flanger { spec }
+    fmd_flanger_recalc(mut f)
+    f
+}
+
+pub fn Flanger.set_spec(mut f: Flanger, spec: FlangerSpec) {
+    f.spec = spec
+    fmd_flanger_recalc(mut f)
+}
+
+impl Module for Flanger {
+    fn prepare(mut f: Self, spec: StreamSpec) {
+        f.rate = spec.rate
+        f.dl.prepare(f.rate, FMD_FLANGER_MAX_S)
+        f.dr.prepare(f.rate, FMD_FLANGER_MAX_S)
+        f.ref_l.prepare(f.rate, FMD_FLANGER_MAX_S)
+        f.ref_r.prepare(f.rate, FMD_FLANGER_MAX_S)
+        fmd_flanger_recalc(mut f)
+        f.reset(spec.seed)
+    }
+
+    fn reset(mut f: Self, _seed: u64) {
+        f.dl.reset(); f.dr.reset()
+        f.ref_l.reset(); f.ref_r.reset()
+        f.damp_l.reset(); f.damp_r.reset()
+        f.fb_l = 0.0; f.fb_r = 0.0
+        f.ph = 0.0
+    }
+
+    fn describe(f: Self, mut rows: Vec<ParamDesc>) {
+        let s = f.spec
+        rows.push(ParamDesc { key: "through_zero", label: "Through Zero", lo: 0.0, hi: 1.0, nominal: if s.through_zero { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "rate_hz", label: "Rate", lo: 0.02, hi: 10.0, nominal: s.rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "depth", label: "Depth", lo: 0.0, hi: 1.0, nominal: s.depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "manual_ms", label: "Manual", lo: 0.2, hi: 15.0, nominal: s.manual_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: -0.95, hi: 0.95, nominal: s.feedback, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_phase_deg", label: "Stereo Phase", lo: 0.0, hi: 180.0, nominal: s.stereo_phase_deg, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "Damp", lo: 500.0, hi: 18000.0, nominal: s.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut f: Self, v: [f32]) {
+        if v.len() < 8 { return }
+        f.set_spec(FlangerSpec {
+            through_zero: v[0] >= 0.5, rate_hz: v[1], depth: v[2], manual_ms: v[3],
+            feedback: v[4], stereo_phase_deg: v[5], damp_hz: v[6], mix: v[7],
+        })
+    }
+}
+
+impl Effect for Flanger {
+    @budget(max_heap_allocs: 0)
+    fn process(mut f: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            f.damp_l.flush(); f.damp_r.flush()
+            f.fb_l = cl_flush_f32(f.fb_l)
+            f.fb_r = cl_flush_f32(f.fb_r)
+        }
+        let s = f.spec
+        let sr = f.rate.hz_f32()
+        let inc = clamp_f32(s.rate_hz, 0.0, 20.0).to_f64() * f.rate.dt()
+        let depth = clamp_f32(s.depth, 0.0, 1.0)
+        let fb = clamp_f32(s.feedback, -0.95, 0.95)
+        let r_off = clamp_f32(s.stereo_phase_deg, -360.0, 360.0) * FMD_DEG_TO_TURN
+        let mix = clamp_f32(s.mix, 0.0, 1.0)
+        let dry_g = 1.0 - mix
+        let tz = s.through_zero
+        let ref_n = f.ref_samp
+        let center_s = if tz { ref_n.to_f32() } else { clamp_f32(s.manual_ms, 0.2, 15.0) * sr * 0.001 }
+        let span_s = if tz { std.f32.max(center_s - 2.0, 0.0) * depth } else { std.f32.max(center_s - 1.5, 0.0) * depth }
+        let max_d = std.f32.max(FMD_FLANGER_MAX_S.to_f32() * sr - 4.0, 4.0)
+        // Through-zero uses inverted wet polarity so crossing zero produces a deep cancellation notch.
+        let wet_pol: f32 = if tz { -1.0 } else { 1.0 }
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            f.dl.write(tanh7(xl + fb * f.fb_l))
+            f.dr.write(tanh7(xr + fb * f.fb_r))
+            let dry_l = if tz { f.ref_l.write(xl); f.ref_l.read_int(ref_n) } else { xl }
+            let dry_r = if tz { f.ref_r.write(xr); f.ref_r.read_int(ref_n) } else { xr }
+
+            let p = f.ph.to_f32()
+            f.ph = fmd_advance(f.ph, inc)
+            let dl_s = clamp_f32(center_s + span_s * fast_sin01(p), 1.0, max_d)
+            let dr_s = clamp_f32(center_s + span_s * fast_sin01(p + r_off), 1.0, max_d)
+            let wl = f.damp_l.step_lp(f.dl.read_hermite(dl_s))
+            let wr = f.damp_r.step_lp(f.dr.read_hermite(dr_s))
+            f.fb_l = wl
+            f.fb_r = wr
+            io.l[i] = dry_g * dry_l + mix * wet_pol * wl
+            io.r[i] = dry_g * dry_r + mix * wet_pol * wr
+        }
+    }
+
+    fn latency(f: Self) -> u32 {
+        if f.spec.through_zero { f.ref_samp.to_u32() } else { 0u32 }
+    }
+
+    fn tail_s(f: Self) -> f32 {
+        let fb = clamp_f32(f.spec.feedback.abs(), 0.0, 0.95)
+        let d_s = clamp_f32(f.spec.manual_ms, 0.2, 15.0) * 0.002 + 0.005
+        if fb < 0.01 { d_s } else { d_s * (1.0 + 6.9 / std.f32.max(-std.f32.ln(fb), 0.05)) }
+    }
+}
+
+/// Configuration for [[Vibrato]].
+@derive(Copy, Eq, Show)
+pub struct VibratoSpec {
+    pub rate_hz: f32 = 5.2
+    /// Peak pitch excursion in cents (`0..=100`).
+    pub depth_cents: f32 = 18.0
+    /// Organic slow random-like pitch wobble in `0..=1`.
+    pub drift: f32 = 0.15
+    pub stereo_phase_deg: f32 = 0.0
+    /// `1.0` for pure pitch vibrato; lower values blend dry for chorus-like shimmer.
+    pub mix: f32 = 1.0
+}
+
+/// True pitch-only stereo vibrato using a 4-point Hermite modulated delay line.
+pub struct Vibrato {
+    priv spec: VibratoSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv dl: RateDelay = RateDelay.new()
+    priv dr: RateDelay = RateDelay.new()
+    priv ph: f64 = 0.0
+    priv drift_a: f64 = 0.0
+    priv drift_b: f64 = 0.0
+}
+
+pub fn Vibrato.new(spec: VibratoSpec) -> Vibrato {
+    Vibrato { spec }
+}
+
+pub fn Vibrato.set_spec(mut v: Vibrato, spec: VibratoSpec) {
+    v.spec = spec
+}
+
+impl Module for Vibrato {
+    fn prepare(mut v: Self, spec: StreamSpec) {
+        v.rate = spec.rate
+        v.dl.prepare(v.rate, FMD_VIBRATO_MAX_S)
+        v.dr.prepare(v.rate, FMD_VIBRATO_MAX_S)
+        v.reset(spec.seed)
+    }
+
+    fn reset(mut v: Self, _seed: u64) {
+        v.dl.reset()
+        v.dr.reset()
+        v.ph = 0.0
+        v.drift_a = 0.13
+        v.drift_b = 0.61
+    }
+
+    fn describe(v: Self, mut rows: Vec<ParamDesc>) {
+        let s = v.spec
+        rows.push(ParamDesc { key: "rate_hz", label: "Rate", lo: 0.1, hi: 16.0, nominal: s.rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "depth_cents", label: "Depth", lo: 0.0, hi: 100.0, nominal: s.depth_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "drift", label: "Drift", lo: 0.0, hi: 1.0, nominal: s.drift, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_phase_deg", label: "Stereo Phase", lo: 0.0, hi: 180.0, nominal: s.stereo_phase_deg, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut v: Self, vals: [f32]) {
+        if vals.len() < 5 { return }
+        v.spec = VibratoSpec {
+            rate_hz: vals[0], depth_cents: vals[1], drift: vals[2],
+            stereo_phase_deg: vals[3], mix: vals[4],
+        }
+    }
+}
+
+impl Effect for Vibrato {
+    @budget(max_heap_allocs: 0)
+    fn process(mut v: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        let s = v.spec
+        let sr = v.rate.hz_f32()
+        let dt = v.rate.dt()
+        let rate_hz = clamp_f32(s.rate_hz, 0.05, 20.0)
+        let cents = clamp_f32(s.depth_cents, 0.0, 100.0)
+        // Peak pitch ratio delta = 2^(cents/1200) - 1 = 2*pi*f_lfo * A_sec.
+        let ratio_delta = fast_exp2(cents / 1200.0) - 1.0
+        let amp_s = clamp_f32(ratio_delta / (TAU_F32 * rate_hz), 0.0, 0.030)
+        let drift_s = clamp_f32(s.drift, 0.0, 1.0) * 0.0025
+        let center_samp = (amp_s + drift_s) * sr + 4.0
+        let amp_samp = amp_s * sr
+        let drift_samp = drift_s * sr
+        let max_d = std.f32.max(FMD_VIBRATO_MAX_S.to_f32() * sr - 4.0, 4.0)
+        let inc = rate_hz.to_f64() * dt
+        let inc_da = 0.23 * dt
+        let inc_db = 0.61 * dt
+        let r_off = clamp_f32(s.stereo_phase_deg, -360.0, 360.0) * FMD_DEG_TO_TURN
+        let mix = clamp_f32(s.mix, 0.0, 1.0)
+        let dry_g = 1.0 - mix
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            v.dl.write(xl)
+            v.dr.write(xr)
+            let p = v.ph.to_f32()
+            let da = v.drift_a.to_f32()
+            let db = v.drift_b.to_f32()
+            v.ph = fmd_advance(v.ph, inc)
+            v.drift_a = fmd_advance(v.drift_a, inc_da)
+            v.drift_b = fmd_advance(v.drift_b, inc_db)
+            let wob = 0.65 * fast_sin01(da) + 0.35 * fast_sin01(db)
+            let dl_s = clamp_f32(center_samp + amp_samp * fast_sin01(p) + drift_samp * wob, 2.0, max_d)
+            let dr_s = clamp_f32(center_samp + amp_samp * fast_sin01(p + r_off) + drift_samp * wob, 2.0, max_d)
+            let wl = v.dl.read_hermite(dl_s)
+            let wr = v.dr.read_hermite(dr_s)
+            io.l[i] = dry_g * xl + mix * wl
+            io.r[i] = dry_g * xr + mix * wr
+        }
+    }
+
+    fn tail_s(_v: Self) -> f32 { 0.04 }
+}
