@@ -113,7 +113,9 @@ Mono loudness is measured as two equal channels, which reads 3.01 LU higher than
 ```
 
 Presets are `tune_natural`, `tune_firm`, `deeper`, `brighter`, `octave_down`, `harmony_third`,
-`double`, `vocoder`, `whisper` and `phone`. `--key` is a pitch class, where C is 0.
+`double`, `vocoder`, `whisper` and `phone`. For `deeper`, `brighter` and `octave_down`, `--strength`
+scales both pitch and formant shifts. Use `0` to bypass the shift, `0.5` to halve the semitone
+amounts or `1` for the full shift. `--key` is a pitch class, where C is 0.
 
 ## Melody, beats and prosody
 
