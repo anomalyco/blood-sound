@@ -25,7 +25,7 @@ through `sfx_catalog()` and `./scripts/sounds sfx` alongside the 18 existing 48 
 Flags: `--vel`, `--size`, `--dist` (meters, explosions), `--dur` (seconds), `--viscosity` (0..1,
 liquids), `--hardness` (0..1, impacts), `--pan` (-1..1), `--bounces` (0..6, impacts),
 `--shoe sneaker|boot|heel|barefoot`, `--seed`, `--rate`, `--loop` (`ambience`, `fire`, and
-`weather`), `--raw`, `--json`. The `tactile` and `whoosh` presets are fixed at 48000 Hz.
+`weather`), `--raw`, `--json`. The `tactile` and `whoosh` presets are fixed at 48000 Hz. Without `--raw`, `--loop` applies uniform gain to reach `-18.0 LUFS` capped at `-2.0 dBTP`, so sparse high-crest crackle loops such as `fire_campfire` stay quieter (around `-28 LUFS`) to keep transients unclipped.
 
 ## Rate-Aware Synths and Presets (115)
 

@@ -8,7 +8,7 @@
 </div>
 
 > [!WARNING]
-> **blood-sound is early (`0.2.0`) and will change a lot, with no backward compatibility before `1.0`.**
+> **blood-sound is early (`0.1.1`) and will change a lot, with no backward compatibility before `1.0`.**
 > It targets Blood `0.0.29`.
 
 Physically modeled instruments, pianos, horns, guitars, synths, keyboard clicks, whooshes, foley,
@@ -81,11 +81,11 @@ Package {
     deps: [
         Dep {
             name: "sounds"
-            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.2.0", path: "pkg/sounds" }
+            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.1.1", path: "pkg/sounds" }
         }
         Dep {
             name: "sounds.io"
-            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.2.0", path: "pkg/sounds/io" }
+            source: .Git { url: "https://github.com/anomalyco/blood-sound.git", tag: "v0.1.1", path: "pkg/sounds/io" }
             caps: [.Fs]
         }
     ]

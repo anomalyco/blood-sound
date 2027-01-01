@@ -2,7 +2,7 @@
 
 All notable changes to `blood-sound` are documented in this file.
 
-## [0.2.0] - 2027-01-01
+## [Unreleased]
 
 Targets Blood `0.0.29`. Expands the catalog to 88 instruments across 11 families (78 in `Piece` and
 10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
