@@ -1,0 +1,370 @@
+/// Real-time zero-allocation 2-voice stereo harmonizer (`LiveHarmonizer`, `LiveHarmonizerSpec`,
+/// `LiveHarmonyVoice`, `HarmonyMode`). Supports fixed semitone (`-24..=+24`) and diatonic
+/// scale-degree intervals, per-voice level, pan, detune, pre-allocated delay (`0..=40 ms`),
+/// and formant-tilt shaping, reusing `RptTracker` and `RptShifter` from `rt_pitch_tune.blood`.
+/// Dry path is aligned via `DryLine` to the constant reported latency
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RHM_MAX_DELAY_MS: f32 = 40.0
+
+/// Interval interpretation for [[LiveHarmonizer]].
+@derive(Copy, Eq, Show)
+pub enum HarmonyMode {
+    /// `LiveHarmonyVoice.interval` is in semitones (`-24..=+24`).
+    Fixed
+    /// `LiveHarmonyVoice.interval` is in diatonic scale-degree steps
+    /// (`0` = unison, `+2` = +3rd, `-2` = -3rd, `+4` = +5th, `+5` = +6th, `+7` = +8ve, `-7` = -8ve).
+    Diatonic
+}
+
+/// Per-voice configuration for [[LiveHarmonizer]] (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveHarmonyVoice {
+    /// Semitones (`-24..=+24`) in `.Fixed` mode, or scale-degree steps (`-14..=+14`) in `.Diatonic`.
+    pub interval: f32 = 4.0
+    /// Voice output level in dB (`-60..=+12`; `<= -60` mutes the voice).
+    pub level_db: f32 = -3.0
+    /// Equal-power stereo pan (`-1` = left, `0` = center, `+1` = right).
+    pub pan: f32 = 0.0
+    /// Fine detune in cents (`-100..=+100`).
+    pub detune_cents: f32 = 0.0
+    /// Additional pre-delay in ms (`0..=40`, pre-allocated).
+    pub delay_ms: f32 = 0.0
+    /// Formant-character shift in semitones (`-12..=+12`).
+    pub formant_shift_st: f32 = 0.0
+}
+
+/// Configuration for [[LiveHarmonizer]] (60 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveHarmonizerSpec {
+    /// First harmony voice.
+    pub voice1: LiveHarmonyVoice = LiveHarmonyVoice { interval: 4.0, level_db: -3.0, pan: -0.45, detune_cents: -4.0, delay_ms: 8.0 }
+    /// Second harmony voice.
+    pub voice2: LiveHarmonyVoice = LiveHarmonyVoice { interval: 7.0, level_db: -4.0, pan: 0.45, detune_cents: 4.0, delay_ms: 14.0 }
+    /// Linear dry-voice level inside the wet blend (`0..=1.5`).
+    pub dry_level: f32 = 1.0
+    /// Overall dry/wet blend in `0..=1` (`0` outputs exact latency-aligned dry).
+    pub mix: f32 = 1.0
+    /// Fixed semitone or diatonic scale-degree mode.
+    pub mode: HarmonyMode = .Fixed
+    /// Scale used in `.Diatonic` mode.
+    pub scale: TuneScale = .Major
+    /// Scale root pitch class (`0 = C .. 11 = B`) used in `.Diatonic` mode.
+    pub root: u8 = 0u8
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Classic fixed major-triad stereo harmony preset (`+4` and `+7` semitones).
+pub fn LiveHarmonizerSpec.triad() -> LiveHarmonizerSpec {
+    LiveHarmonizerSpec {
+        voice1: LiveHarmonyVoice { interval: 4.0, level_db: -3.0, pan: -0.5, detune_cents: -4.0, delay_ms: 8.0, formant_shift_st: 0.0 },
+        voice2: LiveHarmonyVoice { interval: 7.0, level_db: -4.0, pan: 0.5, detune_cents: 4.0, delay_ms: 14.0, formant_shift_st: 0.0 },
+        dry_level: 1.0, mix: 1.0, mode: .Fixed,
+    }
+}
+
+/// Diatonic 3rd-and-5th-above harmony preset in `root` and `scale`.
+pub fn LiveHarmonizerSpec.diatonic_thirds(root: u8, scale: TuneScale) -> LiveHarmonizerSpec {
+    LiveHarmonizerSpec {
+        voice1: LiveHarmonyVoice { interval: 2.0, level_db: -3.5, pan: -0.45, detune_cents: -3.0, delay_ms: 10.0, formant_shift_st: 0.0 },
+        voice2: LiveHarmonyVoice { interval: 4.0, level_db: -5.0, pan: 0.45, detune_cents: 3.0, delay_ms: 16.0, formant_shift_st: 0.0 },
+        dry_level: 1.0, mix: 1.0, mode: .Diatonic, scale, root: root % 12u8,
+    }
+}
+
+/// Wide stereo octave-down and octave-up harmony preset.
+pub fn LiveHarmonizerSpec.octave_wide() -> LiveHarmonizerSpec {
+    LiveHarmonizerSpec {
+        voice1: LiveHarmonyVoice { interval: -12.0, level_db: -5.0, pan: -0.65, detune_cents: -5.0, delay_ms: 6.0, formant_shift_st: -2.0 },
+        voice2: LiveHarmonyVoice { interval: 12.0, level_db: -6.0, pan: 0.65, detune_cents: 5.0, delay_ms: 12.0, formant_shift_st: 2.0 },
+        dry_level: 1.0, mix: 1.0, mode: .Fixed,
+    }
+}
+
+@derive(Copy)
+priv struct RhmVoiceConfig {
+    interval: f32
+    gain_l: f32
+    gain_r: f32
+    detune_st: f32
+    delay_samp: f32
+    use_formant: bool
+    muted: bool
+}
+
+priv struct RhmVoiceState {
+    shifter: RptShifter
+    dly: RateDelay
+    f_lo: RateBiquad
+    f_hi: RateBiquad
+    cur_st: f32
+    cfg: RhmVoiceConfig
+}
+
+priv fn rhm_voice_new() -> RhmVoiceState {
+    let id = RateBiquad.identity()
+    RhmVoiceState {
+        shifter: rpt_shifter_new(),
+        dly: RateDelay.new(),
+        f_lo: id,
+        f_hi: id,
+        cur_st: 0.0,
+        cfg: RhmVoiceConfig {
+            interval: 4.0, gain_l: 0.5, gain_r: 0.5,
+            detune_st: 0.0, delay_samp: 0.0, use_formant: false, muted: false,
+        },
+    }
+}
+
+priv fn rhm_voice_prepare(mut v: RhmVoiceState, rate: SampleRate, lat: u64) {
+    rpt_shifter_prepare(mut v.shifter, lat)
+    v.dly.prepare_samples(rate.frames_ms(RHM_MAX_DELAY_MS) + 4)
+    v.f_lo.reset()
+    v.f_hi.reset()
+    v.cur_st = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rhm_voice_reset(mut v: RhmVoiceState) {
+    rpt_shifter_reset(mut v.shifter)
+    v.dly.reset()
+    v.f_lo.reset()
+    v.f_hi.reset()
+    v.cur_st = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rhm_voice_recalc(mut v: RhmVoiceState, spec: LiveHarmonyVoice, rate: SampleRate, diatonic: bool) {
+    let iv = if diatonic {
+        peq_san_f32(spec.interval, 2.0, -14.0, 14.0)
+    } else {
+        peq_san_f32(spec.interval, 4.0, -24.0, 24.0)
+    }
+    let ldb = peq_san_f32(spec.level_db, -3.0, -60.0, 12.0)
+    let muted = ldb <= -59.9
+    let g = if muted { 0.0 } else { db_to_lin(ldb) }
+    let (pl, pr) = equal_power_pan(peq_san_f32(spec.pan, 0.0, -1.0, 1.0))
+    let det = peq_san_f32(spec.detune_cents, 0.0, -100.0, 100.0) * 0.01
+    let dms = peq_san_f32(spec.delay_ms, 0.0, 0.0, RHM_MAX_DELAY_MS)
+    let ds = (dms.to_f64() * 0.001 * rate.hz()).to_f32()
+    let fs = peq_san_f32(spec.formant_shift_st, 0.0, -12.0, 12.0)
+    let use_f = fs.abs() > 0.05
+    if use_f {
+        // Complementary vocal-formant tilt + shifted upper-formant emphasis (F1/F2-F3).
+        let shift = fast_exp2(fs * (1.0 / 12.0))
+        let nyq = (rate.hz() * 0.42).to_f32()
+        let f1 = clamp_f32(550.0 * shift, 200.0, nyq)
+        let f2 = clamp_f32(1800.0 * shift, 500.0, nyq)
+        let tilt_db = clamp_f32(fs * 0.45, -6.0, 6.0)
+        v.f_lo.set_coeffs(RateBiquad.low_shelf(rate, f1, 0.7071, -tilt_db))
+        v.f_hi.set_coeffs(RateBiquad.peak(rate, f2, 1.2, tilt_db))
+    } else {
+        let id = RateBiquad.identity()
+        v.f_lo.set_coeffs(id)
+        v.f_hi.set_coeffs(id)
+    }
+    v.cfg = RhmVoiceConfig {
+        interval: iv,
+        gain_l: g * pl,
+        gain_r: g * pr,
+        detune_st: det,
+        delay_samp: ds,
+        use_formant: use_f,
+        muted,
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rhm_voice_step(mut v: RhmVoiceState, xl: f32, xr: f32, shift_st: f32, period: f64, a_sm: f32) -> (f32, f32) {
+    v.cur_st = v.cur_st + a_sm * (shift_st - v.cur_st)
+    let ratio = fast_exp2(clamp_f32(v.cur_st + v.cfg.detune_st, -24.0, 24.0) * (1.0 / 12.0)).to_f64()
+    let (sl, sr) = rpt_shifter_step(mut v.shifter, xl, xr, ratio, period)
+    let m = 0.5 * (sl + sr)
+    let shaped = if v.cfg.use_formant { v.f_hi.step(v.f_lo.step(m)) } else { m }
+    v.dly.write(shaped)
+    if v.cfg.muted { return (0.0, 0.0) }
+    let out = if v.cfg.delay_samp > 0.0 { v.dly.read_lin(v.cfg.delay_samp) } else { shaped }
+    (out * v.cfg.gain_l, out * v.cfg.gain_r)
+}
+
+/// 2-voice real-time stereo harmonizer (`Module` + `Effect`).
+pub struct LiveHarmonizer {
+    priv spec: LiveHarmonizerSpec
+    priv rate: SampleRate
+    priv lat: u64
+    priv tracker: RptTracker
+    priv v1: RhmVoiceState
+    priv v2: RhmVoiceState
+    priv dry: DryLine
+    priv dry_level: f32
+    priv mix: f32
+    priv a_sm: f32
+    priv last_st1: f32
+    priv last_st2: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rhm_recalc(mut e: LiveHarmonizer) {
+    let dia = e.spec.mode is .Diatonic
+    rhm_voice_recalc(mut e.v1, e.spec.voice1, e.rate, dia)
+    rhm_voice_recalc(mut e.v2, e.spec.voice2, e.rate, dia)
+    e.dry_level = peq_san_f32(e.spec.dry_level, 1.0, 0.0, 1.5)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+    e.a_sm = e.rate.smooth_alpha(6.0, 1)
+    if !dia {
+        e.last_st1 = e.v1.cfg.interval
+        e.last_st2 = e.v2.cfg.interval
+    }
+}
+
+/// Creates a [[LiveHarmonizer]] from `spec` (call `prepare` before `process`).
+pub fn LiveHarmonizer.new(spec: LiveHarmonizerSpec) -> LiveHarmonizer {
+    let rate = SampleRate.studio()
+    let e = LiveHarmonizer {
+        spec,
+        rate,
+        lat: rpt_latency_for(rate),
+        tracker: rpt_tracker_new(),
+        v1: rhm_voice_new(),
+        v2: rhm_voice_new(),
+        dry: DryLine.new(),
+        dry_level: 1.0,
+        mix: 1.0,
+        a_sm: 0.003,
+        last_st1: 4.0,
+        last_st2: 7.0,
+        ready: false,
+    }
+    rhm_recalc(mut e)
+    e
+}
+
+/// Updates harmonizer parameters live without reallocating, resetting buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveHarmonizer.set_spec(mut e: LiveHarmonizer, spec: LiveHarmonizerSpec) {
+    e.spec = spec
+    rhm_recalc(mut e)
+}
+
+/// Returns the current [[LiveHarmonizerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveHarmonizer.spec(e: LiveHarmonizer) -> LiveHarmonizerSpec {
+    e.spec
+}
+
+impl Module for LiveHarmonizer {
+    fn prepare(mut e: LiveHarmonizer, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.lat = rpt_latency_for(spec.rate)
+        rpt_tracker_prepare(mut e.tracker, spec.rate)
+        rhm_voice_prepare(mut e.v1, spec.rate, e.lat)
+        rhm_voice_prepare(mut e.v2, spec.rate, e.lat)
+        e.dry.prepare(e.lat.to_u32())
+        e.ready = true
+        rhm_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveHarmonizer, _seed: u64) {
+        rpt_tracker_reset(mut e.tracker)
+        rhm_voice_reset(mut e.v1)
+        rhm_voice_reset(mut e.v2)
+        e.dry.reset()
+        let dia = e.spec.mode is .Diatonic
+        e.last_st1 = if dia { 0.0 } else { e.v1.cfg.interval }
+        e.last_st2 = if dia { 0.0 } else { e.v2.cfg.interval }
+        e.v1.cur_st = e.last_st1
+        e.v2.cur_st = e.last_st2
+    }
+
+    fn describe(e: LiveHarmonizer, mut rows: Vec<ParamDesc>) {
+        let md: f32 = if e.spec.mode is .Diatonic { 1.0 } else { 0.0 }
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: md, scale: .Choice, choices: "Fixed|Diatonic", role: .Mix })
+        rows.push(ParamDesc { key: "scale", label: "Scale", lo: 0.0, hi: 6.0, nominal: rpt_scale_to_idx(e.spec.scale), scale: .Choice, choices: "Chromatic|Major|NatMinor|HarmMinor|Dorian|MinPent|MajPent", role: .Mix })
+        rows.push(ParamDesc { key: "root", label: "Root", lo: 0.0, hi: 11.0, nominal: (e.spec.root % 12u8).to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "v1_interval", label: "Voice 1 Interval", lo: -24.0, hi: 24.0, nominal: e.spec.voice1.interval, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "v1_level_db", label: "Voice 1 Level", lo: -60.0, hi: 12.0, nominal: e.spec.voice1.level_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "v1_pan", label: "Voice 1 Pan", lo: -1.0, hi: 1.0, nominal: e.spec.voice1.pan, unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "v2_interval", label: "Voice 2 Interval", lo: -24.0, hi: 24.0, nominal: e.spec.voice2.interval, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "v2_level_db", label: "Voice 2 Level", lo: -60.0, hi: 12.0, nominal: e.spec.voice2.level_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "v2_pan", label: "Voice 2 Pan", lo: -1.0, hi: 1.0, nominal: e.spec.voice2.pan, unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "dry_level", label: "Dry Level", lo: 0.0, hi: 1.5, nominal: e.spec.dry_level, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveHarmonizer, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.mode = if v[0] >= 0.5 { .Diatonic } else { .Fixed }
+        s.scale = rpt_idx_to_scale(v[1])
+        s.root = clamp_f32(std.f32.floor(v[2] + 0.5), 0.0, 11.0).to_u64().to_u8()
+        s.voice1.interval = v[3]; s.voice1.level_db = v[4]; s.voice1.pan = v[5]
+        s.voice2.interval = v[6]; s.voice2.level_db = v[7]; s.voice2.pan = v[8]
+        s.dry_level = v[9]; s.mix = v[10]; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveHarmonizer {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveHarmonizer, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            rpt_tracker_flush(mut e.tracker)
+            e.v1.f_lo.flush(); e.v1.f_hi.flush()
+            e.v2.f_lo.flush(); e.v2.f_hi.flush()
+        }
+        let sr = e.rate.hz()
+        let dia = e.spec.mode is .Diatonic
+        let scale = e.spec.scale
+        let root = e.spec.root
+        let s1_steps = std.f32.floor(e.v1.cfg.interval + 0.5).to_i32()
+        let s2_steps = std.f32.floor(e.v2.cfg.interval + 0.5).to_i32()
+        let a_sm = e.a_sm
+        let dry_lvl = e.dry_level
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let (f0, voiced) = rpt_tracker_push(mut e.tracker, 0.5 * (xl + xr))
+            let period: f64 = if voiced && f0 > 40.0 { sr / f0.to_f64() } else { 0.0 }
+            if dia && voiced && f0 > 40.0 {
+                let midi = rpt_hz_to_midi(f0)
+                e.last_st1 = rpt_diatonic_shift_st(midi, scale, root, s1_steps)
+                e.last_st2 = rpt_diatonic_shift_st(midi, scale, root, s2_steps)
+            }
+            let (v1l, v1r) = rhm_voice_step(mut e.v1, xl, xr, e.last_st1, period, a_sm)
+            let (v2l, v2r) = rhm_voice_step(mut e.v2, xl, xr, e.last_st2, period, a_sm)
+            if pass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let wl = dl * dry_lvl + v1l + v2l
+                let wr = dr * dry_lvl + v1r + v2r
+                if mix >= 1.0 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    io.l[i] = arr_flush_out(dl * dry_g + wl * mix)
+                    io.r[i] = arr_flush_out(dr * dry_g + wr * mix)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveHarmonizer) -> u32 { e.lat.to_u32() }
+    fn tail_s(e: LiveHarmonizer) -> f32 {
+        e.lat.to_f32() * e.rate.dt_f32() + RHM_MAX_DELAY_MS * 0.001
+    }
+}

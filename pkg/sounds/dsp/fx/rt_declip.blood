@@ -1,0 +1,317 @@
+/// Real-time zero-allocation short-lookahead (~3 ms) clipped-peak restorer (`LiveDeClip`,
+/// `LiveDeClipSpec`). Detects contiguous runs at or above `threshold_db` and reconstructs
+/// bounded, slope-matched cubic Hermite arcs across each clipped flat-top. Unclipped audio
+/// strictly below `threshold_db` passes bit-transparently at `makeup_db == 0` after the
+/// constant reported latency (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RDC_LOOKAHEAD_MS: f32 = 3.0
+priv const RDC_MAX_PEAK_MULT: f64 = 3.0
+priv const RDC_MAX_TANGENT_MULT: f64 = 8.0
+
+/// Configuration for [[LiveDeClip]] (16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeClipSpec {
+    /// Clipping detection threshold in dBFS (`-24..=0`).
+    pub threshold_db: f32 = -1.0
+    /// Reconstruction blend in `0..=1` (`0` leaves clipped samples unchanged).
+    pub strength: f32 = 1.0
+    /// Output gain trim in dB (`-24..=+12`) to restore headroom for rebuilt peaks.
+    pub makeup_db: f32 = 0.0
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced vocal declipping preset (`-0.5 dBFS`, `-3 dB` headroom trim).
+pub fn LiveDeClipSpec.vocal() -> LiveDeClipSpec {
+    LiveDeClipSpec { threshold_db: -0.5, strength: 0.9, makeup_db: -3.0, bypass: false }
+}
+
+/// Gentle peak-rounding preset for lightly clipped peaks.
+pub fn LiveDeClipSpec.gentle() -> LiveDeClipSpec {
+    LiveDeClipSpec { threshold_db: -0.3, strength: 0.65, makeup_db: -1.5, bypass: false }
+}
+
+/// Full-strength restoration preset for heavily clipped digital rails.
+pub fn LiveDeClipSpec.hard() -> LiveDeClipSpec {
+    LiveDeClipSpec { threshold_db: -3.0, strength: 1.0, makeup_db: -6.0, bypass: false }
+}
+
+priv struct RdcChan {
+    buf: Vec<f32>
+    mask: u64
+    wr: u64
+    arc_pos: u64
+    arc_len: u64
+    arc_y0: f64
+    arc_y1: f64
+    arc_t0: f64
+    arc_t1: f64
+    arc_sgn: f64
+    arc_cap: f64
+    skip_rem: u64
+}
+
+priv fn rdc_chan_new() -> RdcChan {
+    RdcChan {
+        buf: [], mask: 0, wr: 0,
+        arc_pos: 0, arc_len: 0,
+        arc_y0: 0.0, arc_y1: 0.0, arc_t0: 0.0, arc_t1: 0.0,
+        arc_sgn: 1.0, arc_cap: 1.0, skip_rem: 0,
+    }
+}
+
+priv fn rdc_chan_prepare(mut c: RdcChan, lat: u64) {
+    let need = lat * 2 + 32
+    let cap = fft_next_pow2(if need < 64 { 64 } else { need })
+    c.buf = Vec.filled(cap, 0.0)
+    c.mask = cap - 1
+    rdc_chan_reset(mut c)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdc_chan_reset(mut c: RdcChan) {
+    for elem in mut c.buf { elem = 0.0 }
+    c.wr = 0
+    c.arc_pos = 0
+    c.arc_len = 0
+    c.arc_y0 = 0.0
+    c.arc_y1 = 0.0
+    c.arc_t0 = 0.0
+    c.arc_t1 = 0.0
+    c.arc_sgn = 1.0
+    c.arc_cap = 1.0
+    c.skip_rem = 0
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rdc_at(c: RdcChan, idx: u64) -> f32 {
+    c.buf[idx & c.mask]
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rdc_eval_arc(c: RdcChan, raw: f32) -> f32 {
+    let span = (c.arc_len + 1).to_f64()
+    let u = c.arc_pos.to_f64() / span
+    let u2 = u * u
+    let u3 = u2 * u
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    let h10 = u3 - 2.0 * u2 + u
+    let h01 = -2.0 * u3 + 3.0 * u2
+    let h11 = u3 - u2
+    let y = h00 * c.arc_y0 + h10 * c.arc_t0 + h01 * c.arc_y1 + h11 * c.arc_t1
+    let raw_s = raw.to_f64() * c.arc_sgn
+    let ys = clamp_f64(y * c.arc_sgn, raw_s, c.arc_cap)
+    (ys * c.arc_sgn).to_f32()
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rdc_chan_step(mut c: RdcChan, x: f32, lat: u64, thresh: f32, strength: f32) -> (f32, f32) {
+    if c.buf.is_empty() { return (x, x) }
+    c.wr = c.wr + 1
+    c.buf[c.wr & c.mask] = x
+    let rd = c.wr - lat
+    let raw = rdc_at(c, rd)
+    if c.arc_pos < c.arc_len {
+        c.arc_pos += 1
+        let rep = rdc_eval_arc(c, raw)
+        return (raw, raw + strength * (rep - raw))
+    }
+    if c.skip_rem > 0 {
+        c.skip_rem -= 1
+        return (raw, raw)
+    }
+    if strength <= 0.0 || raw.abs() < thresh || lat < 8 {
+        return (raw, raw)
+    }
+    let sgn: f64 = if raw >= 0.0 { 1.0 } else { -1.0 }
+    let sgn_f = sgn.to_f32()
+    // Ensure the immediately preceding sample is unclipped before fitting an arc.
+    let prev1 = rdc_at(c, rd - 1)
+    if prev1 * sgn_f >= thresh {
+        return (raw, raw)
+    }
+    let max_run = lat - 3
+    let run: u64 = 1
+    while run < max_run {
+        let v = rdc_at(c, rd + run)
+        if v * sgn_f >= thresh {
+            run += 1
+        } else {
+            break
+        }
+    }
+    // If the run exceeds lookahead (e.g. a long square wave), leave it untouched.
+    if run >= max_run && rdc_at(c, rd + run) * sgn_f >= thresh {
+        c.skip_rem = run - 1
+        return (raw, raw)
+    }
+    let a = rd - 1
+    let b = rd + run
+    let y0 = rdc_at(c, a).to_f64()
+    let ym1 = rdc_at(c, a - 1).to_f64()
+    let ym2 = rdc_at(c, a - 2).to_f64()
+    let y1 = rdc_at(c, b).to_f64()
+    let yp1 = rdc_at(c, b + 1).to_f64()
+    let yp2 = rdc_at(c, b + 2).to_f64()
+    let th = thresh.to_f64()
+    // 2nd-order one-sided derivative when two prior/following samples are clean.
+    let m0_raw = if ym1.abs() < th && ym2.abs() < th {
+        1.5 * y0 - 2.0 * ym1 + 0.5 * ym2
+    } else if ym1.abs() < th {
+        y0 - ym1
+    } else {
+        0.0
+    }
+    let m1_raw = if yp1.abs() < th && yp2.abs() < th {
+        -1.5 * y1 + 2.0 * yp1 - 0.5 * yp2
+    } else if yp1.abs() < th {
+        yp1 - y1
+    } else {
+        0.0
+    }
+    // Enforce outward-pointing tangents and bound overshoot against square-wave edges.
+    let span = (run + 1).to_f64()
+    let max_t = RDC_MAX_TANGENT_MULT * std.f64.max(th, 1.0e-4)
+    let m0_s = clamp_f64(m0_raw * sgn * span, 0.0, max_t)
+    let m1_s = clamp_f64(-m1_raw * sgn * span, 0.0, max_t)
+    c.arc_len = run
+    c.arc_pos = 1
+    c.arc_y0 = y0
+    c.arc_y1 = y1
+    c.arc_t0 = m0_s * sgn
+    c.arc_t1 = -m1_s * sgn
+    c.arc_sgn = sgn
+    c.arc_cap = std.f64.max(RDC_MAX_PEAK_MULT * th, raw.abs().to_f64())
+    let rep = rdc_eval_arc(c, raw)
+    (raw, raw + strength * (rep - raw))
+}
+
+/// Short-lookahead (~3 ms) real-time clipped-peak restorer (`Module` + `Effect`).
+pub struct LiveDeClip {
+    priv spec: LiveDeClipSpec
+    priv rate: SampleRate
+    priv lat: u64
+    priv ch_l: RdcChan
+    priv ch_r: RdcChan
+    priv thresh: f32
+    priv strength: f32
+    priv makeup: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdc_latency_for(rate: SampleRate) -> u64 {
+    let f = rate.frames_ms(RDC_LOOKAHEAD_MS)
+    if f < 16 { 16 } else { f }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdc_recalc(mut e: LiveDeClip) {
+    let tdb = peq_san_f32(e.spec.threshold_db, -1.0, -24.0, 0.0)
+    e.thresh = if tdb >= 0.0 { 1.0 } else { db_to_lin(tdb) }
+    e.strength = peq_san_f32(e.spec.strength, 1.0, 0.0, 1.0)
+    let mdb = peq_san_f32(e.spec.makeup_db, 0.0, -24.0, 12.0)
+    e.makeup = if mdb.abs() < 1.0e-6 { 1.0 } else { db_to_lin(mdb) }
+}
+
+/// Creates a [[LiveDeClip]] from `spec` (call `prepare` before `process`).
+pub fn LiveDeClip.new(spec: LiveDeClipSpec) -> LiveDeClip {
+    let rate = SampleRate.studio()
+    let e = LiveDeClip {
+        spec,
+        rate,
+        lat: rdc_latency_for(rate),
+        ch_l: rdc_chan_new(),
+        ch_r: rdc_chan_new(),
+        thresh: 0.891,
+        strength: 1.0,
+        makeup: 1.0,
+    }
+    rdc_recalc(mut e)
+    e
+}
+
+/// Updates declip parameters live without reallocating, resetting buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeClip.set_spec(mut e: LiveDeClip, spec: LiveDeClipSpec) {
+    e.spec = spec
+    rdc_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeClipSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeClip.spec(e: LiveDeClip) -> LiveDeClipSpec {
+    e.spec
+}
+
+impl Module for LiveDeClip {
+    fn prepare(mut e: LiveDeClip, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.lat = rdc_latency_for(spec.rate)
+        rdc_chan_prepare(mut e.ch_l, e.lat)
+        rdc_chan_prepare(mut e.ch_r, e.lat)
+        rdc_recalc(mut e)
+    }
+
+    fn reset(mut e: LiveDeClip, _seed: u64) {
+        rdc_chan_reset(mut e.ch_l)
+        rdc_chan_reset(mut e.ch_r)
+    }
+
+    fn describe(e: LiveDeClip, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -24.0, hi: 0.0, nominal: e.spec.threshold_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "strength", label: "Strength", lo: 0.0, hi: 1.0, nominal: e.spec.strength, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "makeup_db", label: "Makeup", lo: -24.0, hi: 12.0, nominal: e.spec.makeup_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeClip, v: [f32]) {
+        if v.len() < 4 { return }
+        let s = e.spec
+        s.threshold_db = v[0]
+        s.strength = v[1]
+        s.makeup_db = v[2]
+        s.bypass = v[3] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeClip {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeClip, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        let lat = e.lat
+        let th = e.thresh
+        let st = e.strength
+        let mk = e.makeup
+        let bypass = e.spec.bypass
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, wl) = rdc_chan_step(mut e.ch_l, xl, lat, th, st)
+            let (dr, wr) = rdc_chan_step(mut e.ch_r, xr, lat, th, st)
+            if bypass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else if mk == 1.0 {
+                io.l[i] = arr_flush_out(wl)
+                io.r[i] = arr_flush_out(wr)
+            } else {
+                io.l[i] = arr_flush_out(wl * mk)
+                io.r[i] = arr_flush_out(wr * mk)
+            }
+        }
+    }
+
+    fn latency(e: LiveDeClip) -> u32 { e.lat.to_u32() }
+    fn tail_s(_e: LiveDeClip) -> f32 { 0.0 }
+}

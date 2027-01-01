@@ -1,0 +1,728 @@
+/// Real-time zero-allocation low-latency monophonic pitch corrector (`LivePitchTune`,
+/// `LivePitchTuneSpec`, `TuneScale`), plus shared decimated NSDF pitch-tracker (`RptTracker`)
+/// and pitch-synchronous dual-grain delay-line shifter (`RptShifter`) reused by
+/// [[LiveHarmonizer]]. Constant latency (~21.3 ms: 1024 frames at 48 kHz, scaled by sample rate)
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RPT_LAT_S: f64 = 1024.0 / 48000.0
+priv const RPT_DEC_CAP: u64 = 512
+priv const RPT_DEC_MASK: u64 = 511
+priv const RPT_DEC_W: u64 = 256
+priv const RPT_DEC_HOP: u64 = 32
+priv const RPT_MAX_LAG_CAP: u64 = 160
+priv const RPT_MIN_HZ: f64 = 65.0
+priv const RPT_MAX_HZ: f64 = 1050.0
+priv const RPT_FORM_BANDS: u64 = 6
+priv const RPT_FORM_HZ: [f32; 6] = [300.0, 600.0, 1100.0, 1900.0, 3200.0, 5200.0]
+priv const RPT_FORM_Q: f32 = 1.4
+priv const RPT_INV_LN2: f64 = 1.4426950408889634
+
+/// Scale modes for [[LivePitchTune]] and [[LiveHarmonizer]] (non-colliding with core `ScaleKind`).
+@derive(Copy, Eq, Show)
+pub enum TuneScale {
+    /// All 12 semitones.
+    Chromatic
+    /// Ionian major scale (`0, 2, 4, 5, 7, 9, 11`).
+    Major
+    /// Aeolian natural minor scale (`0, 2, 3, 5, 7, 8, 10`).
+    NaturalMinor
+    /// Harmonic minor scale (`0, 2, 3, 5, 7, 8, 11`).
+    HarmonicMinor
+    /// Dorian mode (`0, 2, 3, 5, 7, 9, 10`).
+    Dorian
+    /// Minor pentatonic scale (`0, 3, 5, 7, 10`).
+    MinorPentatonic
+    /// Major pentatonic scale (`0, 2, 4, 7, 9`).
+    MajorPentatonic
+}
+
+/// Returns the 12-bit pitch-class mask for `s` with bit 0 at the scale root.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TuneScale.mask(s: TuneScale) -> u16 {
+    match s {
+        .Chromatic => 0x0FFFu16
+        .Major => 0x0AB5u16
+        .NaturalMinor => 0x05ADu16
+        .HarmonicMinor => 0x09ADu16
+        .Dorian => 0x06ADu16
+        .MinorPentatonic => 0x04A9u16
+        .MajorPentatonic => 0x0295u16
+    }
+}
+
+/// Converts a core [[ScaleKind]] into the closest [[TuneScale]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TuneScale.from_scale_kind(s: ScaleKind) -> TuneScale {
+    match s {
+        .Major => .Major
+        .Minor => .NaturalMinor
+        .HarmonicMinor => .HarmonicMinor
+        .Dorian => .Dorian
+        .Pentatonic => .MinorPentatonic
+        _ => .Chromatic
+    }
+}
+
+/// Configuration for [[LivePitchTune]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LivePitchTuneSpec {
+    /// Pitch-correction glide time in ms (`0` = instant snap, `0..=200`).
+    pub retune_ms: f32 = 20.0
+    /// Slows correction on sustained notes in `0..=1` to preserve natural vibrato.
+    pub humanize: f32 = 0.25
+    /// Coarse 6-band spectral-envelope formant preservation in `0..=1`.
+    pub formant_preserve: f32 = 0.5
+    /// Global pitch transpose in semitones (`-24..=+24`).
+    pub transpose_st: f32 = 0.0
+    /// Fine tuning offset in cents (`-100..=+100`).
+    pub detune_cents: f32 = 0.0
+    /// Dry/wet blend in `0..=1` (dry is latency-aligned).
+    pub mix: f32 = 1.0
+    /// Optional custom 12-bit pitch-class mask (bit 0 = C); `0` uses `scale` + `root`.
+    pub note_mask: u16 = 0u16
+    /// Target scale when `note_mask == 0`.
+    pub scale: TuneScale = .Chromatic
+    /// Scale root pitch class (`0 = C .. 11 = B`).
+    pub root: u8 = 0u8
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Natural studio vocal tuning preset.
+pub fn LivePitchTuneSpec.vocal() -> LivePitchTuneSpec {
+    LivePitchTuneSpec { retune_ms: 22.0, humanize: 0.3, formant_preserve: 0.6, mix: 1.0 }
+}
+
+/// Subtle, vibrato-friendly tuning preset.
+pub fn LivePitchTuneSpec.gentle() -> LivePitchTuneSpec {
+    LivePitchTuneSpec { retune_ms: 65.0, humanize: 0.65, formant_preserve: 0.7, mix: 1.0 }
+}
+
+/// Instant, snappy hard-tuned effect preset.
+pub fn LivePitchTuneSpec.hard() -> LivePitchTuneSpec {
+    LivePitchTuneSpec { retune_ms: 0.0, humanize: 0.0, formant_preserve: 0.35, mix: 1.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rpt_latency_for(rate: SampleRate) -> u64 {
+    let f = rate.frames(RPT_LAT_S)
+    if f < 64 { 64 } else { f }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rpt_active_mask(scale: TuneScale, root: u8, custom: u16) -> u16 {
+    let cm = custom & 0x0FFFu16
+    if cm != 0u16 { return cm }
+    let base = scale.mask().to_u32()
+    let r = (root % 12u8).to_u32()
+    let rot = ((base << r) | (base >> (12u32 - r))) & 0x0FFFu32
+    if rot == 0u32 { 0x0FFFu16 } else { rot.to_u16() }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rpt_hz_to_midi(hz: f32) -> f32 {
+    (69.0 + 12.0 * std.f64.ln(hz.to_f64() / 440.0) * RPT_INV_LN2).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rpt_quantize_midi(midi: f32, mask: u16, prev: i32, has_prev: bool) -> i32 {
+    let center = std.f32.floor(midi + 0.5).to_i32()
+    let best_n = center
+    let best_d: f32 = 1.0e9
+    let m = mask.to_u32()
+    for off in 0..13 {
+        let cand = center + off.to_i32() - 6i32
+        let pc = ((cand % 12i32) + 12i32) % 12i32
+        if (m & (1u32 << pc.to_u32())) == 0u32 { continue }
+        let d = (midi - cand.to_f32()).abs()
+        let adj = if has_prev && cand == prev { d - 0.12 } else { d }
+        if adj < best_d {
+            best_d = adj
+            best_n = cand
+        }
+    }
+    best_n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rpt_diatonic_shift_st(midi: f32, scale: TuneScale, root: u8, steps: i32) -> f32 {
+    if steps == 0i32 { return 0.0 }
+    let m = scale.mask().to_u32()
+    let pcs: [i32; 12] = [0i32; 12]
+    let cnt: i32 = 0i32
+    for pc in 0..12 {
+        if (m & (1u32 << pc.to_u32())) != 0u32 {
+            pcs[cnt.to_u64()] = pc.to_i32()
+            cnt += 1i32
+        }
+    }
+    if cnt <= 0i32 { return 0.0 }
+    let r = (root % 12u8).to_i32()
+    let rel = midi - r.to_f32()
+    let base_oct = std.f32.floor(rel / 12.0).to_i32()
+    let best_oct = base_oct
+    let best_deg: i32 = 0i32
+    let best_note: i32 = base_oct * 12i32 + pcs[0]
+    let best_d: f32 = 1.0e9
+    for do_i in 0..3 {
+        let oct = base_oct + do_i.to_i32() - 1i32
+        for di in 0..cnt.to_u64() {
+            let n = oct * 12i32 + pcs[di]
+            let d = (rel - n.to_f32()).abs()
+            if d < best_d {
+                best_d = d
+                best_oct = oct
+                best_deg = di.to_i32()
+                best_note = n
+            }
+        }
+    }
+    let total = best_deg + steps
+    let rem = ((total % cnt) + cnt) % cnt
+    let oct_delta = (total - rem) / cnt
+    let tgt_note = (best_oct + oct_delta) * 12i32 + pcs[rem.to_u64()]
+    clamp_f32((tgt_note - best_note).to_f32(), -24.0, 24.0)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rpt_scale_to_idx(s: TuneScale) -> f32 {
+    match s {
+        .Chromatic => 0.0
+        .Major => 1.0
+        .NaturalMinor => 2.0
+        .HarmonicMinor => 3.0
+        .Dorian => 4.0
+        .MinorPentatonic => 5.0
+        .MajorPentatonic => 6.0
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rpt_idx_to_scale(v: f32) -> TuneScale {
+    let i = clamp_f32(std.f32.floor(v + 0.5), 0.0, 6.0).to_u64()
+    match i {
+        0 => .Chromatic
+        1 => .Major
+        2 => .NaturalMinor
+        3 => .HarmonicMinor
+        4 => .Dorian
+        5 => .MinorPentatonic
+        _ => .MajorPentatonic
+    }
+}
+
+// ── Shared decimated NSDF pitch tracker (65..1050 Hz) ────────────────────────
+
+priv struct RptTracker {
+    dc: RateDc
+    lp: RateSvf
+    ring: Vec<f32>
+    nsdf: Vec<f32>
+    wr: u64
+    decim: u64
+    dec_cnt: u64
+    hop_cnt: u64
+    filled: u64
+    dsr: f64
+    min_lag: u64
+    max_lag: u64
+    f0_hz: f32
+    conf: f32
+    voiced: bool
+}
+
+priv fn rpt_tracker_new() -> RptTracker {
+    RptTracker {
+        dc: RateDc.new(), lp: RateSvf.new(),
+        ring: [], nsdf: [],
+        wr: 0, decim: 6, dec_cnt: 0, hop_cnt: 0, filled: 0,
+        dsr: 8000.0, min_lag: 7, max_lag: 124,
+        f0_hz: 0.0, conf: 0.0, voiced: false,
+    }
+}
+
+priv fn rpt_tracker_prepare(mut t: RptTracker, rate: SampleRate) {
+    let sr = rate.hz()
+    let d_raw = std.f64.floor(sr / 8000.0 + 0.5).to_u64()
+    let decim = if d_raw < 1 { 1 } else { d_raw }
+    let dsr = sr / decim.to_f64()
+    t.decim = decim
+    t.dsr = dsr
+    let mn = std.f64.floor(dsr / RPT_MAX_HZ).to_u64()
+    let mx = std.f64.ceil(dsr / RPT_MIN_HZ).to_u64()
+    t.min_lag = if mn < 2 { 2 } else { mn }
+    t.max_lag = std.num.min(RPT_MAX_LAG_CAP - 1, std.num.max(t.min_lag + 4, mx))
+    t.dc.prepare(rate, 40.0)
+    let lp_hz = std.f64.min(1800.0, 0.35 * dsr).to_f32()
+    t.lp.set(rate, lp_hz, 0.70710678)
+    t.ring = Vec.filled(RPT_DEC_CAP, 0.0)
+    t.nsdf = Vec.filled(RPT_MAX_LAG_CAP + 1, 0.0)
+    rpt_tracker_reset(mut t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rpt_tracker_reset(mut t: RptTracker) {
+    t.dc.reset()
+    t.lp.reset()
+    for v in mut t.ring { v = 0.0 }
+    for v in mut t.nsdf { v = 0.0 }
+    t.wr = 0; t.dec_cnt = 0; t.hop_cnt = 0; t.filled = 0
+    t.f0_hz = 0.0; t.conf = 0.0; t.voiced = false
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rpt_tracker_flush(mut t: RptTracker) {
+    t.dc.flush()
+    t.lp.flush()
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rpt_tracker_analyze(mut t: RptTracker) {
+    let w = RPT_DEC_W
+    let start = t.wr - w
+    let sum_sq: f64 = 0.0
+    for j in 0..w {
+        let v = t.ring[(start + j) & RPT_DEC_MASK].to_f64()
+        sum_sq += v * v
+    }
+    let rms = std.f64.sqrt(sum_sq / w.to_f64())
+    if !(rms > 1.0e-4) {
+        t.conf = 0.0
+        t.voiced = false
+        return
+    }
+    let mx = t.max_lag
+    let mn = t.min_lag
+    let m = 2.0 * sum_sq
+    t.nsdf[0] = 1.0
+    for tau in 1..=mx {
+        let x_hi = t.ring[(start + w - tau) & RPT_DEC_MASK].to_f64()
+        let x_lo = t.ring[(start + tau - 1) & RPT_DEC_MASK].to_f64()
+        m = m - x_hi * x_hi - x_lo * x_lo
+        if m < 0.0 { m = 0.0 }
+        let r: f64 = 0.0
+        let lim = w - tau
+        for j in 0..lim {
+            let a = t.ring[(start + j) & RPT_DEC_MASK].to_f64()
+            let b = t.ring[(start + j + tau) & RPT_DEC_MASK].to_f64()
+            r += a * b
+        }
+        t.nsdf[tau] = (2.0 * r / (m + 1.0e-12)).to_f32()
+    }
+    // Pass 1: highest positive local maximum after the first negative-going crossing.
+    let saw_neg = false
+    let best_val: f32 = 0.0
+    for tau in 1..mx {
+        let y = t.nsdf[tau]
+        if y <= 0.0 { saw_neg = true; continue }
+        if !saw_neg || tau < mn { continue }
+        if y >= t.nsdf[tau - 1] && y >= t.nsdf[tau + 1] && y > best_val {
+            best_val = y
+        }
+    }
+    // Pass 2: first key maximum >= 0.85 * best_val (suppresses octave-down errors).
+    let key_thr = 0.85 * best_val
+    let pick: u64 = 0
+    saw_neg = false
+    if best_val > 0.2 {
+        for tau in 1..mx {
+            let y = t.nsdf[tau]
+            if y <= 0.0 { saw_neg = true; continue }
+            if !saw_neg || tau < mn { continue }
+            if y >= t.nsdf[tau - 1] && y >= t.nsdf[tau + 1] && y >= key_thr {
+                pick = tau
+                break
+            }
+        }
+    }
+    if pick == 0 {
+        t.conf = 0.0
+        t.voiced = false
+        return
+    }
+    let y0 = t.nsdf[pick - 1].to_f64()
+    let y1 = t.nsdf[pick].to_f64()
+    let y2 = t.nsdf[pick + 1].to_f64()
+    let denom = y0 - 2.0 * y1 + y2
+    let delta = if denom < -1.0e-9 { clamp_f64(0.5 * (y0 - y2) / denom, -0.5, 0.5) } else { 0.0 }
+    let tau_ref = pick.to_f64() + delta
+    let val_ref = clamp_f32((y1 - 0.25 * (y0 - y2) * delta).to_f32(), 0.0, 1.0)
+    let hz = (t.dsr / tau_ref).to_f32()
+    let v_thr: f32 = if t.voiced { 0.55 } else { 0.68 }
+    t.conf = val_ref
+    if val_ref >= v_thr && hz >= 62.0 && hz <= 1080.0 {
+        t.f0_hz = hz
+        t.voiced = true
+    } else {
+        t.voiced = false
+    }
+}
+
+/// Pushes one mono sample; returns `(f0_hz, voiced)`.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rpt_tracker_push(mut t: RptTracker, x: f32) -> (f32, bool) {
+    if t.ring.is_empty() { return (0.0, false) }
+    let y = t.lp.step_lp(t.dc.step(x))
+    t.dec_cnt += 1
+    if t.dec_cnt >= t.decim {
+        t.dec_cnt = 0
+        t.ring[t.wr & RPT_DEC_MASK] = y
+        t.wr = t.wr + 1
+        if t.filled < RPT_DEC_W { t.filled += 1 }
+        t.hop_cnt += 1
+        if t.hop_cnt >= RPT_DEC_HOP && t.filled >= RPT_DEC_W {
+            t.hop_cnt = 0
+            rpt_tracker_analyze(mut t)
+        }
+    }
+    (t.f0_hz, t.voiced)
+}
+
+// ── Shared pitch-synchronous dual-grain delay-line shifter ───────────────────
+
+priv struct RptShifter {
+    dl: RateDelay
+    dr: RateDelay
+    lat: f64
+    grain: f64
+    inv_grain: f64
+    max_d: f64
+    u: f64
+    da: f64
+    db: f64
+}
+
+priv fn rpt_shifter_new() -> RptShifter {
+    RptShifter {
+        dl: RateDelay.new(), dr: RateDelay.new(),
+        lat: 1024.0, grain: 768.0, inv_grain: 1.0 / 768.0,
+        max_d: 4096.0, u: 0.0, da: 1024.0, db: 1024.0,
+    }
+}
+
+priv fn rpt_shifter_prepare(mut s: RptShifter, lat: u64) {
+    let cap = lat * 4 + 32
+    s.dl.prepare_samples(cap)
+    s.dr.prepare_samples(cap)
+    s.lat = lat.to_f64()
+    s.grain = std.f64.max(32.0, s.lat * 0.75)
+    s.inv_grain = 1.0 / s.grain
+    s.max_d = (cap - 6).to_f64()
+    rpt_shifter_reset(mut s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rpt_shifter_reset(mut s: RptShifter) {
+    s.dl.reset()
+    s.dr.reset()
+    s.u = 0.0
+    s.da = s.lat
+    s.db = s.lat
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rpt_pick_start(s: RptShifter, d_other: f64, ratio: f64, period: f64) -> f64 {
+    let slope = 1.0 - ratio
+    let min_s = if ratio > 1.0 { 4.0 + s.grain * (ratio - 1.0) } else { 4.0 }
+    let max_s = if ratio < 1.0 { s.max_d - s.grain * (1.0 - ratio) } else { s.max_d }
+    let lo = std.f64.min(min_s, s.max_d - 4.0)
+    let hi = std.f64.max(lo, max_s)
+    let d_nom = clamp_f64(s.lat - 0.5 * s.grain * slope, lo, hi)
+    if period > 4.0 && period < s.lat * 1.5 {
+        let k = std.f64.floor((d_nom - d_other) / period + 0.5)
+        let cand = d_other + k * period
+        if cand < lo {
+            let step = std.f64.ceil((lo - cand) / period)
+            cand = cand + step * period
+        } else if cand > hi {
+            let step = std.f64.ceil((cand - hi) / period)
+            cand = cand - step * period
+        }
+        return clamp_f64(cand, lo, hi)
+    }
+    d_nom
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rpt_shifter_step(mut s: RptShifter, xl: f32, xr: f32, ratio: f64, period: f64) -> (f32, f32) {
+    s.dl.write(xl)
+    s.dr.write(xr)
+    let r = clamp_f64(ratio, 0.25, 4.0)
+    let prev_u = s.u
+    let nu = prev_u + s.inv_grain
+    if nu >= 1.0 {
+        s.u = nu - 1.0
+        s.da = rpt_pick_start(s, s.db, r, period)
+    } else {
+        s.u = nu
+        if prev_u < 0.5 && nu >= 0.5 {
+            s.db = rpt_pick_start(s, s.da, r, period)
+        }
+    }
+    let wa = 0.5 - 0.5 * fast_sin01(s.u.to_f32() + 0.25)
+    let wb = 1.0 - wa
+    let daf = s.da.to_f32()
+    let dbf = s.db.to_f32()
+    let yl = s.dl.read_hermite(daf) * wa + s.dl.read_hermite(dbf) * wb
+    let yr = s.dr.read_hermite(daf) * wa + s.dr.read_hermite(dbf) * wb
+    let slope = 1.0 - r
+    s.da = clamp_f64(s.da + slope, 2.0, s.max_d)
+    s.db = clamp_f64(s.db + slope, 2.0, s.max_d)
+    (yl, yr)
+}
+
+// ── LivePitchTune ────────────────────────────────────────────────────────────
+
+/// Low-latency real-time monophonic pitch corrector (`Module` + `Effect`).
+pub struct LivePitchTune {
+    priv spec: LivePitchTuneSpec
+    priv rate: SampleRate
+    priv lat: u64
+    priv tracker: RptTracker
+    priv shifter: RptShifter
+    priv dry: DryLine
+    priv f_in: [RateSvf; 6]
+    priv f_out_l: [RateSvf; 6]
+    priv f_out_r: [RateSvf; 6]
+    priv env_in: [f32; 6]
+    priv env_out: [f32; 6]
+    priv f_dg: [f32; 6]
+    priv mask: u16
+    priv last_note: i32
+    priv has_note: bool
+    priv hold_s: f32
+    priv cur_shift_st: f32
+    priv voice_gate: f32
+    priv a_gate: f32
+    priv a_fenv: f32
+    priv retune_ms: f32
+    priv humanize: f32
+    priv formant: f32
+    priv offset_st: f32
+    priv mix: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rpt_recalc(mut e: LivePitchTune) {
+    e.mask = rpt_active_mask(e.spec.scale, e.spec.root, e.spec.note_mask)
+    e.retune_ms = peq_san_f32(e.spec.retune_ms, 20.0, 0.0, 200.0)
+    e.humanize = peq_san_f32(e.spec.humanize, 0.25, 0.0, 1.0)
+    e.formant = peq_san_f32(e.spec.formant_preserve, 0.5, 0.0, 1.0)
+    let tr = peq_san_f32(e.spec.transpose_st, 0.0, -24.0, 24.0)
+    let det = peq_san_f32(e.spec.detune_cents, 0.0, -100.0, 100.0)
+    e.offset_st = tr + det * 0.01
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+    e.a_gate = e.rate.smooth_alpha(8.0, 1)
+    e.a_fenv = e.rate.smooth_alpha(12.0, 1)
+    let nyq = (e.rate.hz() * 0.44).to_f32()
+    for b in 0..RPT_FORM_BANDS {
+        let fc = std.f32.min(RPT_FORM_HZ[b], nyq)
+        e.f_in[b].set(e.rate, fc, RPT_FORM_Q)
+        e.f_out_l[b].set(e.rate, fc, RPT_FORM_Q)
+        e.f_out_r[b].set(e.rate, fc, RPT_FORM_Q)
+    }
+}
+
+/// Creates a [[LivePitchTune]] from `spec` (call `prepare` before `process`).
+pub fn LivePitchTune.new(spec: LivePitchTuneSpec) -> LivePitchTune {
+    let rate = SampleRate.studio()
+    let sv = RateSvf.new()
+    let e = LivePitchTune {
+        spec,
+        rate,
+        lat: rpt_latency_for(rate),
+        tracker: rpt_tracker_new(),
+        shifter: rpt_shifter_new(),
+        dry: DryLine.new(),
+        f_in: [sv; 6], f_out_l: [sv; 6], f_out_r: [sv; 6],
+        env_in: [0.0; 6], env_out: [0.0; 6], f_dg: [0.0; 6],
+        mask: 0x0FFFu16, last_note: 60i32, has_note: false,
+        hold_s: 0.0, cur_shift_st: 0.0, voice_gate: 0.0,
+        a_gate: 0.003, a_fenv: 0.002, retune_ms: 20.0, humanize: 0.25,
+        formant: 0.5, offset_st: 0.0, mix: 1.0, ready: false,
+    }
+    rpt_recalc(mut e)
+    e
+}
+
+/// Updates pitch-tune parameters live without reallocating, resetting buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LivePitchTune.set_spec(mut e: LivePitchTune, spec: LivePitchTuneSpec) {
+    e.spec = spec
+    rpt_recalc(mut e)
+}
+
+/// Returns the current [[LivePitchTuneSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LivePitchTune.spec(e: LivePitchTune) -> LivePitchTuneSpec {
+    e.spec
+}
+
+impl Module for LivePitchTune {
+    fn prepare(mut e: LivePitchTune, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.lat = rpt_latency_for(spec.rate)
+        rpt_tracker_prepare(mut e.tracker, spec.rate)
+        rpt_shifter_prepare(mut e.shifter, e.lat)
+        e.dry.prepare(e.lat.to_u32())
+        e.ready = true
+        rpt_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LivePitchTune, _seed: u64) {
+        rpt_tracker_reset(mut e.tracker)
+        rpt_shifter_reset(mut e.shifter)
+        e.dry.reset()
+        for b in 0..RPT_FORM_BANDS {
+            e.f_in[b].reset(); e.f_out_l[b].reset(); e.f_out_r[b].reset()
+            e.env_in[b] = 0.0; e.env_out[b] = 0.0; e.f_dg[b] = 0.0
+        }
+        e.last_note = 60i32; e.has_note = false
+        e.hold_s = 0.0; e.cur_shift_st = 0.0; e.voice_gate = 0.0
+    }
+
+    fn describe(e: LivePitchTune, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "scale", label: "Scale", lo: 0.0, hi: 6.0, nominal: rpt_scale_to_idx(e.spec.scale), scale: .Choice, choices: "Chromatic|Major|NatMinor|HarmMinor|Dorian|MinPent|MajPent", role: .Mix })
+        rows.push(ParamDesc { key: "root", label: "Root", lo: 0.0, hi: 11.0, nominal: (e.spec.root % 12u8).to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "retune_ms", label: "Retune", lo: 0.0, hi: 200.0, nominal: e.spec.retune_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "humanize", label: "Humanize", lo: 0.0, hi: 1.0, nominal: e.spec.humanize, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "formant_preserve", label: "Formant", lo: 0.0, hi: 1.0, nominal: e.spec.formant_preserve, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "transpose_st", label: "Transpose", lo: -24.0, hi: 24.0, nominal: e.spec.transpose_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "detune_cents", label: "Detune", lo: -100.0, hi: 100.0, nominal: e.spec.detune_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LivePitchTune, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.scale = rpt_idx_to_scale(v[0])
+        s.root = clamp_f32(std.f32.floor(v[1] + 0.5), 0.0, 11.0).to_u64().to_u8()
+        s.retune_ms = v[2]; s.humanize = v[3]; s.formant_preserve = v[4]
+        s.transpose_st = v[5]; s.detune_cents = v[6]; s.mix = v[7]
+        s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LivePitchTune {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LivePitchTune, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let fp = e.formant
+        if lo == 0 {
+            rpt_tracker_flush(mut e.tracker)
+            e.voice_gate = denorm_guard(e.voice_gate)
+            if fp > 0.0 {
+                for b in 0..RPT_FORM_BANDS {
+                    e.f_in[b].flush()
+                    e.f_out_l[b].flush()
+                    e.f_out_r[b].flush()
+                    e.env_in[b] = denorm_guard(e.env_in[b])
+                    e.env_out[b] = denorm_guard(e.env_out[b])
+                    let g = clamp_f32((e.env_in[b] + 1.0e-4) / (e.env_out[b] + 1.0e-4), 0.35, 2.8)
+                    e.f_dg[b] = fp * (g - 1.0) * 0.45
+                }
+            }
+        }
+        let sr = e.rate.hz()
+        let dt = e.rate.dt_f32()
+        let inv_fq = 1.0 / RPT_FORM_Q
+        let af = e.a_fenv
+        let ag = e.a_gate
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let (f0, voiced) = rpt_tracker_push(mut e.tracker, 0.5 * (xl + xr))
+            let period: f64 = if voiced && f0 > 40.0 { sr / f0.to_f64() } else { 0.0 }
+            if voiced && f0 > 40.0 {
+                let midi = rpt_hz_to_midi(f0)
+                let snapped = rpt_quantize_midi(midi, e.mask, e.last_note, e.has_note)
+                if e.has_note && snapped == e.last_note {
+                    e.hold_s = std.f32.min(e.hold_s + dt, 2.0)
+                } else {
+                    e.last_note = snapped
+                    e.has_note = true
+                    e.hold_s = 0.0
+                }
+                let err = snapped.to_f32() - midi
+                let sustain = clamp_f32(e.hold_s * 4.0, 0.0, 1.0)
+                let eff_ms = e.retune_ms + e.humanize * sustain * 120.0
+                let want = clamp_f32(err + e.offset_st, -24.0, 24.0)
+                if eff_ms <= 0.05 {
+                    e.cur_shift_st = want
+                } else {
+                    let tau_s = eff_ms * 0.001
+                    let a = 1.0 - fast_exp(-dt / tau_s)
+                    e.cur_shift_st = e.cur_shift_st + a * (want - e.cur_shift_st)
+                }
+            } else {
+                e.hold_s = 0.0
+            }
+            let g_tgt: f32 = if voiced { 1.0 } else { 0.0 }
+            e.voice_gate = e.voice_gate + ag * (g_tgt - e.voice_gate)
+            let ratio = fast_exp2(e.cur_shift_st * (1.0 / 12.0)).to_f64()
+            let (sl, sr_o) = rpt_shifter_step(mut e.shifter, xl, xr, ratio, period)
+            let wl = sl
+            let wr = sr_o
+            if fp > 0.0 {
+                let dm = 0.5 * (dl + dr)
+                let add_l: f32 = 0.0
+                let add_r: f32 = 0.0
+                for b in 0..RPT_FORM_BANDS {
+                    let bi = (e.f_in[b].step_bp(dm) * inv_fq).abs()
+                    let bl = e.f_out_l[b].step_bp(sl) * inv_fq
+                    let br = e.f_out_r[b].step_bp(sr_o) * inv_fq
+                    let bo = 0.5 * (bl.abs() + br.abs())
+                    e.env_in[b] = e.env_in[b] + af * (bi - e.env_in[b])
+                    e.env_out[b] = e.env_out[b] + af * (bo - e.env_out[b])
+                    let dg = e.f_dg[b]
+                    add_l += bl * dg
+                    add_r += br * dg
+                }
+                wl = sl + add_l
+                wr = sr_o + add_r
+            }
+            // Unvoiced consonants/breaths pass through the latency-aligned dry path untouched.
+            let vg = e.voice_gate
+            let tuned_l = dl + vg * (wl - dl)
+            let tuned_r = dr + vg * (wr - dr)
+            if pass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else if mix >= 1.0 {
+                io.l[i] = arr_flush_out(tuned_l)
+                io.r[i] = arr_flush_out(tuned_r)
+            } else {
+                io.l[i] = arr_flush_out(dl * dry_g + tuned_l * mix)
+                io.r[i] = arr_flush_out(dr * dry_g + tuned_r * mix)
+            }
+        }
+    }
+
+    fn latency(e: LivePitchTune) -> u32 { e.lat.to_u32() }
+    fn tail_s(e: LivePitchTune) -> f32 { e.lat.to_f32() * e.rate.dt_f32() }
+}
