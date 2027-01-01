@@ -2,9 +2,21 @@
 
 All notable changes to `blood-sound` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Tanpura catalog wiring and expression (#164, thanks `@nrynss`, closes #77):** wired `tanpura`
+  (four-string drone with a physically modeled flat jawari bridge and cotton thread) into the main
+  catalog (209 to 210 instruments, 200 playable in `Piece`) with a stage seat and an original
+  two-round solo phrase. Replaced the single-pole 16 kHz rolloff with a fourth-order 15 kHz lowpass
+  ahead of the body split, split the per-string model into `pkg/sounds/synth/tanpura_string.blood`,
+  added `Bright`, `Pressure` (palm mute), and `Bend` (up to 2 semitones of tension glide) plus six
+  automatable `tanpura.*` parameters (`sa_key`, `first`, `jawari`, `pluck_at`, `body`, `gain_db`),
+  and tightened CLI argument validation in `labs/tanpura_lab.blood`.
+
 ## [0.3.0] - 2027-01-01
 
-Targets Blood `0.0.30`. Expands the engine to 210 catalog instruments across 11 families (200
+Targets Blood `0.0.30`. Expands the engine to 209 catalog instruments across 11 families (199
 playable in `Piece` and `catalog_render`, plus 10 `Score` synths), 240 procedural SFX presets
 across 27 categories, 16 drum kit styles (41 pieces), 130 `Chain` effects (119 compact 64-byte
 `Fx` variants plus 11 `FxExt`-only variants), 130 DAW plugins (31 instruments and 99 audio
@@ -58,11 +70,10 @@ chains, with no sampled notes.
   notes from C4 to B5, fitted from public domain recordings (parametric partial tables only). Each
   note keeps its own octave bloom, hard strokes start sharp and settle, and repeated strokes ring
   into each other, so it can roll (`StruckSpec.adds_up`).
-- **Tanpura (#107, thanks `@nrynss`):** `tanpura`, a four-string drone with a physically modeled
-  flat jawari bridge and cotton thread (`pkg/sounds/synth/tanpura.blood`), and `tanpura_lab`, fitted
-  from a CC0 1.0 recording (parametric scalars only). `Bright` tilts it, `Pressure` is a palm,
-  `Bend` changes the tension of a ringing string, and six `tanpura.*` parameters set Sa, the first
-  string, the jawari, the pluck point, the body and the gain.
+- **Tanpura (#107, thanks `@nrynss`):** standalone `Tanpura` four-string drone with a physically
+  modeled curved jawari bridge (`pkg/sounds/synth/tanpura.blood`) and `tanpura_lab`, fitted from a
+  CC0 1.0 recording (parametric scalars only). Kept outside the main catalog pending dedicated
+  catalog wiring.
 - **16 drum kit styles (#133, #151):** added 6 new `DrumKitStyle` voicings (`lofi_dusty`,
   `vintage_dry`, `breakbeat`, `afro_latin`, `industrial`, `dub_reggae`) across `DrumKit`, 3D stage
   routing, `lab drums`, and `Blood Drums` (10 to 16 styles, 41 pieces).

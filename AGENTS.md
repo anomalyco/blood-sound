@@ -27,7 +27,7 @@ Eleven workspace members: four `main`-free library packages and seven strict lea
 another member's `deps` cannot `provide { std.sys.Host }` in `main`):
 
 - `pkg/sounds/` (`sounds`, `namespace sounds`, `caps: []`): `core/`, `dsp/` (`fx/`, `room/`,
-  `data/`; 130 `Chain` FX), `phys/` (`piano/`, `electric/`, `foley/` with 240 `sfx_catalog` presets, `data/`), `synth/` (`atlas/`, `bass/`, `bowed/`, `drum/` with 16 kits / 41 pieces, `exciter/`, `experimental/`, `folk/`, `guitar/`, `heritage/`, `horn/`, `keys/`, `luthier/`, `mallet/`, `modern/`, `orch/`, `pluck/`, `poly/`, `reeds/`, `studio_keys/`, `texture/`, `vocal/`, `wind/`, `world/`, `data/`; 209 catalog instruments), `voice/` (11 `CleanPreset`s), `score/` (`speech/`, `CueSheet`, GM MIDI renderer), `tests/`.
+  `data/`; 130 `Chain` FX), `phys/` (`piano/`, `electric/`, `foley/` with 240 `sfx_catalog` presets, `data/`), `synth/` (`atlas/`, `bass/`, `bowed/`, `drum/` with 16 kits / 41 pieces, `exciter/`, `experimental/`, `folk/`, `guitar/`, `heritage/`, `horn/`, `keys/`, `luthier/`, `mallet/`, `modern/`, `orch/`, `pluck/`, `poly/`, `reeds/`, `studio_keys/`, `texture/`, `vocal/`, `wind/`, `world/`, `data/`; 210 catalog instruments), `voice/` (11 `CleanPreset`s), `score/` (`speech/`, `CueSheet`, GM MIDI renderer), `tests/`.
 - `pkg/sounds/io/` (`sounds.io`, `namespace sounds.io`, `caps: [.Fs]`): `io.blood` (`read_wav`,
   `write_wav`, `write_wav_mono`, `write_wav_i16`, `render_wav`, `render_loop_wav`, `load_kit_dir`).
 - `pkg/sounds/verify/` (`sounds.verify`, `namespace sounds.verify`, `caps: []`): QA, `ear/`,
