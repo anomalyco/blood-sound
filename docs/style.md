@@ -29,7 +29,7 @@ Read that first. This page covers only what is specific to blood-sound. Names co
 ## Visibility
 
 - Write `pub` or `priv` on every top-level item. **Checked.**
-- `pub` is a promise to callers. In Blood `0.0.29` a `priv fn Type.method` is visible only in its own
+- `pub` is a promise to callers. In Blood `0.0.30` a `priv fn Type.method` is visible only in its own
   file, so a type used across files sometimes needs `pub` methods. Prefer a free `priv fn` when
   sibling files are the only callers.
 - When an item is `pub` only for that reason, start its doc comment with `Internal:`.

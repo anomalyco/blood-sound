@@ -1,7 +1,7 @@
 # blood-sound: rules for agents
 
 Deterministic studio sound-design, physical-modeling synthesis, hybrid drum/synth racks, voice
-repair, and beat-synced score engine in pure Blood (`0.0.29`, pinned in `workspace.blood`).
+repair, and beat-synced score engine in pure Blood (`0.0.30`, pinned in `workspace.blood`).
 
 - **Commands:** `./scripts/sounds help`, `check [--release|--debug] [--skip-tests]` (defaults to `--release`),
   `pkg-smoke`, `load`, `lint`, `dag`, `test [--only PAT]`, `list`, `build <name>`, `render <example> [out.wav]`,
@@ -15,7 +15,7 @@ repair, and beat-synced score engine in pure Blood (`0.0.29`, pinned in `workspa
   `live-wasm [out.wasm]`, `plugins-build [flags]`, `plugins-install [--dry-run] [--dest <dir>]`.
   `scripts/sounds` is a 15-line bootstrap shim over `tools/sounds_ctl/` (`namespace sounds_ctl`,
   `priv` prefix `sc_`, zero dependency on `sounds`).
-- **Language:** Blood `0.0.29`. Use `@std.Json(...)` (not `@std.json.Attrs(...)`) on
+- **Language:** Blood `0.0.30`. Use `@std.Json(...)` (not `@std.json.Attrs(...)`) on
   `@derive(std.Json)` fields, and omit `default: true` when a field already has an `= ...`
   initializer. Write explicit `pub`/`priv` on every top-level item, `.len()` (not `.len`), brace
   closures `{ x => ... }`, and no trailing `;` on trait method declarations.
@@ -66,7 +66,7 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
   [docs/style.md](docs/style.md) and [docs/GLOSSARY.md](docs/GLOSSARY.md).
 - **Explicit visibility.** Zero bare top-level items (`^(fn|struct|enum|const|trait) `), enforced
   by `guards.blood`. Use free `priv fn` across sibling files because `priv fn Type.method` is
-  file-local in Blood `0.0.29` (and dot-calls on a `priv struct` are also file-local).
+  file-local in Blood `0.0.30` (and dot-calls on a `priv struct` are also file-local).
 - **Strict prefix-compile DAG.** `core < dsp < phys < synth < voice < score < tests`, tests
   included. Lower batches never import higher batches. `Batch "tests"` carries
   `marks: [.Test, .Leaf]`.

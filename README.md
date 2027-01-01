@@ -9,7 +9,7 @@
 
 > [!WARNING]
 > **blood-sound is early (`0.2.0`) and will change a lot, with no backward compatibility before `1.0`.**
-> It targets Blood `0.0.29`.
+> It targets Blood `0.0.30`.
 
 Physically modeled instruments, pianos, horns, guitars, synths, keyboard clicks, whooshes, foley,
 vocal repair, and effects. blood-sound synthesizes every note in code with no audio files and
@@ -45,9 +45,10 @@ result and draw it as a PNG without playing it.
 
 ## Requirements
 
-- **Blood `0.0.29`** ([release](https://github.com/anomalyco/blood/releases/tag/v0.0.29)), pinned in
+- **Blood `0.0.30`** ([release](https://github.com/anomalyco/blood/releases/tag/v0.0.30)), pinned in
   `workspace.blood`. `scripts/sounds` checks `BLOOD_BIN`, then `PATH`, then `~/.local/bin/blood`.
-- **Clang 16+ and `lld`** (plus `wasm-ld` for the WebAssembly build).
+- **Clang and `lld`** (Apple Clang 17+ on macOS arm64, Clang 18+ on Linux arm64, Clang 16+ on x86_64;
+  plus `wasm-ld` for the WebAssembly build).
 - **macOS on Apple Silicon** for `blood-piano` and `Blood Piano.app`; everything else also runs on
   Linux x86_64.
 

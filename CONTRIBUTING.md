@@ -2,7 +2,7 @@
 
 ## Running the Gate
 
-Install Blood `0.0.29` (pinned in `workspace.blood`) and run the workspace checks before opening a
+Install Blood `0.0.30` (pinned in `workspace.blood`) and run the workspace checks before opening a
 pull request:
 
 ```sh
