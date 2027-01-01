@@ -14,6 +14,16 @@ All notable changes to `blood-sound` are documented in this file.
   automatable `tanpura.*` parameters (`sa_key`, `first`, `jawari`, `pluck_at`, `body`, `gain_db`),
   and tightened CLI argument validation in `labs/tanpura_lab.blood`.
 
+### Changed
+- **One breath over slurs and trills:** on `concert_flute`, `clarinet`, `oboe`, and `piccolo`, a
+  slurred note now takes over the color and breath noise that are sounding and relaxes to its own in
+  about 0.3 s (`WindProfile.breath_carry`, `breath_carry_s`), keeps the attack curve running, and
+  lets the pressure follow a new velocity in 0.12 s (`breath_lag_s`). Trills no longer alternate
+  between two tone colors, and no two turns are alike. Separated notes are unchanged, and so are
+  the instruments built on `woodwind_profile`, which can opt in.
+- **Livelier `piccolo` held notes:** a breath vibrato whose depth wanders within a note, a fuller
+  swell, and a softer release (52 to 85 ms).
+
 ## [0.3.0] - 2027-01-01
 
 Targets Blood `0.0.30`. Expands the engine to 209 catalog instruments across 11 families (199
