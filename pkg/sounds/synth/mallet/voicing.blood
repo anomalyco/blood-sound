@@ -1,0 +1,199 @@
+/// Parametric post-decode `ArmTable` conditioning helpers.
+/// All table transforms run strictly in `prepare` (outside the zero-alloc audio kernel).
+/// Zero raw PCM, pure Blood, `caps: []`.
+namespace sounds
+
+/// Target components for [[arm_tbl_eq_band]].
+@derive(Copy, Eq, Show)
+priv enum ArmEqScope {
+    ModesOnly
+    ModesAndAtoms
+    All
+}
+
+/// Smooth log-Gaussian bell EQ applied to non-fixed modes (and optionally atoms and 48-band
+/// residual noise) of `t` centered at `center_hz` with standard deviation `width_oct` octaves.
+/// When `max_t60_s > 0`, only modes with `t60 <= max_t60_s` are scaled.
+priv fn arm_tbl_eq_band(
+    mut t: ArmTable, center_hz: f32, width_oct: f32, gain_db: f32,
+    max_t60_s: f32, scope: ArmEqScope,
+) {
+    let include_atoms = scope is .ModesAndAtoms || scope is .All
+    let include_noise = scope is .All
+    if gain_db.abs() < 0.01 || center_hz <= 15.0 || width_oct <= 0.02 { return }
+    let inv_w = 1.0 / width_oct
+    let nm = t.mode.len() / 9
+    for i in 0..nm {
+        if t.mode_fixed[i] != 0u8 { continue }
+        let hz = t.mode[i * 9]
+        if hz <= 12.0 { continue }
+        if max_t60_s > 0.0 && t.mode[i * 9 + 2] > max_t60_s { continue }
+        let d = std.f32.log2(hz / center_hz) * inv_w
+        if d.abs() > 3.5 { continue }
+        let w = fast_exp(-0.5 * d * d)
+        t.mode[i * 9 + 1] = t.mode[i * 9 + 1] * db_to_lin(gain_db * w)
+    }
+    if include_atoms {
+        let na = t.atom.len() / 7
+        for i in 0..na {
+            if t.atom_fixed[i] != 0u8 { continue }
+            let hz = t.atom[i * 7 + 1]
+            if hz <= 12.0 { continue }
+            let d = std.f32.log2(hz / center_hz) * inv_w
+            if d.abs() > 3.5 { continue }
+            let w = fast_exp(-0.5 * d * d)
+            t.atom[i * 7 + 3] = t.atom[i * 7 + 3] * db_to_lin(gain_db * w)
+        }
+    }
+    if include_noise {
+        arm_tbl_eq_noise_band(mut t, center_hz, width_oct, gain_db)
+    }
+}
+
+/// Smooth log-Gaussian bell EQ applied strictly to the 48-band residual noise envelope of `t`.
+priv fn arm_tbl_eq_noise_band(mut t: ArmTable, center_hz: f32, width_oct: f32, gain_db: f32) {
+    if gain_db.abs() < 0.01 || center_hz <= 15.0 || width_oct <= 0.02 { return }
+    let inv_w = 1.0 / width_oct
+    for b in 0..ARM_BANDS {
+        let hz = arm_band_hz(b).to_f32()
+        let d = std.f32.log2(std.num.max(20.0, hz) / center_hz) * inv_w
+        if d.abs() > 3.5 { continue }
+        let dg = gain_db * fast_exp(-0.5 * d * d)
+        for l in 0..t.layers.len() {
+            let base = l * ARM_BANDS * ARM_KNOTS + b * ARM_KNOTS
+            for k in 0..ARM_KNOTS {
+                let db = t.noise[base + k]
+                if db > -140.0 {
+                    t.noise[base + k] = clamp_f32(db + dg, -145.0, 20.0)
+                }
+            }
+        }
+    }
+}
+
+/// Enforces clean, monotonic decay (and optional low-frequency roll-off) on residual noise bands
+/// below `max_hz` after `after_s`, removing held recording-room rumble plateaus (e.g. sub-150 Hz
+/// open-triangle room floor) without editing generated `data/` tables. Also caps stray sub-`max_hz`
+/// modal `t60` when `mode_t60_cap_s > 0`.
+priv fn arm_tbl_decay_noise_and_cap_t60(
+    mut t: ArmTable, max_hz: f32, after_s: f32, decay_db_s: f32,
+    hp_db_per_oct: f32, mode_t60_cap_s: f32,
+) {
+    if max_hz <= 20.0 { return }
+    let t0 = std.num.max(0.0, after_s)
+    let rate_db = std.num.max(0.0, decay_db_s)
+    let slope = std.num.max(0.0, hp_db_per_oct)
+    for b in 0..ARM_BANDS {
+        let hz = arm_band_hz(b).to_f32()
+        if hz >= max_hz { continue }
+        let oct = std.f32.log2(max_hz / std.num.max(20.0, hz))
+        let att = slope * oct
+        for l in 0..t.layers.len() {
+            let base = l * ARM_BANDS * ARM_KNOTS + b * ARM_KNOTS
+            let prev_db: f32 = 20.0
+            let prev_t: f32 = 0.0
+            for k in 0..ARM_KNOTS {
+                let kt = arm_knot_s(k).to_f32()
+                let raw = t.noise[base + k]
+                let nd = if raw <= -140.0 { -145.0 } else { raw - att }
+                if k > 0 && kt > t0 && rate_db > 0.0 {
+                    let dt = kt - std.num.max(prev_t, t0)
+                    let cap = prev_db - rate_db * std.num.max(0.0, dt)
+                    if nd > cap { nd = cap }
+                }
+                nd = clamp_f32(nd, -145.0, 20.0)
+                t.noise[base + k] = nd
+                prev_db = nd
+                prev_t = kt
+            }
+        }
+    }
+    if mode_t60_cap_s > 0.001 || slope > 0.01 {
+        let nm = t.mode.len() / 9
+        for i in 0..nm {
+            let hz = t.mode[i * 9]
+            if hz > 0.0 && hz < max_hz {
+                if slope > 0.01 {
+                    let oct = std.f32.log2(max_hz / std.num.max(20.0, hz))
+                    t.mode[i * 9 + 1] = t.mode[i * 9 + 1] * db_to_lin(-slope * oct)
+                }
+                if mode_t60_cap_s > 0.001 && t.mode[i * 9 + 2] > mode_t60_cap_s {
+                    t.mode[i * 9 + 2] = mode_t60_cap_s
+                }
+            }
+        }
+    }
+}
+
+/// Smoothly pulls modal/atom inter-channel phase toward 0 by `phase_scale` in `[0, 1]` and
+/// clamps to `[-max_rad, +max_rad]`, while raising per-band noise `icc` toward `1.0` via
+/// `max(min_icc, 1 - (1 - icc) * icc_width)`. Also gently balances extreme L/R magnitude
+/// offsets when `bal_scale < 1.0`. Zero delay/allpass, so zero `L+R` comb notch.
+priv fn arm_tbl_narrow_stereo(
+    mut t: ArmTable, phase_scale: f32, max_rad: f64, icc_width: f32, min_icc: f32, bal_scale: f32,
+) {
+    if t.is_mono { return }
+    let ps = clamp_f64(phase_scale.to_f64(), 0.0, 1.5)
+    let mr = clamp_f64(max_rad, 0.0, std.f64.PI)
+    let bs = clamp_f64(bal_scale.to_f64(), 0.0, 1.0)
+    let nm = t.mode.len() / 9
+    for i in 0..nm {
+        let re = t.mode[i * 9 + 4].to_f64()
+        let im = t.mode[i * 9 + 5].to_f64()
+        let mag = std.f64.sqrt(re * re + im * im)
+        if mag <= 1.0e-9 { continue }
+        let ph = clamp_f64(std.f64.atan2(im, re) * ps, -mr, mr)
+        let nm_g = if bs < 0.999 { std.f64.pow(mag, bs) } else { mag }
+        let (sn, cs) = std.f64.sin_cos(ph)
+        t.mode[i * 9 + 4] = (nm_g * cs).to_f32()
+        t.mode[i * 9 + 5] = (nm_g * sn).to_f32()
+    }
+    let na = t.atom.len() / 7
+    for i in 0..na {
+        let re = t.atom[i * 7 + 5].to_f64()
+        let im = t.atom[i * 7 + 6].to_f64()
+        let mag = std.f64.sqrt(re * re + im * im)
+        if mag <= 1.0e-9 { continue }
+        let ph = clamp_f64(std.f64.atan2(im, re) * ps, -mr, mr)
+        let nm_g = if bs < 0.999 { std.f64.pow(mag, bs) } else { mag }
+        let (sn, cs) = std.f64.sin_cos(ph)
+        t.atom[i * 7 + 5] = (nm_g * cs).to_f32()
+        t.atom[i * 7 + 6] = (nm_g * sn).to_f32()
+    }
+    let iw = clamp_f32(icc_width, 0.0, 1.5)
+    for b in 0..ARM_BANDS {
+        let c = 1.0 - (1.0 - t.icc[b]) * iw
+        t.icc[b] = clamp_f32(std.num.max(min_icc, c), -0.35, 1.0)
+        if bs < 0.999 {
+            let l = t.left[b].to_f64(); let r = t.right[b].to_f64()
+            let avg = std.f64.sqrt(0.5 * (l * l + r * r))
+            t.left[b] = (avg + (l - avg) * bs).to_f32()
+            t.right[b] = (avg + (r - avg) * bs).to_f32()
+        }
+    }
+}
+
+/// Applies deterministic, mono-safe, zero-comb quadrature phase spread to overly coherent
+/// metallic-bar modes (`cos(phi) >= cos(max_rad) > 0`), restoring natural diffuse triangle
+/// stereo width without inverting polarity or causing `L+R` cancellation.
+priv fn arm_tbl_spread_metal_phase(mut t: ArmTable, min_hz: f32, target_rad: f64, max_rad: f64) {
+    if t.is_mono || target_rad <= 0.01 { return }
+    let tr = clamp_f64(target_rad, 0.0, 1.45)
+    let mr = clamp_f64(max_rad, tr, 1.55)
+    let nm = t.mode.len() / 9
+    for i in 0..nm {
+        let hz = t.mode[i * 9]
+        if hz < min_hz { continue }
+        let re = t.mode[i * 9 + 4].to_f64()
+        let im = t.mode[i * 9 + 5].to_f64()
+        let mag = std.f64.sqrt(re * re + im * im)
+        if mag <= 1.0e-9 { continue }
+        let ph0 = std.f64.atan2(im, re)
+        let sgn = if ph0 > 0.001 { 1.0 } else if ph0 < -0.001 { -1.0 } else if (i & 1u64) == 0u64 { 1.0 } else { -1.0 }
+        let ap = ph0.abs()
+        let np = if ap < tr { tr * (0.75 + 0.25 * (ap / tr)) } else { std.num.min(ap, mr) }
+        let (sn, cs) = std.f64.sin_cos(sgn * np)
+        t.mode[i * 9 + 4] = (mag * cs).to_f32()
+        t.mode[i * 9 + 5] = (mag * sn).to_f32()
+    }
+}

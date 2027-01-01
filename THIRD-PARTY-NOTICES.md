@@ -84,6 +84,25 @@ redistributed in this repository.
 
 Note: `MechKeyboard`, `WhooshSynth`, and `TactileSynth` (`pkg/sounds/phys/foley/`) store only compact scalar synthesis parameter presets (36 to 48 floats each, zero PCM or embedded data tables).
 
+### 1.1 Studio-Engine Parametric Tables (Drums, Percussion, and Mallets)
+
+The promoted studio-engine parametric tables for drums, percussion, and mallets add 34 files under
+`pkg/sounds/synth/data/` (zero raw PCM, zero granular fragments, zero per-sample residuals; fitted
+strictly from `train` splits; none of the source recordings are redistributed). Every source is
+CC0 1.0, CC BY 4.0, or unrestricted (UIowa MIS); no NC, SA, GPL, or CC Sampling Plus material is
+used.
+
+| Source / Corpus | File(s) | Attribution & Modification Note | License |
+| --- | --- | --- | --- |
+| [Naked Drums](https://github.com/sfzinstruments/WilkinsonAudio.NakedDrums) | `pkg/sounds/synth/data/drum_studio_{hat_closed,crash1,hat_open,china,snare2,ride}.blood`, `pkg/sounds/synth/data/drum_studio_{cal,debias,dynamics,space,spill}.blood` | Wilkinson Audio (SFZ port by kinwie). `train` split only (round-robins 1 to 4; round-robins 9 and 10 excluded). Modifications: transformed into parametric `HitTableV2` modal, transient-atom, noise-envelope, and calibration/dynamics/spill tables (zero raw PCM retained). | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [CrocellKit 1.1](https://drumgizmo.org/wiki/doku.php?id=kits:crocellkit) | `pkg/sounds/synth/data/drum_warm_{shells,cym}.blood` | DrumGizmo team / Crocell. `train` split only (8-piece transfer kit). Modifications: transformed into parametric `HitTableV2` modal, transient-atom, and noise-envelope tables (zero raw PCM retained). | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums) | `pkg/sounds/synth/data/drum_jazz_{cym,shells,aux}.blood` | Virtuosity Musical Instruments, Boston, MA; drummer Austin McMahon; Versilian Studios / SFZ community. `train` split only (15 overhead, 28 shell, 18 auxiliary takes), reduced to parametric `HitTableV2` tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [Karoryfer Swirly Drums](https://github.com/sfzinstruments/karoryfer.swirly-drums) | `pkg/sounds/synth/data/drum_jazz_brush.blood`, `pkg/sounds/synth/data/drum_jazz_brush_top.blood` | Karoryfer Samples (dry `train`-split takes only), reduced to parametric brush-strike and noise-envelope tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE) | `pkg/sounds/synth/data/ml_perc_{drums_a,drums_b,gest,t2}.blood` | Versilian Studios (Sam Hebert). `train` splits only; reduced to parametric tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL) | `pkg/sounds/synth/data/ml_{glockenspiel,hand_chimes,kalimba,timpani,tubular_bells,xylophone,perc_drums_a,perc_drums_b,perc_gest,perc_t1,perc_t2,perc_tri}.blood` | Versilian Studios and VCSL contributors. `train` splits only; reduced to parametric tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | `pkg/sounds/synth/data/ml_{marimba_lo,marimba_hi,vibraphone}.blood` | University of Iowa Electronic Music Studios (Lawrence Fritts). `train` splits only; reduced to parametric tables (zero raw PCM retained). | Unrestricted |
+| [Neil Bickford, *A Sampled Celesta* (2020)](https://gitlab.com/Nbickford/a-sampled-celesta) | `pkg/sounds/synth/data/ml_celesta.blood` | Neil Bickford (via [copyist-celesta](https://github.com/Digital-Defiance/copyist-celesta)). 17 `train`-split anchors, reduced to parametric modal/noise tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
 All four IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a

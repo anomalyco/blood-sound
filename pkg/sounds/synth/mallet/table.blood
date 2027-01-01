@@ -1,0 +1,575 @@
+/// Parametric stereo modal + transient-atom + 48-band long-tail noise table (`ArmTable`, format M4)
+/// for pitched mallets, bells, timpani, and orchestral/folk percussion (zero raw PCM samples).
+///
+/// Key advances over `StruckTable` and `HitTableV2`:
+/// - Full stereo per-mode amplitude/phase and 48-band ICC/balance (with exact mono fast path).
+/// - 48 log-spaced noise bands spanning 45 Hz to 19.85 kHz across 20 knots from 0 ms to 10.5 s,
+///   packed two 0.5 dB bytes per `u16` (480 words per layer, 127.5 dB range).
+/// - Fine frequency coding (`hit_fine_code`: 0.01 Hz below 320 Hz, 0.217 cents above 320 Hz).
+/// - Per-mode `is_fixed` flag separating non-transposing wooden box/action/knock modes from
+///   pitched bar/plate/tube/membrane modes.
+/// - Fine pitch-drop coding (0.017-cent step below 20% for subtle membrane tension settling)
+///   and extended per-mode attack/bloom (`0..28 s` for coupled-tube bloom and gong swell).
+/// - Per-layer exact measured fractional MIDI pitch for 2D `(midi, vel)` anchor selection.
+namespace sounds
+
+/// Format tag at word 0 of an encoded `ArmTable` (`"M4"`).
+priv const ARM_MAGIC: u16 = 0x4D34u16
+/// Log-spaced residual noise bands spanning 45 Hz to ~19.85 kHz.
+priv const ARM_BANDS: u64 = 48
+/// Dense-to-long log-spaced envelope knots per noise band (0 ms to 10.5 s).
+priv const ARM_KNOTS: u64 = 20
+/// Packed `u16` words of noise per layer (`ARM_BANDS * ARM_KNOTS / 2`).
+priv const ARM_NOISE_WORDS: u64 = 480
+/// Maximum damped stereo modes per layer (64 SIMD quads).
+priv const ARM_MAX_MODES: u64 = 256
+/// Maximum chirping (pitch-dropping) modes per layer (12 SIMD quads, stored first).
+priv const ARM_MAX_CHIRP: u64 = 48
+/// Maximum phase-coherent parametric transient atoms per layer (0..16 ms impact).
+priv const ARM_MAX_ATOMS: u64 = 24
+/// Table header words: 8 metadata words + 48 ICC + 48 L/R balance.
+priv const ARM_TABLE_HEAD: u64 = 104
+/// Per-layer header words before modes, atoms, and packed noise.
+priv const ARM_LAYER_HEAD: u64 = 12
+/// Words per mode: hz, amp+fixed, t60, phase_l, r_db, r_phase, dp, tau_p, atk.
+priv const ARM_MODE_WORDS: u64 = 9
+/// Words per transient atom: t0_us, hz, t60_10us, amp+fixed, phase_l, r_db, r_phase.
+priv const ARM_ATOM_WORDS: u64 = 7
+/// Causal attack time constant (seconds) for transient atoms (prevents 1-sample step clicks).
+priv const ARM_ATOM_ATK_S: f64 = 0.00008
+/// Bit flag in mode/atom amplitude word marking a fixed-frequency body/action component.
+priv const ARM_FIXED_BIT: u16 = 0x8000u16
+
+priv const ARM_QUADS: u64 = 64
+priv const ARM_CQUADS: u64 = 12
+priv const ARM_NQUADS: u64 = 12
+priv const ARM_FAST_STEP: u32 = 4u32
+priv const ARM_SLOW_STEP: u32 = 16u32
+priv const ARM_LN1000: f64 = 6.907755278982137
+priv const ARM_LOG2_10_OVER_20: f32 = 0.16609640474436813
+priv const ARM_DENORM: f32 = 1.0e-18
+priv const ARM_KNOT_MS: [f32; 20] = [
+    0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 28.0, 50.0, 90.0,
+    160.0, 280.0, 480.0, 820.0, 1400.0, 2300.0, 3600.0, 5400.0, 7600.0, 10500.0,
+]
+
+/// Center frequency (Hz) of `ArmTable` noise band `b` (`0..48`, 45 Hz to 19.85 kHz).
+priv fn arm_band_hz(b: u64) -> f64 { 45.0 * std.f64.pow(2.0, b.to_f64() / 5.35) }
+
+/// Time (seconds) of `ArmTable` noise envelope knot `k` (`0..20`, 0 to 10.5 s).
+priv fn arm_knot_s(k: u64) -> f64 {
+    let i = std.num.min(k, ARM_KNOTS - 1)
+    ARM_KNOT_MS[i].to_f64() * 0.001
+}
+
+/// Q of each of the two cascaded SVF band-pass stages for band `b`, pre-warped near Nyquist.
+priv fn arm_band_q(b: u64, rate: SampleRate) -> f64 {
+    let a = std.f64.PI * std.num.min(0.47, arm_band_hz(b) / rate.hz())
+    let t = std.f64.tan(a)
+    std.num.max(0.35, 5.1 * t / (a * (1.0 + t * t)))
+}
+
+/// Encodes fractional pitch-drop `dp`: 1e-5 steps below 0.20, then 1e-4 steps up to 4.75.
+priv fn arm_dp_code(dp: f64) -> u16 {
+    if dp <= 0.0 { return 0u16 }
+    let x = if dp < 0.20 { dp * 100000.0 } else { 20000.0 + (dp - 0.20) * 10000.0 }
+    std.f64.round(clamp_f64(x, 0.0, 65535.0)).to_u16()
+}
+
+/// Decodes fractional pitch-drop from [[arm_dp_code]].
+priv fn arm_code_dp(code: u16) -> f64 {
+    let x = code.to_f64()
+    if x < 20000.0 { x * 1.0e-5 } else { 0.20 + (x - 20000.0) * 1.0e-4 }
+}
+
+/// Encodes per-mode attack/bloom time constant (seconds): 0 = instant, 0.05 ms steps to 0.5 s,
+/// then 0.5 ms steps up to 28.2 s.
+priv fn arm_atk_code(atk_s: f64) -> u16 {
+    if atk_s <= 0.00004 { return 0u16 }
+    let x = if atk_s < 0.5 { atk_s * 20000.0 } else { 10000.0 + (atk_s - 0.5) * 2000.0 }
+    std.f64.round(clamp_f64(x, 1.0, 65535.0)).to_u16()
+}
+
+/// Decodes per-mode attack/bloom time constant (seconds) from [[arm_atk_code]].
+priv fn arm_code_atk(code: u16) -> f64 {
+    if code == 0u16 { return 0.0 }
+    let x = code.to_f64()
+    if x < 10000.0 { x * 0.00005 } else { 0.5 + (x - 10000.0) * 0.0005 }
+}
+
+@derive(Copy)
+priv struct ArmLayer {
+    vel: f32 = 0.8
+    loud_db: f32 = -24.0
+    key: f32 = 0.0
+    n_chirp: u64 = 0
+    rr_pitch: f32 = 0.0008
+    rr_amp: f32 = 0.04
+    rr_decay: f32 = 0.025
+    shimmer_amt: f32 = 0.0
+    shimmer_hz: f32 = 12.0
+    wire_mix: f32 = 0.0
+    wire_dens: f32 = 0.25
+}
+
+/// Decoded parametric M4 table for one pitched anchor or percussion articulation.
+priv struct ArmTable {
+    key_midi: f32 = 0.0
+    is_mono: bool = false
+    modes: u64 = 0
+    atoms: u64 = 0
+    layers: Vec<ArmLayer> = []
+    /// 9 floats per mode: hz, amp_l, t60, phase_turns, xr, xi, dp, tau_p, atk_s.
+    mode: Vec<f32> = []
+    /// 1 byte per mode: 1 if fixed-frequency body/action mode, 0 if pitched.
+    mode_fixed: Vec<u8> = []
+    /// 7 floats per atom: t0_s, hz, t60_s, amp_l, phase_turns, xr, xi.
+    atom: Vec<f32> = []
+    /// 1 byte per atom: 1 if fixed-frequency, 0 if pitched.
+    atom_fixed: Vec<u8> = []
+    /// `layers * ARM_BANDS * ARM_KNOTS` noise levels in dB (`b * 20 + k`).
+    noise: Vec<f32> = []
+    icc: [f32; 48] = [1.0; 48]
+    left: [f32; 48] = [1.0; 48]
+    right: [f32; 48] = [1.0; 48]
+}
+
+/// Empty `ArmTable` that renders silence.
+priv fn arm_tbl_empty() -> ArmTable { ArmTable {} }
+
+/// Whether the table holds zero decoded layers.
+priv fn arm_tbl_is_empty(t: ArmTable) -> bool { t.layers.is_empty() }
+
+/// Nominal measured MIDI pitch (0 for unpitched percussion).
+priv fn arm_tbl_key(t: ArmTable) -> f32 { t.key_midi }
+
+/// Number of velocity/round-robin layers in `t`.
+priv fn arm_tbl_layer_count(t: ArmTable) -> u64 { t.layers.len() }
+
+/// Normalized velocity of layer `i` (0 if out of range).
+priv fn arm_tbl_layer_vel(t: ArmTable, i: u64) -> f32 {
+    if i < t.layers.len() { t.layers[i].vel } else { 0.0 }
+}
+
+/// Measured fractional MIDI pitch of layer `i` (falls back to table key).
+priv fn arm_tbl_layer_key(t: ArmTable, i: u64) -> f32 {
+    if i < t.layers.len() && t.layers[i].key > 0.0 { t.layers[i].key } else { t.key_midi }
+}
+
+/// Decodes a flat `u16` slice produced by `arm_encode_table`.
+priv fn arm_tbl_decode(raw: [u16]) -> ArmTable {
+    let t = ArmTable {}
+    if raw.len() < ARM_TABLE_HEAD || raw[0] != ARM_MAGIC { return t }
+    let nl = raw[1].to_u64()
+    let raw_m = raw[2].to_u64()
+    let raw_a = raw[3].to_u64()
+    let step = ARM_LAYER_HEAD + raw_m * ARM_MODE_WORDS + raw_a * ARM_ATOM_WORDS + ARM_NOISE_WORDS
+    if nl == 0 || raw.len() < ARM_TABLE_HEAD + nl * step { return t }
+    t.key_midi = raw[4].to_f32() * 0.01
+    t.is_mono = (raw[5] & 1u16) != 0u16
+    t.modes = std.num.min(raw_m, ARM_MAX_MODES)
+    t.atoms = std.num.min(raw_a, ARM_MAX_ATOMS)
+    for b in 0..ARM_BANDS {
+        if t.is_mono {
+            t.icc[b] = 1.0; t.left[b] = 1.0; t.right[b] = 1.0
+        } else {
+            t.icc[b] = clamp_f32(raw[8 + b].to_f32() * 0.01 - 1.0, -1.0, 1.0)
+            let r = db_to_lin(0.2 * (raw[56 + b].to_f32() - 500.0))
+            t.left[b] = std.f32.sqrt(2.0 * r / (1.0 + r))
+            t.right[b] = std.f32.sqrt(2.0 / (1.0 + r))
+        }
+    }
+    let n_nk = ARM_BANDS * ARM_KNOTS
+    t.mode = Vec.with_capacity(nl * t.modes * 9)
+    t.mode_fixed = Vec.with_capacity(nl * t.modes)
+    t.atom = Vec.with_capacity(nl * t.atoms * 7)
+    t.atom_fixed = Vec.with_capacity(nl * t.atoms)
+    t.noise = Vec.with_capacity(nl * n_nk)
+    for l in 0..nl {
+        let at = ARM_TABLE_HEAD + l * step
+        let top_db = (raw[at + 2].to_f32() - 400.0) * 0.25
+        let lkey = raw[at + 3].to_f32() * 0.01
+        let nc = std.num.min(raw[at + 4].to_u64(), std.num.min(t.modes, ARM_MAX_CHIRP))
+        t.layers.push(ArmLayer {
+            vel: clamp_f32(raw[at].to_f32() * 0.001, 0.0, 1.0),
+            loud_db: -0.1 * raw[at + 1].to_f32(),
+            key: if lkey > 0.0 { lkey } else { t.key_midi },
+            n_chirp: nc,
+            rr_pitch: clamp_f32(raw[at + 5].to_f32() * 1.0e-5, 0.0, 0.04),
+            rr_amp: clamp_f32(raw[at + 6].to_f32() * 0.005, 0.0, 0.45),
+            rr_decay: clamp_f32(raw[at + 7].to_f32() * 0.001, 0.0, 0.25),
+            shimmer_amt: clamp_f32(raw[at + 8].to_f32() * 0.001, 0.0, 1.0),
+            shimmer_hz: clamp_f32(raw[at + 9].to_f32() * 0.1, 0.5, 120.0),
+            wire_mix: clamp_f32(raw[at + 10].to_f32() * 0.001, 0.0, 1.0),
+            wire_dens: clamp_f32(raw[at + 11].to_f32() * 0.001, 0.01, 1.0),
+        })
+        let mb = at + ARM_LAYER_HEAD
+        for m in 0..t.modes {
+            let q = mb + m * ARM_MODE_WORDS
+            let aw = raw[q + 1]
+            let is_fx = if (aw & ARM_FIXED_BIT) != 0u16 { 1u8 } else { 0u8 }
+            let ac = (aw & 0x7FFFu16).to_f32()
+            let hz = hit_fine_hz(raw[q]).to_f32()
+            let amp = if ac >= 1599.0 { 0.0 } else { db_to_lin(12.0 - 0.1 * ac) }
+            let (xr, xi) = if t.is_mono {
+                (1.0f32, 0.0f32)
+            } else {
+                let g = db_to_lin(0.1 * raw[q + 4].to_f32() - 50.0)
+                let (sn, cs) = std.f64.sin_cos(std.f64.TAU * raw[q + 5].to_f64() / 3600.0)
+                (g * cs.to_f32(), g * sn.to_f32())
+            }
+            t.mode.push(hz)
+            t.mode.push(amp)
+            t.mode.push(hit2_code_t60(raw[q + 2]).to_f32())
+            t.mode.push(raw[q + 3].to_f32() / 3600.0)
+            t.mode.push(xr)
+            t.mode.push(xi)
+            t.mode.push(arm_code_dp(raw[q + 6]).to_f32())
+            t.mode.push(std.num.max(0.0005, hit2_code_t60(raw[q + 7])).to_f32())
+            t.mode.push(arm_code_atk(raw[q + 8]).to_f32())
+            t.mode_fixed.push(is_fx)
+        }
+        let ab = mb + raw_m * ARM_MODE_WORDS
+        for a in 0..t.atoms {
+            let q = ab + a * ARM_ATOM_WORDS
+            let aw = raw[q + 3]
+            let is_fx = if (aw & ARM_FIXED_BIT) != 0u16 { 1u8 } else { 0u8 }
+            let ac = (aw & 0x7FFFu16).to_f32()
+            let amp = if ac >= 1599.0 { 0.0 } else { db_to_lin(12.0 - 0.1 * ac) }
+            let (xr, xi) = if t.is_mono {
+                (1.0f32, 0.0f32)
+            } else {
+                let g = db_to_lin(0.1 * raw[q + 5].to_f32() - 50.0)
+                let (sn, cs) = std.f64.sin_cos(std.f64.TAU * raw[q + 6].to_f64() / 3600.0)
+                (g * cs.to_f32(), g * sn.to_f32())
+            }
+            t.atom.push(raw[q].to_f32() * 1.0e-6)
+            t.atom.push(hit_fine_hz(raw[q + 1]).to_f32())
+            t.atom.push(std.num.max(0.0001, raw[q + 2].to_f32() * 1.0e-5))
+            t.atom.push(amp)
+            t.atom.push(raw[q + 4].to_f32() / 3600.0)
+            t.atom.push(xr)
+            t.atom.push(xi)
+            t.atom_fixed.push(is_fx)
+        }
+        let nb = ab + raw_a * ARM_ATOM_WORDS
+        for w in 0..ARM_NOISE_WORDS {
+            let pk = raw[nb + w]
+            let b0 = (pk & 0xFFu16).to_u64()
+            let b1 = ((pk >> 8) & 0xFFu16).to_u64()
+            t.noise.push(if b0 == 255 { -145.0 } else { top_db - 0.5 * b0.to_f32() })
+            t.noise.push(if b1 == 255 { -145.0 } else { top_db - 0.5 * b1.to_f32() })
+        }
+    }
+    t
+}
+
+/// Clamps each mode and atom R/L phase into `[-max_rad, +max_rad]` and floors `icc` at `min_icc`
+/// for mono-safe stereo playback while preserving interchannel magnitude ratio.
+priv fn arm_tbl_clamp_phase(mut t: ArmTable, max_rad: f64, min_icc: f32) {
+    if t.is_mono { return }
+    let mr = clamp_f64(max_rad, 0.0, std.f64.PI)
+    let nm = t.mode.len() / 9
+    for i in 0..nm {
+        let re = t.mode[i * 9 + 4].to_f64()
+        let im = t.mode[i * 9 + 5].to_f64()
+        let mag = std.f64.sqrt(re * re + im * im)
+        if mag <= 1.0e-9 { continue }
+        let ph = clamp_f64(std.f64.atan2(im, re), -mr, mr)
+        let (sn, cs) = std.f64.sin_cos(ph)
+        t.mode[i * 9 + 4] = (mag * cs).to_f32()
+        t.mode[i * 9 + 5] = (mag * sn).to_f32()
+    }
+    let na = t.atom.len() / 7
+    for i in 0..na {
+        let re = t.atom[i * 7 + 5].to_f64()
+        let im = t.atom[i * 7 + 6].to_f64()
+        let mag = std.f64.sqrt(re * re + im * im)
+        if mag <= 1.0e-9 { continue }
+        let ph = clamp_f64(std.f64.atan2(im, re), -mr, mr)
+        let (sn, cs) = std.f64.sin_cos(ph)
+        t.atom[i * 7 + 5] = (mag * cs).to_f32()
+        t.atom[i * 7 + 6] = (mag * sn).to_f32()
+    }
+    for b in 0..ARM_BANDS {
+        if t.icc[b] < min_icc { t.icc[b] = min_icc }
+    }
+}
+
+/// Per-strike voicing and physical-layer parameters for `ArmVoice`.
+priv struct ArmStrike {
+    vel: f32 = 0.8
+    seed: u64 = 1
+    /// Explicit layer index (`< 0` selects by velocity).
+    layer_idx: i32 = -1
+    /// Pitch ratio applied to non-fixed modes and atoms.
+    tune: f32 = 1.0
+    /// Nominal fundamental Hz (for overtone/Hertzian and coupled-tube tuning; 0 if unpitched).
+    f0_hz: f32 = 0.0
+    /// Mode and noise decay-time multipliers.
+    ring: f32 = 1.0
+    tail: f32 = 1.0
+    /// Linear gains on pitched modes, fixed body modes, residual noise, and 0..10 ms attack.
+    body: f32 = 1.0
+    fixed_gain: f32 = 1.0
+    air: f32 = 1.0
+    snap: f32 = 1.0
+    /// Spectral tilt around `tilt_pivot_hz` (dB/octave), plus velocity-delta darkening/brightening.
+    tilt: f32 = 0.0
+    tilt_pivot_hz: f32 = 500.0
+    dark_db: f32 = 4.0
+    bright_db: f32 = 3.0
+    /// Hertzian overtone lift (dB) applied to modes above `1.8 * f0_hz` (e.g. 4f0/10f0 bar modes).
+    overtone_db: f32 = 0.0
+    /// Extra decay multiplier for upper overtones (`f > 1.8 * f0_hz`).
+    overtone_ring: f32 = 1.0
+    /// Extra modal-only overtone lift (dB per unit `max(0, vel - layer.vel)`) when extrapolating upward.
+    dv_ot_db: f32 = 0.0
+    /// When true, use the chosen layer's noise envelope directly (no cross-layer noise blend).
+    noise_pick: bool = false
+    /// When true, route this voice's 48-band noise envelope into a shared ArmpSharedNoise bank.
+    shared_noise: bool = false
+    /// Strike position in `[0, 1]` (`0.5` = nominal, `0` = dead center, `1` = toward node/edge).
+    place: f32 = 0.5
+    /// Target output level at `vel = 0.9` and dynamic span (dB).
+    level_db: f32 = -20.0
+    dyn_db: f32 = 24.0
+    /// Low-velocity knee threshold and extra slope (dB/unit below threshold).
+    low_knee_vel: f32 = 0.18
+    low_knee_db: f32 = 24.0
+    /// Lower octave clamp for `vel_tilt < 0` (`0.0` avoids boosting LF rumble on soft hits).
+    dark_lo_oct: f32 = -4.0
+    /// Round-robin variation scale (`0` = exact fit, `1` = natural).
+    rr_scale: f32 = 0.6
+    /// Pitch-drop scale (`1` = fitted; `>1` stronger tension bend on hard hits).
+    chirp_scale: f32 = 1.0
+    /// Extra synthetic pitch-drop added to low modes (fraction, e.g. 0.015 = +26 cents).
+    extra_dp: f32 = 0.0
+    extra_tau_s: f32 = 0.08
+    /// Stereo width scale (`0` = mono, `1` = as fitted) and pan in `[-1, 1]`.
+    width: f32 = 1.0
+    pan: f32 = 0.0
+    /// Optional coupled Helmholtz resonator tube/box (0 = off).
+    tube_mix: f32 = 0.0
+    tube_q: f32 = 14.0
+    tube_ratio: f32 = 1.0
+    /// Optional rotating-disc motor (vibraphone): modulates tube & low-mode branch, not click.
+    motor_hz: f32 = 0.0
+    motor_depth: f32 = 0.0
+    motor_phase: f32 = 0.0
+    /// Optional slow acoustic doublet-beating AM on long modes (0 = off).
+    beat_amt: f32 = 0.0
+    beat_hz: f32 = 0.85
+    /// Optional nonlinear low-to-high shimmer bloom (gong, 0 = off).
+    bloom_nl: f32 = 0.0
+    bloom_tau_s: f32 = 0.55
+    /// Optional synthetic Hertzian contact click (linear amp relative to strike gain, 0 = off).
+    click_amp: f32 = 0.0
+    click_hz: f32 = 2400.0
+    click_q: f32 = 1.8
+    click_ms: f32 = 2.5
+    /// Optional synthetic felt-hammer/key-bed thump (0 = off).
+    thump_amp: f32 = 0.0
+    thump_hz: f32 = 145.0
+    thump_ms: f32 = 18.0
+    /// Scales sparse velvet noise excitation (1 = as fitted).
+    wire_scale: f32 = 1.0
+    /// Minimum noise tail decay rate past the last knot (dB per last-segment span).
+    tail_fall_db: f32 = -6.0
+    /// Optional smooth onset micro-ramp in seconds (0 = exact fitted phase).
+    micro_atk_s: f32 = 0.0
+    /// Residual noise PSD gate threshold (dB); `-138` avoids hard-gating quiet `pp` tails.
+    noise_floor_db: f32 = -138.0
+}
+
+/// Shared rate-prepared 48-band SVF filter coefficients and warm-state RMS for `ArmVoice`.
+priv struct ArmBank {
+    rate: SampleRate = SampleRate.studio()
+    c1: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    c2: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    c3: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    warm: [simd<f32, 4>; 24] = [std.simd.f32x4.splat(0.0); 24]
+    unit: [f32; 48] = [0.0; 48]
+    fast_end: u32 = 1152u32
+    atom_ad: f32 = 0.77
+}
+
+/// Runtime state of one sounding transient atom.
+@derive(Copy)
+priv struct ArmAtom {
+    t0: u32 = 0u32
+    end: u32 = 0u32
+    re: f32 = 0.0
+    im: f32 = 0.0
+    rc: f32 = 0.0
+    rs: f32 = 0.0
+    xr: f32 = 1.0
+    xi: f32 = 0.0
+    am: f32 = 1.0
+}
+
+/// Fixed-storage, zero-allocation state of one sounding `ArmTable` voice.
+priv struct ArmVoice {
+    live: bool = false
+    wide: bool = false
+    noise_on: bool = false
+    shared_noise: bool = false
+    n: u32 = 0u32
+    seed: u64 = 1
+    quads: u64 = 0
+    cquads: u64 = 0
+    chirp_end: u32 = 0u32
+    atk_end: u32 = 0u32
+    re: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    im: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    rc: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    rs: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    xr: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    xi: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    am: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    ad: [simd<f32, 4>; 64] = [std.simd.f32x4.splat(0.0); 64]
+    ends: [u32; 64] = [0u32; 64]
+    // Base angular frequency, base decay radius, and fixed flag for live bend/damper updates.
+    m_w0: [f32; 256] = [0.0; 256]
+    m_rad: [f32; 256] = [0.0; 256]
+    m_fixed: [u8; 256] = [0u8; 256]
+    // Chirp state for first `cquads` quads.
+    c_dp: [f32; 48] = [0.0; 48]
+    c_dec4: [f32; 48] = [0.0; 48]
+    // Live bend and damping state.
+    bend: f32 = 1.0
+    applied_bend: f32 = 1.0
+    damp_rate: f32 = 0.0
+    applied_damp: f32 = 0.0
+    rel_rate: f32 = 0.0
+    rel_hf: f32 = 0.35
+    // Transient atoms.
+    atoms: u64 = 0
+    atom_end: u32 = 0u32
+    atom: [ArmAtom; 24] = [ArmAtom {}; 24]
+    // 48-band noise filters: 2 ch * 2 stages * 12 quads = 48 quads.
+    s1: [simd<f32, 4>; 48] = [std.simd.f32x4.splat(0.0); 48]
+    s2: [simd<f32, 4>; 48] = [std.simd.f32x4.splat(0.0); 48]
+    gain: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    slope: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    same: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(1.0); 12]
+    own: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    level: [f32; 960] = [-145.0; 960]
+    knot: [f32; 20] = [0.0; 20]
+    seg: u64 = 0
+    drop: f32 = 0.0
+    fall_per_s: f32 = 0.0
+    tail_fall_db: f32 = -6.0
+    noise_floor_db: f32 = -138.0
+    noise_mask: u16 = 0u16
+    noise_end: u32 = 0u32
+    // Sparse velvet + shimmer.
+    w_smooth: f32 = 1.0
+    w_velvet: f32 = 0.0
+    w_thresh: u32 = 0u32
+    w_scale: f32 = 0.0
+    sh_amt: f32 = 0.0
+    sh_ph: f32 = 0.0
+    sh_inc: f32 = 0.0
+    sh_g: [f32; 8] = [1.0; 8]
+    // Optional slow acoustic doublet-beating AM (per-quad deterministic offset).
+    beat_amt: f32 = 0.0
+    beat_ph: f32 = 0.0
+    beat_inc16: f32 = 0.0
+    beat_g: [f32; 8] = [1.0; 8]
+    // Optional coupled Helmholtz resonator tube & vibraphone rotating-disc motor.
+    tube_mix: f32 = 0.0
+    tube_l: RateSvf = RateSvf.new()
+    tube_r: RateSvf = RateSvf.new()
+    motor_depth: f32 = 0.0
+    motor_ph: f32 = 0.0
+    motor_inc: f32 = 0.0
+    motor_ap_l: RateAllpass1 = RateAllpass1.new(0.0)
+    motor_ap_r: RateAllpass1 = RateAllpass1.new(0.0)
+    // Optional nonlinear gong bloom (low-to-high energy transfer).
+    bloom_nl: f32 = 0.0
+    bloom_env: f32 = 0.0
+    bloom_atk: f32 = 0.0
+    bloom_dec: f32 = 0.9999
+    bloom_hp_l: RatePole = RatePole.new()
+    bloom_hp_r: RatePole = RatePole.new()
+    // Optional synthetic Hertzian contact click and felt-hammer thump.
+    click_env: f32 = 0.0
+    click_dec: f32 = 0.0
+    click_svf: RateSvf = RateSvf.new()
+    thump_env: f32 = 0.0
+    thump_dec: f32 = 0.0
+    thump_ph: f32 = 0.0
+    thump_inc: f32 = 0.0
+    // Optional micro-attack ramp, stereo width and pan.
+    matk: f32 = 1.0
+    matk_step: f32 = 0.0
+    width: f32 = 1.0
+    pan_l: f32 = 1.0
+    pan_r: f32 = 1.0
+    // Live brightness one-pole tilt (0 = bypass).
+    live_tilt: f32 = 0.0
+    tilt_lp_l: RatePole = RatePole.new()
+    tilt_lp_r: RatePole = RatePole.new()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arm_noise4(mut seed: u64) -> simd<f32, 4> {
+    let x = splitmix64_next(mut seed)
+    let s: f32 = 1.0 / 32768.0
+    let a0 = ((x & 0xFFFFu64).to_f32() - 32767.5) * s
+    let a1 = (((x >> 16) & 0xFFFFu64).to_f32() - 32767.5) * s
+    let a2 = (((x >> 32) & 0xFFFFu64).to_f32() - 32767.5) * s
+    let a3 = (((x >> 48) & 0xFFFFu64).to_f32() - 32767.5) * s
+    std.simd.f32x4.from_array([a0, a1, a2, a3])
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arm_velvet4(mut seed: u64, thresh: u32, scale: f32) -> simd<f32, 4> {
+    let out: [f32; 4] = [0.0; 4]
+    let x = splitmix64_next(mut seed)
+    let inv_t = 0.90 / std.num.max(1u32, thresh).to_f32()
+    for l in 0..4 {
+        let w = ((x >> (l * 16)) & 0xFFFFu64).to_u32()
+        let u = w & 0x7FFFu32
+        if u < thresh {
+            let sgn: f32 = if (w & 0x8000u32) != 0u32 { scale } else { -scale }
+            out[l] = sgn * (0.55 + u.to_f32() * inv_t)
+        }
+    }
+    std.simd.f32x4.from_array(out)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arm_bell(mut seed: u64) -> f32 {
+    (rng_bipolar(mut seed) + rng_bipolar(mut seed) + rng_bipolar(mut seed)) * 0.57735
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arm_contour(spot: u64, hz: f32) -> f32 {
+    let u = std.f32.log2(std.num.max(25.0, hz) / 100.0)
+    let p0 = ((spot & 0xFFFFu64).to_f32() / 65536.0) * 6.2831853
+    let p1 = (((spot >> 16) & 0xFFFFu64).to_f32() / 65536.0) * 6.2831853
+    let p2 = (((spot >> 32) & 0xFFFFu64).to_f32() / 65536.0) * 6.2831853
+    0.55 * std.f32.sin(1.9 * u + p0) + 0.30 * std.f32.sin(4.7 * u + p1) + 0.15 * std.f32.sin(9.3 * u + p2)
+}
+
+/// Computes an `f32` damped rotation `(rc, rs)` strictly guaranteed never to exceed unit radius.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arm_rot(rad: f64, w: f64) -> (f32, f32) {
+    let r = clamp_f64(rad, 0.0, 1.0 - 1.2e-7)
+    let (sn, cs) = std.f64.sin_cos(w)
+    let rc = (r * cs).to_f32()
+    let rs = (r * sn).to_f32()
+    let n2 = rc.to_f64() * rc.to_f64() + rs.to_f64() * rs.to_f64()
+    if n2 >= 1.0 - 1.0e-7 {
+        let k: f32 = 0.9999998
+        return (rc * k, rs * k)
+    }
+    (rc, rs)
+}
