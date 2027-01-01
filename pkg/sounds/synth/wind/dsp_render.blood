@@ -1,0 +1,323 @@
+/// Ramp/release helpers and zero-allocation 64-sample SIMD render loop for [[WindVoice]]
+/// (split from wind/dsp.blood to stay well under the 750-line budget).
+namespace sounds
+
+/// Advances continuous per-voice touch/bend ramps by one control step `dt`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arw_step_ramps(mut v: WindVoice) {
+    if v.press_ramping {
+        let d = v.press_ramp_to - v.press_to
+        if d.abs() <= v.press_ramp_step.abs() || v.press_ramp_step == 0.0 {
+            v.press_to = v.press_ramp_to; v.press_ramping = false
+        } else {
+            v.press_to += v.press_ramp_step
+        }
+    }
+    if v.vib_ramping {
+        let d = v.vib_ramp_to - v.touch_vib
+        if d.abs() <= v.vib_ramp_step.abs() || v.vib_ramp_step == 0.0 {
+            v.touch_vib = v.vib_ramp_to; v.vib_ramping = false
+        } else {
+            v.touch_vib += v.vib_ramp_step
+        }
+    }
+    if v.bright_ramping {
+        let d = v.bright_ramp_to - v.touch_bright
+        if d.abs() <= v.bright_ramp_step.abs() || v.bright_ramp_step == 0.0 {
+            v.touch_bright = v.bright_ramp_to; v.bright_ramping = false
+        } else {
+            v.touch_bright += v.bright_ramp_step
+        }
+    }
+    if v.cup_ramping {
+        let d = v.cup_ramp_to - v.touch_cup
+        if d.abs() <= v.cup_ramp_step.abs() || v.cup_ramp_step == 0.0 {
+            v.touch_cup = v.cup_ramp_to; v.cup_ramping = false
+        } else { v.touch_cup += v.cup_ramp_step }
+    }
+    if v.bend_step != 0.0 {
+        let d = v.bend_to - v.bend_st
+        if d.abs() <= v.bend_step.abs() {
+            v.bend_st = v.bend_to; v.bend_step = 0.0
+        } else {
+            v.bend_st += v.bend_step
+        }
+        let hz = v.nom_hz * fast_exp2(v.bend_st / 12.0)
+        arw_tune(mut v, hz)
+    }
+}
+
+/// Computes the two-stage release attenuation in dB (<= 0.0) at `rel_age` seconds:
+/// `20 * log10((1 - a2) * 10^(-r1*t/20) + a2 * 10^(-r2*t/20))`, strictly monotone and smooth.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arw_two_stage_rel_db(rel_age: f32, r1_db_s: f32, r2_db_s: f32, r2_db: f32) -> f32 {
+    let d1 = clamp_f32(-r1_db_s * rel_age, -120.0, 0.0)
+    if r2_db <= -80.0 { return d1 }
+    let a2 = clamp_f32(fast_exp2(r2_db * ARW_L2_DB), 0.0, 0.85)
+    let a1 = 1.0 - a2
+    let d2 = clamp_f32(-r2_db_s * rel_age, -120.0, 0.0)
+    let env = a1 * fast_exp2(d1 * ARW_L2_DB) + a2 * fast_exp2(d2 * ARW_L2_DB)
+    if env <= 1.0e-6 { return -120.0 }
+    20.0 * std.f32.log10(env)
+}
+
+/// Per-quantum oscillator and Horner-loop parameters for [[arw_render_block]] (56 bytes).
+@derive(Copy)
+priv struct ArwRenderOsc {
+    cr: f32 = 1.0
+    ci: f32 = 0.0
+    hr: f32 = 1.0
+    hi: f32 = 0.0
+    fm: f32 = 0.0
+    am: f32 = 0.0
+    growl: f32 = 0.0
+    late: f32 = 0.0
+    turn: f32 = 0.0
+    hcr: f32 = 1.0
+    hci: f32 = 0.0
+    sub05_d: f32 = 0.0
+    sub15_d: f32 = 0.0
+    active_g: u8 = 0u8
+    bw_on: bool = false
+    sub_on: bool = false
+    need_quad: bool = false
+}
+
+/// Per-quantum residual, jet, chiff, buzz, and hand-cup parameters for [[arw_render_block]] (48 bytes).
+@derive(Copy)
+priv struct ArwRenderFx {
+    rg1: f32 = 0.0
+    rg2: f32 = 0.0
+    rgn: f32 = 1.0
+    j_ps1: f32 = 0.0
+    j_ps2: f32 = 0.0
+    j_pn: f32 = 1.0
+    jet_d: f32 = 0.0
+    ch_d: f32 = 0.0
+    buzz_g: f32 = 0.0
+    cup_gain: f32 = 0.0
+    cup_drv: f32 = 0.0
+    rg_on: bool = false
+    jet_on: bool = false
+    ch_on: bool = false
+    cup_on: bool = false
+}
+
+/// Four-group pitch-synchronous residual gate coefficients (48 bytes).
+@derive(Copy)
+priv struct ArwPsync4 {
+    g1: [f32; 4] = [0.0; 4]
+    g2: [f32; 4] = [0.0; 4]
+    pn: [f32; 4] = [1.0; 4]
+}
+
+/// Sample-rate 64-frame SIMD synthesis loop for [[WindVoice]], split from [[arw_step]] to keep
+/// register pressure and instruction-cache footprint compact.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn arw_render_block(
+    mut v: WindVoice,
+    osc: ArwRenderOsc,
+    fx: ArwRenderFx,
+    air_d: [simd<f32, 4>; 8],
+    ps_lo: ArwPsync4,
+    ps_hi: ArwPsync4,
+) {
+    let z0 = std.simd.f32x4.splat(0.0)
+    let one4 = std.simd.f32x4.splat(1.0)
+    let two = std.simd.f32x4.splat(2.0)
+    let ps_min = std.simd.f32x4.splat(0.02)
+    let den = std.simd.f32x4.splat(ARW_DENORM)
+
+    let pcr_lo = std.simd.f32x4.from_array([v.note_ps_cr[0], v.note_ps_cr[1], v.note_ps_cr[2], v.note_ps_cr[3]])
+    let pcr_hi = std.simd.f32x4.from_array([v.note_ps_cr[4], v.note_ps_cr[5], v.note_ps_cr[6], v.note_ps_cr[7]])
+    let pci_lo = std.simd.f32x4.from_array([v.note_ps_ci[0], v.note_ps_ci[1], v.note_ps_ci[2], v.note_ps_ci[3]])
+    let pci_hi = std.simd.f32x4.from_array([v.note_ps_ci[4], v.note_ps_ci[5], v.note_ps_ci[6], v.note_ps_ci[7]])
+    let c2r_lo = pcr_lo * pcr_lo - pci_lo * pci_lo
+    let c2r_hi = pcr_hi * pcr_hi - pci_hi * pci_hi
+    let c2i_lo = two * pcr_lo * pci_lo
+    let c2i_hi = two * pcr_hi * pci_hi
+    let g1_lo = std.simd.f32x4.from_array(ps_lo.g1)
+    let g1_hi = std.simd.f32x4.from_array(ps_hi.g1)
+    let g2_lo = std.simd.f32x4.from_array(ps_lo.g2)
+    let g2_hi = std.simd.f32x4.from_array(ps_hi.g2)
+    let pn_lo = std.simd.f32x4.from_array(ps_lo.pn)
+    let pn_hi = std.simd.f32x4.from_array(ps_hi.pn)
+
+    let vja1 = if fx.jet_on { std.simd.f32x4.from_array(v.jet_a1) } else { z0 }
+    let vja2 = if fx.jet_on { std.simd.f32x4.from_array(v.jet_a2) } else { z0 }
+    let vjgw = if fx.jet_on { std.simd.f32x4.from_array(v.jet_gw) } else { z0 }
+    let vjg = if fx.jet_on { std.simd.f32x4.from_array(v.jet_g) } else { z0 }
+
+    let mag = 1.0 / std.f32.sqrt(std.num.max(1.0e-24, v.zr * v.zr + v.zi * v.zi))
+    let zr = v.zr * mag; let zi = v.zi * mag
+    let gm = 1.0 / std.f32.sqrt(std.num.max(1.0e-24, v.gr * v.gr + v.gi * v.gi))
+    let gr = v.gr * gm; let gi = v.gi * gm
+    let smg = if osc.sub_on { 1.0 / std.f32.sqrt(std.num.max(1.0e-24, v.sr_h * v.sr_h + v.si_h * v.si_h)) } else { 1.0 }
+    let srh = v.sr_h * smg; let sih = v.si_h * smg
+
+    let active_g = if osc.active_g.to_u64() > 48 { 48u64 } else { osc.active_g.to_u64() }
+    let bw_on = osc.bw_on
+    let sub_on = osc.sub_on
+    let need_quad = osc.need_quad
+    let jet_cur = v.jet_cur; let ch_cur = v.ch_cur
+    let sub05_cur = v.sub05_cur; let sub15_cur = v.sub15_cur
+    let jet_run = fx.jet_on || jet_cur > 1.0e-8
+    let ch_run = fx.ch_on || ch_cur > 1.0e-8
+    let ck_cr = v.ck_cr; let ck_ci = v.ck_ci
+    let ckr = v.ck_r; let cki = v.ck_i
+    let js1 = v.js1; let js2 = v.js2
+    let seed = v.seed
+    let jet_seed = v.jet_seed
+    let ch_seed = v.ch_seed
+    let buzz_seed = v.buzz_seed
+
+    for m in 0..ARW_STEP {
+        let xr = zr * osc.cr - zi * osc.ci; zi = zr * osc.ci + zi * osc.cr; zr = xr
+        if osc.growl > 0.0 {
+            let yr = gr * osc.hr - gi * osc.hi; gi = gr * osc.hi + gi * osc.hr; gr = yr
+            let eps = osc.fm * gr
+            let ur = zr - eps * zi; zi = zi + eps * zr; zr = ur
+        }
+        let qr = zr; let qi = zi
+        if osc.late > 0.0 {
+            v.beat += osc.turn
+            if v.beat >= 1.0 {
+                v.beat -= std.f32.floor(v.beat)
+                v.miss = [v.miss[1], osc.late * rng_bipolar(mut seed)]
+            }
+            let ms = v.miss[0] + v.beat * (v.miss[1] - v.miss[0])
+            qr = zr - ms * zi; qi = zi + ms * zr
+            let q2 = qr * qr + qi * qi
+            if q2 > 1.0e-24 { let qm = 1.0 / std.f32.sqrt(q2); qr *= qm; qi *= qm } else { qr = 1.0; qi = 0.0 }
+        }
+        let r2 = qr * qr - qi * qi; let i2 = 2.0 * qr * qi
+        let r3 = r2 * qr - i2 * qi; let i3 = r2 * qi + i2 * qr
+        let r4 = r2 * r2 - i2 * i2; let i4 = 2.0 * r2 * i2
+        let vr = std.simd.f32x4.splat(r4); let vi = std.simd.f32x4.splat(i4)
+        if bw_on {
+            if (m & 15u64) == 0u64 { h4_life_step_bw(mut v.life, mut seed) }
+            for bg in 0..H4_BW_GROUPS { v.life.bw_cur[bg] = v.life.bw_cur[bg] + v.life.bw_d[bg] }
+        }
+        let z2r = zr * zr - zi * zi; let z2i = 2.0 * zr * zi
+        let vzr = std.simd.f32x4.splat(zr); let vzi = std.simd.f32x4.splat(zi)
+        let vz2r = std.simd.f32x4.splat(z2r); let vz2i = std.simd.f32x4.splat(z2i)
+        let p1_lo = vzr * pcr_lo - vzi * pci_lo
+        let p2_lo = vz2r * c2r_lo - vz2i * c2i_lo
+        let pg_lo = std.simd.f32x4.to_array(std.simd.f32x4.max(ps_min, one4 + g1_lo * p1_lo + g2_lo * p2_lo) * pn_lo)
+        let p1_hi = vzr * pcr_hi - vzi * pci_hi
+        let p2_hi = vz2r * c2r_hi - vz2i * c2i_hi
+        let pg_hi = std.simd.f32x4.to_array(std.simd.f32x4.max(ps_min, one4 + g1_hi * p1_hi + g2_hi * p2_hi) * pn_hi)
+        let pg: [f32; 8] = [pg_lo[0], pg_lo[1], pg_lo[2], pg_lo[3], pg_hi[0], pg_hi[1], pg_hi[2], pg_hi[3]]
+
+        let mf = (m + 1).to_f32()
+        let t = std.simd.f32x4.splat(mf)
+        let hrr = z0; let hii = z0
+        let g = active_g
+        if bw_on {
+            let fh_v: [simd<f32, 4>; 4] = [
+                std.simd.f32x4.splat(pg_hi[0]),
+                std.simd.f32x4.splat(pg_hi[1]),
+                std.simd.f32x4.splat(pg_hi[2]),
+                std.simd.f32x4.splat(pg_hi[3]),
+            ]
+            while g > 0 {
+                g -= 1
+                let ax = ft_mul_add4(v.dr[g], t, v.ar[g])
+                let bx = ft_mul_add4(v.di[g], t, v.ai[g])
+                let bcc = ft_mul_add4(v.bw_dc[g], t, v.bw_c[g])
+                let bss0 = ft_mul_add4(v.bw_ds[g], t, v.bw_s[g])
+                let bss = if g >= 1 { bss0 * fh_v[g & 3u64] } else { bss0 }
+                let bi = if g < 16 { g } else { (g * 5 + 3) & 15u64 }
+                let bn_v = if (g & 16u64) == 0u64 { v.life.bw_cur[bi] } else { z0 - v.life.bw_cur[bi] }
+                let sc = ft_mul_add4(bss, bn_v, bcc)
+                ax = ax * sc; bx = bx * sc
+                let nr = ft_mul_add4(hrr, vr, ax) - hii * vi
+                hii = ft_mul_add4(hrr, vi, bx) + hii * vr
+                hrr = nr
+            }
+        } else {
+            while g > 0 {
+                g -= 1
+                let ax = ft_mul_add4(v.dr[g], t, v.ar[g])
+                let bx = ft_mul_add4(v.di[g], t, v.ai[g])
+                let nr = ft_mul_add4(hrr, vr, ax) - hii * vi
+                hii = ft_mul_add4(hrr, vi, bx) + hii * vr
+                hrr = nr
+            }
+        }
+        let pr = std.simd.f32x4.from_array([qr, r2, r3, r4])
+        let pi = std.simd.f32x4.from_array([qi, i2, i3, i4])
+        let tone = std.simd.f32x4.reduce_add(hrr * pr - hii * pi)
+        let quad = if need_quad { std.simd.f32x4.reduce_add(hrr * pi + hii * pr) } else { 0.0 }
+        if sub_on {
+            let nx = srh * osc.hcr - sih * osc.hci; sih = srh * osc.hci + sih * osc.hcr; srh = nx
+            let s15 = srh * zr - sih * zi
+            let smod = if bw_on { 0.72 + 0.35 * std.simd.f32x4.to_array(v.life.bw_cur[0])[0] } else { 1.0 }
+            tone += ((sub05_cur + osc.sub05_d * mf) * srh + (sub15_cur + osc.sub15_d * mf) * s15) * smod
+        }
+
+        let hiss: f32 = 0.0
+        for j in 0..H2_NGROUPS {
+            let y0 = h4_noise4(mut seed)
+            let c1 = v.nc1[j]; let c2 = v.nc2[j]; let c3 = v.nc3[j]
+            let i0 = j * 2
+            let s10 = v.ns1[i0]; let s20 = v.ns2[i0]
+            let v30 = y0 - s20
+            let v10 = ft_mul_add4(c1, s10, c2 * v30)
+            let v20 = s20 + ft_mul_add4(c2, s10, c3 * v30)
+            v.ns1[i0] = two * v10 - s10 + den
+            v.ns2[i0] = two * v20 - s20 + den
+            let i1 = i0 + 1
+            let s11 = v.ns1[i1]; let s21 = v.ns2[i1]
+            let v31 = v10 - s21
+            let v11 = ft_mul_add4(c1, s11, c2 * v31)
+            let v21 = s21 + ft_mul_add4(c2, s11, c3 * v31)
+            v.ns1[i1] = two * v11 - s11 + den
+            v.ns2[i1] = two * v21 - s21 + den
+            let gb = std.simd.f32x4.reduce_add(v11 * ft_mul_add4(air_d[j], t, v.n_air[j]))
+            hiss += gb * pg[j]
+        }
+        if fx.rg_on { hiss *= std.num.max(0.02, 1.0 + fx.rg1 * zr + fx.rg2 * z2r) * fx.rgn }
+        if jet_run {
+            let ju = h4_noise4(mut jet_seed)
+            let jv1 = ft_mul_add4(vja1, js1, vja2 * (ju - js2))
+            let jv2 = js2 + vjg * jv1
+            js1 = two * jv1 - js1 + den
+            js2 = two * jv2 - js2 + den
+            let jgate = std.num.max(0.05, 1.0 + fx.j_ps1 * zr + fx.j_ps2 * z2r) * fx.j_pn
+            hiss += std.simd.f32x4.reduce_add(jv1 * vjgw) * (jet_cur + fx.jet_d * mf) * jgate
+        }
+        if ch_run {
+            let cu = rng_bipolar(mut ch_seed) * 1.732
+            hiss += v.ch_svf.step_bp(cu) * (ch_cur + fx.ch_d * mf)
+        }
+        if fx.buzz_g > 0.0 {
+            let b_raw = (0.55 * r2 + 0.35 * r3 + 0.25 * r4) * (0.5 + 0.5 * rng_bipolar(mut buzz_seed))
+            tone += tone * fx.buzz_g * b_raw
+        }
+        if fx.cup_on {
+            if fx.cup_drv > 0.0 {
+                let x = tone * (1.0 + fx.cup_drv)
+                let ax = x + 0.14 * fx.cup_drv * x * x
+                tone = ax / (1.0 + 0.45 * fx.cup_drv * ax.abs())
+            }
+            let bp = v.cup_svf.step_bp(tone + 0.5 * hiss)
+            tone += bp * fx.cup_gain
+        }
+        let ncr = ckr * ck_cr - cki * ck_ci + den
+        cki = ckr * ck_ci + cki * ck_cr + den
+        ckr = ncr
+        let clk = std.simd.f32x4.reduce_add(ckr)
+        let gsh = 1.0 - osc.am * (0.5 - 0.5 * gr) * (1.0 + 0.25 * gi)
+        v.out_tone[m] = tone * gsh + clk
+        v.out_air[m] = hiss * gsh
+        if need_quad { v.out_quad[m] = quad * gsh }
+    }
+    v.seed = seed; v.jet_seed = jet_seed; v.ch_seed = ch_seed; v.buzz_seed = buzz_seed
+    v.zr = zr; v.zi = zi; v.gr = gr; v.gi = gi; v.sr_h = srh; v.si_h = sih
+    v.ck_r = ckr; v.ck_i = cki; v.js1 = js1; v.js2 = js2
+    v.ch_svf.flush(); v.cup_svf.flush()
+}
