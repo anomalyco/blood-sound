@@ -1,0 +1,400 @@
+/// Types, pan laws, sample-accurate automation evaluation, topological cycle detection, and exact
+/// integer-sample automatic plugin delay compensation (PDC) for [[MixerGraph]].
+namespace sounds
+
+/// Opaque handle identifying a strip node inside a [[MixerGraph]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    pub raw: u32
+}
+
+/// Role of a strip inside a [[MixerGraph]].
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Track
+    Bus
+    Return
+    Master
+}
+
+/// Center-compensated stereo pan law (`pan = 0.0` always yields `(1.0, 1.0)` so multi-bus routing
+/// stays at exact unity gain).
+@derive(Copy, Eq, Show)
+pub enum MixerPanLaw {
+    /// Equal-power sine/cosine law: center is `3.01 dB` below hard pan (matches `equal_power_pan`).
+    Minus3Db
+    /// Compromise law: center is `4.52 dB` below hard pan.
+    Minus4p5Db
+    /// Unity-center linear stereo balance (`(1, 0)` at `-1`, `(1, 1)` at `0`, `(0, 1)` at `+1`).
+    Linear
+}
+
+priv const MXG_INV_CENTER_4P5: f64 = 1.681792830507429
+
+/// Computes `(gain_l, gain_r)` for `pan` clamped to `[-1.0, +1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn MixerPanLaw.gains(law: MixerPanLaw, pan: f32) -> (f32, f32) {
+    let p = if std.f32.is_finite(pan) { clamp_f32(pan, -1.0, 1.0) } else { 0.0 }
+    if p == 0.0 { return (1.0, 1.0) }
+    match law {
+        .Minus3Db => {
+            let th = (p.to_f64() + 1.0) * (std.f64.PI * 0.25)
+            let (sn, cs) = std.f64.sin_cos(th)
+            let s2 = 1.4142135623730951
+            ((cs * s2).to_f32(), (sn * s2).to_f32())
+        }
+        .Minus4p5Db => {
+            let u = (p.to_f64() + 1.0) * 0.5
+            let th = u * (std.f64.PI * 0.5)
+            let (sn, cs) = std.f64.sin_cos(th)
+            let gl = std.f64.sqrt(std.f64.max(0.0, cs * (1.0 - u))) * MXG_INV_CENTER_4P5
+            let gr = std.f64.sqrt(std.f64.max(0.0, sn * u)) * MXG_INV_CENTER_4P5
+            (gl.to_f32(), gr.to_f32())
+        }
+        .Linear => {
+            if p < 0.0 { (1.0, 1.0 + p) } else { (1.0 - p, 1.0) }
+        }
+    }
+}
+
+/// Tap point along a strip's signal flow for an auxiliary send.
+@derive(Copy, Eq, Show)
+pub enum SendTap {
+    /// Before the strip's insert [[Chain]], fader, pan, and mute.
+    PreInsert
+    /// After the strip's insert [[Chain]], before fader, pan, and mute.
+    PreFader
+    /// After the strip's insert [[Chain]], fader, pan, and mute.
+    PostFader
+}
+
+/// One auxiliary send from a strip to `target` (typically a `Return` or `Bus` node).
+@derive(Copy, Eq, Show)
+pub struct SendSpec {
+    pub target: NodeId
+    pub gain_db: f32 = 0.0
+    pub pan: f32 = 0.0
+    pub tap: SendTap = .PostFader
+    pub enabled: bool = true
+}
+
+/// Automatable parameter on a [[MixerGraph]] strip.
+@derive(Copy, Eq, Show)
+pub enum AutoTarget {
+    GainDb
+    Pan
+    /// `>= 0.5` mutes the strip; `< 0.5` unmutes.
+    Mute
+    /// Gain in dB of send slot `index` on the strip.
+    SendGainDb(u32)
+}
+
+/// Interpolation curve between consecutive [[AutoPoint]]s on a [[MixerGraph]] lane.
+///
+/// Named distinctly from `dsp/automation.blood`'s `AutoCurve` (which serves `Studio` rack ramps).
+@derive(Copy, Eq, Show)
+pub enum MixerAutoCurve {
+    /// Hold the starting point's value until the next point's frame.
+    Step
+    /// Linear ramp between consecutive points.
+    Linear
+    /// Cubic smoothstep `u^2 * (3 - 2u)` between consecutive points.
+    Smooth
+}
+
+/// One frame-stamped automation breakpoint.
+@derive(Copy, Eq, Show)
+pub struct AutoPoint {
+    pub frame: u64
+    pub value: f32
+    pub curve: MixerAutoCurve = .Linear
+}
+
+/// Pre-sorted sample-accurate automation lane for one [[AutoTarget]].
+pub struct AutoLane {
+    pub target: AutoTarget
+    pub points: Vec<AutoPoint> = []
+}
+
+/// Per-block post-fader level snapshot for one [[MixerGraph]] strip.
+@derive(Copy, Eq, Show)
+pub struct StripMeter {
+    pub peak_l: f32 = 0.0
+    pub peak_r: f32 = 0.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+    pub clipped: bool = false
+}
+
+/// Maximum stereo peak of the last block in dBFS (`-120.0` for silence).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn StripMeter.peak_db(m: StripMeter) -> f32 {
+    let pk = if m.peak_l > m.peak_r { m.peak_l } else { m.peak_r }
+    lin_to_db(pk.to_f64())
+}
+
+/// Maximum stereo RMS of the last block in dBFS (`-120.0` for silence).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn StripMeter.rms_db(m: StripMeter) -> f32 {
+    let rm = if m.rms_l > m.rms_r { m.rms_l } else { m.rms_r }
+    lin_to_db(rm.to_f64())
+}
+
+/// Offline input buffer bound to a [[MixerGraph]] node for [[MixerGraph.render_stems]].
+pub struct MixerInput {
+    pub node: NodeId
+    pub audio: AudioBuffer
+}
+
+@derive(Copy, Eq)
+priv enum MxgEdgeKind {
+    Direct
+    Send(u32)
+    Sidechain
+}
+
+priv struct MxgEdge {
+    from: u32
+    to: u32
+    kind: MxgEdgeKind
+    delay: u32
+    line: DryLine
+}
+
+priv struct MxgNode {
+    name: str
+    kind: NodeKind
+    gain_db: f32
+    pan: f32
+    pan_law: MixerPanLaw
+    mute: bool
+    solo: bool
+    solo_safe: bool
+    polarity_invert: bool
+    chain: Chain
+    extra_latency: u32
+    output: Option<NodeId>
+    sends: Vec<SendSpec>
+    sidechain_from: Option<NodeId>
+    lanes: Vec<AutoLane>
+    cur_gain: f32
+    cur_pan: f32
+    in_lat: u32
+    out_lat: u32
+    meter: StripMeter
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mxg_db_to_lin(db: f32) -> f32 {
+    if !std.f32.is_finite(db) {
+        return if db > 0.0 { 1.0 } else { 0.0 }
+    }
+    if db <= -120.0 { 0.0 } else { db_to_lin(clamp_f32(db, -120.0, 24.0)) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mxg_sat_add_u32(a: u32, b: u32) -> u32 {
+    let s = a.to_u64() + b.to_u64()
+    if s > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { s.to_u32() }
+}
+
+priv fn mxg_sort_lane(mut lane: AutoLane) {
+    let n = lane.points.len()
+    for i in 1..n {
+        let cur = lane.points[i]
+        let j = i
+        while j > 0 && lane.points[j - 1].frame > cur.frame {
+            lane.points[j] = lane.points[j - 1]
+            j -= 1
+        }
+        lane.points[j] = cur
+    }
+}
+
+/// Evaluates a pre-sorted [[AutoLane]] at `frame` in `O(log n)` with zero allocations.
+@budget(max_heap_allocs: 0)
+priv fn mxg_eval_lane(pts: [AutoPoint], frame: u64, fallback: f32) -> f32 {
+    let n = pts.len()
+    if n == 0 { return fallback }
+    if frame <= pts[0].frame { return pts[0].value }
+    if frame >= pts[n - 1].frame { return pts[n - 1].value }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if pts[mid].frame <= frame { lo = mid } else { hi = mid - 1 }
+    }
+    let p0 = pts[lo]
+    if lo + 1 >= n || p0.curve == .Step { return p0.value }
+    let p1 = pts[lo + 1]
+    if p1.frame <= p0.frame { return p1.value }
+    let u = (frame - p0.frame).to_f64() / (p1.frame - p0.frame).to_f64()
+    let t = match p0.curve {
+        .Step => 0.0
+        .Linear => u
+        .Smooth => u * u * (3.0 - 2.0 * u)
+    }
+    (p0.value.to_f64() + (p1.value.to_f64() - p0.value.to_f64()) * t).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mxg_find_lane(lanes: [AutoLane], target: AutoTarget) -> Option<u64> {
+    for i in 0..lanes.len() {
+        if lanes[i].target == target && !lanes[i].points.is_empty() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct MxgRawEdge {
+    from: u32
+    to: u32
+    kind: MxgEdgeKind
+}
+
+/// Validates node references, computes deterministic Kahn topological order, and fails on any cycle.
+priv fn mxg_topo_sort(nodes: [MxgNode], mut raw_edges: Vec<MxgRawEdge>) -> Vec<u32> fails { SoundError } {
+    let n = nodes.len()
+    raw_edges.clear()
+    let in_deg: Vec<u32> = Vec.filled(n, 0u32)
+
+    for ui in 0..n {
+        let u = ui.to_u32()
+        if nodes[ui].output is .Some(dst) {
+            if dst.raw.to_u64() >= n {
+                fail sound_err("MixerGraph: output target node does not exist")
+            }
+            if dst.raw == u {
+                fail sound_err("MixerGraph: routing cycle detected (self output)")
+            }
+            raw_edges.push(MxgRawEdge { from: u, to: dst.raw, kind: .Direct })
+            in_deg[dst.raw.to_u64()] = in_deg[dst.raw.to_u64()] + 1u32
+        }
+        let sends = nodes[ui].sends.view_of()
+        for si in 0..sends.len() {
+            let dst = sends[si].target
+            if dst.raw.to_u64() >= n {
+                fail sound_err("MixerGraph: send target node does not exist")
+            }
+            if dst.raw == u {
+                fail sound_err("MixerGraph: routing cycle detected (self send)")
+            }
+            raw_edges.push(MxgRawEdge { from: u, to: dst.raw, kind: .Send(si.to_u32()) })
+            in_deg[dst.raw.to_u64()] = in_deg[dst.raw.to_u64()] + 1u32
+        }
+        if nodes[ui].sidechain_from is .Some(src) {
+            if src.raw.to_u64() >= n {
+                fail sound_err("MixerGraph: sidechain source node does not exist")
+            }
+            if src.raw == u {
+                fail sound_err("MixerGraph: routing cycle detected (self sidechain)")
+            }
+            raw_edges.push(MxgRawEdge { from: src.raw, to: u, kind: .Sidechain })
+            in_deg[ui] = in_deg[ui] + 1u32
+        }
+    }
+
+    let queue: Vec<u32> = Vec.with_capacity(n)
+    for ui in 0..n {
+        if in_deg[ui] == 0u32 { queue.push(ui.to_u32()) }
+    }
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        order.push(u)
+        for ei in 0..raw_edges.len() {
+            if raw_edges[ei].from == u {
+                let vi = raw_edges[ei].to.to_u64()
+                in_deg[vi] = in_deg[vi] - 1u32
+                if in_deg[vi] == 0u32 {
+                    queue.push(raw_edges[ei].to)
+                }
+            }
+        }
+    }
+    if order.len() < n {
+        fail sound_err("MixerGraph: routing cycle detected")
+    }
+    order
+}
+
+@inline
+priv fn mxg_edge_src_lat(nodes: [MxgNode], from: u32, kind: MxgEdgeKind) -> u32 {
+    let fi = from.to_u64()
+    if kind is .Send(si) {
+        if nodes[fi].sends[si.to_u64()].tap == .PreInsert {
+            return nodes[fi].in_lat
+        }
+    }
+    nodes[fi].out_lat
+}
+
+/// Groups `raw_edges` by destination node, computes exact path latencies, and allocates PDC lines.
+priv fn mxg_build_pdc(
+    mut nodes: Vec<MxgNode>,
+    order: [u32],
+    raw_edges: [MxgRawEdge],
+    pdc_enabled: bool,
+    mut edges: Vec<MxgEdge>,
+    mut in_start: Vec<u64>,
+    mut in_count: Vec<u64>,
+    mut ext_delays: Vec<DryLine>,
+) {
+    let n = nodes.len()
+    edges.clear()
+    in_start = Vec.filled(n, 0)
+    in_count = Vec.filled(n, 0)
+
+    // Group incoming edges contiguously by destination node `to`.
+    for ui in 0..n {
+        let start = edges.len()
+        in_start[ui] = start
+        let u = ui.to_u32()
+        for ei in 0..raw_edges.len() {
+            let re = raw_edges[ei]
+            if re.to == u {
+                edges.push(MxgEdge { from: re.from, to: re.to, kind: re.kind, delay: 0u32, line: DryLine.new() })
+            }
+        }
+        in_count[ui] = edges.len() - start
+    }
+
+    // Forward latency propagation in topological order across direct, send, and sidechain edges.
+    for oi in 0..order.len() {
+        let ui = order[oi].to_u64()
+        let max_in: u32 = 0u32
+        let s = in_start[ui]
+        let c = in_count[ui]
+        for ei in s..(s + c) {
+            let sl = mxg_edge_src_lat(nodes.view_of(), edges[ei].from, edges[ei].kind)
+            if sl > max_in { max_in = sl }
+        }
+        let own = mxg_sat_add_u32(nodes[ui].chain.latency(), nodes[ui].extra_latency)
+        nodes[ui].in_lat = max_in
+        nodes[ui].out_lat = mxg_sat_add_u32(max_in, own)
+    }
+
+    // Allocate exact integer-sample compensation delay lines on every shorter incoming edge.
+    ext_delays.clear()
+    for ui in 0..n {
+        let dl = DryLine.new()
+        let d = if pdc_enabled { nodes[ui].in_lat } else { 0u32 }
+        dl.prepare(d)
+        ext_delays.push(move dl)
+    }
+    for ei in 0..edges.len() {
+        let ti = edges[ei].to.to_u64()
+        let sl = mxg_edge_src_lat(nodes.view_of(), edges[ei].from, edges[ei].kind)
+        let d = if pdc_enabled && nodes[ti].in_lat > sl { nodes[ti].in_lat - sl } else { 0u32 }
+        edges[ei].delay = d
+        edges[ei].line.prepare(d)
+    }
+}

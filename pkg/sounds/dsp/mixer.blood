@@ -1,0 +1,690 @@
+/// Real-time-safe multi-track DAW routing graph (`MixerGraph`) with automatic integer-sample
+/// plugin delay compensation (PDC), sidechain key routing, pre/post-fader sends, solo-in-place
+/// with `solo_safe` returns, sample-accurate automation lanes, and offline stem rendering.
+namespace sounds
+
+priv const MXG_SMOOTH_MS: f32 = 5.0
+
+/// Multi-track stereo mixing graph. Build and call [[MixerGraph.prepare]] before invoking the
+/// zero-allocation [[MixerGraph.process_block]] loop.
+pub struct MixerGraph {
+    priv nodes: Vec<MxgNode>
+    priv master_id: NodeId
+    priv pdc_enabled: bool
+    priv prepared: bool
+    priv rate: SampleRate
+    priv smooth_a: f32
+    priv order: Vec<u32>
+    priv edges: Vec<MxgEdge>
+    priv in_start: Vec<u64>
+    priv in_count: Vec<u64>
+    priv ext_delays: Vec<DryLine>
+    priv in_bufs: Vec<StereoBlock>
+    priv pre_ins_bufs: Vec<StereoBlock>
+    priv post_ins_bufs: Vec<StereoBlock>
+    priv out_bufs: Vec<StereoBlock>
+    priv key_bufs: Vec<StereoBlock>
+    priv feeds_solo: Vec<bool>
+    priv has_solo_child: Vec<bool>
+    priv solo_muted: Vec<bool>
+}
+
+priv fn mxg_make_node(name: str, kind: NodeKind, output: Option<NodeId>) -> MxgNode {
+    MxgNode {
+        name: name.clone()
+        kind
+        gain_db: 0.0
+        pan: 0.0
+        pan_law: .Minus3Db
+        mute: false
+        solo: false
+        solo_safe: kind == .Return || kind == .Master
+        polarity_invert: false
+        chain: Chain.empty()
+        extra_latency: 0u32
+        output
+        sends: []
+        sidechain_from: .None
+        lanes: []
+        cur_gain: 1.0
+        cur_pan: 0.0
+        in_lat: 0u32
+        out_lat: 0u32
+        meter: StripMeter {}
+    }
+}
+
+/// Creates a [[MixerGraph]] containing a single `Master` node (returned by [[MixerGraph.master]]).
+pub fn MixerGraph.new() -> MixerGraph {
+    let master = mxg_make_node("Master", .Master, .None)
+    MixerGraph {
+        nodes: [move master]
+        master_id: NodeId { raw: 0u32 }
+        pdc_enabled: true
+        prepared: false
+        rate: SampleRate.studio()
+        smooth_a: 1.0
+        order: []
+        edges: []
+        in_start: []
+        in_count: []
+        ext_delays: []
+        in_bufs: []
+        pre_ins_bufs: []
+        post_ins_bufs: []
+        out_bufs: []
+        key_bufs: []
+        feeds_solo: []
+        has_solo_child: []
+        solo_muted: []
+    }
+}
+
+/// Returns the graph's `Master` [[NodeId]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.master(g: MixerGraph) -> NodeId { g.master_id }
+
+/// Number of nodes in the graph (including `Master`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.node_count(g: MixerGraph) -> u64 { g.nodes.len() }
+
+/// Adds a strip node (`Track`, `Bus`, or `Return`) routed to `Master` by default.
+/// `Return` nodes default to `solo_safe = true`. Passing `.Master` returns the existing master.
+pub fn MixerGraph.add_node(mut g: MixerGraph, name: str, kind: NodeKind) -> NodeId {
+    if kind == .Master { return g.master_id }
+    let id = NodeId { raw: g.nodes.len().to_u32() }
+    g.nodes.push(mxg_make_node(name, kind, .Some(g.master_id)))
+    g.prepared = false
+    id
+}
+
+/// Returns the display name of `node`, or `""` if out of range.
+pub fn MixerGraph.node_name(g: MixerGraph, node: NodeId) -> str {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].name.clone() } else { "" }
+}
+
+/// Enables or disables automatic plugin delay compensation (takes effect on next `prepare`).
+pub fn MixerGraph.set_pdc_enabled(mut g: MixerGraph, enabled: bool) {
+    g.pdc_enabled = enabled
+    g.prepared = false
+}
+
+/// True when automatic plugin delay compensation is enabled.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.pdc_enabled(g: MixerGraph) -> bool { g.pdc_enabled }
+
+/// Sets a strip's target fader gain in dB (`<= -120.0` is silence; smoothed in `process_block`).
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_gain_db(mut g: MixerGraph, node: NodeId, gain_db: f32) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].gain_db = gain_db }
+}
+
+/// Sets a strip's target stereo pan in `[-1.0, +1.0]` (smoothed in `process_block`).
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_pan(mut g: MixerGraph, node: NodeId, pan: f32) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() {
+        g.nodes[i].pan = if std.f32.is_finite(pan) { clamp_f32(pan, -1.0, 1.0) } else { 0.0 }
+    }
+}
+
+/// Sets a strip's [[MixerPanLaw]].
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_pan_law(mut g: MixerGraph, node: NodeId, law: MixerPanLaw) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].pan_law = law }
+}
+
+/// Sets a strip's mute state (silences direct output and post-fader sends; keeps pre-fader sends).
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_mute(mut g: MixerGraph, node: NodeId, mute: bool) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].mute = mute }
+}
+
+/// Sets a strip's solo-in-place state.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_solo(mut g: MixerGraph, node: NodeId, solo: bool) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].solo = solo }
+}
+
+/// Sets whether a strip stays audible when other strips are soloed (default `true` for `Return`).
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_solo_safe(mut g: MixerGraph, node: NodeId, solo_safe: bool) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].solo_safe = solo_safe }
+}
+
+/// Sets whether a strip inverts L/R polarity before its insert [[Chain]].
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_polarity_invert(mut g: MixerGraph, node: NodeId, invert: bool) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].polarity_invert = invert }
+}
+
+/// Replaces a strip's insert [[Chain]] (call `prepare` afterward to recompute PDC).
+pub fn MixerGraph.set_chain(mut g: MixerGraph, node: NodeId, move chain: Chain) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() {
+        g.nodes[i].chain = move chain
+        g.prepared = false
+    }
+}
+
+/// Declares additional latency in samples introduced by a host-managed external effect on `node`.
+/// `MixerGraph` does not delay `node` itself by this amount; it compensates all parallel paths.
+pub fn MixerGraph.set_extra_latency(mut g: MixerGraph, node: NodeId, samples: u32) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() {
+        g.nodes[i].extra_latency = samples
+        g.prepared = false
+    }
+}
+
+/// Routes `node`'s direct output to `target` (`.None` disconnects direct output).
+pub fn MixerGraph.set_output(mut g: MixerGraph, node: NodeId, target: Option<NodeId>) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() {
+        g.nodes[i].output = target
+        g.prepared = false
+    }
+}
+
+/// Appends an auxiliary send to `node` and returns its 0-based send index.
+pub fn MixerGraph.add_send(mut g: MixerGraph, node: NodeId, send: SendSpec) -> u32 {
+    let i = node.raw.to_u64()
+    if i >= g.nodes.len() { return 0u32 }
+    let idx = g.nodes[i].sends.len().to_u32()
+    g.nodes[i].sends.push(send)
+    g.prepared = false
+    idx
+}
+
+/// Updates an existing send's gain, pan, and enabled flag without reallocating.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_send_gain_db(mut g: MixerGraph, node: NodeId, send_idx: u32, gain_db: f32) {
+    let i = node.raw.to_u64()
+    let si = send_idx.to_u64()
+    if i < g.nodes.len() && si < g.nodes[i].sends.len() {
+        g.nodes[i].sends[si].gain_db = gain_db
+    }
+}
+
+/// Enables or disables an existing send without changing graph topology or PDC.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_send_enabled(mut g: MixerGraph, node: NodeId, send_idx: u32, enabled: bool) {
+    let i = node.raw.to_u64()
+    let si = send_idx.to_u64()
+    if i < g.nodes.len() && si < g.nodes[i].sends.len() {
+        g.nodes[i].sends[si].enabled = enabled
+    }
+}
+
+/// Feeds `source`'s post-insert/pre-fader audio as the external sidechain `key` into `node`'s [[Chain]].
+pub fn MixerGraph.set_sidechain(mut g: MixerGraph, node: NodeId, source: Option<NodeId>) {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() {
+        g.nodes[i].sidechain_from = source
+        g.prepared = false
+    }
+}
+
+/// Adds or replaces a sample-accurate [[AutoLane]] on `node` (points are sorted by `frame`).
+pub fn MixerGraph.set_automation(mut g: MixerGraph, node: NodeId, move lane: AutoLane) {
+    let i = node.raw.to_u64()
+    if i >= g.nodes.len() { return }
+    let sorted = move lane
+    mxg_sort_lane(mut sorted)
+    for li in 0..g.nodes[i].lanes.len() {
+        if g.nodes[i].lanes[li].target == sorted.target {
+            g.nodes[i].lanes[li] = move sorted
+            return
+        }
+    }
+    g.nodes[i].lanes.push(move sorted)
+}
+
+/// Validates routing (rejecting any cycle with [[SoundError]]), prepares all insert chains,
+/// sorts automation lanes, and pre-allocates exact PDC delay lines and scratch blocks.
+pub fn MixerGraph.prepare(mut g: MixerGraph, spec: StreamSpec) fails { SoundError } {
+    let n = g.nodes.len()
+    let raw_edges: Vec<MxgRawEdge> = []
+    let order = mxg_topo_sort(g.nodes.view_of(), mut raw_edges)?
+
+    g.rate = spec.rate
+    g.smooth_a = spec.rate.smooth_alpha(MXG_SMOOTH_MS, 1)
+    for i in 0..n {
+        let ns = StreamSpec { rate: spec.rate, taps: spec.taps, seed: spec.seed ^ (i * 0x9E37_79B9u64), trace_s: spec.trace_s }
+        g.nodes[i].chain.prepare(ns)
+        for li in 0..g.nodes[i].lanes.len() {
+            mxg_sort_lane(mut g.nodes[i].lanes[li])
+        }
+        g.nodes[i].cur_gain = mxg_db_to_lin(g.nodes[i].gain_db)
+        g.nodes[i].cur_pan = g.nodes[i].pan
+        g.nodes[i].meter = StripMeter {}
+    }
+
+    mxg_build_pdc(
+        mut g.nodes, order.view_of(), raw_edges.view_of(), g.pdc_enabled,
+        mut g.edges, mut g.in_start, mut g.in_count, mut g.ext_delays,
+    )
+    g.order = move order
+
+    g.in_bufs.clear()
+    g.pre_ins_bufs.clear()
+    g.post_ins_bufs.clear()
+    g.out_bufs.clear()
+    g.key_bufs.clear()
+    for _ in 0..n {
+        g.in_bufs.push(StereoBlock {})
+        g.pre_ins_bufs.push(StereoBlock {})
+        g.post_ins_bufs.push(StereoBlock {})
+        g.out_bufs.push(StereoBlock {})
+        g.key_bufs.push(StereoBlock {})
+    }
+    g.feeds_solo = Vec.filled(n, false)
+    g.has_solo_child = Vec.filled(n, false)
+    g.solo_muted = Vec.filled(n, false)
+    g.prepared = true
+}
+
+/// Clears all PDC delay lines, insert chain states, buffers, and snaps smoothers to current targets.
+pub fn MixerGraph.reset(mut g: MixerGraph, seed: u64 = 1) {
+    let n = g.nodes.len()
+    for i in 0..n {
+        g.nodes[i].chain.reset(seed ^ (i * 0x9E37_79B9u64))
+        g.nodes[i].cur_gain = mxg_db_to_lin(g.nodes[i].gain_db)
+        g.nodes[i].cur_pan = g.nodes[i].pan
+        g.nodes[i].meter = StripMeter {}
+    }
+    for i in 0..g.ext_delays.len() { g.ext_delays[i].reset() }
+    for i in 0..g.edges.len() { g.edges[i].line.reset() }
+    for i in 0..g.in_bufs.len() {
+        g.in_bufs[i].clear()
+        g.pre_ins_bufs[i].clear()
+        g.post_ins_bufs[i].clear()
+        g.out_bufs[i].clear()
+        g.key_bufs[i].clear()
+    }
+}
+
+/// Total compensated latency in samples from frame-0 input to `Master` output.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.total_latency(g: MixerGraph) -> u32 {
+    let mi = g.master_id.raw.to_u64()
+    if mi < g.nodes.len() { g.nodes[mi].out_lat } else { 0u32 }
+}
+
+/// Compensated output latency in samples of `node`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.node_latency(g: MixerGraph, node: NodeId) -> u32 {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].out_lat } else { 0u32 }
+}
+
+/// PDC compensation delay in samples inserted on the edge from `from` to `to` (`0` if absent).
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.edge_delay(g: MixerGraph, from: NodeId, to: NodeId) -> u32 {
+    let ti = to.raw.to_u64()
+    if ti >= g.in_start.len() { return 0u32 }
+    let s = g.in_start[ti]
+    let c = g.in_count[ti]
+    for ei in s..(s + c) {
+        if g.edges[ei].from == from.raw {
+            return g.edges[ei].delay
+        }
+    }
+    0u32
+}
+
+/// PDC compensation delay in samples inserted on `node`'s external input buffer.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.input_delay(g: MixerGraph, node: NodeId) -> u32 {
+    let i = node.raw.to_u64()
+    if i < g.ext_delays.len() { g.ext_delays[i].latency() } else { 0u32 }
+}
+
+/// Clears all external node input buffers for the next block. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.clear_inputs(mut g: MixerGraph) {
+    for i in 0..g.in_bufs.len() { g.in_bufs[i].clear() }
+}
+
+/// Replaces `node`'s external input buffer for the next block. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.set_input(mut g: MixerGraph, node: NodeId, block: StereoBlock) {
+    let i = node.raw.to_u64()
+    if i < g.in_bufs.len() { g.in_bufs[i].copy_range(block, 0, QUANTUM) }
+}
+
+/// Adds `block` into `node`'s external input buffer for the next block. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.add_input(mut g: MixerGraph, node: NodeId, block: StereoBlock) {
+    let i = node.raw.to_u64()
+    if i < g.in_bufs.len() { g.in_bufs[i].add_range(block, 0, QUANTUM, 1.0) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mxg_update_solo(mut g: MixerGraph) {
+    let n = g.nodes.len()
+    let any_solo = false
+    for i in 0..n {
+        let s = g.nodes[i].solo && g.nodes[i].kind != .Master
+        g.feeds_solo[i] = s
+        g.has_solo_child[i] = false
+        if s { any_solo = true }
+    }
+    if !any_solo {
+        for i in 0..n { g.solo_muted[i] = false }
+        return
+    }
+    // Reverse topological pass: tracks feeding a soloed bus stay audible.
+    let ri = g.order.len()
+    while ri > 0 {
+        ri -= 1
+        let ui = g.order[ri].to_u64()
+        if g.nodes[ui].output is .Some(dst) {
+            if g.feeds_solo[dst.raw.to_u64()] { g.feeds_solo[ui] = true }
+        }
+    }
+    // Forward topological pass: buses downstream of a soloed node stay open.
+    for oi in 0..g.order.len() {
+        let ui = g.order[oi].to_u64()
+        if g.feeds_solo[ui] || g.has_solo_child[ui] {
+            if g.nodes[ui].output is .Some(dst) {
+                g.has_solo_child[dst.raw.to_u64()] = true
+            }
+        }
+    }
+    for i in 0..n {
+        let keep = g.feeds_solo[i] || g.has_solo_child[i] || g.nodes[i].solo_safe || g.nodes[i].kind == .Master
+        g.solo_muted[i] = !keep
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mxg_gather_node(
+    mut g: MixerGraph,
+    ui: u64,
+    ctx: ProcessContext,
+    lo: u64,
+    hi: u64,
+    mut io: StereoBlock,
+    mut key: StereoBlock,
+) {
+    // External input aligned to `in_lat[ui]`.
+    for i in lo..hi {
+        let (dl, dr) = g.ext_delays[ui].step(g.in_bufs[ui].l[i], g.in_bufs[ui].r[i])
+        io.l[i] = dl
+        io.r[i] = dr
+        key.l[i] = 0.0
+        key.r[i] = 0.0
+    }
+    let s = g.in_start[ui]
+    let c = g.in_count[ui]
+    for ei in s..(s + c) {
+        let fi = g.edges[ei].from.to_u64()
+        let kind = g.edges[ei].kind
+        match kind {
+            .Direct => {
+                for i in lo..hi {
+                    let (dl, dr) = g.edges[ei].line.step(g.out_bufs[fi].l[i], g.out_bufs[fi].r[i])
+                    io.l[i] = io.l[i] + dl
+                    io.r[i] = io.r[i] + dr
+                }
+            }
+            .Sidechain => {
+                for i in lo..hi {
+                    let (dl, dr) = g.edges[ei].line.step(g.post_ins_bufs[fi].l[i], g.post_ins_bufs[fi].r[i])
+                    key.l[i] = dl
+                    key.r[i] = dr
+                }
+            }
+            .Send(si_u32) => {
+                let si = si_u32.to_u64()
+                let sp = g.nodes[fi].sends[si]
+                let silenced = !sp.enabled || g.solo_muted[fi]
+                if silenced {
+                    for _ in lo..hi {
+                        let _ = g.edges[ei].line.step(0.0, 0.0)
+                    }
+                } else {
+                    let (pl, pr) = g.nodes[fi].pan_law.gains(sp.pan)
+                    let lane_opt = mxg_find_lane(g.nodes[fi].lanes.view_of(), .SendGainDb(si_u32))
+                    let base_g = mxg_db_to_lin(sp.gain_db)
+                    for i in lo..hi {
+                        let (src_l, src_r) = match sp.tap {
+                            .PreInsert => (g.pre_ins_bufs[fi].l[i], g.pre_ins_bufs[fi].r[i])
+                            .PreFader => (g.post_ins_bufs[fi].l[i], g.post_ins_bufs[fi].r[i])
+                            .PostFader => (g.out_bufs[fi].l[i], g.out_bufs[fi].r[i])
+                        }
+                        let sg = if lane_opt is .Some(li) {
+                            mxg_db_to_lin(mxg_eval_lane(g.nodes[fi].lanes[li].points.view_of(), ctx.frame + i, sp.gain_db))
+                        } else {
+                            base_g
+                        }
+                        let (dl, dr) = g.edges[ei].line.step(src_l * sg * pl, src_r * sg * pr)
+                        io.l[i] = io.l[i] + dl
+                        io.r[i] = io.r[i] + dr
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Processes one sub-block `[ctx.lo, ctx.hi)` through the prepared graph into `master_out`.
+/// Strictly zero heap allocations; returns silence if [[MixerGraph.prepare]] has not succeeded.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.process_block(mut g: MixerGraph, ctx: ProcessContext, mut master_out: StereoBlock) {
+    let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+    let lo = ctx.lo
+    if lo >= hi { return }
+    if !g.prepared {
+        master_out.clear_range(lo, hi)
+        return
+    }
+    mxg_update_solo(mut g)
+
+    let io = StereoBlock {}
+    let key = StereoBlock {}
+    let a = g.smooth_a
+    let inv_n = 1.0 / (hi - lo).to_f64()
+
+    for oi in 0..g.order.len() {
+        let ui = g.order[oi].to_u64()
+        mxg_gather_node(mut g, ui, ctx, lo, hi, mut io, mut key)
+
+        if g.nodes[ui].polarity_invert {
+            for i in lo..hi {
+                io.l[i] = -io.l[i]
+                io.r[i] = -io.r[i]
+            }
+        }
+        g.pre_ins_bufs[ui].copy_range(io, lo, hi)
+        g.key_bufs[ui].copy_range(key, lo, hi)
+
+        if g.nodes[ui].chain.len() > 0 {
+            g.nodes[ui].chain.process(ctx, key, mut io)
+        }
+        g.post_ins_bufs[ui].copy_range(io, lo, hi)
+
+        let g_lane = mxg_find_lane(g.nodes[ui].lanes.view_of(), .GainDb)
+        let p_lane = mxg_find_lane(g.nodes[ui].lanes.view_of(), .Pan)
+        let m_lane = mxg_find_lane(g.nodes[ui].lanes.view_of(), .Mute)
+        let tgt_gain = mxg_db_to_lin(g.nodes[ui].gain_db)
+        let tgt_pan = g.nodes[ui].pan
+        let law = g.nodes[ui].pan_law
+        let base_mute = g.nodes[ui].mute
+        let s_mute = g.solo_muted[ui]
+        let cg = g.nodes[ui].cur_gain
+        let cp = g.nodes[ui].cur_pan
+
+        let pk_l: f32 = 0.0
+        let pk_r: f32 = 0.0
+        let sq_l: f64 = 0.0
+        let sq_r: f64 = 0.0
+        let clipped = false
+
+        for i in lo..hi {
+            let f = ctx.frame + i
+            let glin = if g_lane is .Some(li) {
+                let db = mxg_eval_lane(g.nodes[ui].lanes[li].points.view_of(), f, g.nodes[ui].gain_db)
+                let v = mxg_db_to_lin(db)
+                cg = v
+                v
+            } else {
+                cg = cg + a * (tgt_gain - cg)
+                if (tgt_gain - cg).abs() < 1.0e-7 { cg = tgt_gain }
+                cg
+            }
+            let pan_v = if p_lane is .Some(li) {
+                let pv = mxg_eval_lane(g.nodes[ui].lanes[li].points.view_of(), f, tgt_pan)
+                cp = pv
+                pv
+            } else {
+                cp = cp + a * (tgt_pan - cp)
+                if (tgt_pan - cp).abs() < 1.0e-7 { cp = tgt_pan }
+                cp
+            }
+            let is_muted = if s_mute {
+                true
+            } else if m_lane is .Some(li) {
+                mxg_eval_lane(g.nodes[ui].lanes[li].points.view_of(), f, if base_mute { 1.0 } else { 0.0 }) >= 0.5
+            } else {
+                base_mute
+            }
+            let (pl, pr) = law.gains(pan_v)
+            let ol = if is_muted { 0.0 } else { io.l[i] * glin * pl }
+            let or_ = if is_muted { 0.0 } else { io.r[i] * glin * pr }
+            g.out_bufs[ui].l[i] = ol
+            g.out_bufs[ui].r[i] = or_
+            let al = ol.abs()
+            let ar = or_.abs()
+            if al > pk_l { pk_l = al }
+            if ar > pk_r { pk_r = ar }
+            if al >= 1.0 || ar >= 1.0 { clipped = true }
+            sq_l = sq_l + ol.to_f64() * ol.to_f64()
+            sq_r = sq_r + or_.to_f64() * or_.to_f64()
+        }
+        g.nodes[ui].cur_gain = cg
+        g.nodes[ui].cur_pan = cp
+        g.nodes[ui].meter = StripMeter {
+            peak_l: pk_l
+            peak_r: pk_r
+            rms_l: std.f64.sqrt(sq_l * inv_n).to_f32()
+            rms_r: std.f64.sqrt(sq_r * inv_n).to_f32()
+            clipped
+        }
+    }
+
+    let mi = g.master_id.raw.to_u64()
+    master_out.copy_range(g.out_bufs[mi], lo, hi)
+}
+
+/// Copies `node`'s last processed post-fader [[StereoBlock]] (for stem taps). Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.node_output(g: MixerGraph, node: NodeId) -> StereoBlock {
+    let out = StereoBlock {}
+    let i = node.raw.to_u64()
+    if i < g.out_bufs.len() { out.copy_range(g.out_bufs[i], 0, QUANTUM) }
+    out
+}
+
+/// Copies the PDC-aligned sidechain `key` [[StereoBlock]] delivered to `node` on the last block.
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.node_sidechain(g: MixerGraph, node: NodeId) -> StereoBlock {
+    let out = StereoBlock {}
+    let i = node.raw.to_u64()
+    if i < g.key_bufs.len() { out.copy_range(g.key_bufs[i], 0, QUANTUM) }
+    out
+}
+
+/// Returns `node`'s last-block [[StripMeter]] snapshot. Zero heap allocations.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MixerGraph.node_meter(g: MixerGraph, node: NodeId) -> StripMeter {
+    let i = node.raw.to_u64()
+    if i < g.nodes.len() { g.nodes[i].meter } else { StripMeter {} }
+}
+
+/// Offline helper rendering `frames` of `inputs` through a prepared [[MixerGraph]], returning
+/// `(master, stems)` where `stems[i]` corresponds to `NodeId { raw: i }`. When `trim_latency` is
+/// true, renders `frames + total_latency()` and trims each node's compensated output latency so
+/// every stem aligns with input frame `0`.
+pub fn MixerGraph.render_stems(
+    mut g: MixerGraph,
+    inputs: [MixerInput],
+    frames: u64,
+    trim_latency: bool,
+) -> (AudioBuffer, Vec<AudioBuffer>) {
+    let sr = g.rate.hz_u32()
+    let n = g.nodes.len()
+    let master_buf = AudioBuffer.silent(sr, frames)
+    let stems: Vec<AudioBuffer> = Vec.with_capacity(n)
+    for _ in 0..n { stems.push(AudioBuffer.silent(sr, frames)) }
+    if !g.prepared || frames == 0 { return (master_buf, stems) }
+
+    g.reset(1)
+    let max_lat = if trim_latency { g.total_latency().to_u64() } else { 0 }
+    let run_frames = frames + max_lat
+    let blk = StereoBlock {}
+    let mout = StereoBlock {}
+    let pos: u64 = 0
+
+    while pos < run_frames {
+        let rem = run_frames - pos
+        let chunk = if rem > QUANTUM { QUANTUM } else { rem }
+        g.clear_inputs()
+        for ii in 0..inputs.len() {
+            let sf = inputs[ii].audio.frames()
+            if pos >= sf { continue }
+            let take = if sf - pos < chunk { sf - pos } else { chunk }
+            blk.clear()
+            let sv = inputs[ii].audio.samples.view_of()
+            for k in 0..take {
+                let off = (pos + k) * 2
+                blk.l[k] = sv[off]
+                blk.r[k] = sv[off + 1]
+            }
+            g.add_input(inputs[ii].node, blk)
+        }
+        let ctx = ProcessContext { frame: pos, lo: 0, hi: chunk, bpm: 120.0 }
+        g.process_block(ctx, mut mout)
+
+        for k in 0..chunk {
+            let abs_f = pos + k
+            if abs_f >= max_lat {
+                let dst = abs_f - max_lat
+                if dst < frames {
+                    master_buf.samples[dst * 2] = mout.l[k]
+                    master_buf.samples[dst * 2 + 1] = mout.r[k]
+                }
+            }
+        }
+        for ui in 0..n {
+            let u_lat = if trim_latency { g.nodes[ui].out_lat.to_u64() } else { 0 }
+            for k in 0..chunk {
+                let abs_f = pos + k
+                if abs_f >= u_lat {
+                    let dst = abs_f - u_lat
+                    if dst < frames {
+                        stems[ui].samples[dst * 2] = g.out_bufs[ui].l[k]
+                        stems[ui].samples[dst * 2 + 1] = g.out_bufs[ui].r[k]
+                    }
+                }
+            }
+        }
+        pos += chunk
+    }
+    (master_buf, stems)
+}

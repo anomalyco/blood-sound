@@ -1,0 +1,604 @@
+/// Real-time-safe, zero-allocation stereo metering (`LiveMeter`): sample peak & peak-hold,
+/// 4x oversampled polyphase FIR true peak, drift-free sliding RMS, DC estimate, clip counter,
+/// ITU-R BS.1770-4 momentary/short-term/integrated LUFS (O(1) fixed-size 0.1 LU histogram),
+/// stereo phase correlation & balance, and optional 32-band log-spaced FFT spectrum.
+namespace sounds
+
+/// Number of 0.1 LU histogram bins spanning `[-70.0, +30.0]` LUFS (inclusive).
+priv const MRT_HIST_BINS: u64 = 1001
+priv const MRT_HIST_MIN_LUFS: f64 = -70.0
+/// `10^((-70.0 + 0.691) / 10.0)` absolute BS.1770-4 gating threshold in mean-square power.
+priv const MRT_ABS_THRESH: f64 = 1.172465359394494e-7
+priv const MRT_ST_HOPS: u64 = 30
+priv const MRT_MAX_BUCKETS: u64 = 256
+priv const MRT_BANDS: u64 = 32
+priv const MRT_FLOOR_DB: f32 = -120.0
+
+/// Configuration for [[LiveMeter]].
+@derive(Copy, Eq, Show)
+pub struct LiveMeterSpec {
+    /// Peak-hold duration in milliseconds before decay starts (`>= 0`).
+    pub peak_hold_ms: f32 = 1000.0
+    /// Peak-hold decay rate in dB per second after hold expires (`>= 0`).
+    pub peak_decay_db_per_s: f32 = 20.0
+    /// Sliding RMS integration window in milliseconds (clamped to `10..=5000`).
+    pub rms_window_ms: f32 = 300.0
+    /// Sliding stereo correlation/balance window in milliseconds (clamped to `10..=5000`).
+    pub corr_window_ms: f32 = 300.0
+    /// Enables the 32-band log-spaced FFT spectrum analyzer.
+    pub spectrum: bool = true
+    /// Spectrum FFT length (rounded to a power of two in `256..=4096`).
+    pub spectrum_fft_size: u32 = 1024u32
+    /// Lower edge of the 32-band log spectrum in Hz.
+    pub spectrum_min_hz: f32 = 20.0
+    /// Upper edge of the 32-band log spectrum in Hz (clamped to Nyquist).
+    pub spectrum_max_hz: f32 = 20000.0
+}
+
+/// Point-in-time readout returned by [[LiveMeter.snapshot]].
+@derive(Eq, Show)
+pub struct MeterSnapshot {
+    pub peak_l: f32 = 0.0
+    pub peak_r: f32 = 0.0
+    pub peak_hold_l: f32 = 0.0
+    pub peak_hold_r: f32 = 0.0
+    pub peak_db_l: f32 = -120.0
+    pub peak_db_r: f32 = -120.0
+    pub true_peak_l: f32 = 0.0
+    pub true_peak_r: f32 = 0.0
+    pub true_peak_dbtp: f32 = -120.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+    pub rms_db_l: f32 = -120.0
+    pub rms_db_r: f32 = -120.0
+    pub clipped_samples: u64 = 0
+    pub dc_l: f32 = 0.0
+    pub dc_r: f32 = 0.0
+    pub momentary_lufs: f32 = -120.0
+    pub short_term_lufs: f32 = -120.0
+    pub integrated_lufs: f32 = -120.0
+    /// Stereo phase correlation in `[-1.0, +1.0]` (`0.0` on silence).
+    pub correlation: f32 = 0.0
+    /// Stereo energy balance in `[-1.0, +1.0]` (`-1` = L only, `0` = centered, `+1` = R only).
+    pub balance: f32 = 0.0
+    /// 32-band log-spaced magnitude spectrum in dBFS (`-120.0` floor).
+    pub spectrum_db: [f32; 32] = [-120.0; 32]
+}
+
+/// Pre-allocated, O(1)-per-sample stereo meter safe for multi-hour real-time sessions.
+pub struct LiveMeter {
+    priv rate: SampleRate
+    priv hold_frames: u64
+    priv decay_per_frame: f64
+    priv peak_l: f64
+    priv peak_r: f64
+    priv hold_l: f64
+    priv hold_r: f64
+    priv hold_rem_l: u64
+    priv hold_rem_r: u64
+    priv clipped: u64
+
+    // 4x oversampled polyphase FIR true peak (reuses dynamics.blood tables).
+    priv tp_r1: [f64; 144]
+    priv tp_r2: [f64; 144]
+    priv tp_r3: [f64; 144]
+    priv tp_hist_l: [f64; 12]
+    priv tp_hist_r: [f64; 12]
+    priv tp_head: u64
+    priv tp_l: f64
+    priv tp_r: f64
+
+    // DC one-pole estimator (~5 Hz).
+    priv dc_alpha: f64
+    priv dc_l: f64
+    priv dc_r: f64
+
+    // Drift-free bucketed sliding RMS window.
+    priv rms_b_len: u64
+    priv rms_bl: Vec<f64>
+    priv rms_br: Vec<f64>
+    priv rms_bn: Vec<u64>
+    priv rms_head: u64
+    priv rms_cur_l: f64
+    priv rms_cur_r: f64
+    priv rms_cur_n: u64
+
+    // Drift-free bucketed sliding correlation/balance window.
+    priv corr_b_len: u64
+    priv corr_ll: Vec<f64>
+    priv corr_rr: Vec<f64>
+    priv corr_lr: Vec<f64>
+    priv corr_head: u64
+    priv corr_cur_ll: f64
+    priv corr_cur_rr: f64
+    priv corr_cur_lr: f64
+    priv corr_cur_n: u64
+
+    // BS.1770-4 K-weighting + 100 ms hop ring + fixed 0.1 LU gated histogram.
+    priv kw_s1_l: KWeightBiquad
+    priv kw_s2_l: KWeightBiquad
+    priv kw_s1_r: KWeightBiquad
+    priv kw_s2_r: KWeightBiquad
+    priv hop_len: u64
+    priv hop_sum: f64
+    priv hop_n: u64
+    priv hop_ring: [f64; 30]
+    priv hop_head: u64
+    priv hop_count: u64
+    priv mom_z: f64
+    priv st_z: f64
+    priv abs_sum: f64
+    priv abs_cnt: u64
+    priv hist_cnt: Vec<u64>
+    priv hist_sum: Vec<f64>
+
+    // Optional 32-band log-spaced spectrum.
+    priv spec_on: bool
+    priv spec_plan: FftPlan
+    priv spec_ring: Vec<f32>
+    priv spec_re: Vec<f32>
+    priv spec_im: Vec<f32>
+    priv spec_head: u64
+    priv spec_since: u64
+    priv spec_hop: u64
+    priv spec_norm: f64
+    priv spec_lo: [u64; 32]
+    priv spec_hi: [u64; 32]
+    priv spec_db: [f32; 32]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mrt_power_to_lufs(z: f64) -> f32 {
+    if !(z > 1.0e-12) || !std.f64.is_finite(z) {
+        MRT_FLOOR_DB
+    } else {
+        let v = (-0.691 + 10.0 * std.f64.log10(z)).to_f32()
+        if v < MRT_FLOOR_DB { MRT_FLOOR_DB } else { v }
+    }
+}
+
+priv fn mrt_bucket_geom(rate: SampleRate, win_ms: f32) -> (u64, u64) {
+    let ms = if std.f32.is_finite(win_ms) { clamp_f32(win_ms, 10.0, 5000.0) } else { 300.0 }
+    let total = rate.frames_ms(ms)
+    let want_b = (ms / 5.0 + 0.5).to_u64()
+    let nb = if want_b < 4 { 4 } else if want_b > MRT_MAX_BUCKETS { MRT_MAX_BUCKETS } else { want_b }
+    let blen = if total / nb == 0 { 1 } else { total / nb }
+    (nb, blen)
+}
+
+priv fn mrt_build_bands(sr: f64, fft_n: u64, min_hz: f32, max_hz: f32) -> ([u64; 32], [u64; 32]) {
+    let lo_arr: [u64; 32] = [1; 32]
+    let hi_arr: [u64; 32] = [1; 32]
+    let nyq = sr * 0.5
+    let f_lo = clamp_f64(if std.f32.is_finite(min_hz) { min_hz.to_f64() } else { 20.0 }, 10.0, nyq * 0.5)
+    let f_hi = clamp_f64(if std.f32.is_finite(max_hz) { max_hz.to_f64() } else { 20000.0 }, f_lo * 1.1, nyq)
+    let half = fft_n / 2
+    let ratio = f_hi / f_lo
+    for b in 0..MRT_BANDS {
+        let e0 = f_lo * std.f64.pow(ratio, b.to_f64() / MRT_BANDS.to_f64())
+        let e1 = f_lo * std.f64.pow(ratio, (b + 1).to_f64() / MRT_BANDS.to_f64())
+        let k0 = std.f64.floor(e0 * fft_n.to_f64() / sr + 0.5).to_u64()
+        let k1 = std.f64.floor(e1 * fft_n.to_f64() / sr + 0.5).to_u64()
+        let c0 = if k0 < 1 { 1 } else if k0 > half { half } else { k0 }
+        let c1 = if k1 <= c0 { c0 } else if k1 > half { half } else { k1 }
+        lo_arr[b] = c0
+        hi_arr[b] = c1
+    }
+    (lo_arr, hi_arr)
+}
+
+/// Allocates and initializes a [[LiveMeter]] at `rate` with `spec`.
+pub fn LiveMeter.new(rate: SampleRate, spec: LiveMeterSpec = LiveMeterSpec {}) -> LiveMeter {
+    let sr_u32 = rate.hz_u32()
+    let sr = rate.hz()
+    let hold_ms = if std.f32.is_finite(spec.peak_hold_ms) && spec.peak_hold_ms > 0.0 { spec.peak_hold_ms } else { 0.0 }
+    let decay_db = if std.f32.is_finite(spec.peak_decay_db_per_s) && spec.peak_decay_db_per_s > 0.0 { spec.peak_decay_db_per_s.to_f64() } else { 0.0 }
+    let decay_per_frame = if decay_db > 0.0 { std.f64.pow(10.0, -decay_db / (20.0 * sr)) } else { 1.0 }
+
+    let (rms_nb, rms_blen) = mrt_bucket_geom(rate, spec.rms_window_ms)
+    let (corr_nb, corr_blen) = mrt_bucket_geom(rate, spec.corr_window_ms)
+    let hop_len = if sr_u32 >= 10u32 { (sr_u32 / 10u32).to_u64() } else { 1 }
+
+    let raw_fft = if spec.spectrum_fft_size < 256u32 { 256 } else if spec.spectrum_fft_size > 4096u32 { 4096 } else { spec.spectrum_fft_size.to_u64() }
+    let fft_n = if spec.spectrum { fft_next_pow2(raw_fft) } else { 16 }
+    let plan = FftPlan.new(fft_n)
+    let win_sum: f64 = 0.0
+    for i in 0..fft_n { win_sum = win_sum + plan.win[i].to_f64() }
+    let spec_norm = if win_sum > 0.0 { 2.0 / win_sum } else { 1.0 }
+    let (spec_lo, spec_hi) = if spec.spectrum {
+        mrt_build_bands(sr, fft_n, spec.spectrum_min_hz, spec.spectrum_max_hz)
+    } else {
+        ([1u64; 32], [1u64; 32])
+    }
+    let ring_n = if spec.spectrum { fft_n } else { 0 }
+
+    LiveMeter {
+        rate
+        hold_frames: rate.frames_ms(hold_ms)
+        decay_per_frame
+        peak_l: 0.0
+        peak_r: 0.0
+        hold_l: 0.0
+        hold_r: 0.0
+        hold_rem_l: 0
+        hold_rem_r: 0
+        clipped: 0
+
+        tp_r1: tp_build_rot(TP_FIR_P1)
+        tp_r2: tp_build_rot(TP_FIR_P2)
+        tp_r3: tp_build_rot(TP_FIR_P3)
+        tp_hist_l: [0.0; 12]
+        tp_hist_r: [0.0; 12]
+        tp_head: 0
+        tp_l: 0.0
+        tp_r: 0.0
+
+        dc_alpha: rate.alpha(5.0).to_f64()
+        dc_l: 0.0
+        dc_r: 0.0
+
+        rms_b_len: rms_blen
+        rms_bl: Vec.filled(rms_nb, 0.0)
+        rms_br: Vec.filled(rms_nb, 0.0)
+        rms_bn: Vec.filled(rms_nb, 0)
+        rms_head: 0
+        rms_cur_l: 0.0
+        rms_cur_r: 0.0
+        rms_cur_n: 0
+
+        corr_b_len: corr_blen
+        corr_ll: Vec.filled(corr_nb, 0.0)
+        corr_rr: Vec.filled(corr_nb, 0.0)
+        corr_lr: Vec.filled(corr_nb, 0.0)
+        corr_head: 0
+        corr_cur_ll: 0.0
+        corr_cur_rr: 0.0
+        corr_cur_lr: 0.0
+        corr_cur_n: 0
+
+        kw_s1_l: k_weight_stage1(sr_u32)
+        kw_s2_l: k_weight_stage2(sr_u32)
+        kw_s1_r: k_weight_stage1(sr_u32)
+        kw_s2_r: k_weight_stage2(sr_u32)
+        hop_len
+        hop_sum: 0.0
+        hop_n: 0
+        hop_ring: [0.0; 30]
+        hop_head: 0
+        hop_count: 0
+        mom_z: 0.0
+        st_z: 0.0
+        abs_sum: 0.0
+        abs_cnt: 0
+        hist_cnt: Vec.filled(MRT_HIST_BINS, 0)
+        hist_sum: Vec.filled(MRT_HIST_BINS, 0.0)
+
+        spec_on: spec.spectrum
+        spec_plan: move plan
+        spec_ring: Vec.filled(ring_n, 0.0)
+        spec_re: Vec.filled(ring_n, 0.0)
+        spec_im: Vec.filled(ring_n, 0.0)
+        spec_head: 0
+        spec_since: 0
+        spec_hop: if fft_n >= 4 { fft_n / 4 } else { 1 }
+        spec_norm
+        spec_lo
+        spec_hi
+        spec_db: [MRT_FLOOR_DB; 32]
+    }
+}
+
+/// Resets all accumulated peaks, loudness histograms, filters, and spectrum bins with zero allocations.
+@budget(max_heap_allocs: 0)
+pub fn LiveMeter.reset(mut m: LiveMeter) {
+    m.peak_l = 0.0; m.peak_r = 0.0
+    m.hold_l = 0.0; m.hold_r = 0.0
+    m.hold_rem_l = 0; m.hold_rem_r = 0
+    m.clipped = 0
+    m.tp_hist_l = [0.0; 12]; m.tp_hist_r = [0.0; 12]
+    m.tp_head = 0; m.tp_l = 0.0; m.tp_r = 0.0
+    m.dc_l = 0.0; m.dc_r = 0.0
+    for i in 0..m.rms_bl.len() { m.rms_bl[i] = 0.0; m.rms_br[i] = 0.0; m.rms_bn[i] = 0 }
+    m.rms_head = 0; m.rms_cur_l = 0.0; m.rms_cur_r = 0.0; m.rms_cur_n = 0
+    for i in 0..m.corr_ll.len() { m.corr_ll[i] = 0.0; m.corr_rr[i] = 0.0; m.corr_lr[i] = 0.0 }
+    m.corr_head = 0; m.corr_cur_ll = 0.0; m.corr_cur_rr = 0.0; m.corr_cur_lr = 0.0; m.corr_cur_n = 0
+    m.kw_s1_l.z1 = 0.0; m.kw_s1_l.z2 = 0.0
+    m.kw_s2_l.z1 = 0.0; m.kw_s2_l.z2 = 0.0
+    m.kw_s1_r.z1 = 0.0; m.kw_s1_r.z2 = 0.0
+    m.kw_s2_r.z1 = 0.0; m.kw_s2_r.z2 = 0.0
+    m.hop_sum = 0.0; m.hop_n = 0
+    m.hop_ring = [0.0; 30]; m.hop_head = 0; m.hop_count = 0
+    m.mom_z = 0.0; m.st_z = 0.0
+    m.abs_sum = 0.0; m.abs_cnt = 0
+    for i in 0..MRT_HIST_BINS { m.hist_cnt[i] = 0; m.hist_sum[i] = 0.0 }
+    for i in 0..m.spec_ring.len() { m.spec_ring[i] = 0.0 }
+    m.spec_head = 0; m.spec_since = 0
+    m.spec_db = [MRT_FLOOR_DB; 32]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrt_commit_hop(mut m: LiveMeter, e: f64) {
+    m.hop_ring[m.hop_head] = e
+    m.hop_head = if m.hop_head + 1 == MRT_ST_HOPS { 0 } else { m.hop_head + 1 }
+    if m.hop_count < MRT_ST_HOPS { m.hop_count += 1 }
+
+    if m.hop_count >= 4 {
+        let s4: f64 = 0.0
+        for k in 1..=4 {
+            let idx = (m.hop_head + MRT_ST_HOPS - k) % MRT_ST_HOPS
+            s4 = s4 + m.hop_ring[idx]
+        }
+        let z = s4 * 0.25
+        m.mom_z = z
+        if z > MRT_ABS_THRESH {
+            let lufs = -0.691 + 10.0 * std.f64.log10(z)
+            let raw = std.f64.floor((lufs - MRT_HIST_MIN_LUFS) * 10.0 + 0.5)
+            let bin = if raw <= 0.0 {
+                0
+            } else if raw >= (MRT_HIST_BINS - 1).to_f64() {
+                MRT_HIST_BINS - 1
+            } else {
+                raw.to_u64()
+            }
+            m.hist_cnt[bin] = m.hist_cnt[bin] + 1
+            m.hist_sum[bin] = m.hist_sum[bin] + z
+            m.abs_sum = m.abs_sum + z
+            m.abs_cnt += 1
+        }
+    }
+
+    let st_sum: f64 = 0.0
+    for k in 1..=m.hop_count {
+        let idx = (m.hop_head + MRT_ST_HOPS - k) % MRT_ST_HOPS
+        st_sum = st_sum + m.hop_ring[idx]
+    }
+    m.st_z = st_sum / m.hop_count.to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mrt_update_spectrum(mut m: LiveMeter) {
+    let n = m.spec_plan.n
+    let mask = n - 1
+    let head = m.spec_head
+    for i in 0..n {
+        let s = m.spec_ring[(head + i) & mask]
+        m.spec_re[i] = s * m.spec_plan.win[i]
+        m.spec_im[i] = 0.0
+    }
+    m.spec_plan.exec(mut m.spec_re, mut m.spec_im)
+    let norm = m.spec_norm
+    for b in 0..MRT_BANDS {
+        let k0 = m.spec_lo[b]
+        let k1 = m.spec_hi[b]
+        let pk_sq: f64 = 0.0
+        for k in k0..=k1 {
+            let re = m.spec_re[k].to_f64()
+            let im = m.spec_im[k].to_f64()
+            let sq = re * re + im * im
+            if sq > pk_sq { pk_sq = sq }
+        }
+        let amp = std.f64.sqrt(pk_sq) * norm
+        m.spec_db[b] = lin_to_db(amp)
+    }
+}
+
+/// Feeds `frames` (`0..=64`) stereo samples from `block` into the meter. Strictly zero allocations.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn LiveMeter.push_block(mut m: LiveMeter, block: StereoBlock, frames: u64 = 64) {
+    let n = if frames > QUANTUM { QUANTUM } else { frames }
+    if n == 0 { return }
+    let rms_nb = m.rms_bl.len()
+    let corr_nb = m.corr_ll.len()
+    let spec_mask = m.spec_plan.n - 1
+    let decay = m.decay_per_frame
+    let dc_a = m.dc_alpha
+
+    for i in 0..n {
+        let fl = block.l[i]
+        let fr = block.r[i]
+        let xl = if std.f32.is_finite(fl) { fl.to_f64() } else { 0.0 }
+        let xr = if std.f32.is_finite(fr) { fr.to_f64() } else { 0.0 }
+        let al = xl.abs()
+        let ar = xr.abs()
+
+        if al >= 1.0 { m.clipped += 1 }
+        if ar >= 1.0 { m.clipped += 1 }
+        if al > m.peak_l { m.peak_l = al }
+        if ar > m.peak_r { m.peak_r = ar }
+
+        if al >= m.hold_l {
+            m.hold_l = al
+            m.hold_rem_l = m.hold_frames
+        } else if m.hold_rem_l > 0 {
+            m.hold_rem_l -= 1
+        } else {
+            m.hold_l = m.hold_l * decay
+            if m.hold_l < 1.0e-12 { m.hold_l = 0.0 }
+        }
+        if ar >= m.hold_r {
+            m.hold_r = ar
+            m.hold_rem_r = m.hold_frames
+        } else if m.hold_rem_r > 0 {
+            m.hold_rem_r -= 1
+        } else {
+            m.hold_r = m.hold_r * decay
+            if m.hold_r < 1.0e-12 { m.hold_r = 0.0 }
+        }
+
+        // 4x polyphase FIR true peak (per channel).
+        m.tp_head = if m.tp_head + 1 == 12 { 0 } else { m.tp_head + 1 }
+        m.tp_hist_l[m.tp_head] = xl
+        m.tp_hist_r[m.tp_head] = xr
+        let base = m.tp_head * 12
+        let tpl = al
+        let p1l = tp_dot12_rot(m.tp_hist_l, m.tp_r1, base).abs()
+        let p2l = tp_dot12_rot(m.tp_hist_l, m.tp_r2, base).abs()
+        let p3l = tp_dot12_rot(m.tp_hist_l, m.tp_r3, base).abs()
+        if p1l > tpl { tpl = p1l }
+        if p2l > tpl { tpl = p2l }
+        if p3l > tpl { tpl = p3l }
+        if tpl > m.tp_l { m.tp_l = tpl }
+
+        let tpr = ar
+        let p1r = tp_dot12_rot(m.tp_hist_r, m.tp_r1, base).abs()
+        let p2r = tp_dot12_rot(m.tp_hist_r, m.tp_r2, base).abs()
+        let p3r = tp_dot12_rot(m.tp_hist_r, m.tp_r3, base).abs()
+        if p1r > tpr { tpr = p1r }
+        if p2r > tpr { tpr = p2r }
+        if p3r > tpr { tpr = p3r }
+        if tpr > m.tp_r { m.tp_r = tpr }
+
+        // DC estimator with denormal floor.
+        m.dc_l = m.dc_l + dc_a * (xl - m.dc_l) + 1.0e-18 - 1.0e-18
+        m.dc_r = m.dc_r + dc_a * (xr - m.dc_r) + 1.0e-18 - 1.0e-18
+
+        // Sliding RMS bucket.
+        let ll = xl * xl
+        let rr = xr * xr
+        m.rms_cur_l = m.rms_cur_l + ll
+        m.rms_cur_r = m.rms_cur_r + rr
+        m.rms_cur_n += 1
+        if m.rms_cur_n >= m.rms_b_len {
+            m.rms_bl[m.rms_head] = m.rms_cur_l
+            m.rms_br[m.rms_head] = m.rms_cur_r
+            m.rms_bn[m.rms_head] = m.rms_cur_n
+            m.rms_head = if m.rms_head + 1 == rms_nb { 0 } else { m.rms_head + 1 }
+            m.rms_cur_l = 0.0; m.rms_cur_r = 0.0; m.rms_cur_n = 0
+        }
+
+        // Sliding correlation bucket.
+        m.corr_cur_ll = m.corr_cur_ll + ll
+        m.corr_cur_rr = m.corr_cur_rr + rr
+        m.corr_cur_lr = m.corr_cur_lr + xl * xr
+        m.corr_cur_n += 1
+        if m.corr_cur_n >= m.corr_b_len {
+            m.corr_ll[m.corr_head] = m.corr_cur_ll
+            m.corr_rr[m.corr_head] = m.corr_cur_rr
+            m.corr_lr[m.corr_head] = m.corr_cur_lr
+            m.corr_head = if m.corr_head + 1 == corr_nb { 0 } else { m.corr_head + 1 }
+            m.corr_cur_ll = 0.0; m.corr_cur_rr = 0.0; m.corr_cur_lr = 0.0; m.corr_cur_n = 0
+        }
+
+        // BS.1770-4 K-weighted 100 ms hop.
+        let kl = m.kw_s2_l.step(m.kw_s1_l.step(xl))
+        let kr = m.kw_s2_r.step(m.kw_s1_r.step(xr))
+        m.hop_sum = m.hop_sum + kl * kl + kr * kr
+        m.hop_n += 1
+        if m.hop_n >= m.hop_len {
+            let e = m.hop_sum / m.hop_n.to_f64()
+            m.hop_sum = 0.0
+            m.hop_n = 0
+            mrt_commit_hop(mut m, e)
+        }
+
+        if m.spec_on {
+            m.spec_ring[m.spec_head] = (0.5 * (xl + xr)).to_f32()
+            m.spec_head = (m.spec_head + 1) & spec_mask
+            m.spec_since += 1
+            if m.spec_since >= m.spec_hop {
+                m.spec_since = 0
+                mrt_update_spectrum(mut m)
+            }
+        }
+    }
+}
+
+/// Returns a point-in-time [[MeterSnapshot]] without allocating or mutating meter state.
+@budget(max_heap_allocs: 0)
+pub fn LiveMeter.snapshot(m: LiveMeter) -> MeterSnapshot {
+    let sl = m.rms_cur_l
+    let sr_ = m.rms_cur_r
+    let sn = m.rms_cur_n
+    for i in 0..m.rms_bl.len() {
+        sl = sl + m.rms_bl[i]
+        sr_ = sr_ + m.rms_br[i]
+        sn += m.rms_bn[i]
+    }
+    let rms_l = if sn > 0 { std.f64.sqrt(sl / sn.to_f64()) } else { 0.0 }
+    let rms_r = if sn > 0 { std.f64.sqrt(sr_ / sn.to_f64()) } else { 0.0 }
+
+    let cll = m.corr_cur_ll
+    let crr = m.corr_cur_rr
+    let clr = m.corr_cur_lr
+    for i in 0..m.corr_ll.len() {
+        cll = cll + m.corr_ll[i]
+        crr = crr + m.corr_rr[i]
+        clr = clr + m.corr_lr[i]
+    }
+    let denom = std.f64.sqrt(cll * crr)
+    let corr = if denom > 1.0e-18 { clamp_f64(clr / denom, -1.0, 1.0).to_f32() } else { 0.0 }
+    let el = std.f64.sqrt(cll)
+    let er = std.f64.sqrt(crr)
+    let bal = if el + er > 1.0e-12 { clamp_f64((er - el) / (el + er), -1.0, 1.0).to_f32() } else { 0.0 }
+
+    let int_lufs = if m.abs_cnt > 0 {
+        let rel_thresh = (m.abs_sum / m.abs_cnt.to_f64()) * 0.1
+        let rel_sum: f64 = 0.0
+        let rel_cnt: u64 = 0
+        for b in 0..MRT_HIST_BINS {
+            let c = m.hist_cnt[b]
+            if c > 0 {
+                let s = m.hist_sum[b]
+                if s / c.to_f64() > rel_thresh {
+                    rel_sum = rel_sum + s
+                    rel_cnt += c
+                }
+            }
+        }
+        if rel_cnt > 0 { mrt_power_to_lufs(rel_sum / rel_cnt.to_f64()) } else { MRT_FLOOR_DB }
+    } else if m.hop_count > 0 && m.hop_count < 4 {
+        if m.st_z > MRT_ABS_THRESH { mrt_power_to_lufs(m.st_z) } else { MRT_FLOOR_DB }
+    } else if m.hop_count == 0 && m.hop_n > 0 {
+        let z = m.hop_sum / m.hop_n.to_f64()
+        if z > MRT_ABS_THRESH { mrt_power_to_lufs(z) } else { MRT_FLOOR_DB }
+    } else {
+        MRT_FLOOR_DB
+    }
+
+    let mom_z = if m.hop_count >= 4 {
+        m.mom_z
+    } else if m.hop_count > 0 {
+        m.st_z
+    } else if m.hop_n > 0 {
+        m.hop_sum / m.hop_n.to_f64()
+    } else {
+        0.0
+    }
+    let tp_max = if m.tp_l > m.tp_r { m.tp_l } else { m.tp_r }
+
+    MeterSnapshot {
+        peak_l: m.peak_l.to_f32()
+        peak_r: m.peak_r.to_f32()
+        peak_hold_l: m.hold_l.to_f32()
+        peak_hold_r: m.hold_r.to_f32()
+        peak_db_l: lin_to_db(m.peak_l)
+        peak_db_r: lin_to_db(m.peak_r)
+        true_peak_l: m.tp_l.to_f32()
+        true_peak_r: m.tp_r.to_f32()
+        true_peak_dbtp: lin_to_db(tp_max)
+        rms_l: rms_l.to_f32()
+        rms_r: rms_r.to_f32()
+        rms_db_l: lin_to_db(rms_l)
+        rms_db_r: lin_to_db(rms_r)
+        clipped_samples: m.clipped
+        dc_l: m.dc_l.to_f32()
+        dc_r: m.dc_r.to_f32()
+        momentary_lufs: mrt_power_to_lufs(mom_z)
+        short_term_lufs: mrt_power_to_lufs(if m.hop_count > 0 { m.st_z } else { mom_z })
+        integrated_lufs: int_lufs
+        correlation: corr
+        balance: bal
+        spectrum_db: m.spec_db
+    }
+}
+
+/// Returns the center frequency in Hz of spectrum band `band` (`0..32`).
+@budget(max_heap_allocs: 0)
+pub fn LiveMeter.band_center_hz(m: LiveMeter, band: u64) -> f32 {
+    if band >= MRT_BANDS { return 0.0 }
+    let k_mid = 0.5 * (m.spec_lo[band].to_f64() + m.spec_hi[band].to_f64())
+    (k_mid * m.rate.hz() / m.spec_plan.n.to_f64()).to_f32()
+}

@@ -1,0 +1,373 @@
+/// Tests for `MixerGraph` (cycle detection, exact 0-sample PDC, sidechain PDC, solo-in-place,
+/// pre/post sends, automation, zero-alloc, stem rendering) and `LiveMeter`.
+namespace sounds
+
+/// Builds a transparent `Chain` with exact `frames` of lookahead latency at 48 kHz using `Fx.Limit`.
+priv fn dawt_delay_chain(frames: u32) -> Chain {
+    let ms = (frames.to_f64() / 48.0).to_f32()
+    let cs = ChainSpec.new()
+    cs.then(.Limit(LimitSpec { ceiling_db: 0.0, lookahead_ms: ms, release_ms: 50.0, drive_db: 0.0 }))
+    Chain.from_spec(cs)
+}
+
+priv fn dawt_feed_meter(mut m: LiveMeter, buf: AudioBuffer) {
+    let n = buf.frames()
+    let blk = StereoBlock {}
+    let pos: u64 = 0
+    while pos < n {
+        let rem = n - pos
+        let chunk = if rem > QUANTUM { QUANTUM } else { rem }
+        for i in 0..chunk {
+            blk.l[i] = buf.samples[(pos + i) * 2]
+            blk.r[i] = buf.samples[(pos + i) * 2 + 1]
+        }
+        m.push_block(blk, chunk)
+        pos += chunk
+    }
+}
+
+test "daw_mixer: cycle detection rejects direct, 3-node, send, and sidechain cycles" {
+    let spec = StreamSpec {}
+
+    // Direct 2-node cycle
+    let g1 = MixerGraph.new()
+    let a1 = g1.add_node("A", .Bus)
+    let b1 = g1.add_node("B", .Bus)
+    g1.set_output(a1, .Some(b1))
+    g1.set_output(b1, .Some(a1))
+    assert (try g1.prepare(spec)).is_err()
+
+    // 3-node cycle
+    let g2 = MixerGraph.new()
+    let x = g2.add_node("X", .Bus)
+    let y = g2.add_node("Y", .Bus)
+    let z = g2.add_node("Z", .Bus)
+    g2.set_output(x, .Some(y))
+    g2.set_output(y, .Some(z))
+    g2.set_output(z, .Some(x))
+    assert (try g2.prepare(spec)).is_err()
+
+    // Send cycle (A -> B direct, B -> A send)
+    let g3 = MixerGraph.new()
+    let a3 = g3.add_node("A", .Bus)
+    let b3 = g3.add_node("B", .Return)
+    g3.set_output(a3, .Some(b3))
+    let _ = g3.add_send(b3, SendSpec { target: a3 })
+    assert (try g3.prepare(spec)).is_err()
+
+    // Sidechain cycle (A -> B direct, A sidechained from B)
+    let g4 = MixerGraph.new()
+    let a4 = g4.add_node("A", .Track)
+    let b4 = g4.add_node("B", .Bus)
+    g4.set_output(a4, .Some(b4))
+    g4.set_sidechain(a4, .Some(b4))
+    assert (try g4.prepare(spec)).is_err()
+}
+
+test "daw_mixer: exact 0-sample PDC alignment across 3 parallel paths and render_stems" {
+    // Track A (0) -> Master
+    // Track B (137) -> Bus (53) -> Master  (total 190)
+    // Track A -> Send -> Return (89) -> Master
+    let g = MixerGraph.new()
+    let master = g.master()
+    let ta = g.add_node("A", .Track)
+    let tb = g.add_node("B", .Track)
+    let bus = g.add_node("Bus", .Bus)
+    let ret = g.add_node("Ret", .Return)
+    assert g.node_count() == 5 && g.node_name(ta) == "A" && g.pdc_enabled()
+
+    g.set_chain(tb, dawt_delay_chain(137u32))
+    g.set_chain(bus, dawt_delay_chain(53u32))
+    g.set_chain(ret, dawt_delay_chain(89u32))
+    g.set_output(tb, .Some(bus))
+    let _ = g.add_send(ta, SendSpec { target: ret, gain_db: 0.0, tap: .PostFader })
+    g.prepare(StreamSpec {})?
+
+    assert g.total_latency() == 190u32
+    assert g.node_latency(tb) == 137u32
+    assert g.node_latency(bus) == 190u32
+    assert g.node_latency(ret) == 89u32
+    assert g.edge_delay(ta, master) == 190u32
+    assert g.edge_delay(bus, master) == 0u32
+    assert g.edge_delay(ret, master) == 101u32
+
+    // Feed 0.2 impulse on A and 0.2 impulse on B at frame 0 -> sum of 3 paths = 0.6 at frame 190!
+    let out_all: Vec<f32> = Vec.filled(320, 0.0)
+    let imp = StereoBlock {}
+    imp.l[0] = 0.2; imp.r[0] = 0.2
+    let mout = StereoBlock {}
+    let a0 = std.perf.heap_allocs()
+    for blk in 0..5 {
+        g.clear_inputs()
+        if blk == 0 {
+            g.set_input(ta, imp)
+            g.set_input(tb, imp)
+        }
+        g.process_block(ProcessContext { frame: blk * 64, lo: 0, hi: 64 }, mut mout)
+        for i in 0..64 { out_all[blk * 64 + i] = mout.l[i] }
+    }
+    assert std.perf.heap_allocs() - a0 == 0
+
+    for f in 0..320 {
+        if f == 190 {
+            assert (out_all[f] - 0.6).abs() < 1.0e-4
+        } else {
+            assert out_all[f].abs() < 1.0e-6
+        }
+    }
+
+    // render_stems with trim_latency = true aligns master and every stem back to frame 0.
+    let ia = AudioBuffer.silent(SR, 128); ia.samples[0] = 0.2; ia.samples[1] = 0.2
+    let ib = AudioBuffer.silent(SR, 128); ib.samples[0] = 0.2; ib.samples[1] = 0.2
+    let ins: Vec<MixerInput> = [
+        MixerInput { node: ta, audio: move ia },
+        MixerInput { node: tb, audio: move ib },
+    ]
+    let (mbuf, stems) = g.render_stems(ins.view_of(), 128, true)
+    assert (mbuf.samples[0] - 0.6).abs() < 1.0e-4
+    assert mbuf.samples[2].abs() < 1.0e-6
+    assert (stems[tb.raw.to_u64()].samples[0] - 0.2).abs() < 1.0e-4
+    assert (stems[ret.raw.to_u64()].samples[0] - 0.2).abs() < 1.0e-4
+
+    // Disabling PDC zeroes all edge compensation delays.
+    g.set_pdc_enabled(false)
+    g.prepare(StreamSpec {})?
+    assert g.edge_delay(ta, master) == 0u32 && g.edge_delay(ret, master) == 0u32
+
+    // Host-declared extra_latency compensates parallel dry track.
+    let gx = MixerGraph.new()
+    let dry = gx.add_node("Dry", .Track)
+    let ext = gx.add_node("Ext", .Track)
+    gx.set_extra_latency(ext, 100u32)
+    gx.prepare(StreamSpec {})?
+    assert gx.total_latency() == 100u32 && gx.edge_delay(dry, gx.master()) == 100u32
+}
+
+test "daw_mixer: sidechain PDC aligns delayed kick key to exact bass audio frame" {
+    // Kick has 70-sample latency; Bass has external-key instant Comp (0 ms attack) + 0-lat input.
+    // Bass's external input must be delayed by 70 so kick key & bass impulse collide at frame 70!
+    let g = MixerGraph.new()
+    let kick = g.add_node("Kick", .Track)
+    let bass = g.add_node("Bass", .Track)
+    g.set_chain(kick, dawt_delay_chain(70u32))
+    let bcs = ChainSpec.new()
+    bcs.then(.Comp(CompSpec {
+        thresh_db: -24.0, ratio: 20.0, attack_ms: 0.0, release_ms: 50.0,
+        knee_db: 0.0, makeup_db: 0.0, hp_hz: 0.0, key: .External
+    }))
+    g.set_chain(bass, Chain.from_spec(bcs))
+    g.set_sidechain(bass, .Some(kick))
+    g.set_mute(kick, true) // muted ghost kick still drives sidechain key!
+    g.prepare(StreamSpec {})?
+    assert g.input_delay(bass) == 70u32
+    assert g.edge_delay(kick, bass) == 0u32
+
+    let k_imp = StereoBlock {}; k_imp.l[0] = 0.8; k_imp.r[0] = 0.8
+    let b_imp = StereoBlock {}; b_imp.l[0] = 0.5; b_imp.r[0] = 0.5
+    let mout = StereoBlock {}
+    let key_at_70: f32 = 0.0
+    let bass_at_70: f32 = 0.0
+    for blk in 0..3 {
+        g.clear_inputs()
+        if blk == 0 {
+            g.set_input(kick, k_imp)
+            g.set_input(bass, b_imp)
+        }
+        g.process_block(ProcessContext { frame: blk * 64, lo: 0, hi: 64 }, mut mout)
+        if blk == 1 {
+            let kb = g.node_sidechain(bass)
+            let bo = g.node_output(bass)
+            key_at_70 = kb.l[6] // 64 + 6 = 70
+            bass_at_70 = bo.l[6]
+        }
+    }
+    assert (key_at_70 - 0.8).abs() < 1.0e-4
+    // Bass impulse (0.5) was heavily ducked on the exact frame 70 by the 0.8 kick key.
+    assert bass_at_70 > 0.01 && bass_at_70 < 0.15
+}
+
+test "daw_mixer: solo-in-place with solo_safe, pre/post sends, pan laws, polarity, and automation" {
+    let g = MixerGraph.new()
+    let vox = g.add_node("Vox", .Track)
+    let drm = g.add_node("Drums", .Track)
+    let ret_post = g.add_node("RevPost", .Return) // solo_safe = true by default
+    let ret_pre = g.add_node("CuePre", .Return)
+    g.set_output(ret_pre, .None) // tap directly via node_output
+    let s_post = g.add_send(vox, SendSpec { target: ret_post, gain_db: 0.0, tap: .PostFader })
+    let _ = g.add_send(vox, SendSpec { target: ret_pre, gain_db: 0.0, tap: .PreFader })
+    let _ = g.add_send(drm, SendSpec { target: ret_post, gain_db: 0.0, tap: .PostFader })
+    g.prepare(StreamSpec {})?
+
+    let vb = StereoBlock {}; for i in 0..64 { vb.l[i] = 0.25; vb.r[i] = 0.25 }
+    let db = StereoBlock {}; for i in 0..64 { db.l[i] = 0.40; db.r[i] = 0.40 }
+    let mout = StereoBlock {}
+
+    // Solo vox: drums muted (and no drum bleed into ret_post!), vox + ret_post = 0.50.
+    g.set_solo(vox, true)
+    g.set_input(vox, vb); g.set_input(drm, db)
+    g.process_block(ProcessContext { frame: 0, lo: 0, hi: 64 }, mut mout)
+    assert (mout.l[0] - 0.50).abs() < 1.0e-4
+    assert g.node_meter(vox).peak_db() > -12.5 && g.node_meter(vox).rms_db() < -11.5
+
+    // Turning off solo_safe on ret_post leaves only dry vox (0.25).
+    g.set_solo_safe(ret_post, false)
+    g.process_block(ProcessContext { frame: 64, lo: 0, hi: 64 }, mut mout)
+    assert (mout.l[0] - 0.25).abs() < 1.0e-4
+
+    // Unsolo, mute vox: post-fader send is silent, pre-fader send stays at 0.25!
+    g.set_solo(vox, false)
+    g.set_mute(vox, true)
+    g.set_mute(drm, true)
+    g.process_block(ProcessContext { frame: 128, lo: 0, hi: 64 }, mut mout)
+    assert g.node_output(ret_post).l[0].abs() < 1.0e-6
+    assert (g.node_output(ret_pre).l[0] - 0.25).abs() < 1.0e-4
+
+    // Unmute, pull fader to -150 dB (snap via reset): post-fader silent, pre-fader still 0.25.
+    g.set_mute(vox, false)
+    g.set_gain_db(vox, -150.0)
+    g.set_send_gain_db(vox, s_post, -6.0)
+    g.set_send_enabled(vox, s_post, true)
+    g.reset(1)
+    g.set_input(vox, vb)
+    g.process_block(ProcessContext { frame: 0, lo: 0, hi: 64 }, mut mout)
+    assert g.node_output(ret_post).l[0].abs() < 1.0e-6
+    assert (g.node_output(ret_pre).l[0] - 0.25).abs() < 1.0e-4
+
+    // Sample-accurate gain automation + polarity invert + pan laws.
+    let ga = MixerGraph.new()
+    let tr = ga.add_node("Auto", .Track)
+    ga.set_polarity_invert(tr, true)
+    ga.set_pan_law(tr, .Linear)
+    ga.set_pan(tr, 0.0)
+    ga.set_automation(tr, AutoLane {
+        target: .GainDb
+        points: [
+            AutoPoint { frame: 0, value: 0.0, curve: .Step },
+            AutoPoint { frame: 32, value: -6.0206, curve: .Linear },
+            AutoPoint { frame: 64, value: -12.0412, curve: .Smooth },
+        ]
+    })
+    ga.prepare(StreamSpec {})?
+    let ones = StereoBlock {}; for i in 0..64 { ones.l[i] = 1.0; ones.r[i] = 1.0 }
+    ga.set_input(tr, ones)
+    ga.process_block(ProcessContext { frame: 0, lo: 0, hi: 64 }, mut mout)
+    assert (mout.l[31] + 1.0).abs() < 1.0e-3
+    assert (mout.l[32] + 0.5).abs() < 2.0e-3
+    assert (mout.l[48] + db_to_lin(-9.0309)).abs() < 2.0e-3
+
+    let (l3, r3) = MixerPanLaw.Minus3Db.gains(-1.0)
+    let (l4, r4) = MixerPanLaw.Minus4p5Db.gains(1.0)
+    assert (l3 - 1.4142).abs() < 1.0e-3 && r3.abs() < 1.0e-5
+    assert l4.abs() < 1.0e-5 && (r4 - 1.6818).abs() < 1.0e-3
+}
+
+test "daw_meter: zero-alloc, true peak (997 Hz and fs/4 ISO), peak-hold, DC, and correlation" {
+    let rate = SampleRate.studio()
+    // fs/4 phase-shifted: samples are +0.5, +0.5, -0.5, -0.5 (sample peak -6.02 dBFS, true peak -3.01 dBTP).
+    let m = LiveMeter.new(rate, LiveMeterSpec { peak_hold_ms: 50.0, peak_decay_db_per_s: 20.0 })
+    let blk = StereoBlock {}
+    for i in 0..64 {
+        let s = (std.f64.sin(std.f64.PI * 0.5 * i.to_f64() + std.f64.PI * 0.25) * 0.7071067811865476).to_f32()
+        blk.l[i] = s; blk.r[i] = s
+    }
+    let a0 = std.perf.heap_allocs()
+    for _ in 0..16 { m.push_block(blk, 64) }
+    let snap = m.snapshot()
+    assert std.perf.heap_allocs() - a0 == 0
+    let diff_dbtp = snap.true_peak_dbtp - snap.peak_db_l
+    assert (diff_dbtp - 3.0103).abs() < 0.15
+    assert (snap.correlation - 1.0).abs() < 1.0e-3
+    assert snap.balance.abs() < 1.0e-3
+
+    // 997 Hz unit-amplitude sine -> 0.0 dBTP within +-0.15 dB.
+    m.reset()
+    let b997 = AudioBuffer.silent(48000u32, 4800)
+    for i in 0..4800 {
+        let s = (0.5 * std.f64.sin(std.f64.TAU * 997.0 * i.to_f64() / 48000.0)).to_f32()
+        b997.samples[i * 2] = s; b997.samples[i * 2 + 1] = -s
+    }
+    dawt_feed_meter(mut m, b997)
+    let s997 = m.snapshot()
+    assert (s997.true_peak_dbtp - (-6.0206)).abs() < 0.15
+    assert (s997.correlation + 1.0).abs() < 1.0e-3
+
+    // Quadrature (90 deg) -> correlation ~ 0.0.
+    m.reset()
+    let bq = AudioBuffer.silent(48000u32, 9600)
+    for i in 0..9600 {
+        let ph = std.f64.TAU * 400.0 * i.to_f64() / 48000.0
+        bq.samples[i * 2] = (0.5 * std.f64.sin(ph)).to_f32()
+        bq.samples[i * 2 + 1] = (0.5 * std.f64.cos(ph)).to_f32()
+    }
+    dawt_feed_meter(mut m, bq)
+    assert m.snapshot().correlation.abs() < 0.02
+
+    // DC offset + clip count + peak-hold decay.
+    m.reset()
+    let bdc = AudioBuffer.silent(48000u32, 12000)
+    for i in 0..12000 { bdc.samples[i * 2] = 0.25; bdc.samples[i * 2 + 1] = 0.0 }
+    bdc.samples[0] = 1.0
+    dawt_feed_meter(mut m, bdc)
+    let sdc = m.snapshot()
+    assert sdc.clipped_samples == 1
+    assert (sdc.dc_l - 0.25).abs() < 0.01
+    assert sdc.peak_hold_l < 0.8 && sdc.peak_hold_l > 0.24
+    assert (sdc.balance + 1.0).abs() < 1.0e-3
+}
+
+test "daw_meter: integrated LUFS matches measure_lufs within 0.15 LU at 44.1/48/96 kHz + 32-band spectrum" {
+    let rates: [u32; 3] = [44100u32, 48000u32, 96000u32]
+    for ri in 0..3 {
+        let sr = rates[ri]
+        let rate = SampleRate.from_hz(sr)?
+        // 3.2 s: 1.0 s loud 1 kHz, 0.8 s silence (gated out), 0.6 s quiet (-25 dB, rel-gated), 0.8 s 2.2 kHz.
+        let n = (sr.to_f64() * 3.2).to_u64()
+        let buf = AudioBuffer.silent(sr, n)
+        for i in 0..n {
+            let t = i.to_f64() / sr.to_f64()
+            let s = if t < 1.0 {
+                0.35 * std.f64.sin(std.f64.TAU * 1000.0 * t)
+            } else if t < 1.8 {
+                0.0
+            } else if t < 2.4 {
+                0.015 * std.f64.sin(std.f64.TAU * 500.0 * t)
+            } else {
+                0.28 * std.f64.sin(std.f64.TAU * 2200.0 * t)
+            }
+            buf.samples[i * 2] = s.to_f32()
+            buf.samples[i * 2 + 1] = (s * 0.8).to_f32()
+        }
+        let ref_stats = measure_lufs(buf.samples.view_of(), sr)
+        let m = LiveMeter.new(rate, LiveMeterSpec { spectrum: false })
+        dawt_feed_meter(mut m, buf)
+        let snap = m.snapshot()
+        assert (snap.integrated_lufs - ref_stats.integrated_lufs).abs() < 0.15
+        assert snap.momentary_lufs > -30.0 && snap.short_term_lufs > -30.0
+    }
+
+    // 32-band spectrum peaks in the expected band for 1 kHz vs 4 kHz.
+    let rate = SampleRate.studio()
+    let ms = LiveMeter.new(rate, LiveMeterSpec { spectrum: true, spectrum_fft_size: 2048u32 })
+    let freqs: [f64; 2] = [1000.0, 4000.0]
+    let best_bands: [u64; 2] = [0, 0]
+    for fi in 0..2 {
+        ms.reset()
+        let buf = AudioBuffer.silent(48000u32, 4096)
+        for i in 0..4096 {
+            let s = (0.5 * std.f64.sin(std.f64.TAU * freqs[fi] * i.to_f64() / 48000.0)).to_f32()
+            buf.samples[i * 2] = s; buf.samples[i * 2 + 1] = s
+        }
+        dawt_feed_meter(mut ms, buf)
+        let snap = ms.snapshot()
+        let best: u64 = 0
+        let best_db: f32 = -200.0
+        for b in 0..32 {
+            if snap.spectrum_db[b] > best_db { best_db = snap.spectrum_db[b]; best = b }
+        }
+        best_bands[fi] = best
+        let chz = ms.band_center_hz(best).to_f64()
+        assert (chz - freqs[fi]).abs() / freqs[fi] < 0.25
+        assert best_db > -10.0
+    }
+    assert best_bands[1] > best_bands[0] + 3
+}
