@@ -4,6 +4,7 @@ import { A, P, closeContext, cue, grid, halt, here, lag, pause, posAt, pump, ses
 import { fresh } from "./timeline.js";
 import { flash, labelKind, progress, refresh, render, toast } from "./views.js";
 import { go, makeSong, reload, renderRecPop } from "./app.js";
+import { Store } from "./record_store.js";
 
 /* ------------------------------------------------------------ recording */
 
@@ -12,43 +13,13 @@ const rec = {
   cut: -1, first: -1, startAt: 0, latency: 0, counts: [], env: [], pending: [], waiting: 0, parts: [], frames: 0, hot: -99, heardAt: 0, about: ""
 };
 
-// Takes stay in this browser until the studio confirms them with a 201.
-const Store = {
-  opening: null,
-  open() {
-    if (!this.opening) this.opening = new Promise((ok, bad) => {
-      const q = indexedDB.open("sounds-studio", 1);
-      q.onupgradeneeded = () => {
-        q.result.createObjectStore("recs", { keyPath: "id" });
-        q.result.createObjectStore("parts", { keyPath: ["rec", "seq"] });
-      };
-      q.onsuccess = () => ok(q.result);
-      q.onerror = () => bad(q.error);
-    });
-    return this.opening;
-  },
-  async run(mode, work) {
-    const disk = await this.open();
-    return new Promise((ok, bad) => {
-      const tx = disk.transaction(["recs", "parts"], mode), req = work(tx.objectStore("recs"), tx.objectStore("parts"));
-      tx.oncomplete = () => ok(req ? req.result : undefined);
-      tx.onerror = tx.onabort = () => bad(tx.error);
-    });
-  },
-  all: (id) => IDBKeyRange.bound([id, 0], [id, 1e9]),
-  put: (meta) => Store.run("readwrite", (recs) => recs.put({ ...meta })).catch(() => {}),
-  part: (id, seq, bytes) => Store.run("readwrite", (recs, parts) => parts.put({ rec: id, seq, bytes })).catch(() => {}),
-  parts: async (id) => list(await Store.run("readonly", (recs, parts) => parts.getAll(Store.all(id)))).map((x) => x.bytes),
-  drop: (id) => Store.run("readwrite", (recs, parts) => { recs.delete(id); parts.delete(Store.all(id)); }).catch(() => {})
-};
-
 async function recover() {
   let later = false;
   try {
     for (const m of list(await Store.run("readonly", (recs) => recs.getAll()))) {
       if (S.unsaved.some((u) => u.id === m.id) || (rec.meta && rec.meta.id === m.id)) continue;
       if (Date.now() - num(m.touched) < 8000) { later = true; continue; }
-      if (num(m.frames) < num(m.rate, 48000) * 0.25) Store.drop(m.id);
+      if (num(m.frames) < num(m.rate, 48000) * 0.25 && (await Store.parts(m)) !== null) Store.drop(m.id);
       else S.unsaved.push({ ...m, failed: false });
     }
   } catch { return; }
@@ -144,23 +115,24 @@ async function saveKept(u) {
   u.busy = true;
   render();
   try {
-    const parts = u.parts || await Store.parts(u.id);
-    if (parts.length) {
-      const pid = S.songs.some((p) => p.id === u.pid) || S.pid === u.pid ? u.pid : S.pid || (await makeSong("")).id;
-      const got = await sendWav(pid, takeQuery(u), wavBlob(parts, u.rate), (n) => progress("Saving your take. " + n + "%"));
-      if (pid === S.pid) await land(pid, got, null);
-      else { toast("Saved."); go(pid, "studio"); }
-    } else {
-      toast("That earlier take was empty.");
+    const parts = u.parts || await Store.parts(u);
+    if (!parts?.length) {
+      toast("Some audio is missing. Nothing was uploaded or deleted.");
+      return;
     }
+    const pid = S.songs.some((p) => p.id === u.pid) || S.pid === u.pid ? u.pid : S.pid || (await makeSong("")).id;
+    const got = await sendWav(pid, takeQuery(u), wavBlob(parts, u.rate), (n) => progress("Saving your take. " + n + "%"));
+    if (pid === S.pid) await land(pid, got, null);
+    else { toast("Saved."); go(pid, "studio"); }
     Store.drop(u.id);
     S.unsaved = S.unsaved.filter((x) => x !== u);
   } catch (err) {
     u.failed = true;
     fail(err);
+  } finally {
+    u.busy = false;
+    render();
   }
-  u.busy = false;
-  render();
 }
 
 function dropKept(u) {
@@ -382,7 +354,6 @@ async function startRecording() {
       rec.heardAt = performance.now() / 1000;
       recSay(rec.about, poor);
     }
-    Store.put(rec.meta);
     render();
     tick();
   } catch (err) {
@@ -430,11 +401,15 @@ function keepTake() {
   const bytes = pcm24(rec.pending, rec.waiting);
   rec.pending = [];
   rec.waiting = 0;
-  Store.part(rec.meta.id, rec.parts.length, bytes);
   rec.parts.push(bytes);
   rec.meta.frames = rec.frames;
   rec.meta.touched = Date.now();
-  Store.put(rec.meta);
+  const meta = rec.meta;
+  Store.part({ ...meta }, rec.parts.length - 1, bytes).catch(() => {
+    if (meta.backupFailed) return;
+    meta.backupFailed = true;
+    toast("Recording continues in memory. Keep this tab open until the take is saved.");
+  });
 }
 
 function letGo() {
