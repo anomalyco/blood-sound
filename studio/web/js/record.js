@@ -122,13 +122,17 @@ async function saveKept(u) {
     }
     const pid = S.songs.some((p) => p.id === u.pid) || S.pid === u.pid ? u.pid : S.pid || (await makeSong("")).id;
     const got = await sendWav(pid, takeQuery(u), wavBlob(parts, u.rate), (n) => progress("Saving your take. " + n + "%"));
-    if (pid === S.pid) await land(pid, got, null);
-    else { toast("Saved."); go(pid, "studio"); }
     Store.drop(u.id);
     S.unsaved = S.unsaved.filter((x) => x !== u);
+    if (pid === S.pid) await land(pid, got, null);
+    else { toast("Saved."); go(pid, "studio"); }
   } catch (err) {
-    u.failed = true;
-    fail(err);
+    if (S.unsaved.includes(u)) {
+      u.failed = true;
+      fail(err);
+    } else {
+      fail(err, "Take saved. Could not refresh the project.");
+    }
   } finally {
     u.busy = false;
     render();
