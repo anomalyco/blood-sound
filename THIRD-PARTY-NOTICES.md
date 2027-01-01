@@ -424,3 +424,53 @@ plugin bundle):
 | [steinbergmedia/vst3sdk](https://github.com/steinbergmedia/vst3sdk) | `v3.8.0_build_66` | `9fad9770f2ae8542ab1a548a68c1ad1ac690abe0` | `base`, `cmake`, `pluginterfaces`, `public.sdk` submodules only | MIT |
 | [apple/AudioUnitSDK](https://github.com/apple/AudioUnitSDK) | `AudioUnitSDK-1.1.0` | `53a9a2008aae7fb1b0a9f093dd523b9b12f6c0d9` | macOS AUv2 builds only | Apache-2.0 |
 | [lv2/lv2](https://github.com/lv2/lv2) | `v1.18.10` | `0bcde338db1c63bbc503b4d1f6d7b55ed43154af` | LV2 headers only | ISC |
+
+## 6. Speech Pronunciation Lexicon and Text Data
+
+`pkg/sounds/synth/data/g2p_cmudict.blood` embeds a packed 36,000-word subset of the CMU Pronouncing
+Dictionary (`cmudict`) and clean-room 26-letter CART letter-to-sound trees derived from it (no
+sampled audio or raw PCM). Word-frequency ranking used the OpenSLR 11 LibriSpeech language-model
+unigram counts plus audio and computing vocabulary.
+
+| Dataset | Source | Version / Commit | Scope | License |
+| --- | --- | --- | --- | --- |
+| CMU Pronouncing Dictionary (`cmudict`) | [cmusphinx/cmudict](https://github.com/cmusphinx/cmudict) | `74790861f652b15e4ac49015a90074ad62a27690` | 36,000-word packed lexicon and CART LTS trees in `pkg/sounds/synth/data/g2p_cmudict.blood` | BSD 2-Clause (CMU) |
+| LibriSpeech LM unigrams (OpenSLR 11) | [openslr.org/11](https://www.openslr.org/11/) | OpenSLR 11 | Offline word-frequency ranking only (no LM text embedded) | Public Domain |
+
+### CMU Pronouncing Dictionary License (`cmusphinx/cmudict` `LICENSE`)
+
+```text
+Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+   The contents of this file are deemed to be source code.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+This work was supported in part by funding from the Defense Advanced
+Research Projects Agency, the Office of Naval Research and the National
+Science Foundation of the United States of America, and by member
+companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge
+the contributions of many volunteers to the expansion and improvement of
+this dictionary.
+
+THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
