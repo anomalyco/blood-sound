@@ -74,3 +74,41 @@ export function pruneDocs(cache, project, toUrl, maxEntries = MAX_DOCS) {
   trimDocs(cache, maxEntries);
   return evicted + (before - cache.size);
 }
+
+// Builds a stale-safe, LRU-bounded loader backed by `cache`.
+// Returns what is known now: undefined while loading, null when missing or failed.
+export function createDocLoader(cache, {
+  fetchDoc,
+  onCommit,
+  maxEntries = MAX_DOCS,
+  retryMs = 8000,
+  now = Date.now,
+}) {
+  return function doc(url, stamp) {
+    if (!url) return null;
+    let e = cache.get(url);
+    if (e && e.stamp === stamp && !(e.retry && now() > e.retry)) {
+      touchDoc(cache, url, e);
+      return e.value;
+    }
+    if (!e) {
+      e = { value: undefined };
+      cache.set(url, e);
+      trimDocs(cache, maxEntries);
+    } else {
+      touchDoc(cache, url, e);
+    }
+    e.stamp = stamp;
+    e.retry = 0;
+    const mark = (e.mark = {});
+    Promise.resolve().then(() => fetchDoc(url)).catch(() => {
+      if (e.mark === mark) e.retry = now() + retryMs;
+      return e.value === undefined ? null : e.value;
+    }).then((value) => {
+      if (e.mark !== mark || cache.get(url) !== e) return;
+      e.value = value;
+      if (onCommit) onCommit(url, value);
+    });
+    return e.value;
+  };
+}

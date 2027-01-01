@@ -254,6 +254,46 @@ checkFinite("after switch + CC120");
 send({ type: "dispose" });
 assert.equal(proc.process([], outputs), false);
 
+// 9. Date.now() fallback when globalThis.performance is absent (e.g. Chrome AudioWorkletGlobalScope).
+{
+  let fbCtor = null;
+  const fbPosted = [];
+  let fakeNow = 1000;
+  class FbProcessor {
+    constructor() {
+      this.port = { onmessage: null, postMessage(msg) { fbPosted.push(structuredClone(msg)); } };
+    }
+  }
+  const fbSandbox = {
+    AudioWorkletProcessor: FbProcessor,
+    registerProcessor(_name, ctor) { fbCtor = ctor; },
+    sampleRate: 48000,
+    WebAssembly,
+    Date: { now: () => { const v = fakeNow; fakeNow += 1; return v; } },
+    DataView,
+    Float32Array,
+    Int32Array,
+    BigInt,
+    Number,
+    Object,
+    Array,
+    Math,
+    String,
+    Error,
+  };
+  vm.runInNewContext(src, fbSandbox, { filename: "piano_worklet.js" });
+  const fbProc = new fbCtor({ processorOptions: { module: mod, model: 0, preset: 1, room: 0, seed: 3 } });
+  for (let b = 0; b < fbProc.reportEvery; b++) {
+    assert.equal(fbProc.process([], outputs), true);
+  }
+  const fbMeter = fbPosted.find((m) => m.type === "meter");
+  assert.ok(fbMeter, "expected meter message without performance.now");
+  // Each block advances fakeNow by 1 ms between t0 and t1 on a 128/48000 = 2.667 ms budget -> 37.5%.
+  assert.ok(Math.abs(fbMeter.cpuPct - 37.5) < 1e-6, `expected 37.5% cpuPct from Date.now fallback, got ${fbMeter.cpuPct}`);
+  assert.equal(fbPosted.filter((m) => m.type === "error").length, 0);
+  fbProc.port.onmessage({ data: { type: "dispose" } });
+}
+
 const errors = posted.filter((m) => m.type === "error");
 assert.equal(errors.length, 0, `unexpected errors: ${JSON.stringify(errors)}`);
 
