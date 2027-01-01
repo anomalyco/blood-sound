@@ -4,64 +4,98 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
-Targets Blood `0.0.29`. Expands the catalog to 92 instruments across 11 families (82 in `Piece` and
-10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
-notes.
+## [0.2.0] - 2027-01-01
+
+Targets Blood `0.0.29`. Expands the catalog to 123 instruments across 11 families (113 playable in
+`Piece` and `catalog_render`, plus 10 `Score` synths), 59 `Chain` effects (plus 10 standalone
+streaming vocal and audio-repair effects), 40 DAW plugins (12 instruments and 28 audio effects),
+10 drum kit styles (41 pieces), and 143 procedural SFX presets (plus 24 standalone combat, fauna,
+and vehicle presets), with no sampled notes.
 
 ### Added
 
-- **Physically modeled voice synthesis and choirs (#6):** glottal source, vocal tract, phoneme
-  talker (`lab speak` / `./scripts/sounds speak`), and 10 new `Voices` catalog instruments
-  (`choir_soprano`, `choir_alto`, `choir_tenor`, `choir_bass`, `choir_satb`, `choir_cathedral`,
-  `choir_whisper`, `solo_singer`, `throat_singer`, `vocal_tract`), plus `choir_and_voice` and
-  `sfx_talker` examples.
+- **DAW plugin suite: 40 plugins (#69, #81):** new 11th workspace member `plugins/` (`sounds.plugins`,
+  `caps: []`, zero `unsafe`, `--rt-prefix bs_plug_rt`) compiling 12 instruments and 28 audio effects
+  into CLAP, VST3, AUv2 (macOS arm64), and LV2 (Linux, optional macOS) bundles with live reverb,
+  single-source-of-truth latency reporting, latency-compensated bypass, `BSP1` state chunks, and
+  `./scripts/sounds plugins-build` / `plugins-install`. Plugin SDKs are fetched at build time from
+  pinned commit SHAs (no vendored SDKs).
+- **Polyphonic, FM, wavetable, west-coast, and analog drum synths (#30, #72):** `AnalogPoly`,
+  6-operator `FmSynth`, mipmapped `WavetableSynth`, `WestCoastSynth`, 12-voice GM-mapped
+  `AnalogDrumSynth`, and `Arpeggiator`, with anti-aliasing and preset polish. All 16 curated
+  `poly_synth_entries()` IDs are wired into the main catalog (`family: "Synths"`, playable in
+  `Piece` and `catalog_render`), 3D stage routing/seating, and original solo audition phrases:
+  `warm_poly_pad`, `dark_brass_poly`, `wide_unison_saw`, `acid_mono_bass`, `hollow_pwm_keys`,
+  `sync_lead`, `fm_tine_keys`, `fm_glass_bell`, `fm_slap_bass`, `fm_brass_swell`, `wt_evolving_pad`,
+  `wt_growl_bass`, `wt_glass_keys`, `wc_vactrol_pluck`, `wc_folded_lead`, and `analog_drum_kit`.
+- **Electric, specialty acoustic, and world plucked strings (#32, #80):** `StudioElectricGuitar`,
+  `PickupModel`, `GuitarAmp`, `SpecialtyAcoustic`, `WorldPluck`, and strum helpers, with realism
+  upgrades across pickups, bodies, and amps. 15 of the 17 `guitar_family_entries()` IDs are wired
+  into the main catalog (`family: "Strings"`), 3D stage routing/seating, and original solo audition
+  phrases: `single_coil_clean`, `single_coil_quack`, `neck_humbucker`, `bridge_crunch`,
+  `hollowbody_guitar`, `baritone_guitar`, `extended_drop_guitar`, `twelve_string_guitar`,
+  `resonator_guitar`, `ukulele`, `slide_guitar`, `pedal_steel`, `sitar`, `oud`, and `koto`.
+  `single_coil_twang` and `banjo` remain available as standalone engines via
+  `guitar_family_entries()` and `render_guitar_family()`.
+- **59 `Chain` effects (#5, #19, #20, #47, #79):** studio bus FX (`biquad64`, `analog_tape`,
+  `bus_dynamics`, `console_bus`, `master_bus`, `plate_chamber`, `spring_tank`), hybrid modal/IR
+  room engine and multi-mic stage capture presets; DAW-grade EQ, dynamics, stereo, and color
+  processors; creative modulation, delay, reverb, filter, and pedalboard FX; full `Chain` wiring
+  with `fx_bench`; and 9 additional rate-aware effects (`DynamicEq`, `FormantFilter`,
+  `SubharmonicSynth`, `PitchShifter`, `TapeStop`, `TiltEq`, `Bitcrusher`, `ModalResonator`, and
+  `IrReverb`).
+- **DAW core primitives (#27):** SMF MIDI codec, tempo map and looping transport, PDC-compensated
+  `MixerGraph`, live metering, and time-stretch.
+- **Studio-engine promotion and default routing (#11, #16, #17, #56, #74):** promoted studio
+  engines across pianos, keys, organs, guitars, bass, amps (6 phase-aligned 4x12 speaker-cabinet IR
+  blends, 9 cabinet IRs total), strings, horns, woodwinds, plucks, drums, percussion, and mallets.
+  `catalog_render`, `lab compose`, `band`, and `bloodfall` now default to `EngineGen.Studio`, with
+  `--classic` / `--engine classic` preserved for `0.1.0` A/B comparison. `jazz_grand`,
+  `close_grand`, `erhu`, `bagpipe`, `handpan`, `dan_tranh`, and default `music_box` stay pinned to their dedicated engines.
+- **Physically modeled voice synthesis and choirs (#6, #70):** glottal source, 44-section vocal
+  tract, cascade-formant singers and choirs, phoneme talker (`lab speak` / `./scripts/sounds speak`),
+  and 10 `Voices` catalog instruments (`choir_soprano`, `choir_alto`, `choir_tenor`, `choir_bass`,
+  `choir_satb`, `choir_cathedral`, `choir_whisper`, `solo_singer`, `throat_singer`, `vocal_tract`),
+  plus `choir_and_voice` and `sfx_talker` examples.
+- **Vocal repair suite, streaming repair FX, and studio vocal FX (#33, #71, #87):** expanded
+  offline vocal repair (de-clip, de-crackle, de-wind, spectral gate, resonance tamer, harmonic
+  de-click, smooth trailing-s adaptive de-essing), studio vocal FX (doubler, vocal rider,
+  formant/pitch tools), CLI wiring, and 10 standalone streaming zero-allocation vocal and
+  audio-repair effects under `pkg/sounds/dsp/fx/rt_*.blood` (de-clip, de-crackle, de-harsh, de-hum,
+  de-noise, de-plosive, harmonizer, phase rotator, pitch tuner, and vocoder).
 - **High-gain guitar, picked bass, tube amp, and metal drums (#3):** 8x-oversampled `Fx.Amp` with
   3 short 2048-tap speaker-cabinet IRs, `high_gain_guitar`, `lead_guitar`, and `picked_bass` catalog
   instruments, `HitTableV2` drum engine and fitter with `DrumKitStyle.Metal`, and the `bloodfall`
   and `metal_demo` example scores.
 - **Close-miked grand piano (#7, thanks `@santissimoo`):** `close_grand` (`CloseGrand`), a
   seven-foot grand fitted from CC0 1.0 VCSL recordings (34 of 42 keys, parametric modal tables
-  only). Playable in `Piece` and `catalog_render` (not yet in the `live/` C ABI engine).
-- **Erhu:** `erhu`, the Chinese two-string fiddle from D4 up, fitted from CC0 1.0 sfzinstruments
-  erhu recordings (20 of 25 keys, parametric tables only). Slurs slide, the vibrato opens after the
-  onset, and each new bow stroke scratches (`exc.tongue_hard` sets how much).
-- **Bagpipe:** `bagpipe` (`Bagpipe`), a bagpipe in G with a chanter and two drones on one bag. The
-  sound never stops while the bag is full, velocity does nothing, and grace notes separate repeated
-  notes. Fitted from the CC0 FreePats bagpipe recordings.
-- **Handpan:** `handpan`, a steel handpan in D minor fitted from CC0 1.0 FreePats recordings (A3 to D5,
-  parametric partial tables only). The other tone fields ring along at their own pitch whichever key
-  is struck, `Pressure` lays the hand on the field, and the keys between the fields are built from
-  their neighbors.
-- **Dan tranh:** `dan_tranh`, the Vietnamese zither with 16 steel strings on movable bridges, fitted
-  from CC0 1.0 recordings (13 of 16 strings, parametric tables only). Bends and the `Place` and
-  `Speed` lanes are its left hand, which presses the ringing string behind the bridge, so the shake
-  only ever raises the pitch (`StruckSpec.press_cents`). `hit_lab struck` can follow strings that
-  start far too sharp (`--glide`) and keep the other strings that ring along (`--along`).
-- **Studio-grade pianos, keys, organs, guitars, bass, and amps (#11):** additive engines alongside
-  the existing `0.1.0` catalog defaults: `StudioFeltUpright`, `StudioModalGrand`,
-  `StudioWaveguideGrand`, `FeltGrand`, opt-in `FastJazzGrand`, `TinePiano`, `ReedPiano`,
-  `ConcertAccordion`, `StreetBarrelOrgan`, `ConcertPipeOrgan`, `ConcertHarpsichord`,
-  `DrawbarOrgan`, `RotaryCabinet`, `AcousticGuitar` (and `AcousticStudio`), `ElectricStrings`,
-  `ElectricRig`, `ElectricDrive`, `CabinetMic` (6 phase-aligned 4x12 speaker-cabinet IR blends, 9
-  cabinet IRs total), `BassBiAmp`, `ElectricBus`, `ElectricBass`, and `DoubleBass`.
-- **Studio bus FX, hybrid room, and stage capture (#5):** `biquad64`, `analog_tape`, `bus_dynamics`,
-  `console_bus`, `master_bus`, `plate_chamber`, `spring_tank`, hybrid modal/IR room engine, and
-  multi-mic stage capture presets.
-- **Procedural SFX pack, catalog, and `lab sfx` CLI (#12):** 8 rate-aware `FoleyModel` synths
-  (explosion, impact, shatter, liquid, footstep, cloth, mechanical, ambience; 84 presets),
-  `render_ambience_loop`, `schedule_footsteps`, `schedule_bounces`, `sfx_catalog()`,
-  `render_sfx_by_id()`, `./scripts/sounds sfx`, and the `sfx_pack` example.
-- **Procedural fire, weather, close-mic foley, texture synths, and voice repair (#14):** rate-aware
-  `FireFoley` (5 presets), `RainThunderFoley` (4 surfaces plus rolling thunder), close-mic keyboard,
-  tactile, and whoosh foley engines, 18 cinema/modal/friction texture synths, harmonic de-clicker,
-  adaptive spectral de-esser, and unified spoken-word voice repair chain.
-- **Flatulence and body foley synths (#15):** rate-aware `FartSynth` (12 presets, 5 coupling
-  surfaces, optional `target_hz`) and `BodyFoley` (10 presets plus `schedule_heartbeat`), with the
-  `sfx_farts` showcase example.
-- **Unified 143-preset SFX catalog:** wired `FartSynth` (12, with `FartPreset.Underwater` exposed as
-  `fart_underwater` to avoid colliding with `ExplosionPreset.Underwater`), `BodyFoley` (10),
-  `FireFoley` (5, loopable), and `RainThunderFoley` (4, loopable) into `sfx_catalog()`,
-  `render_sfx_by_id()`, and `./scripts/sounds sfx`.
+  only). Playable in `Piece`, `catalog_render`, and the `Blood Piano` DAW plugin (not yet in the
+  `live/` C ABI engine).
+- **Erhu (#59, thanks `@santissimoo`):** `erhu`, a two-string fiddle from D4 up, fitted from CC0 1.0
+  sfzinstruments erhu recordings (20 of 25 keys, parametric tables only), with sliding slurs,
+  delayed vibrato, and bow-stroke scratch control (`exc.tongue_hard`).
+- **Bagpipe (#58, thanks `@santissimoo`):** `bagpipe` (`Bagpipe`), a bagpipe in G with a chanter and
+  two drones on one bag, continuous sound while the bag is full, and grace notes separating
+  repeated notes, fitted from CC0 1.0 FreePats bagpipe recordings.
+- **Handpan (#60, thanks `@santissimoo`):** `handpan`, a steel handpan in D minor (A3 to D5) fitted
+  from CC0 1.0 FreePats recordings (parametric `StruckTable` data only). Sympathetic tone fields
+  keep their own pitch under any struck key and follow `tuning_cents`, `Pressure` damps the field,
+  and bare-hand stroke variation (`StruckSpec.hand_db`) shapes soft-to-hard hits.
+- **Dan tranh (#78, thanks `@santissimoo`):** `dan_tranh`, a 16-string Vietnamese zither on movable
+  bridges fitted from CC0 1.0 VCSL recordings (13 of 16 strings, parametric `StruckTable` data only).
+  Bends and the `Place` and `Speed` lanes drive an upward-only left-hand press and shake behind the
+  bridge (`StruckSpec.press_cents`), and `hit_lab struck` adds `--glide` and `--along` for sharp
+  pluck-onset tracking and sympathetic ring-along modes.
+- **Procedural SFX pack, foley realism, and 143-preset catalog (#12, #14, #15, #28, #55, #64, #73, #85, #88):**
+  12 rate-aware procedural engines (explosion, impact, shatter, liquid, footstep, cloth,
+  mechanical, ambience, `FartSynth`, `BodyFoley`, `FireFoley`, `RainThunderFoley`) plus `TactileSynth`
+  (18) and `WhooshSynth` (10) unified in `sfx_catalog()`, `render_sfx_by_id()`, and
+  `./scripts/sounds sfx`, alongside close-mic foley engines, 18 cinema/modal/friction texture
+  synths, `render_ambience_loop`, `schedule_footsteps`, `schedule_bounces`, `schedule_heartbeat`,
+  and `sfx_pack` / `sfx_farts` examples. Calibrated explosions, impacts, shatters, mechanical SFX,
+  liquids, footsteps, cloth, ambience, flatulence/body foley, underwater bubbles, fire, and thunder
+  against CC0 1.0 acoustic references (zero raw PCM retained), and added standalone procedural
+  combat, fauna, and vehicle SFX engines (`combat.blood`, `fauna.blood`, `vehicle.blood`, 24 presets).
 - **Solo-piano repertoire (#4):** seven original solo-piano pieces under `sounds.stage` (*Latent*,
   *Tented Arch*, *Whorl*, *Undertone*, *Second Touch*, *Afterimage*, *Cold Ivory*) with hand,
   finger, and pedal cue JSON export, plus `piano_prints` and `piano_prints_v2`.
@@ -69,32 +103,52 @@ notes.
   `QaReport.failed_checks` with stable check codes in JSON and per-check limits in text tables,
   plus distinct wrap-click reporting in `lab loop-verify`.
 
+### Performance
+
+- **Convolver on `wasm32` (#83, thanks `@nrynss`):** replaced emulated `fma` in the convolver for
+  faster WebAssembly rendering.
+- **Block SIMD for `Amp` and `SympatheticBank` (#75):** sped up tube amp and piano sympathetic
+  resonance inner loops with block SIMD.
+- **Modal piano loops (#68):** sped up modal piano synthesis on both native and `wasm32` targets.
+- **CI (#43):** parallelized the Linux check workflow.
+
 ### Fixed
 
-- **Even slurs and bends on solo strings:** `solo_violin`, `viola`, and `bowed_cello` no longer burst
-  when a slur or pitch bend slides away from a note that sits in a dip of the body.
+- **Pre-release CI, MIDI, impact, vocal, and live-synth polish (#84):** added
+  `./scripts/sounds check --skip-tests`, delegated `labs/smf.blood` parsing to `sounds.decode_midi`
+  while rejecting high-bit MIDI channel data bytes, fixed a late-splinter transient click in
+  `ImpactSynth` (`crate_crash`), cleared three vocal catalog-audit flags (`choir_tenor`,
+  `throat_singer`, `vocal_tract`) with dedicated solo phrases in `phrases/vocal.blood`, covered
+  both `EngineGen` modes in the `glockenspiel` click test, and added zero-allocation live
+  `set_spec` methods to `AnalogPoly`, `FmSynth`, `WavetableSynth`, `WestCoastSynth`, and
+  `AnalogDrumSynth`.
+- **Even slurs and bends on solo strings (#82, thanks `@santissimoo`):** `solo_violin`, `viola`, and
+  `bowed_cello` stay as loud as the notes they connect when a slur or pitch bend slides away from a
+  body-resonance dip.
+- **Clipper and pedal aliasing, SFX pan gain (#71):** reduced nonlinear aliasing in the soft
+  clipper and pedalboard drive, and corrected SFX pan gain.
+- **Struck-source onset clicks (#57):** added a 0.4 ms raised-cosine onset ramp to `StruckSource`.
+- **Mixer PDC and stem flushing (#52, #67, thanks `@mohak34`):** aligned automation with delayed
+  audio under PDC and flushed mixer stems that outlast the master path.
+- **MIDI and transport (#39, #40, #54, #66, thanks `@mohak34`):** wrapped transport playback when a
+  block crosses the entire loop, cleared active MIDI notes on CC120 and CC123, kept CC120/CC123
+  stops scoped to their own channel, and preserved trailing rests across MIDI round trips.
+- **Studio (#53, #65, thanks `@mohak34`):** kept sheet generation from changing synth tuning and
+  rejected duplicate track IDs before importing stems.
+- **CLI, SFX, and voice (#41, #42, #44, thanks `@mohak34`):** applied `voice-mod` strength to pitch
+  and formant shifts, honored pan for ambience, fire, and weather presets, and escaped instrument
+  name and material in `match` JSON output.
+- **Examples runner (#31, #51):** read the first CLI argument as the output path and isolated the
+  runner bounce test from process environment arguments.
 - **Clean stdout on automatic workspace load (#10, fixes #8, thanks `@mohak34`):** routed
   `sc_ensure_loaded` output to stderr so first-run `--json` commands keep stdout clean.
-- **Exact exit-code propagation in `sounds_ctl`:** `sc_cmd_studio` and `sc_build_if_needed*` now
-  return and propagate the exact `u8` exit code from `sc_ensure_loaded` and `blood build`.
-- **No repeated rebuilds after unrelated edits (fixes #18, thanks `@coygeek`):** scoped
-  `sounds_ctl` freshness checks to `workspace.blood`, `pkg/`, and the target's own leaf directory,
-  recorded a pre-build source fingerprint in `target/<bin>.stamp` so cached no-op builds settle, and
-  touched `target/sounds-ctl` after rebuilding it in `scripts/sounds`.
-- **Sub-block piano mode retirement:** gated `PianoCore`'s `pv_rest` on 512 elapsed frames
-  (`8 * QUANTUM`) instead of `pg_render` call count (keeping 64-frame renders bit-identical), and
-  added `CloseGrand` to all `piano_contract_tests.blood` checks.
-- **SFX loop loudness leveling (fixes #21, thanks `@coygeek`):** `lab sfx --loop` now levels loops
-  to `-18.0 LUFS` (capped at `-2.0 dBTP`) via uniform gain instead of `-18.5 dBFS` RMS, keeping wrap
-  seams intact so `loop-verify --lufs -18.0 --lufs-tol 4.0` passes consistently.
-- **Skill and reference docs (fixes #23, #24, #25, #26, thanks `@coygeek`):** aligned `SKILL.md`
-  step 6 `spec` with `--lufs -16.5` (noting `inspect`/`spec`'s `-18.0 LUFS` default), linked
-  `sfx-pack.md` and updated foley engine counts across `SKILL.md`, `foley-and-voice.md`, and
-  `catalog.md`, clarified that `voice-clean --removed` writes only `breaths.wav`, `clicks.wav`, and
-  `ess.wav`, and noted that `THIRD-PARTY-NOTICES.md` must accompany redistributed builds embedding
-  fitted instrument tables (such as `jazz_grand`), speaker-cabinet IRs, or measured rooms.
-- **Short-buffer loop check (#13):** fixed a `u64` underflow in `stitched_wrap_clicks` on 2- and
-  3-frame buffers.
+- **CLI rebuilds, exit codes, piano retirement, SFX loop leveling, and docs (#28, fixes #18, #21, #23, #24, #25, #26, thanks `@coygeek`):**
+  propagated exact `u8` exit codes in `sounds_ctl`, scoped freshness checks with pre-build
+  fingerprints, gated `PianoCore` mode retirement on 512 elapsed frames (and added `CloseGrand` to
+  `piano_contract_tests.blood`), leveled `lab sfx --loop` to `-18.0 LUFS` (capped at `-2.0 dBTP`),
+  and aligned skill and reference docs.
+- **Short-buffer loop check (#13, thanks `@mohak34`):** fixed a `u64` underflow in
+  `stitched_wrap_clicks` on 2- and 3-frame buffers.
 
 ## [0.1.1] - 2027-01-01
 

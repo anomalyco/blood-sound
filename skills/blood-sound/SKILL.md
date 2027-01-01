@@ -16,7 +16,7 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 92 instruments, and
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 123 instruments, and
    `./scripts/sounds sfx --list --json` lists the 143 procedural SFX presets.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
@@ -28,7 +28,8 @@ Run commands from the repository root.
 6. **Look.** `./scripts/sounds spec target/<name>.wav target/<name>.png --lufs -16.5`, then open the PNG.
 7. **Report** the path, length, loudness, true peak and anything that failed.
 
-`./scripts/sounds check` is the full gate (plus `./scripts/sounds pkg-smoke` when changing
+`./scripts/sounds check` is the full gate (pass `--skip-tests` to run guards, load, check, DAG,
+lint and size checks without the test suite, plus `./scripts/sounds pkg-smoke` when changing
 `package.blood`, `workspace.blood` or library capabilities). Run it once, before opening a pull
 request.
 
@@ -48,9 +49,14 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 82 of the 92 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
-`braam`, `modal_wood`, `modal_metal`, `modal_glass` and `swell` are `Score` synths. `catalog_render`
-rejects them with an error pointing to `render_instrument_notes`.
+`Piece` accepts 113 of the 123 catalog IDs, including all 16 playable poly/drum synths from
+`poly_synth_entries()` (such as `warm_poly_pad`, `fm_tine_keys` and `analog_drum_kit`). The other 10
+`Synths` entries (`analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`, `braam`, `modal_wood`,
+`modal_metal`, `modal_glass` and `swell`) are `Score` synths; `catalog_render` rejects them with an
+error pointing to `render_instrument_notes`. `catalog_render` and `lab compose` default to
+`EngineGen.Studio`; pass `--classic` (or `engine: .Classic`) for `0.1.0` A/B comparison. `Chain`
+provides 59 rate-aware effects, and `plugins/` builds 40 DAW plugins (12 instruments, 28 effects;
+`./scripts/sounds plugins-build`).
 
 Read [first-piece.md](references/first-piece.md) to write a `Piece` or `Score`,
 [foley-and-voice.md](references/foley-and-voice.md) for foley and speech,
@@ -65,8 +71,9 @@ Four lanes shape a note after it starts. Values run from 0 to 1.
 | --- | --- | --- | --- |
 | Horns and saxes | Loudness | Growl above 0.5 | Vibrato depth |
 | Bowed cello, rubbed and brushed bodies | Loudness | Hand or bow speed | Vibrato depth |
-| Plucked strings and basses | Palm mute | Varies | Varies |
+| Plucked strings and basses (except `pedal_steel`, `dan_tranh`) | Palm mute | Varies | Varies |
 | `dan_tranh` | Hand damping | Speed of the left-hand shake | Depth of the shake, up to 3 semitones above the string |
+| `pedal_steel` | Optional volume-pedal swell (audible when omitted) | Varies | Varies |
 | `tonewheel_organ` | Swell pedal | Rotary speaker, slow to fast | Not used |
 | `bagpipe` | Bag squeeze around 0.5, mostly pitch | Not used | Finger vibrato depth |
 | Voices (`choir_*`, `solo_singer`, `throat_singer`, `vocal_tract`) | Loudness (defaults to velocity) | Vibrato depth (fry above 0.7 on `vocal_tract`) | Vowel morph `Ah..Mm` (overtone on `throat_singer`) |

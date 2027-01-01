@@ -23,11 +23,13 @@ One concept gets one word. If a name needs a note saying what it is not, change 
 
 | Term | Meaning |
 | --- | --- |
-| Catalog | The 92 named instruments. 82 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
+| Catalog | The 123 named instruments. 113 are playable through `Piece` and `catalog_render` (including 16 poly/drum synths). The other 10 are `Score` synths. |
 | Instrument ID | The stable name of a catalog entry, such as `jazz_grand`. Saved projects depend on it. |
 | Family | One of the 11 catalog groups, such as Strings, Mallets or Voices. |
 | `Patch` | A recipe for a composed instrument: exciter, resonator, body and effects. It is data, not a running instrument. |
 | `Engine` | The running instrument built from a `Patch`. |
+| `EngineGen` | Synthesis generation in `CatalogRenderSpec`: `.Studio` (default, promoted engines) or `.Classic` (`0.1.0` engines, `--classic` in `lab compose`). |
+| `Chain` | Typed-pool stereo effect rack holding 59 rate-aware processors with per-stage mix, bypass and taps. |
 | `Playable` | The trait for anything that turns gestures into audio. `Engine`, the pianos, the organs and other dedicated instruments implement it. |
 | `Stream` | A `Playable` with a sample rate, a seed and optional taps, ready to render or run live. |
 | Exciter, resonator, body | What starts the vibration, what vibrates, and what radiates it. |

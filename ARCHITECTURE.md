@@ -5,13 +5,14 @@ workspace written in pure Blood (`0.0.29`). All DSP, verification, server, and C
 with zero `unsafe` and zero Python; `pkg/sounds*` remain 100% pure Blood with zero C FFI. The only
 non-Blood files are `studio/web/` (HTML/CSS/JS and an `AudioWorklet` recorder),
 `live/web/piano_worklet.js` (and its silent test `live/web/piano_worklet_test.mjs`), the C11 CoreAudio/CoreMIDI host and AppKit/Swift GUI in `live/macos/`
-(the sole interactive audio/MIDI host), and the 15-line `scripts/sounds` bootstrap shim.
+(the sole interactive audio/MIDI host), the thin C11/C++17/CMake DAW plugin wrappers in `plugins/`,
+and the 15-line `scripts/sounds` bootstrap shim.
 
 ## Workspace Members
 
 In Blood, a workspace member listed in another member's `deps` cannot `provide { std.sys.Host }` in
-`main`. The 10-member workspace therefore separates four `main`-free library packages under `pkg/` (none
-may wire a live host `provide`) from six strict leaf members that own binary or C ABI entry points:
+`main`. The 11-member workspace therefore separates four `main`-free library packages under `pkg/` (none
+may wire a live host `provide`) from seven strict leaf members that own binary or C ABI entry points:
 
 | Member | Package | `caps` | Deps | Role |
 | --- | --- | --- | --- | --- |
@@ -23,6 +24,7 @@ may wire a live host `provide`) from six strict leaf members that own binary or 
 | `examples` | `sounds_examples` | host (no net) | `sounds`, `io`, `verify`, `stage` | Runnable offline showcases (`scores/`, `pianos/`, `sfx/`) |
 | `labs` | `sounds_labs` | host (no net) | `sounds`, `io`, `verify`, `stage` | Offline fitting, calibration, and scoring CLIs |
 | `live` | `sounds.live` | `[]` (`ffi:` exports) | `sounds` | Zero-alloc, zero-`unsafe` C ABI live piano engine, `live/macos/` (`blood-piano` and `Blood Piano.app`), and `live/web/` |
+| `plugins` | `sounds.plugins` | `[]` (`ffi:` exports) | `sounds` | Zero-alloc, zero-`unsafe` C ABI DAW plugin suite (40 plugins: CLAP, VST3, AUv2, LV2) |
 | `studio` | `sounds_studio` | host + net + proc | `sounds`, `io`, `verify` | Local HTTP/1.1 server, job queue, CLI, and `studio/web/` |
 | `tools/sounds_ctl` | `sounds_ctl` | fs/stdio/clock/env/proc | none | Workspace gate, DAG checker, `pkg-smoke`, and runner behind `scripts/sounds` |
 
@@ -45,8 +47,10 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
   automation curves, `ParamTable` and `Preset` morphing, `fast_math` (including exact per-sample
   `fast_exp`), FFT, `BeatGrid`, and harmony primitives.
 - **`dsp/`**: rate-aware filter/delay/K-weight cells (`cells.blood`), `Slot<F>` and typed-pool
-  `Chain`, `ModMatrix`, `fx/` (`dynamics`, `grit`, `rotary`, `space`, `tone`, `Amp`, studio bus
-  FX, plate/chamber and spring reverbs, analog tape), oscillators, filters, saturation,
+  `Chain` (59 wired effect processors across `chain.blood`, `chain_ext.blood`, and `chain_wave3.blood`),
+  `ModMatrix`, `MixerGraph` (with PDC), `fx/` (EQ, dynamic/linear-phase EQ, dynamics, multiband,
+  saturation, modulation, delays, reverbs, IR reverb, pitch/formant/subharmonic, pedalboard, `Amp`,
+  studio bus FX, plate/chamber and spring reverbs, analog tape), oscillators, filters, saturation,
   `Convolver`/`StereoConvolver`, `room/` (`Room3d`, hybrid room, stage capture, 32-line FDN, early
   scattering, measured IR loader), `data/` (4 embedded CC-BY room IRs and 9 short 42.7 ms speaker-cabinet IRs), `MicPreamp`, `TapeMachine`, and
   the 64-frame `Studio` console (`console.blood`, `kernel.blood`, `events.blood`, `riser.blood`).
@@ -55,14 +59,19 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
   64-voice `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
   `TactileSynth`, the 8-synth SFX pack, `FartSynth`, `BodyFoley`, `FireFoley`, `RainThunderFoley`,
   close-mic foley engines, and the 143-preset `sfx_catalog`), and `data/` (generated parametric tables).
-- **`synth/`**: sample-rate-aware composable synthesis (92 catalog instruments across 11 families), `exciter/`,
+- **`synth/`**: sample-rate-aware composable synthesis (123 catalog instruments across 11 families,
+  defaulting to `EngineGen.Studio` with `EngineGen.Classic` for `0.1.0` A/B), `exciter/`,
   `horn/` (H+N+T v4 engine with bandwidth-enhanced partials, OU liveness, `HornFir`, dedicated
   Harmon table support, and `HarmonCavity`), `low_brass.blood`, `woodwinds.blood`, `bowed.blood`,
   and shared `wind_polish.blood`, `reeds/` (64-harmonic `Accordion`, `BarrelOrgan`, `PipeOrgan`,
   the `Bagpipe` with its chanter and drones on one bag, and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 10 styles,
   shared nonlinear cymbal plates, 2-hand 2D wire-brush snare), `bass/` (4-string 192-partial
   `UprightBass`, `DoubleBass`, `ElectricBass`), `keys/` (concert keys, organs, and rotary cabinet),
-  `texture/` (18 cinema, modal, and friction texture synths), `vocal/` (glottis, vocal tract,
+  `bowed/`, `mallet/`, `pluck/`, `wind/` (promoted studio acoustic engines), `guitar/` (17
+  electric, specialty acoustic, and world plucked-string engines; 15 wired into `catalog.blood`,
+  with `single_coil_twang` and `banjo` kept standalone via `guitar_family_entries()`), `poly/`
+  (16 curated `AnalogPoly`, `FmSynth`, `WavetableSynth`, `WestCoastSynth`, and `AnalogDrumSynth`
+  entries plus `Arpeggiator`), `texture/` (18 cinema, modal, and friction texture synths), `vocal/` (glottis, vocal tract,
   phoneme/talker speech, and choirs), `data/` (generated parametric tables and Harmon mute FIR), `Mandolin`,
   `Harpsichord`, `ChamberStrings`, `MusicBox`, `bells.blood`, `plucked.blood`, `TonewheelOrgan`,
   `BrassSection`, `Resampled<P>`, and `catalog.blood`.
@@ -160,3 +169,12 @@ lock-free SPSC ring fed by an owned DSP worker thread, and `Blood Piano.app` sta
 lazily and honors `BLOOD_SOUND_SILENT=1`) and as a freestanding
 `wasm32-unknown-unknown` `cdylib` (`./scripts/sounds live-wasm`) driven by
 `live/web/piano_worklet.js` and verified silently by `live/web/piano_worklet_test.mjs`. `pkg/sounds*` remain 100% pure Blood with zero FFI.
+
+## DAW Plugins (`plugins/`)
+
+`sounds.plugins` (`caps: []`, zero `unsafe`/`std.Unsafe`, `ffi:` export list in
+`plugins/package.blood` only) exposes 40 plugins (12 instruments and 28 stereo audio effects) from
+one shared `staticlib` compiled with `--rt-prefix bs_plug_rt` (`./scripts/sounds plugins-build`).
+Thin C11/C++17 wrappers and CMake `FetchContent` (pinned commit SHAs, zero vendored SDKs) produce
+CLAP, VST3, AUv2 (macOS arm64), and LV2 (Linux, optional macOS) bundles with host-drawn generic UIs,
+`BSP1` state serialization, and latency-compensated bypass. See [plugins/README.md](plugins/README.md).

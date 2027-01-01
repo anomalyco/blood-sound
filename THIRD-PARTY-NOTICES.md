@@ -163,6 +163,26 @@ MIS); no NC, SA, GPL, or CC Sampling Plus material is used.
 | [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | `pkg/sounds/synth/data/hn_{trumpet,alto}.blood`, `pkg/sounds/synth/data/st_{violin,viola,cello,pizz_violin,pizz_viola,pizz_cello}.blood` | University of Iowa Electronic Music Studios (Lawrence Fritts). `train` splits only; reduced to parametric tables (zero raw PCM retained). | Unrestricted |
 | [ferrosintesis mandolin-src](https://github.com/0x4D44/ferrosintesis/blob/3a928e5af71259a9aaa672280f3867e039bb15c3/crates/ferrosintesis-samples-mandolin/PROVENANCE.md) | `pkg/sounds/synth/data/plk_mandolin.blood` | Owner-recorded; path-local `LICENSE-CC0` at commit `3a928e5`. 28 `train`-split takes, reduced to parametric plucked-string tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
+### 1.4 Offline Parametric Tuning References (Freesound CC0 1.0)
+
+Scalar acoustic parameters (formant centers and bandwidths, spectral rolloffs, envelope contours,
+decay times, and resonance/bubble ranges) in the procedural engines below were calibrated and
+evaluated offline strictly against verified public-domain
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) recordings from
+[Freesound](https://freesound.org/). No CC BY recordings were used in these tuning sets, and zero
+raw audio, PCM, samples, or residual fragments are retained or redistributed in this repository.
+
+| Engine Group | Files | Offline Reference Scope | License |
+| --- | --- | --- | --- |
+| Hard SFX (explosions, impacts, shatter, mechanical) | `pkg/sounds/phys/foley/{explosion,impact,shatter,mech_sfx}.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Organic SFX (liquids, footsteps, cloth, ambience) | `pkg/sounds/phys/foley/{liquid,footstep,cloth,ambience}.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `FartSynth` and `BodyFoley` | `pkg/sounds/phys/foley/{fart,fart_presets,body_foley}.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| `FireFoley` and `RainThunderFoley` | `pkg/sounds/phys/foley/{fire,weather}.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Combat, fauna, and vehicle SFX (`CombatSynth`, `FaunaSynth`, `VehicleSynth`) | `pkg/sounds/phys/foley/{combat,combat_presets,fauna,fauna_presets,vehicle}.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Vocal synthesis and choirs | `pkg/sounds/synth/vocal/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Guitar, specialty acoustic, and world plucked strings | `pkg/sounds/synth/guitar/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Polyphonic, FM, wavetable, west-coast, and analog drum synths | `pkg/sounds/synth/poly/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
 All four IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
@@ -293,3 +313,19 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
+
+## 5. Build-Time DAW Plugin SDKs (`plugins/CMakeLists.txt`, Not Vendored)
+
+No third-party plugin SDK is vendored in this repository. When running
+`./scripts/sounds plugins-build`, CMake `FetchContent` downloads the following permissively licensed
+SDKs at pinned immutable commit SHAs into `target/plugins/build/_deps/` (see also
+`plugins/PLUGIN-LICENSES.txt`, which is copied alongside `LICENSE` and this file into every built
+plugin bundle):
+
+| SDK | Version / Tag | Pinned Commit SHA | Scope | License |
+| --- | --- | --- | --- | --- |
+| [free-audio/clap](https://github.com/free-audio/clap) | `1.2.11` | `e0657772aac32bb40ab383d9bc2e342ee77aab6a` | Core CLAP headers | MIT |
+| [free-audio/clap-wrapper](https://github.com/free-audio/clap-wrapper) | `v0.18.0` | `c3a2531a5e66572b4246fc64271e2103d0de37bb` | VST3 and AUv2 wrapper (`CLAP_WRAPPER_DOWNLOAD_DEPENDENCIES=OFF`) | MIT |
+| [steinbergmedia/vst3sdk](https://github.com/steinbergmedia/vst3sdk) | `v3.8.0_build_66` | `9fad9770f2ae8542ab1a548a68c1ad1ac690abe0` | `base`, `cmake`, `pluginterfaces`, `public.sdk` submodules only | MIT |
+| [apple/AudioUnitSDK](https://github.com/apple/AudioUnitSDK) | `AudioUnitSDK-1.1.0` | `53a9a2008aae7fb1b0a9f093dd523b9b12f6c0d9` | macOS AUv2 builds only | Apache-2.0 |
+| [lv2/lv2](https://github.com/lv2/lv2) | `v1.18.10` | `0bcde338db1c63bbc503b4d1f6d7b55ed43154af` | LV2 headers only | ISC |
