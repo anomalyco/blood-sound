@@ -1,0 +1,383 @@
+/// Real-time zero-allocation dual-mode DAW, film, and podcast ducker
+/// (`ChannelDucker`, `ChannelDuckerSpec`, `DuckerMode`, `DuckerDiv`, `DuckerCurve`).
+/// Named `ChannelDucker` (matching `ChannelComp`, `ChannelTransient`, `ChannelDeEsser`)
+/// to stay distinct from the legacy kick-triggered `SidechainDucker` helper in
+/// `dsp/dynamics.blood`. Supports external sidechain `key` ducking with HP/LP filtering
+/// and attack/hold/release, plus free-Hz or `ctx.bpm`-synced rhythmic `TempoPump` curves
+/// and optional phase-coherent LR4 low-band-only ducking (`split_hz`)
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const DCK_INV_DB_PER_OCT: f32 = 0.16609640
+priv const DCK_BW_Q: f32 = 0.70710678
+
+/// Triggering mode for [[ChannelDucker]].
+@derive(Copy, Eq, Show)
+pub enum DuckerMode {
+    /// Ducks in response to the external sidechain `key` input.
+    Sidechain
+    /// Rhythmic volume-shaping pump (synced to `ctx.bpm` or free `rate_hz`).
+    TempoPump
+}
+
+/// Beat division for tempo-synced [[DuckerMode.TempoPump]].
+@derive(Copy, Eq, Show)
+pub enum DuckerDiv {
+    Bar
+    Half
+    Quarter
+    Eighth
+    Sixteenth
+}
+
+/// Rhythmic ducking envelope shape for [[DuckerMode.TempoPump]].
+@derive(Copy, Eq, Show)
+pub enum DuckerCurve {
+    Classic
+    Tight
+    Smooth
+    Swell
+    Reverse
+}
+
+/// Configuration for [[ChannelDucker]] (52 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ChannelDuckerSpec {
+    /// Sidechain trigger threshold in dBFS (`-60..=0`).
+    pub thresh_db: f32 = -20.0
+    /// Maximum ducking attenuation in dB (`0..=48`).
+    pub depth_db: f32 = 12.0
+    /// Sidechain attack time in ms (`0.1..=200`).
+    pub attack_ms: f32 = 3.0
+    /// Sidechain hold time in ms (`0..=1000`).
+    pub hold_ms: f32 = 20.0
+    /// Sidechain release time in ms (`10..=2000`).
+    pub release_ms: f32 = 160.0
+    /// Sidechain highpass cutoff in Hz (`0` = off, `20..=4000`).
+    pub sc_hp_hz: f32 = 0.0
+    /// Sidechain lowpass cutoff in Hz (`0` = off, `100..=20000`).
+    pub sc_lp_hz: f32 = 0.0
+    /// Free-running pump rate in Hz (`0` = sync to `ctx.bpm` and `div`, else `0.1..=32`).
+    pub rate_hz: f32 = 0.0
+    /// Pump phase offset in cycles (`0..=1`).
+    pub phase: f32 = 0.0
+    /// Pump envelope edge-smoothing time in ms (`0.2..=60`).
+    pub smooth_ms: f32 = 3.0
+    /// Phase-coherent LR4 low-band-only split in Hz (`0` = full-band, `60..=500`).
+    pub split_hz: f32 = 0.0
+    /// Dry/wet ducking blend in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Operating mode.
+    pub mode: DuckerMode = .Sidechain
+    /// Tempo-synced pump division (used when `rate_hz <= 0`).
+    pub div: DuckerDiv = .Quarter
+    /// Pump curve shape.
+    pub curve: DuckerCurve = .Classic
+    /// When true, outputs the dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Smooth dialogue-over-music podcast and film ducking preset.
+pub fn ChannelDuckerSpec.podcast() -> ChannelDuckerSpec {
+    ChannelDuckerSpec {
+        mode: .Sidechain, thresh_db: -26.0, depth_db: 10.0,
+        attack_ms: 12.0, hold_ms: 180.0, release_ms: 420.0,
+        sc_hp_hz: 120.0, sc_lp_hz: 5500.0, mix: 1.0,
+    }
+}
+
+/// Low-band-only kick-under-bass sidechain preset keeping highs crisp.
+pub fn ChannelDuckerSpec.kick_bass() -> ChannelDuckerSpec {
+    ChannelDuckerSpec {
+        mode: .Sidechain, thresh_db: -18.0, depth_db: 14.0,
+        attack_ms: 1.5, hold_ms: 12.0, release_ms: 110.0,
+        sc_hp_hz: 30.0, sc_lp_hz: 180.0, split_hz: 180.0, mix: 1.0,
+    }
+}
+
+/// Quarter-note BPM-synced rhythmic pump preset.
+pub fn ChannelDuckerSpec.four_on_floor() -> ChannelDuckerSpec {
+    ChannelDuckerSpec {
+        mode: .TempoPump, div: .Quarter, curve: .Classic,
+        depth_db: 14.0, smooth_ms: 3.0, phase: 0.0, mix: 1.0,
+    }
+}
+
+/// Dual-mode sidechain and tempo-synced rhythmic ducker (`Module` + `Effect`).
+pub struct ChannelDucker {
+    priv spec: ChannelDuckerSpec
+    priv rate: SampleRate
+    priv sc_hp_l: RateBiquad64
+    priv sc_hp_r: RateBiquad64
+    priv sc_lp_l: RateBiquad64
+    priv sc_lp_r: RateBiquad64
+    priv xo_l: MbcLr4
+    priv xo_r: MbcLr4
+    priv use_hp: bool
+    priv use_lp: bool
+    priv use_split: bool
+    priv thresh_lin: f32
+    priv depth_db: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv sm_a: f32
+    priv hold_frames: u64
+    priv hold_rem: u64
+    priv free_hz: f32
+    priv phase_off: f32
+    priv mix: f32
+    priv env: f32
+    priv pump_ph: f64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dck_div_beats(d: DuckerDiv) -> f32 {
+    match d {
+        .Bar => 4.0
+        .Half => 2.0
+        .Quarter => 1.0
+        .Eighth => 0.5
+        .Sixteenth => 0.25
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dck_curve_eval(c: DuckerCurve, u: f32) -> f32 {
+    let t = clamp_f32(u, 0.0, 1.0)
+    match c {
+        .Classic => {
+            let r = 1.0 - t
+            r * r * std.f32.sqrt(r)
+        }
+        .Tight => {
+            if t < 0.45 {
+                let r = 1.0 - t * (1.0 / 0.45)
+                r * r * r
+            } else {
+                0.0
+            }
+        }
+        .Smooth => {
+            if t < 0.75 {
+                let q = t * (0.5 / 0.75)
+                0.5 + 0.5 * fast_sin01(q + 0.25)
+            } else {
+                0.0
+            }
+        }
+        .Swell => 1.0 - t * t
+        .Reverse => t * t
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dck_recalc(mut e: ChannelDucker) {
+    let r = e.rate
+    let nyq = r.hz_f32() * 0.45
+    let thr = peq_san_f32(e.spec.thresh_db, -20.0, -60.0, 0.0)
+    e.thresh_lin = db_to_lin(thr)
+    e.depth_db = peq_san_f32(e.spec.depth_db, 12.0, 0.0, 48.0)
+    let att = peq_san_f32(e.spec.attack_ms, 3.0, 0.1, 200.0)
+    let hold = peq_san_f32(e.spec.hold_ms, 20.0, 0.0, 1000.0)
+    let rel = peq_san_f32(e.spec.release_ms, 160.0, 10.0, 2000.0)
+    let sm = peq_san_f32(e.spec.smooth_ms, 3.0, 0.2, 60.0)
+    e.att_a = r.smooth_alpha(att, 1)
+    e.rel_a = r.smooth_alpha(rel, 1)
+    e.sm_a = r.smooth_alpha(sm, 1)
+    e.hold_frames = r.frames_ms(hold)
+
+    let hp_hz = if std.f32.is_finite(e.spec.sc_hp_hz) { e.spec.sc_hp_hz } else { 0.0 }
+    if hp_hz >= 20.0 {
+        let hp = RateBiquad64.highpass(r, clamp_f32(hp_hz, 20.0, std.f32.min(4000.0, nyq)), DCK_BW_Q)
+        e.sc_hp_l.set_coeffs(hp); e.sc_hp_r.set_coeffs(hp)
+        e.use_hp = true
+    } else {
+        e.use_hp = false
+    }
+
+    let lp_hz = if std.f32.is_finite(e.spec.sc_lp_hz) { e.spec.sc_lp_hz } else { 0.0 }
+    if lp_hz >= 100.0 {
+        let lp = RateBiquad64.lowpass(r, clamp_f32(lp_hz, 100.0, std.f32.min(20000.0, nyq)), DCK_BW_Q)
+        e.sc_lp_l.set_coeffs(lp); e.sc_lp_r.set_coeffs(lp)
+        e.use_lp = true
+    } else {
+        e.use_lp = false
+    }
+
+    let sp_hz = if std.f32.is_finite(e.spec.split_hz) { e.spec.split_hz } else { 0.0 }
+    if sp_hz >= 60.0 {
+        let fc = clamp_f32(sp_hz, 60.0, std.f32.min(500.0, nyq * 0.5))
+        mbc_lr4_set(mut e.xo_l, r, fc)
+        mbc_lr4_set(mut e.xo_r, r, fc)
+        e.use_split = true
+    } else {
+        e.use_split = false
+    }
+
+    let rhz = if std.f32.is_finite(e.spec.rate_hz) { e.spec.rate_hz } else { 0.0 }
+    e.free_hz = if rhz > 0.0 { clamp_f32(rhz, 0.1, 32.0) } else { 0.0 }
+    e.phase_off = peq_san_f32(e.spec.phase, 0.0, 0.0, 1.0)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+}
+
+/// Creates a new [[ChannelDucker]] instance; call `prepare` before processing.
+pub fn ChannelDucker.new(spec: ChannelDuckerSpec) -> ChannelDucker {
+    let id = RateBiquad64.identity()
+    let e = ChannelDucker {
+        spec, rate: SampleRate.studio(),
+        sc_hp_l: id, sc_hp_r: id, sc_lp_l: id, sc_lp_r: id,
+        xo_l: mbc_lr4_new(), xo_r: mbc_lr4_new(),
+        use_hp: false, use_lp: false, use_split: false,
+        thresh_lin: 0.1, depth_db: 12.0,
+        att_a: 0.01, rel_a: 0.0002, sm_a: 0.01,
+        hold_frames: 960, hold_rem: 0,
+        free_hz: 0.0, phase_off: 0.0, mix: 1.0,
+        env: 0.0, pump_ph: 0.0,
+    }
+    dck_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing filter state, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn ChannelDucker.set_spec(mut e: ChannelDucker, spec: ChannelDuckerSpec) {
+    e.spec = spec
+    dck_recalc(mut e)
+}
+
+impl Module for ChannelDucker {
+    fn prepare(mut e: ChannelDucker, spec: StreamSpec) {
+        e.rate = spec.rate
+        dck_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: ChannelDucker, _seed: u64) {
+        e.sc_hp_l.reset(); e.sc_hp_r.reset()
+        e.sc_lp_l.reset(); e.sc_lp_r.reset()
+        mbc_lr4_reset(mut e.xo_l)
+        mbc_lr4_reset(mut e.xo_r)
+        e.hold_rem = 0
+        e.env = 0.0
+        e.pump_ph = 0.0
+    }
+
+    fn describe(e: ChannelDucker, mut rows: Vec<ParamDesc>) {
+        let md: f32 = if e.spec.mode is .Sidechain { 0.0 } else { 1.0 }
+        let dv: f32 = match e.spec.div { .Bar => 0.0, .Half => 1.0, .Quarter => 2.0, .Eighth => 3.0, .Sixteenth => 4.0 }
+        let cv: f32 = match e.spec.curve { .Classic => 0.0, .Tight => 1.0, .Smooth => 2.0, .Swell => 3.0, .Reverse => 4.0 }
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: md, scale: .Choice, choices: "Sidechain|TempoPump", role: .Mix })
+        rows.push(ParamDesc { key: "thresh_db", label: "Threshold", lo: -60.0, hi: 0.0, nominal: e.spec.thresh_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "depth_db", label: "Depth", lo: 0.0, hi: 48.0, nominal: e.spec.depth_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.1, hi: 200.0, nominal: e.spec.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "hold_ms", label: "Hold", lo: 0.0, hi: 1000.0, nominal: e.spec.hold_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 2000.0, nominal: e.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "sc_hp_hz", label: "SC HP", lo: 0.0, hi: 4000.0, nominal: e.spec.sc_hp_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "sc_lp_hz", label: "SC LP", lo: 0.0, hi: 20000.0, nominal: e.spec.sc_lp_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "div", label: "Division", lo: 0.0, hi: 4.0, nominal: dv, scale: .Choice, choices: "Bar|Half|Quarter|Eighth|Sixteenth", role: .Mix })
+        rows.push(ParamDesc { key: "curve", label: "Curve", lo: 0.0, hi: 4.0, nominal: cv, scale: .Choice, choices: "Classic|Tight|Smooth|Swell|Reverse", role: .Mix })
+        rows.push(ParamDesc { key: "rate_hz", label: "Free Hz", lo: 0.0, hi: 32.0, nominal: e.spec.rate_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "phase", label: "Phase", lo: 0.0, hi: 1.0, nominal: e.spec.phase, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_ms", label: "Smooth", lo: 0.2, hi: 60.0, nominal: e.spec.smooth_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "split_hz", label: "Split Hz", lo: 0.0, hi: 500.0, nominal: e.spec.split_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: ChannelDucker, v: [f32]) {
+        if v.len() < 16 { return }
+        let s = e.spec
+        s.mode = if v[0] >= 0.5 { .TempoPump } else { .Sidechain }
+        s.thresh_db = v[1]; s.depth_db = v[2]; s.attack_ms = v[3]
+        s.hold_ms = v[4]; s.release_ms = v[5]; s.sc_hp_hz = v[6]; s.sc_lp_hz = v[7]
+        let di = std.f32.round(clamp_f32(v[8], 0.0, 4.0)).to_u32()
+        s.div = match di { 0u32 => .Bar, 1u32 => .Half, 2u32 => .Quarter, 3u32 => .Eighth, _ => .Sixteenth }
+        let ci = std.f32.round(clamp_f32(v[9], 0.0, 4.0)).to_u32()
+        s.curve = match ci { 0u32 => .Classic, 1u32 => .Tight, 2u32 => .Smooth, 3u32 => .Swell, _ => .Reverse }
+        s.rate_hz = v[10]; s.phase = v[11]; s.smooth_ms = v[12]
+        s.split_hz = v[13]; s.mix = v[14]; s.bypass = v[15] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for ChannelDucker {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: ChannelDucker, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            e.sc_hp_l.flush(); e.sc_hp_r.flush()
+            e.sc_lp_l.flush(); e.sc_lp_r.flush()
+            mbc_lr4_flush(mut e.xo_l)
+            mbc_lr4_flush(mut e.xo_r)
+            e.env = denorm_guard(e.env)
+        }
+        let is_pump = e.spec.mode is .TempoPump
+        let bpm = peq_san_f32(ctx.bpm, 120.0, 20.0, 400.0)
+        let pump_hz = if e.free_hz > 0.0 { e.free_hz } else { bpm / (60.0 * dck_div_beats(e.spec.div)) }
+        let dph = pump_hz.to_f64() * e.rate.dt()
+        let bypass = e.spec.bypass
+        let mix = e.mix
+        let depth = e.depth_db
+        let use_split = e.use_split
+        let curve = e.spec.curve
+        let poff = e.phase_off
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            if is_pump {
+                let u = wrap01(e.pump_ph.to_f32() + poff)
+                let tgt = dck_curve_eval(curve, u)
+                e.env = e.env + e.sm_a * (tgt - e.env)
+                e.pump_ph += dph
+                if e.pump_ph >= 1.0 { e.pump_ph -= std.f64.floor(e.pump_ph) }
+            } else {
+                let kl = if std.f32.is_finite(key.l[i]) { key.l[i] } else { 0.0 }
+                let kr = if std.f32.is_finite(key.r[i]) { key.r[i] } else { 0.0 }
+                if e.use_hp { kl = e.sc_hp_l.step(kl); kr = e.sc_hp_r.step(kr) }
+                if e.use_lp { kl = e.sc_lp_l.step(kl); kr = e.sc_lp_r.step(kr) }
+                let lvl = std.f32.max(kl.abs(), kr.abs())
+                let tgt: f32 = if lvl >= e.thresh_lin {
+                    e.hold_rem = e.hold_frames
+                    1.0
+                } else if e.hold_rem > 0 {
+                    e.hold_rem -= 1
+                    1.0
+                } else {
+                    0.0
+                }
+                let a = if tgt > e.env { e.att_a } else { e.rel_a }
+                e.env = e.env + a * (tgt - e.env)
+            }
+
+            if bypass || mix <= 0.0 {
+                io.l[i] = xl
+                io.r[i] = xr
+                continue
+            }
+
+            let gr_db = depth * e.env
+            let raw_g = if gr_db <= 1.0e-5 { 1.0 } else { fast_exp2(-gr_db * DCK_INV_DB_PER_OCT) }
+            let eff_g = 1.0 - mix * (1.0 - raw_g)
+            if gr_db * mix > 0.01 { m.record(i, gr_db * mix) }
+
+            if use_split {
+                let (ll, hl) = mbc_lr4_step(mut e.xo_l, xl.to_f64())
+                let (lr, hr) = mbc_lr4_step(mut e.xo_r, xr.to_f64())
+                let eg = eff_g.to_f64()
+                io.l[i] = denorm_guard((ll * eg + hl).to_f32())
+                io.r[i] = denorm_guard((lr * eg + hr).to_f32())
+            } else {
+                io.l[i] = denorm_guard(xl * eff_g)
+                io.r[i] = denorm_guard(xr * eff_g)
+            }
+        }
+    }
+
+    fn latency(_e: ChannelDucker) -> u32 { 0u32 }
+    fn tail_s(_e: ChannelDucker) -> f32 { 0.0 }
+}

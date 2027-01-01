@@ -1,0 +1,415 @@
+/// Real-time zero-allocation STFT spectral smear, freeze, and ambient-wash processor
+/// (`SpectralBlur`, `SpectralBlurSpec`). Uses packed-stereo 75%-overlap square-root-Hann
+/// overlap-add with `FftPlan` (`N = 1024` at 44.1/48 kHz, `2048` at 96 kHz, constant
+/// latency `N` frames), per-bin smoothed magnitude decay, deterministic phase scatter,
+/// spectral tilt, and magnitude gate (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SPB_OLA_SCALE: f32 = 0.5
+priv const SPB_LN_1000: f64 = 6.907755278982137
+priv const SPB_EPS: f32 = 1.0e-18
+
+/// Configuration for [[SpectralBlur]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SpectralBlurSpec {
+    /// Magnitude smear amount in `0..=1` (`0` = transparent, `1` = maximum smear).
+    pub blur: f32 = 0.65
+    /// Per-bin `-60 dB` decay time in seconds (`0.05..=10.0`).
+    pub decay_s: f32 = 1.5
+    /// Deterministic per-bin phase randomization in `0..=1`.
+    pub phase_scatter: f32 = 0.5
+    /// Spectral tilt in dB pivoted around 1 kHz (`-12..=12`).
+    pub tilt_db: f32 = 0.0
+    /// Per-bin input magnitude gate threshold in dBFS (`-96..=0`).
+    pub gate_db: f32 = -80.0
+    /// Dry/wet blend in `0..=1`.
+    pub mix: f32 = 0.6
+    /// Holds the current per-bin magnitude spectrum indefinitely.
+    pub freeze: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Long diffuse ambient-wash preset.
+pub fn SpectralBlurSpec.ambient_wash() -> SpectralBlurSpec {
+    SpectralBlurSpec {
+        blur: 0.88, decay_s: 4.5, phase_scatter: 0.85,
+        tilt_db: -2.5, gate_db: -78.0, mix: 0.75,
+    }
+}
+
+/// Infinite frozen-spectrum pad preset.
+pub fn SpectralBlurSpec.frozen_pad() -> SpectralBlurSpec {
+    SpectralBlurSpec {
+        blur: 0.80, decay_s: 6.0, phase_scatter: 0.90,
+        tilt_db: -1.5, gate_db: -84.0, mix: 0.85, freeze: true,
+    }
+}
+
+/// Subtle silky tail-smear preset.
+pub fn SpectralBlurSpec.subtle_smear() -> SpectralBlurSpec {
+    SpectralBlurSpec {
+        blur: 0.35, decay_s: 0.45, phase_scatter: 0.25,
+        tilt_db: 0.0, gate_db: -84.0, mix: 0.35,
+    }
+}
+
+/// Real-time STFT spectral smear, freeze, and ambient-wash processor (`Module` + `Effect`).
+pub struct SpectralBlur {
+    priv spec: SpectralBlurSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv mag_l: Vec<f32>
+    priv mag_r: Vec<f32>
+    priv ph_lr: Vec<f32>
+    priv ph_li: Vec<f32>
+    priv ph_rr: Vec<f32>
+    priv ph_ri: Vec<f32>
+    priv tilt: Vec<f32>
+    priv dry: DryLine
+    priv att_a: f32
+    priv dec_pole: f32
+    priv scatter: f32
+    priv gate_mag: f32
+    priv mix: f32
+    priv rng: u64
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spb_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 4096 } else if hz >= 72000u32 { 2048 } else { 1024 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spb_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spb_recalc(mut e: SpectralBlur) {
+    let blur = peq_san_f32(e.spec.blur, 0.65, 0.0, 1.0)
+    let dec_s = peq_san_f32(e.spec.decay_s, 1.5, 0.05, 10.0)
+    e.scatter = peq_san_f32(e.spec.phase_scatter, 0.5, 0.0, 1.0)
+    let tilt_db = peq_san_f32(e.spec.tilt_db, 0.0, -12.0, 12.0)
+    let gate_db = peq_san_f32(e.spec.gate_db, -80.0, -96.0, 0.0)
+    e.mix = peq_san_f32(e.spec.mix, 0.6, 0.0, 1.0)
+
+    e.att_a = 1.0 - 0.85 * blur
+    if blur <= 0.0 {
+        e.dec_pole = 0.0
+    } else {
+        let hop = if e.hop == 0 { 256 } else { e.hop }
+        let eff_s = (dec_s * (0.05 + 0.95 * blur)).to_f64()
+        let p = std.f64.exp(-SPB_LN_1000 * hop.to_f64() / (eff_s * e.rate.hz()))
+        e.dec_pole = clamp_f32(p.to_f32(), 0.0, 0.99995)
+    }
+
+    let n_scale = if e.n > 0 { e.n.to_f32() * 0.25 } else { 256.0 }
+    e.gate_mag = if gate_db <= -95.9 { 0.0 } else { db_to_lin(gate_db) * n_scale }
+
+    let bins = e.tilt.len()
+    if bins > 0 && e.n > 0 {
+        let bin_hz = e.rate.hz() / e.n.to_f64()
+        for k in 0..bins {
+            if tilt_db.abs() < 1.0e-5 {
+                e.tilt[k] = 1.0
+            } else {
+                let f = std.f64.max(k.to_f64() * bin_hz, 40.0)
+                let oct = clamp_f64(std.f64.log2(f / 1000.0) * 0.25, -1.0, 1.0)
+                e.tilt[k] = db_to_lin((tilt_db.to_f64() * oct).to_f32())
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SpbFrameConfig {
+    att_a: f32
+    dec_pole: f32
+    gate_mag: f32
+    scatter: f32
+    freeze: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spb_step_bin(
+    xr: f32, xi: f32,
+    mut mag_st: f32, mut pr: f32, mut pi: f32,
+    k: u64, cfg: SpbFrameConfig, tilt_g: f32, mut rng: u64,
+) -> (f32, f32) {
+    let mag_in = std.f32.sqrt(xr * xr + xi * xi)
+    let mg = if mag_in < cfg.gate_mag { 0.0 } else { mag_in }
+    if !cfg.freeze {
+        if mg > mag_st {
+            mag_st = mag_st + cfg.att_a * (mg - mag_st)
+        } else {
+            mag_st = mg + cfg.dec_pole * (mag_st - mg)
+        }
+        mag_st = denorm_guard(mag_st)
+    }
+
+    let ux = pr
+    let uy = pi
+    if !cfg.freeze && mag_in > 1.0e-10 {
+        let inv = 1.0 / mag_in
+        ux = xr * inv
+        uy = xi * inv
+    } else {
+        // Advance stored phasor by k * hop / N = k / 4 cycles for coherent 75%-overlap OLA.
+        let q = k & 3
+        if q == 1 { let t = -uy; uy = ux; ux = t }
+        else if q == 2 { ux = -ux; uy = -uy }
+        else if q == 3 { let t = uy; uy = -ux; ux = t }
+    }
+
+    let eff_sc = if cfg.freeze { std.f32.max(cfg.scatter, 0.35) } else { cfg.scatter }
+    if eff_sc > 0.0 {
+        let dphi = rng_bipolar(mut rng) * 0.5 * eff_sc
+        let cs = fast_sin01(dphi + 0.25)
+        let sn = fast_sin01(dphi)
+        let rx = ux * cs - uy * sn
+        let ry = ux * sn + uy * cs
+        ux = rx
+        uy = ry
+    }
+    let plen = std.f32.sqrt(ux * ux + uy * uy + SPB_EPS)
+    let pinv = 1.0 / plen
+    pr = ux * pinv
+    pi = uy * pinv
+
+    let out_m = mag_st * tilt_g
+    (out_m * pr, out_m * pi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spb_process_frame(mut e: SpectralBlur) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    let freeze = e.spec.freeze
+    let dec_p = e.dec_pole
+    let gate = e.gate_mag
+    let cfg = SpbFrameConfig { att_a: e.att_a, dec_pole: dec_p, gate_mag: gate, scatter: e.scatter, freeze }
+
+    // DC (k = 0) and Nyquist (k = half) are strictly real for each channel.
+    let ml0 = e.mag_l[0]; let mr0 = e.mag_r[0]
+    let dcl = if e.re[0].abs() < gate { 0.0 } else { e.re[0] }
+    let dcr = if e.im[0].abs() < gate { 0.0 } else { e.im[0] }
+    if !freeze {
+        e.mag_l[0] = denorm_guard(dcl + dec_p * (ml0 - dcl))
+        e.mag_r[0] = denorm_guard(dcr + dec_p * (mr0 - dcr))
+    }
+    e.re[0] = e.mag_l[0] * e.tilt[0]
+    e.im[0] = e.mag_r[0] * e.tilt[0]
+
+    let mlh = e.mag_l[half]; let mrh = e.mag_r[half]
+    let nyl = if e.re[half].abs() < gate { 0.0 } else { e.re[half] }
+    let nyr = if e.im[half].abs() < gate { 0.0 } else { e.im[half] }
+    if !freeze {
+        e.mag_l[half] = denorm_guard(nyl + dec_p * (mlh - nyl))
+        e.mag_r[half] = denorm_guard(nyr + dec_p * (mrh - nyr))
+    }
+    e.re[half] = e.mag_l[half] * e.tilt[half]
+    e.im[half] = e.mag_r[half] * e.tilt[half]
+
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm)
+        let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk)
+        let xri = 0.5 * (rm - rk)
+        let tg = e.tilt[k]
+
+        let ml = e.mag_l[k]; let plr = e.ph_lr[k]; let pli = e.ph_li[k]
+        let (ylr, yli) = spb_step_bin(xlr, xli, mut ml, mut plr, mut pli, k, cfg, tg, mut e.rng)
+        e.mag_l[k] = ml; e.ph_lr[k] = plr; e.ph_li[k] = pli
+
+        let mr = e.mag_r[k]; let prr = e.ph_rr[k]; let pri = e.ph_ri[k]
+        let (yrr, yri) = spb_step_bin(xrr, xri, mut mr, mut prr, mut pri, k, cfg, tg, mut e.rng)
+        e.mag_r[k] = mr; e.ph_rr[k] = prr; e.ph_ri[k] = pri
+
+        // Repack Z[k] = Y_L[k] + i*Y_R[k], Z[n-k] = conj(Y_L[k]) + i*conj(Y_R[k]).
+        e.re[k] = ylr - yri
+        e.im[k] = yli + yrr
+        e.re[mk] = ylr + yri
+        e.im[mk] = yrr - yli
+    }
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * SPB_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[SpectralBlur]] instance; call `prepare` before processing.
+pub fn SpectralBlur.new(spec: SpectralBlurSpec) -> SpectralBlur {
+    let rate = SampleRate.studio()
+    let n = spb_fft_len(rate)
+    let e = SpectralBlur {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        mag_l: [], mag_r: [], ph_lr: [], ph_li: [], ph_rr: [], ph_ri: [], tilt: [],
+        dry: DryLine.new(),
+        att_a: 0.45, dec_pole: 0.96, scatter: 0.5, gate_mag: 0.0, mix: 0.6,
+        rng: 0x5B10_0042u64, ready: false,
+    }
+    spb_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn SpectralBlur.set_spec(mut e: SpectralBlur, spec: SpectralBlurSpec) {
+    e.spec = spec
+    spb_recalc(mut e)
+}
+
+impl Module for SpectralBlur {
+    fn prepare(mut e: SpectralBlur, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = spb_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n
+        e.mask = n - 1
+        e.hop = n >> 2
+        e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.mag_l = Vec.filled(bins, 0.0)
+        e.mag_r = Vec.filled(bins, 0.0)
+        e.ph_lr = Vec.filled(bins, 1.0)
+        e.ph_li = Vec.filled(bins, 0.0)
+        e.ph_rr = Vec.filled(bins, 1.0)
+        e.ph_ri = Vec.filled(bins, 0.0)
+        e.tilt = Vec.filled(bins, 1.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        spb_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: SpectralBlur, seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.mag_l { v = 0.0 }
+        for v in mut e.mag_r { v = 0.0 }
+        for v in mut e.ph_lr { v = 1.0 }
+        for v in mut e.ph_li { v = 0.0 }
+        for v in mut e.ph_rr { v = 1.0 }
+        for v in mut e.ph_ri { v = 0.0 }
+        e.dry.reset()
+        e.rng = seed ^ 0x5B10_0042_A076_1D64u64
+    }
+
+    fn describe(e: SpectralBlur, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "blur", label: "Blur", lo: 0.0, hi: 1.0, nominal: e.spec.blur, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "decay_s", label: "Decay", lo: 0.05, hi: 10.0, nominal: e.spec.decay_s, scale: .Log, unit: .Sec, role: .Mix })
+        rows.push(ParamDesc { key: "phase_scatter", label: "Scatter", lo: 0.0, hi: 1.0, nominal: e.spec.phase_scatter, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -12.0, hi: 12.0, nominal: e.spec.tilt_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gate_db", label: "Gate", lo: -96.0, hi: 0.0, nominal: e.spec.gate_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "freeze", label: "Freeze", lo: 0.0, hi: 1.0, nominal: if e.spec.freeze { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: SpectralBlur, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = e.spec
+        s.blur = v[0]; s.decay_s = v[1]; s.phase_scatter = v[2]
+        s.tilt_db = v[3]; s.gate_db = v[4]; s.mix = v[5]
+        s.freeze = v[6] >= 0.5; s.bypass = v[7] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SpectralBlur {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SpectralBlur, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = xl
+            e.in_r[p] = xr
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                spb_process_frame(mut e)
+            }
+            if pass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else if mix >= 1.0 {
+                io.l[i] = spb_flush(wl)
+                io.r[i] = spb_flush(wr)
+            } else {
+                io.l[i] = spb_flush(dl * dry_g + wl * mix)
+                io.r[i] = spb_flush(dr * dry_g + wr * mix)
+            }
+        }
+    }
+
+    fn latency(e: SpectralBlur) -> u32 { e.n.to_u32() }
+    fn tail_s(e: SpectralBlur) -> f32 {
+        peq_san_f32(e.spec.decay_s, 1.5, 0.05, 10.0)
+    }
+}
