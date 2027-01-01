@@ -23,7 +23,7 @@ One concept gets one word. If a name needs a note saying what it is not, change 
 
 | Term | Meaning |
 | --- | --- |
-| Catalog | The 74 named instruments. 64 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
+| Catalog | The 78 named instruments. 68 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
 | Instrument ID | The stable name of a catalog entry, such as `jazz_grand`. Saved projects depend on it. |
 | Family | One of the 10 catalog groups, such as Strings or Mallets. |
 | `Patch` | A recipe for a composed instrument: exciter, resonator, body and effects. It is data, not a running instrument. |
@@ -31,7 +31,7 @@ One concept gets one word. If a name needs a note saying what it is not, change 
 | `Playable` | The trait for anything that turns gestures into audio. `Engine`, the pianos, the organs and other dedicated instruments implement it. |
 | `Stream` | A `Playable` with a sample rate, a seed and optional taps, ready to render or run live. |
 | Exciter, resonator, body | What starts the vibration, what vibrates, and what radiates it. |
-| `KeyedInstrument` | The interface shared by the six pianos. |
+| `KeyedInstrument` | The interface shared by the seven pianos. |
 | `PhysKnobs` | The 16 physical controls of a piano, including felt, lid and hammer hardness. |
 | `DrumKit` | A kit with one of 9 `DrumKitStyle` voicings and 41 `DrumPiece` sounds. |
 

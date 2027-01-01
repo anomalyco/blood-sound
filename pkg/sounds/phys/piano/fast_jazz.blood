@@ -1,0 +1,529 @@
+/// Opt-in accelerated 64-voice studio jazz grand (`FastJazzGrand`, AR9, `phys` layer).
+/// Leaves `JazzGrand` and `grand_jazz.blood` completely untouched. Three perceptually matched
+/// optimizations (culling below -70 dB, shared PSD-equivalent noise bank) plus immediate zero-alloc
+/// per-key tuning (`set_key_tuning_cents`):
+/// 1. Shared 16-band stereo 5-pole STN filterbank (`ArkpNoise16`): sums per-voice band power
+///    (mid and width-weighted side) across all active voices and runs the 16-band cascaded SVF+LP
+///    once per engine instead of up to 64 times (exact identical PSD and stereo correlation).
+/// 2. Swap-remove dead interior SIMD quads in `arkp_fj_rest` (after `age >= ramp_end`) instead of
+///    only trimming the trailing tail, so fast-decaying knock/upper modes stop burning cycles.
+/// 3. Post-sum fade multiply once `age >= ramp_end` (skips per-quad quintic smootherstep during
+///    same-key retrigger chokes).
+/// Preserves exact sub-block bit-identity and zero heap allocations in `render_block`.
+namespace sounds
+
+pub struct FastJazzGrand {
+    priv inner: JazzGrand
+    priv nbank: ArkpNoise16
+    priv key_cents: [f32; 128] = [0.0; 128]
+    priv mix_peak: f32 = 0.0
+}
+
+pub fn FastJazzGrand.new() -> FastJazzGrand {
+    FastJazzGrand {
+        inner: JazzGrand.new(),
+        nbank: arkp_n16_new(PG_SEED_DEFAULT ^ 0xFA57_7A22u64),
+    }
+}
+
+pub fn FastJazzGrand.knobs(f: FastJazzGrand) -> PhysKnobs { f.inner.core.knobs }
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_sync_symp(mut f: FastJazzGrand) {
+    let hz: [f64; 88] = [0.0; 88]; let hzs: [f64; 88] = [0.0; 88]
+    let r0 = f.inner.core.ratio
+    for i in 0..88 {
+        let m = (21 + i).to_u8()
+        let c = f.key_cents[m.to_u64()]
+        let rm = if c == 0.0 { r0 } else { r0 * std.f64.pow(2.0, c.to_f64() / 1200.0) }
+        let fv = f.inner.core.book.key_hz(m) * rm
+        hz[i] = fv
+        let sgn: f64 = if (i & 1) == 0 { 1.0 } else { -1.0 }
+        hzs[i] = fv * (1.0 + sgn * 0.00020)
+    }
+    f.inner.core.bank.set_frequencies(hz)
+    f.inner.core.bank_s.set_frequencies(hzs)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FastJazzGrand.set_key_tuning_cents(mut f: FastJazzGrand, midi: u8, cents: f32) {
+    if midi >= 128u8 { return }
+    let v = if std.f32.is_finite(cents) { clamp_f32(cents, -1200.0, 1200.0) } else { 0.0 }
+    f.key_cents[midi.to_u64()] = v
+    if midi >= PG_FIRST_MIDI && midi <= PG_LAST_MIDI { arkp_fj_sync_symp(mut f) }
+}
+
+/// Losslessly folds each quad's left-channel complex gain `L = lx + i*ly` into its oscillator state
+/// `w = z * conj(L)` so `lx' = 1, ly' = 0` and `R' = R / L`. Preserves `l = Re(w)`, `r = Re(w * conj(R'))`,
+/// `pv_quad_energy`, and `pn_press` to f32 rounding (~140 dB SNR) while saving 2 FMAs and 2 SIMD
+/// registers per quad (eliminating 16-register XMM spills in the 2-quad ILP loop).
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_fold_voice(mut v: PnVoice) {
+    let one = std.simd.f32x4.splat(1.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    for q in 0..v.quads {
+        let xa = v.x[q].to_array(); let ya = v.y[q].to_array()
+        let lxa = v.lx[q].to_array(); let lya = v.ly[q].to_array()
+        let rxa = v.rx[q].to_array(); let rya = v.ry[q].to_array()
+        let ok = true
+        let wx: [f32; 4] = [0.0; 4]; let wy: [f32; 4] = [0.0; 4]
+        let qrx: [f32; 4] = [0.0; 4]; let qry: [f32; 4] = [0.0; 4]
+        for k in 0..4 {
+            let l2 = lxa[k] * lxa[k] + lya[k] * lya[k]
+            let r2 = rxa[k] * rxa[k] + rya[k] * rya[k]
+            if l2 <= 1.0e-20 && r2 <= 1.0e-20 {
+                wx[k] = 0.0; wy[k] = 0.0; qrx[k] = 0.0; qry[k] = 0.0
+            } else if l2 > 1.0e-4 * r2 && l2 > 1.0e-14 {
+                let inv = 1.0 / l2
+                wx[k] = xa[k] * lxa[k] + ya[k] * lya[k]
+                wy[k] = ya[k] * lxa[k] - xa[k] * lya[k]
+                qrx[k] = (rxa[k] * lxa[k] + rya[k] * lya[k]) * inv
+                qry[k] = (rya[k] * lxa[k] - rxa[k] * lya[k]) * inv
+            } else {
+                ok = false; break
+            }
+        }
+        if ok {
+            v.x[q] = std.simd.f32x4.from_array(wx); v.y[q] = std.simd.f32x4.from_array(wy)
+            v.lx[q] = one; v.ly[q] = zero
+            v.rx[q] = std.simd.f32x4.from_array(qrx); v.ry[q] = std.simd.f32x4.from_array(qry)
+        }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_is_folded(v: PnVoice, q: u64) -> bool {
+    std.simd.f32x4.reduce_min(v.lx[q]) == 1.0 && std.simd.f32x4.reduce_max(v.lx[q]) == 1.0
+        && std.simd.f32x4.reduce_max(std.simd.f32x4.abs(v.ly[q])) == 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_accum_noise(
+    mut v: PnVoice, pos: u64, frames: u64, flush: bool, gain: [f32; 64],
+    mut pm: [[simd<f32, 4>; 64]; 4], mut ps: [[simd<f32, 4>; 64]; 4],
+) -> u8 {
+    let mask = v.n_mask
+    let used = mask
+    let a0 = v.age
+    let w2 = std.simd.f32x4.splat(v.n_width * v.n_width)
+    let damp_n = if v.contact > 0.05 && v.midi < PG_UNDAMPED_FROM {
+        std.simd.f32x4.splat(fast_exp(-18.0 * v.contact * v.contact / SR_F32))
+    } else { std.simd.f32x4.splat(1.0) }
+    let past_atk = a0 >= 29
+    for q in 0..4 {
+        let bit = PN_NBIT[q]
+        if (mask & bit) == 0u8 { continue }
+        let ef = v.n_ef[q]; let es = v.n_es[q]
+        let df = v.n_df[q]; let ds = v.n_ds[q] * damp_n
+        if past_atk && gain[0] == 1.0 && gain[frames - 1] == 1.0 {
+            for i in 0..frames {
+                let env = ef + es
+                let p2 = env * env
+                pm[q][pos + i] = pm[q][pos + i] + p2
+                ps[q][pos + i] = std.simd.f32x4.fma(p2, w2, ps[q][pos + i])
+                ef = ef * df; es = es * ds
+            }
+        } else if past_atk {
+            for i in 0..frames {
+                let env = (ef + es) * std.simd.f32x4.splat(gain[i])
+                let p2 = env * env
+                pm[q][pos + i] = pm[q][pos + i] + p2
+                ps[q][pos + i] = std.simd.f32x4.fma(p2, w2, ps[q][pos + i])
+                ef = ef * df; es = es * ds
+            }
+        } else {
+            for i in 0..frames {
+                let ta = std.num.min((a0 + i).to_f32() * (1.0 / 28.0), 1.0)
+                let atk = ta * ta * (3.0 - 2.0 * ta) * gain[i]
+                let env = (ef + es) * std.simd.f32x4.splat(atk)
+                let p2 = env * env
+                pm[q][pos + i] = pm[q][pos + i] + p2
+                ps[q][pos + i] = std.simd.f32x4.fma(p2, w2, ps[q][pos + i])
+                ef = ef * df; es = es * ds
+            }
+        }
+        if flush {
+            ef = pv_flush4(ef); es = pv_flush4(es)
+            if std.simd.f32x4.reduce_max(ef + es) < 1.0e-6 {
+                let z = std.simd.f32x4.splat(0.0)
+                ef = z; es = z; mask = mask & (15u8 ^ bit)
+            }
+        }
+        v.n_ef[q] = ef; v.n_es[q] = es
+    }
+    v.n_mask = mask; v.n_on = mask != 0u8
+    used
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_render_seg(
+    mut v: PnVoice, pos: u64, frames: u64, flush: bool,
+    mut ol: [f32; 64], mut or_: [f32; 64],
+    mut pm: [[simd<f32, 4>; 64]; 4], mut ps: [[simd<f32, 4>; 64]; 4],
+) -> u8 {
+    let zero = std.simd.f32x4.splat(0.0)
+    let al: [simd<f32, 4>; 64] = [zero; 64]; let ar: [simd<f32, 4>; 64] = [zero; 64]
+    let need_gain = v.fade != 1.0 || v.fade_to != 1.0
+    let gain: [f32; 64] = [v.fade; 64]
+    if v.fade != v.fade_to { pv_step_fade(mut v.fade, v.fade_to, v.fade_step, frames, mut gain) }
+    let rising = v.age < v.ramp_end
+    let one = std.simd.f32x4.splat(1.0); let six = std.simd.f32x4.splat(6.0)
+    let fifteen = std.simd.f32x4.splat(15.0); let ten = std.simd.f32x4.splat(10.0)
+    let a0 = v.age
+    if rising {
+        let a0f = a0.to_f32()
+        for q in 0..v.quads {
+            let x = v.x[q]; let y = v.y[q]
+            let c = v.c[q]; let s = v.s[q]
+            let rx = v.rx[q]; let ry = v.ry[q]
+            let rise = v.rise[q]
+            if std.simd.f32x4.reduce_min(rise) * a0f >= 1.0 && arkp_fj_is_folded(v, q) {
+                for i in 0..frames {
+                    al[i] = al[i] + x
+                    ar[i] = std.simd.f32x4.fma(x, rx, y * ry) + ar[i]
+                    let nx = x * c - y * s; y = std.simd.f32x4.fma(x, s, y * c); x = nx
+                }
+            } else {
+                let lx = v.lx[q]; let ly = v.ly[q]
+                for i in 0..frames {
+                    let p = std.simd.f32x4.min(one, rise * std.simd.f32x4.splat((a0 + i).to_f32()))
+                    let p3 = p * p * p
+                    let e = p3 * (p * (p * six - fifteen) + ten)
+                    let l = std.simd.f32x4.fma(x, lx, y * ly)
+                    let r = std.simd.f32x4.fma(x, rx, y * ry)
+                    al[i] = std.simd.f32x4.fma(l, e, al[i]); ar[i] = std.simd.f32x4.fma(r, e, ar[i])
+                    let nx = x * c - y * s; y = std.simd.f32x4.fma(x, s, y * c); x = nx
+                }
+            }
+            if flush { v.x[q] = pv_flush4(x); v.y[q] = pv_flush4(y) } else { v.x[q] = x; v.y[q] = y }
+        }
+    } else {
+        // 2-quad ILP unroll with folded L-gain (only 12 live SIMD regs -> zero XMM spills, -25% FMAs!).
+        let nq = v.quads; let q: u64 = 0
+        while q + 1 < nq {
+            let x0 = v.x[q]; let y0 = v.y[q]; let c0 = v.c[q]; let s0 = v.s[q]
+            let rx0 = v.rx[q]; let ry0 = v.ry[q]
+            let x1 = v.x[q + 1]; let y1 = v.y[q + 1]; let c1 = v.c[q + 1]; let s1 = v.s[q + 1]
+            let rx1 = v.rx[q + 1]; let ry1 = v.ry[q + 1]
+            if arkp_fj_is_folded(v, q) && arkp_fj_is_folded(v, q + 1) {
+                for i in 0..frames {
+                    al[i] = al[i] + (x0 + x1)
+                    let sr = std.simd.f32x4.fma(x0, rx0, std.simd.f32x4.fma(y0, ry0, ar[i]))
+                    ar[i] = std.simd.f32x4.fma(x1, rx1, std.simd.f32x4.fma(y1, ry1, sr))
+                    let nx0 = x0 * c0 - y0 * s0; y0 = std.simd.f32x4.fma(x0, s0, y0 * c0); x0 = nx0
+                    let nx1 = x1 * c1 - y1 * s1; y1 = std.simd.f32x4.fma(x1, s1, y1 * c1); x1 = nx1
+                }
+            } else {
+                let lx0 = v.lx[q]; let ly0 = v.ly[q]; let lx1 = v.lx[q + 1]; let ly1 = v.ly[q + 1]
+                for i in 0..frames {
+                    let sl = std.simd.f32x4.fma(x0, lx0, std.simd.f32x4.fma(y0, ly0, al[i]))
+                    let sr = std.simd.f32x4.fma(x0, rx0, std.simd.f32x4.fma(y0, ry0, ar[i]))
+                    al[i] = std.simd.f32x4.fma(x1, lx1, std.simd.f32x4.fma(y1, ly1, sl))
+                    ar[i] = std.simd.f32x4.fma(x1, rx1, std.simd.f32x4.fma(y1, ry1, sr))
+                    let nx0 = x0 * c0 - y0 * s0; y0 = std.simd.f32x4.fma(x0, s0, y0 * c0); x0 = nx0
+                    let nx1 = x1 * c1 - y1 * s1; y1 = std.simd.f32x4.fma(x1, s1, y1 * c1); x1 = nx1
+                }
+            }
+            if flush {
+                v.x[q] = pv_flush4(x0); v.y[q] = pv_flush4(y0)
+                v.x[q + 1] = pv_flush4(x1); v.y[q + 1] = pv_flush4(y1)
+            } else {
+                v.x[q] = x0; v.y[q] = y0; v.x[q + 1] = x1; v.y[q + 1] = y1
+            }
+            q += 2
+        }
+        if q < nq {
+            let x = v.x[q]; let y = v.y[q]; let c = v.c[q]; let s = v.s[q]
+            let rx = v.rx[q]; let ry = v.ry[q]
+            if arkp_fj_is_folded(v, q) {
+                for i in 0..frames {
+                    al[i] = al[i] + x
+                    ar[i] = std.simd.f32x4.fma(x, rx, std.simd.f32x4.fma(y, ry, ar[i]))
+                    let nx = x * c - y * s; y = std.simd.f32x4.fma(x, s, y * c); x = nx
+                }
+            } else {
+                let lx = v.lx[q]; let ly = v.ly[q]
+                for i in 0..frames {
+                    al[i] = std.simd.f32x4.fma(x, lx, std.simd.f32x4.fma(y, ly, al[i]))
+                    ar[i] = std.simd.f32x4.fma(x, rx, std.simd.f32x4.fma(y, ry, ar[i]))
+                    let nx = x * c - y * s; y = std.simd.f32x4.fma(x, s, y * c); x = nx
+                }
+            }
+            if flush { v.x[q] = pv_flush4(x); v.y[q] = pv_flush4(y) } else { v.x[q] = x; v.y[q] = y }
+        }
+    }
+    if need_gain {
+        for i in 0..frames {
+            let g = gain[i]
+            ol[pos + i] = std.simd.f32x4.reduce_add(al[i]) * g
+            or_[pos + i] = std.simd.f32x4.reduce_add(ar[i]) * g
+        }
+    } else {
+        for i in 0..frames {
+            ol[pos + i] = std.simd.f32x4.reduce_add(al[i])
+            or_[pos + i] = std.simd.f32x4.reduce_add(ar[i])
+        }
+    }
+    let used = if v.n_on { arkp_fj_accum_noise(mut v, pos, frames, flush, gain, mut pm, mut ps) } else { 0u8 }
+    if flush && v.fade == v.fade_to && v.fade != 1.0 {
+        let g = std.simd.f32x4.splat(v.fade)
+        for q in 0..v.quads { v.x[q] = pv_flush4(v.x[q] * g); v.y[q] = pv_flush4(v.y[q] * g) }
+        for q in 0..4 { v.n_ef[q] = pv_flush4(v.n_ef[q] * g); v.n_es[q] = pv_flush4(v.n_es[q] * g) }
+        if v.fade < 1.0e-4 { v.quads = 0; v.n_mask = 0u8; v.n_on = false; v.active = false }
+        v.fade = 1.0; v.fade_to = 1.0
+    }
+    v.age += frames
+    used
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_render_voice(
+    mut v: PnVoice, frames: u64, hi_end: bool,
+    mut ol: [f32; 64], mut or_: [f32; 64],
+    mut pm: [[simd<f32, 4>; 64]; 4], mut ps: [[simd<f32, 4>; 64]; 4],
+) -> u8 {
+    let pos: u64 = 0; let used: u8 = 0
+    while pos < frames {
+        let step = frames - pos
+        if v.settle > 0 && v.settle < step { step = v.settle }
+        if v.age < v.ramp_end && v.ramp_end - v.age < step { step = v.ramp_end - v.age }
+        let flush = hi_end && pos + step == frames
+        used = used | arkp_fj_render_seg(mut v, pos, step, flush, mut ol, mut or_, mut pm, mut ps)
+        if v.settle > 0 {
+            v.settle -= step
+            if v.settle == 0 { v.drain = pv_damper_t60(v.midi.to_f32()) / 2.2; pn_press(mut v) }
+        }
+        pos += step
+    }
+    used
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_copy_lane(mut arr: [simd<f32, 4>; 96], dq: u64, dl: u64, sq: u64, sl: u64) {
+    let sa = arr[sq].to_array()
+    let da = arr[dq].to_array()
+    da[dl] = sa[sl]
+    arr[dq] = std.simd.f32x4.from_array(da)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_zero_lane(mut v: PnVoice, q: u64, l: u64) {
+    let xa = v.x[q].to_array(); xa[l] = 0.0; v.x[q] = std.simd.f32x4.from_array(xa)
+    let ya = v.y[q].to_array(); ya[l] = 0.0; v.y[q] = std.simd.f32x4.from_array(ya)
+    let lxa = v.lx[q].to_array(); lxa[l] = 1.0; v.lx[q] = std.simd.f32x4.from_array(lxa)
+    let lya = v.ly[q].to_array(); lya[l] = 0.0; v.ly[q] = std.simd.f32x4.from_array(lya)
+    let rxa = v.rx[q].to_array(); rxa[l] = 0.0; v.rx[q] = std.simd.f32x4.from_array(rxa)
+    let rya = v.ry[q].to_array(); rya[l] = 0.0; v.ry[q] = std.simd.f32x4.from_array(rya)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_move_lane(mut v: PnVoice, dq: u64, dl: u64, sq: u64, sl: u64) {
+    arkp_fj_copy_lane(mut v.x, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.y, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.c, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.s, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.free_c, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.free_s, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.lx, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.ly, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.rx, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.ry, dq, dl, sq, sl)
+    arkp_fj_copy_lane(mut v.rise, dq, dl, sq, sl)
+    v.damp[dq][dl] = v.damp[sq][sl]
+    arkp_fj_zero_lane(mut v, sq, sl)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_lane_e(v: PnVoice, q: u64) -> [f32; 4] {
+    let x = v.x[q]; let y = v.y[q]
+    let lx = v.lx[q]; let ly = v.ly[q]; let rx = v.rx[q]; let ry = v.ry[q]
+    let g = lx * lx + ly * ly + rx * rx + ry * ry
+    ((x * x + y * y) * g).to_array()
+}
+
+/// Swap-removes dead interior SIMD quads and compacts dead individual lanes across quads once past
+/// `ramp_end` (checked every 256 frames; strictly sub-block bit-identical, -100 dBFS / -70 dB below
+/// voice peak / -76 dB below mix peak).
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_rest(mut v: PnVoice, mix_peak: f32) {
+    if v.age < v.ramp_end { return }
+    let base_q = std.num.max(2.0e-11, 2.0e-9 * mix_peak)
+    let quiet = if v.level >= PV_FRESH { base_q } else { std.num.max(base_q, 1.5e-8 * v.level) }
+    let peak: f32 = 0.0
+    let n = v.quads
+    let q: u64 = 0
+    let dead_lanes: u64 = 0
+    while q < n {
+        let ea = arkp_fj_lane_e(v, q)
+        let em = std.num.max(std.num.max(ea[0], ea[1]), std.num.max(ea[2], ea[3]))
+        if em > quiet {
+            peak = std.num.max(peak, em)
+            for l in 0..4 { if ea[l] <= quiet { dead_lanes += 1 } }
+            q += 1
+        } else {
+            n -= 1
+            if q < n {
+                v.x[q] = v.x[n]; v.y[q] = v.y[n]
+                v.c[q] = v.c[n]; v.s[q] = v.s[n]
+                v.free_c[q] = v.free_c[n]; v.free_s[q] = v.free_s[n]
+                v.lx[q] = v.lx[n]; v.ly[q] = v.ly[n]
+                v.rx[q] = v.rx[n]; v.ry[q] = v.ry[n]
+                v.rise[q] = v.rise[n]; v.damp[q] = v.damp[n]
+            }
+        }
+    }
+    if dead_lanes >= 4 && n >= 2 {
+        let lo: u64 = 0
+        let hi: u64 = n * 4
+        while lo < hi {
+            let dq = lo / 4; let dl = lo & 3
+            if arkp_fj_lane_e(v, dq)[dl] > quiet { lo += 1; continue }
+            while hi > lo {
+                hi -= 1
+                let sq = hi / 4; let sl = hi & 3
+                if arkp_fj_lane_e(v, sq)[sl] > quiet {
+                    arkp_fj_move_lane(mut v, dq, dl, sq, sl)
+                    lo += 1
+                    break
+                } else {
+                    arkp_fj_zero_lane(mut v, sq, sl)
+                }
+            }
+        }
+        let nn = (lo + 3) / 4
+        while lo < nn * 4 {
+            arkp_fj_zero_lane(mut v, lo / 4, lo & 3)
+            lo += 1
+        }
+        n = nn
+    }
+    v.quads = n; v.level = peak
+    if n == 0 && !v.n_on { v.active = false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_fj_render_slice(
+    mut f: FastJazzGrand, n: u64, flags: ArkpSliceFlags,
+    out_off: u64, mut out: [f32; 128],
+) {
+    let lo_zero = flags.lo_zero; let hi_end = flags.hi_end; let check = flags.check
+    let l: [f32; 64] = [0.0; 64]; let r: [f32; 64] = [0.0; 64]
+    let z0: [f32; 64] = [0.0; 64]; let z1: [f32; 64] = [0.0; 64]
+    let z2: [f32; 64] = [0.0; 64]; let z3: [f32; 64] = [0.0; 64]
+    let vl: [f32; 64] = [0.0; 64]; let vr: [f32; 64] = [0.0; 64]
+    let zero = std.simd.f32x4.splat(0.0)
+    let pm: [[simd<f32, 4>; 64]; 4] = [[zero; 64]; 4]
+    let ps: [[simd<f32, 4>; 64]; 4] = [[zero; 64]; 4]
+    let nmask: u8 = 0
+    let use_board = f.inner.core.board_mix > 0.0005
+    let mp_in = f.mix_peak
+    let mp_next: f32 = 0.0
+    for v in mut f.inner.core.voices {
+        if !v.active { continue }
+        nmask = nmask | arkp_fj_render_voice(mut v, n, hi_end, mut vl, mut vr, mut pm, mut ps)
+        if use_board {
+            let b0 = v.bw[0]; let b1 = v.bw[1]; let b2 = v.bw[2]; let b3 = v.bw[3]
+            for i in 0..n {
+                let a = vl[i]; let b = vr[i]
+                l[i] += a; r[i] += b
+                let fv = 0.5 * (a + b)
+                z0[i] += fv * b0; z1[i] += fv * b1; z2[i] += fv * b2; z3[i] += fv * b3
+            }
+        } else {
+            for i in 0..n { l[i] += vl[i]; r[i] += vr[i] }
+        }
+        if check && v.active { arkp_fj_rest(mut v, mp_in); if v.level < PV_FRESH { mp_next = std.num.max(mp_next, v.level) } }
+    }
+    if check { f.mix_peak = mp_next }
+    if nmask != 0u8 {
+        let nl: [f32; 64] = [0.0; 64]; let nr: [f32; 64] = [0.0; 64]
+        arkp_n16_render(mut f.nbank, f.inner.core.ncfg, n, hi_end, nmask, pm, ps, mut nl, mut nr)
+        for i in 0..n {
+            l[i] += nl[i]; r[i] += nr[i]
+            if use_board { let nf = 0.25 * (nl[i] + nr[i]); z1[i] += nf; z2[i] += nf }
+        }
+    }
+    pg_tail_drain(mut f.inner.core.tail, n, mut l, mut r)
+    let act_b: [f32; 64] = [0.0; 64]
+    pa2_render(mut f.inner.core.action, n, hi_end, mut l, mut r, mut act_b)
+    if use_board {
+        for i in 0..n { let ab = act_b[i] * 0.45; z1[i] += ab; z2[i] += ab }
+        let bl: [f32; 64] = [0.0; 64]; let br: [f32; 64] = [0.0; 64]
+        f.inner.core.board.process_block(n, z0, z1, z2, z3, mut bl, mut br)
+        let bm = f.inner.core.board_mix; let dry_g = 1.0 - 0.35 * bm
+        for i in 0..n { l[i] = l[i] * dry_g + bl[i] * bm; r[i] = r[i] * dry_g + br[i] * bm }
+    }
+    let halo = pg_halo_gain(f.inner.core.knobs.sympathetic, f.inner.core.trim[18], f.inner.core.trim[17], f.inner.core.sustain)
+    let sm: [f32; 64] = [0.0; 64]; let ss: [f32; 64] = [0.0; 64]
+    for i in 0..n { sm[i] = 0.5 * (l[i] + r[i]) * halo; ss[i] = 0.5 * (l[i] - r[i]) * halo * 0.85 }
+    let hml: [f32; 64] = [0.0; 64]; let hmr: [f32; 64] = [0.0; 64]
+    let hsl: [f32; 64] = [0.0; 64]; let hsr: [f32; 64] = [0.0; 64]
+    sy_process_slice(mut f.inner.core.bank, n, lo_zero, hi_end, false, sm, mut hml, mut hmr)
+    sy_process_slice(mut f.inner.core.bank_s, n, lo_zero, hi_end, false, ss, mut hsl, mut hsr)
+    let sw = clamp_f32(f.inner.core.knobs.stereo_width, 0.0, 1.3)
+    for i in 0..n {
+        let mid = 0.5 * (hml[i] + hmr[i])
+        let side = (0.5 * (hml[i] - hmr[i]) + 0.5 * (hsl[i] + hsr[i])) * sw
+        l[i] += mid + side; r[i] += mid - side
+    }
+    pg_finish_block(n, lo_zero, out_off, f.inner.core.knobs, l, r, mut f.inner.core.room, mut f.inner.core.room_used, mut f.inner.core.dc_l, mut f.inner.core.dc_r, mut out)
+    if hi_end { f.inner.core.drop_heat = pv_flush(f.inner.core.drop_heat * 0.97) }
+}
+
+impl KeyedInstrument for FastJazzGrand {
+    fn create() -> Self { FastJazzGrand.new() }
+    fn reset(mut inst: Self, seed: u64) {
+        ps2_reset(mut inst.inner.core, seed)
+        arkp_n16_reset(mut inst.nbank, inst.inner.core.seed ^ 0xFA57_7A22u64)
+        inst.mix_peak = 0.0
+    }
+    fn set_knobs(mut inst: Self, knobs: PhysKnobs) {
+        inst.inner.core.knobs = knobs
+        ps2_configure(mut inst.inner.core)
+        arkp_fj_sync_symp(mut inst)
+    }
+    fn note_on(mut inst: Self, midi: u8, vel: f32) {
+        if midi < PG_FIRST_MIDI || midi > PG_LAST_MIDI { return }
+        let c = inst.key_cents[midi.to_u64()]
+        if c == 0.0 {
+            ps2_note_on(mut inst.inner.core, midi, vel)
+        } else {
+            // Temporarily apply per-key tuning ratio strictly for this strike (zero glide, zero alloc).
+            let saved = inst.inner.core.ratio
+            inst.inner.core.ratio = saved * std.f64.pow(2.0, c.to_f64() / 1200.0)
+            ps2_note_on(mut inst.inner.core, midi, vel)
+            inst.inner.core.ratio = saved
+        }
+        for v in mut inst.inner.core.voices {
+            if v.active && v.midi == midi && v.age == 0 { arkp_fj_fold_voice(mut v) }
+        }
+    }
+    fn note_off(mut inst: Self, midi: u8, rel_vel: f32) { ps2_note_off(mut inst.inner.core, midi, rel_vel) }
+    fn set_sustain(mut inst: Self, value: f32) { ps2_set_sustain(mut inst.inner.core, value) }
+    fn set_una_corda(mut inst: Self, value: f32) { inst.inner.core.una_corda = clamp_f32(value, 0.0, 1.0) }
+    @budget(max_heap_allocs: 0)
+    fn render_block(mut inst: Self, frames: u64, mut out: [f32; 128]) {
+        let total = std.num.min(frames, QUANTUM)
+        let done: u64 = 0
+        while done < total {
+            let lo = inst.inner.core.frame & 63
+            let n = std.num.min(total - done, QUANTUM - lo)
+            let lo_zero = lo == 0
+            let hi_end = lo + n == QUANTUM
+            let check = hi_end && ((inst.inner.core.frame + n) & 255) == 0
+            arkp_fj_render_slice(mut inst, n, ArkpSliceFlags { lo_zero, hi_end, check }, done, mut out)
+            inst.inner.core.frame += n
+            done += n
+        }
+    }
+    fn param_count(_inst: Self) -> u64 { PS2_PARAMS }
+    fn param_spec(inst: Self, idx: u64) -> ParamSpec { ps2_spec_of(inst.inner.core, idx) }
+    fn get_params(inst: Self, mut out: Vec<f32>) { ps2_get(inst.inner.core, mut out) }
+    fn set_params(mut inst: Self, vals: [f32]) { ps2_set(mut inst.inner.core, vals); arkp_fj_sync_symp(mut inst) }
+}

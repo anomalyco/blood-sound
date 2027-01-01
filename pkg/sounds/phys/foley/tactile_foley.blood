@@ -1,0 +1,457 @@
+/// AR10B v5 procedural physical tactile-material engine (`TactileFoley`):
+/// rate-aware (`44.1/48/96 kHz`), zero-allocation (`@budget(max_heap_allocs: 0)`),
+/// sub-block bit-identical (`ctx.lo == 0` / `ctx.hi == QUANTUM`), deterministic, zero PCM samples.
+///
+/// v5 upgrades (eliminating v4's `Plop` AST artifact and lifting foley-stage realism):
+///   - Replaces naked pure-sine `115-190 Hz` body thumps with a **noise-and-Hertzian-driven
+///     low-Q (`Q = 1.4-2.0`) damped body resonator** (`bp_th`), zero bubble/plop pitch.
+///   - Tightens & dries `UiClick`, `ToggleOn/Off`, `Detent`, `WoodTap`, `StoneTap`, `LockLatch`,
+///     and `Shutter` with **noise-driven** 16-mode SIMD excitation + shorter, physically damped
+///     inharmonic T60s (while keeping `CeramicTap`, `GlassTap`, `BrassTap` crisp & shimmering).
+///   - Fixes attack-held decay on `nz_env` so `2-4 ms` contact bursts are never swallowed by `atk_n`.
+///   - Replaces the 3-tap comb ER with a **mono-safe 4-line damped Hadamard foley-stage room**
+///     (`~135 ms` warm close-mic studio tail, zero `L+R` comb notch) + optional quiet warm
+///     pink room-tone floor (`set_room_floor`, default `0.0` for silent-idle unit tests).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const ARXF_TC_VOICES: u64 = 8
+priv const ARXF_TC_GROUPS: u64 = 4
+
+/// Brand-free physical tactile/material presets.
+@derive(Copy, Eq, Show)
+pub enum TactileFoleyPreset {
+    UiClick, ToggleOn, ToggleOff, LockLatch, Detent, WoodTap, CeramicTap,
+    GlassTap, BrassTap, StoneTap, Shutter, PaperSlide, ClothBrush,
+}
+
+/// One scheduled tactile event.
+@derive(Copy, Eq, Show)
+pub struct TactileEvent {
+    pub at_s: f64 = 0.0
+    pub preset: TactileFoleyPreset = .UiClick
+    pub vel: f32 = 0.80
+    pub pan: f32 = 0.0
+    pub size: f32 = 1.0
+}
+
+priv struct ArxfTcVoice {
+    active: bool = false
+    age: u32 = 0u32
+    life: u32 = 0u32
+    atk_n: u32 = 16u32
+    sub2_at: u32 = 0u32, sub2_g: f32 = 0.0
+    sub3_at: u32 = 0u32, sub3_g: f32 = 0.0
+    amp: f32 = 0.0
+    pan_l: f32 = 0.707, pan_r: f32 = 0.707
+    // 16-mode SIMD coupled-form resonators (4 groups of 4).
+    zr: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    zi: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    cr: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    ci: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    wl: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    wr: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    init_a: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    // Driven contact-noise excitation (0 = pure resonant tap + click, >0 = dry noise-driven).
+    exc_env: f32 = 0.0, exc_dec: f32 = 0.90, exc_g: f32 = 0.0
+    imp_mix: f32 = 0.5
+    // Dual-band friction / impact noise.
+    is_slide: bool = false
+    slide_len: u32 = 0u32
+    nz_env: f32 = 0.0, nz_dec: f32 = 0.95
+    nz_g1: f32 = 0.0, nz_g2: f32 = 0.0
+    bp1: RateSvf = RateSvf.new(), bp2: RateSvf = RateSvf.new()
+    // Noise-driven low-Q damped body thud (replaces pure-sine plop!).
+    bp_th: RateSvf = RateSvf.new()
+    th_env: f32 = 0.0, th_dec: f32 = 0.99, th_g: f32 = 0.0
+    // Smooth micro-grain modulation for paper/cloth.
+    gr_z: f32 = 0.0
+}
+
+/// Rate-aware, zero-allocation 16-mode SIMD tactile & material foley engine.
+pub struct TactileFoley {
+    priv rate: SampleRate = SampleRate.studio()
+    priv rng: u64 = 0x7AC7_2026_1231u64
+    priv voices: Vec<ArxfTcVoice> = []
+    // Mono-safe 4-line damped Hadamard foley-stage room.
+    priv fdn: Vec<RateDelay> = []
+    priv fdn_lp: Vec<RatePole> = []
+    priv fdn_len: [u64; 4] = [293, 587, 1019, 1597]
+    priv side_hp1: RateSvf = RateSvf.new(), priv side_hp2: RateSvf = RateSvf.new()
+    priv dc_l: RateDc = RateDc.new(), priv dc_r: RateDc = RateDc.new()
+    priv width: f32 = 0.72
+    priv room_mix: f32 = 0.24
+    priv room_floor: f32 = 0.0
+    priv fl_pk: [f32; 3] = [0.0; 3]
+    priv fl_lp: RatePole = RatePole.new()
+}
+
+/// Creates a `TactileFoley` prepared at `SampleRate.studio()`.
+pub fn TactileFoley.new() -> TactileFoley {
+    let t = TactileFoley {}
+    t.prepare(SampleRate.studio(), 20261231u64)
+    t
+}
+
+/// Sets optional subtle warm foley-stage room-tone floor (`0..=1`, default `0.0`).
+@budget(max_heap_allocs: 0)
+pub fn TactileFoley.set_room_floor(mut t: TactileFoley, floor: f32, room_mix: f32) {
+    t.room_floor = clamp_f32(floor, 0.0, 1.0)
+    t.room_mix = clamp_f32(room_mix, 0.0, 0.65)
+}
+
+/// Prepares voice pools and 4-line Hadamard foley-stage room for `rate`.
+pub fn TactileFoley.prepare(mut t: TactileFoley, rate: SampleRate, seed: u64) {
+    t.rate = rate
+    t.voices = Vec.with_capacity(ARXF_TC_VOICES)
+    for _ in 0..ARXF_TC_VOICES { t.voices.push(ArxfTcVoice {}) }
+    t.fdn = Vec.with_capacity(4); t.fdn_lp = Vec.with_capacity(4)
+    for _ in 0..4 {
+        let d = RateDelay.new(); d.prepare(rate, 0.048); t.fdn.push(d)
+        t.fdn_lp.push(RatePole.new())
+    }
+    let fs = rate.hz()
+    t.fdn_len = [
+        std.num.max(8u64, (0.0061 * fs).to_u64()),
+        std.num.max(12u64, (0.0123 * fs).to_u64()),
+        std.num.max(16u64, (0.0211 * fs).to_u64()),
+        std.num.max(24u64, (0.0337 * fs).to_u64()),
+    ]
+    t.reset(seed)
+}
+
+/// Resets state deterministically without reallocating.
+pub fn TactileFoley.reset(mut t: TactileFoley, seed: u64) {
+    t.rng = if seed == 0u64 { 0x7AC7_2026_1231u64 } else { seed ^ 0xD1B5_4A32_D192_ED03u64 }
+    for i in 0..t.voices.len() {
+        t.voices[i].active = false
+        t.voices[i].bp1.reset(); t.voices[i].bp2.reset(); t.voices[i].bp_th.reset()
+    }
+    let flp: [f32; 4] = [5400.0, 4600.0, 3900.0, 3300.0]
+    for i in 0..4 { t.fdn[i].reset(); t.fdn_lp[i].reset(); t.fdn_lp[i].set_lp(t.rate, flp[i]) }
+    t.side_hp1.reset(); t.side_hp2.reset()
+    t.side_hp1.set(t.rate, 155.0, 0.707); t.side_hp2.set(t.rate, 155.0, 0.707)
+    t.dc_l.prepare(t.rate, 22.0); t.dc_r.prepare(t.rate, 22.0)
+    t.dc_l.reset(); t.dc_r.reset()
+    t.fl_pk = [0.0; 3]; t.fl_lp.reset(); t.fl_lp.set_lp(t.rate, 1650.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arxf_tc_fill_modes(
+    mut v: ArxfTcVoice, fs: f64, f0: f64, ratios: [f64; 8], amps: [f32; 8],
+    t60s: [f64; 8], split_cents: f64, vel: f32, modal_g: f32, imp_mix: f32, mut rng: u64,
+) {
+    let nyq = fs * 0.44
+    let z = std.simd.f32x4.splat(0.0)
+    let im = std.simd.f32x4.splat(imp_mix)
+    for g in 0..ARXF_TC_GROUPS {
+        let acr: [f32; 4] = [0.0; 4]; let aci: [f32; 4] = [0.0; 4]
+        let awl: [f32; 4] = [0.0; 4]; let awr: [f32; 4] = [0.0; 4]
+        let aia: [f32; 4] = [0.0; 4]
+        for pair in 0..2 {
+            let mi = g * 2 + pair
+            let base_f = f0 * ratios[mi] * (1.0 + 0.012 * rng_bipolar(mut rng).to_f64())
+            let v_tilt = clamp_f32(fast_exp2((vel - 0.65) * (0.28 * mi.to_f32())), 0.20, 2.2)
+            let sp = std.f64.pow(2.0, split_cents / 1200.0)
+            for d in 0..2 {
+                let lane = pair * 2 + d
+                let df = if d == 0 { base_f / sp } else { base_f * sp }
+                if df >= 55.0 && df < nyq && amps[mi] > 0.001 && modal_g > 0.001 {
+                    let w = std.f64.TAU * df / fs
+                    let tk = std.num.max(0.002, t60s[mi] * (if d == 0 { 1.0 } else { 0.86 }))
+                    let rad = std.f64.exp(-6.907755278982137 / (tk * fs))
+                    acr[lane] = (rad * std.f64.cos(w)).to_f32()
+                    aci[lane] = (rad * std.f64.sin(w)).to_f32()
+                    let sgn: f32 = if (mi & 1) == 0 { 1.0 } else { -1.0 }
+                    let a = sgn * amps[mi] * v_tilt * modal_g * (if d == 0 { 0.60 } else { 0.44 })
+                    aia[lane] = a
+                    // Mono-safe positive doublet stereo weights.
+                    let s_off: f32 = if mi == 0 { 0.0 } else if d == 0 { -0.18 } else { 0.18 }
+                    awl[lane] = 0.707 - s_off * 0.5
+                    awr[lane] = 0.707 + s_off * 0.5
+                }
+            }
+        }
+        v.cr[g] = std.simd.f32x4.from_array(acr); v.ci[g] = std.simd.f32x4.from_array(aci)
+        v.wl[g] = std.simd.f32x4.from_array(awl); v.wr[g] = std.simd.f32x4.from_array(awr)
+        v.init_a[g] = std.simd.f32x4.from_array(aia)
+        v.zr[g] = z; v.zi[g] = v.init_a[g] * im
+    }
+}
+
+/// Triggers a tactile/material event (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn TactileFoley.trigger(mut t: TactileFoley, preset: TactileFoleyPreset, vel: f32, pan: f32, size: f32) {
+    let slot: u64 = 0; let oldest: u32 = 0u32
+    for i in 0..t.voices.len() {
+        if !t.voices[i].active { slot = i; break }
+        if t.voices[i].age >= oldest { oldest = t.voices[i].age; slot = i }
+    }
+    let fs = t.rate.hz(); let fs32 = t.rate.hz_f32(); let nyq = fs32 * 0.43
+    let vc = clamp_f32(vel, 0.08, 1.0)
+    let sz = clamp_f32(size, 0.5, 2.0).to_f64()
+    let rr = 1.0 + 0.03 * rng_bipolar(mut t.rng).to_f64()
+    let v = t.voices[slot]
+    v.active = true; v.age = 0u32; v.is_slide = false; v.slide_len = 0u32
+    v.sub2_at = 0u32; v.sub2_g = 0.0; v.sub3_at = 0u32; v.sub3_g = 0.0
+    v.th_env = 0.0; v.th_g = 0.0; v.gr_z = 0.0
+    v.amp = 0.30 + 0.70 * vc
+    let (pl, pr) = equal_power_pan(clamp_f32(pan, -0.85, 0.85))
+    v.pan_l = pl; v.pan_r = pr
+    v.atk_n = std.num.max(10u32, ((0.00024 * (1.15 - 0.25 * vc)) * fs32).to_u32())
+    v.bp1.reset(); v.bp2.reset(); v.bp_th.reset()
+
+    let f0: f64 = 1200.0 / sz * rr
+    let ratios: [f64; 8] = [1.0, 1.53, 2.19, 2.94, 3.81, 4.72, 5.89, 7.15]
+    let amps: [f32; 8] = [0.45, 0.44, 0.38, 0.30, 0.22, 0.16, 0.11, 0.07]
+    let t60s: [f64; 8] = [0.012, 0.010, 0.008, 0.006, 0.005, 0.004, 0.003, 0.002]
+    let split: f64 = 14.0; let mg: f32 = 0.34; let imp_mix: f32 = 0.18; let exc_g: f32 = 0.16
+    let n1_hz: f32 = 2800.0; let n1_q: f32 = 0.72; let n2_hz: f32 = 7600.0; let n2_q: f32 = 0.75
+    let nt60: f32 = 0.0035; let ng1: f32 = 0.65; let ng2: f32 = 0.30
+    let th_hz: f32 = 140.0; let th_q: f32 = 1.6; let th_t60: f32 = 0.014; let th_g: f32 = 0.0
+    let life_s: f64 = 0.07
+
+    match preset {
+        .UiClick => {
+            // Crisp dry micro-switch click (noise-driven, zero hollow sine plop!).
+            f0 = 2100.0 / sz * rr; mg = 0.18; split = 28.0; imp_mix = 0.0; exc_g = 0.20
+            t60s = [0.006, 0.005, 0.004, 0.003, 0.003, 0.002, 0.002, 0.002]
+            n1_hz = 3200.0; n1_q = 0.68; n2_hz = 8400.0; nt60 = 0.0022; ng1 = 0.78; ng2 = 0.34; life_s = 0.038
+        }
+        .ToggleOn => {
+            // Tactile mechanical rocker switch: crisp dual plastic/metal snap + damped low-Q housing thud.
+            f0 = 1520.0 / sz * rr; mg = 0.18; split = 30.0; imp_mix = 0.0; exc_g = 0.22
+            t60s = [0.009, 0.007, 0.006, 0.005, 0.004, 0.003, 0.002, 0.002]
+            n1_hz = 2900.0; n1_q = 0.65; n2_hz = 7600.0; nt60 = 0.0032; ng1 = 0.76; ng2 = 0.30
+            v.sub2_at = (0.017 * fs).to_u32(); v.sub2_g = 0.85
+            th_hz = 185.0; th_q = 0.78; th_t60 = 0.007; th_g = 0.34; life_s = 0.065
+        }
+        .ToggleOff => {
+            f0 = 1180.0 / sz * rr; mg = 0.18; split = 30.0; imp_mix = 0.0; exc_g = 0.22
+            t60s = [0.010, 0.008, 0.006, 0.005, 0.004, 0.003, 0.002, 0.002]
+            n1_hz = 2300.0; n1_q = 0.65; n2_hz = 6400.0; nt60 = 0.0036; ng1 = 0.72; ng2 = 0.26
+            v.sub2_at = (0.021 * fs).to_u32(); v.sub2_g = 0.62
+            th_hz = 155.0; th_q = 0.78; th_t60 = 0.008; th_g = 0.38; life_s = 0.070
+        }
+        .LockLatch => {
+            // Solid steel deadbolt: metallic scrape + triple mechanical clack + dense damped door thud.
+            f0 = 780.0 / sz * rr; mg = 0.38; split = 19.0; imp_mix = 0.24; exc_g = 0.20
+            ratios = [1.0, 1.79, 2.68, 3.61, 4.88, 6.14, 7.52, 9.05]
+            t60s = [0.026, 0.022, 0.018, 0.015, 0.012, 0.009, 0.007, 0.005]
+            n1_hz = 2500.0; n1_q = 0.62; n2_hz = 6900.0; nt60 = 0.0075; ng1 = 0.82; ng2 = 0.36
+            v.sub2_at = (0.030 * fs).to_u32(); v.sub2_g = 1.02
+            v.sub3_at = (0.056 * fs).to_u32(); v.sub3_g = 0.44
+            th_hz = 128.0; th_q = 0.80; th_t60 = 0.012; th_g = 0.56; life_s = 0.14
+        }
+        .Detent => {
+            f0 = 2550.0 / sz * rr; mg = 0.16; split = 26.0; imp_mix = 0.0; exc_g = 0.20
+            t60s = [0.005, 0.004, 0.003, 0.003, 0.002, 0.002, 0.002, 0.002]
+            n1_hz = 3900.0; n1_q = 0.72; n2_hz = 8800.0; nt60 = 0.0018; ng1 = 0.72; ng2 = 0.32
+            v.sub2_at = (0.005 * fs).to_u32(); v.sub2_g = 0.42; life_s = 0.035
+        }
+        .WoodTap => {
+            // Dry hardwood table knock: short damped noise-driven modes + broad woody knock (zero plop!).
+            f0 = 540.0 / sz * rr; mg = 0.24; split = 42.0; imp_mix = 0.0; exc_g = 0.26
+            ratios = [1.0, 1.48, 2.12, 2.86, 3.74, 4.68, 5.82, 7.10]
+            amps = [0.58, 0.52, 0.46, 0.36, 0.26, 0.18, 0.12, 0.07]
+            t60s = [0.022, 0.017, 0.013, 0.010, 0.008, 0.006, 0.004, 0.003]
+            n1_hz = 1350.0; n1_q = 0.58; n2_hz = 4400.0; nt60 = 0.0048; ng1 = 0.78; ng2 = 0.26
+            th_hz = 148.0; th_q = 0.82; th_t60 = 0.012; th_g = 0.56; life_s = 0.085
+        }
+        .CeramicTap => {
+            // Glazed stoneware mug: bright handle-split shell doublets + crisp fingernail/spoon clink.
+            f0 = 1620.0 / sz * rr; mg = 0.38; split = 24.0; imp_mix = 0.26; exc_g = 0.20
+            ratios = [1.0, 2.18, 3.45, 4.82, 6.12, 7.60, 9.05, 10.6]
+            amps = [0.68, 0.52, 0.38, 0.26, 0.18, 0.11, 0.07, 0.04]
+            t60s = [0.11, 0.078, 0.052, 0.034, 0.022, 0.014, 0.009, 0.006]
+            n1_hz = 3800.0; n1_q = 0.75; n2_hz = 9200.0; nt60 = 0.0026; ng1 = 0.62; ng2 = 0.30; life_s = 0.18
+        }
+        .GlassTap => {
+            // Thin crystal glass: axisymmetric shell ratios + shimmering doublets + crisp contact tick.
+            f0 = 1720.0 / sz * rr; mg = 0.52; split = 3.8; imp_mix = 0.65; exc_g = 0.12
+            ratios = [1.0, 2.32, 3.98, 5.88, 7.95, 10.1, 12.2, 14.4]
+            amps = [0.76, 0.48, 0.34, 0.22, 0.13, 0.07, 0.04, 0.02]
+            t60s = [0.34, 0.22, 0.14, 0.088, 0.052, 0.032, 0.020, 0.012]
+            n1_hz = 4600.0; n1_q = 0.80; n2_hz = 10200.0; nt60 = 0.0022; ng1 = 0.52; ng2 = 0.28; life_s = 0.40
+        }
+        .BrassTap => {
+            // Dense machined brass: warm inharmonic plate modes + crisp metallic strike.
+            f0 = 960.0 / sz * rr; mg = 0.50; split = 6.0; imp_mix = 0.62; exc_g = 0.12
+            ratios = [1.0, 1.98, 2.76, 3.84, 5.12, 6.48, 8.02, 9.75]
+            amps = [0.70, 0.54, 0.44, 0.34, 0.24, 0.17, 0.11, 0.06]
+            t60s = [0.38, 0.30, 0.22, 0.16, 0.12, 0.08, 0.055, 0.036]
+            n1_hz = 3200.0; n1_q = 0.78; n2_hz = 8600.0; nt60 = 0.0028; ng1 = 0.58; ng2 = 0.28; life_s = 0.44
+        }
+        .StoneTap => {
+            // Dry slate/granite click: gritty broadband burst + very short damped inharmonic modes.
+            f0 = 920.0 / sz * rr; mg = 0.22; split = 38.0; imp_mix = 0.0; exc_g = 0.24
+            ratios = [1.0, 1.43, 2.04, 2.79, 3.68, 4.71, 5.95, 7.30]
+            t60s = [0.014, 0.011, 0.009, 0.007, 0.005, 0.004, 0.003, 0.002]
+            n1_hz = 2400.0; n1_q = 0.56; n2_hz = 7200.0; nt60 = 0.0058; ng1 = 0.88; ng2 = 0.38
+            th_hz = 125.0; th_q = 0.76; th_t60 = 0.009; th_g = 0.48; life_s = 0.065
+        }
+        .Shutter => {
+            // Focal-plane camera shutter: crisp curtain 1 -> curtain 2 -> delicate mirror return.
+            f0 = 1520.0 / sz * rr; mg = 0.20; split = 28.0; imp_mix = 0.0; exc_g = 0.22
+            t60s = [0.011, 0.009, 0.007, 0.005, 0.004, 0.003, 0.002, 0.002]
+            n1_hz = 3100.0; n1_q = 0.62; n2_hz = 8200.0; nt60 = 0.0068; ng1 = 0.86; ng2 = 0.38
+            v.sub2_at = (0.046 * fs).to_u32(); v.sub2_g = 0.90
+            v.sub3_at = (0.088 * fs).to_u32(); v.sub3_g = 0.36
+            th_hz = 175.0; th_q = 0.78; th_t60 = 0.008; th_g = 0.36; life_s = 0.14
+        }
+        .PaperSlide => {
+            mg = 0.0; imp_mix = 0.0; exc_g = 0.0; v.is_slide = true; life_s = 0.34
+            v.slide_len = (0.32 * fs).to_u32()
+            n1_hz = 2700.0; n1_q = 0.65; n2_hz = 7200.0; n2_q = 0.78
+            ng1 = 0.48; ng2 = 0.36; nt60 = 0.25
+        }
+        .ClothBrush => {
+            mg = 0.0; imp_mix = 0.0; exc_g = 0.0; v.is_slide = true; life_s = 0.40
+            v.slide_len = (0.38 * fs).to_u32()
+            n1_hz = 1350.0; n1_q = 0.62; n2_hz = 4600.0; n2_q = 0.72
+            ng1 = 0.50; ng2 = 0.24; nt60 = 0.30
+        }
+    }
+
+    // Rate-normalize noise-driven excitation gain so 44.1/48/96 kHz match energy.
+    v.imp_mix = imp_mix
+    v.exc_g = exc_g * std.f32.sqrt(48000.0 / fs32)
+    v.exc_env = if exc_g > 0.0 { 1.0 } else { 0.0 }
+    v.exc_dec = fast_exp(-6.907755 / (0.0014 * fs32))
+    arxf_tc_fill_modes(mut v, fs, f0, ratios, amps, t60s, split, vc, mg, imp_mix, mut t.rng)
+    v.bp1.set(t.rate, clamp_f32(n1_hz * (0.88 + 0.28 * vc), 300.0, nyq), n1_q)
+    v.bp2.set(t.rate, clamp_f32(n2_hz * (0.90 + 0.22 * vc), 800.0, nyq), n2_q)
+    if th_g > 0.0 {
+        v.bp_th.set(t.rate, clamp_f32(th_hz / sz.to_f32(), 70.0, 420.0), th_q)
+        v.th_env = 1.0; v.th_g = th_g; v.th_dec = fast_exp(-6.907755 / (th_t60 * fs32))
+    }
+    v.nz_env = 1.0
+    v.nz_dec = fast_exp(-6.907755 / (nt60 * fs32))
+    v.nz_g1 = ng1 * (0.65 + 0.45 * vc)
+    v.nz_g2 = ng2 * (0.50 + 0.65 * vc)
+    v.life = std.num.max(256u32, (life_s * fs).to_u32())
+    t.voices[slot] = v
+}
+
+/// Renders `ctx.lo..ctx.hi` into `out` (zero-alloc, sub-block bit-identical).
+@budget(max_heap_allocs: 0)
+pub fn TactileFoley.process(mut t: TactileFoley, ctx: ProcessContext, mut out: StereoBlock) {
+    let bias = std.simd.f32x4.splat(1.0e-18)
+    let gr_a = t.rate.alpha(95.0)
+    let rm = t.room_mix
+    let fl_g = t.room_floor * 0.0055
+    for i in ctx.lo..ctx.hi {
+        let l: f32 = 0.0; let r: f32 = 0.0
+        for vi in 0..t.voices.len() {
+            if !t.voices[vi].active { continue }
+            let age = t.voices[vi].age
+            if age >= t.voices[vi].life { t.voices[vi].active = false; continue }
+            let sub_g: f32 = if t.voices[vi].sub2_g > 0.0 && age == t.voices[vi].sub2_at {
+                t.voices[vi].sub2_g
+            } else if t.voices[vi].sub3_g > 0.0 && age == t.voices[vi].sub3_at {
+                t.voices[vi].sub3_g
+            } else { 0.0 }
+            if sub_g > 0.0 {
+                let sg = std.simd.f32x4.splat(sub_g * t.voices[vi].imp_mix)
+                for g in 0..ARXF_TC_GROUPS {
+                    t.voices[vi].zi[g] = t.voices[vi].zi[g] + t.voices[vi].init_a[g] * sg
+                }
+                t.voices[vi].nz_env = std.num.min(1.15, t.voices[vi].nz_env + sub_g * 0.90)
+                t.voices[vi].exc_env = std.num.min(1.1, t.voices[vi].exc_env + sub_g * 0.85)
+                if t.voices[vi].th_g > 0.0 {
+                    t.voices[vi].th_env = std.num.min(1.0, t.voices[vi].th_env + sub_g * 0.55)
+                }
+            }
+            let s2 = t.voices[vi].sub2_at; let s3 = t.voices[vi].sub3_at
+            let da = if t.voices[vi].sub3_g > 0.0 && age >= s3 { age - s3 }
+                else if t.voices[vi].sub2_g > 0.0 && age >= s2 { age - s2 } else { age }
+            let an = t.voices[vi].atk_n
+            let atk = if age < an {
+                let u = (age + 1u32).to_f32() / an.to_f32(); u * u * (3.0 - 2.0 * u)
+            } else { 1.0 }
+            let n_atk = if da < an {
+                let u = (da + 1u32).to_f32() / an.to_f32(); u * u * (3.0 - 2.0 * u)
+            } else { 1.0 }
+
+            let nw1 = rng_bipolar(mut t.rng)
+            let nw2 = rng_bipolar(mut t.rng)
+            let ml: f32 = 0.0; let mr: f32 = 0.0
+            if !t.voices[vi].is_slide {
+                let ex_s: f32 = if t.voices[vi].exc_env > 1.0e-5 {
+                    let e = nw1 * t.voices[vi].exc_env * n_atk * t.voices[vi].exc_g
+                    if da >= an { t.voices[vi].exc_env *= t.voices[vi].exc_dec }
+                    e
+                } else { 0.0 }
+                let ev = std.simd.f32x4.splat(ex_s)
+                let al = std.simd.f32x4.splat(0.0); let ar = std.simd.f32x4.splat(0.0)
+                for g in 0..ARXF_TC_GROUPS {
+                    let zr = t.voices[vi].zr[g]; let zi = t.voices[vi].zi[g]
+                    let cr = t.voices[vi].cr[g]; let ci = t.voices[vi].ci[g]
+                    let nr = std.simd.f32x4.fma(zr, cr, bias) - zi * ci + ev * t.voices[vi].init_a[g]
+                    let ni = std.simd.f32x4.fma(zr, ci, zi * cr) + bias
+                    t.voices[vi].zr[g] = nr; t.voices[vi].zi[g] = ni
+                    al = std.simd.f32x4.fma(nr, t.voices[vi].wl[g], al)
+                    ar = std.simd.f32x4.fma(nr, t.voices[vi].wr[g], ar)
+                }
+                ml = std.simd.f32x4.reduce_add(al) * atk
+                mr = std.simd.f32x4.reduce_add(ar) * atk
+            }
+
+            let n_env = if t.voices[vi].is_slide {
+                let sl = std.num.max(1u32, t.voices[vi].slide_len)
+                if age < sl {
+                    let u = age.to_f32() / sl.to_f32()
+                    let s = fast_sin01(u * 0.5)
+                    t.voices[vi].gr_z += gr_a * (nw2.abs() - t.voices[vi].gr_z)
+                    s * s * (0.50 + 1.05 * t.voices[vi].gr_z)
+                } else { 0.0 }
+            } else {
+                let e = t.voices[vi].nz_env * n_atk
+                if da >= an { t.voices[vi].nz_env = t.voices[vi].nz_env * t.voices[vi].nz_dec + DENORM_BIAS }
+                e
+            }
+            let ns = (t.voices[vi].bp1.step_bp(nw1) * t.voices[vi].nz_g1
+                + t.voices[vi].bp2.step_bp(nw2) * t.voices[vi].nz_g2 * 0.72) * n_env * 0.96
+
+            // Pure zero-mean noise-driven critically damped body thud (no unipolar step -> no water-drop plop).
+            let th: f32 = if t.voices[vi].th_g > 0.0 && t.voices[vi].th_env > 1.0e-5 {
+                let val = t.voices[vi].bp_th.step_bp(nw1 * 0.85) * t.voices[vi].th_env * n_atk * t.voices[vi].th_g * 0.48
+                if da >= an { t.voices[vi].th_env = t.voices[vi].th_env * t.voices[vi].th_dec + DENORM_BIAS }
+                val
+            } else { 0.0 }
+
+            let a = t.voices[vi].amp
+            l += (ml + ns + th) * 0.68 * a * t.voices[vi].pan_l
+            r += (mr + ns + th) * 0.68 * a * t.voices[vi].pan_r
+            t.voices[vi].age = age + 1u32
+        }
+
+        // Mono-safe 4-line damped Hadamard foley-stage room (~135 ms warm tail).
+        let y0 = t.fdn_lp[0].step_lp(t.fdn[0].read_int(t.fdn_len[0]))
+        let y1 = t.fdn_lp[1].step_lp(t.fdn[1].read_int(t.fdn_len[1]))
+        let y2 = t.fdn_lp[2].step_lp(t.fdn[2].read_int(t.fdn_len[2]))
+        let y3 = t.fdn_lp[3].step_lp(t.fdn[3].read_int(t.fdn_len[3]))
+        let fb: f32 = 0.25 // 0.5 * 0.50 => ~135 ms tight studio foley room
+        let dm = 0.5 * (l + r)
+        t.fdn[0].write(l * 0.50 + (y0 + y1 + y2 + y3) * fb)
+        t.fdn[1].write(r * 0.50 + (y0 - y1 + y2 - y3) * fb)
+        t.fdn[2].write(dm * 0.40 + (y0 + y1 - y2 - y3) * fb)
+        t.fdn[3].write(-dm * 0.32 + (y0 - y1 - y2 + y3) * fb)
+        let er_m = (y0 + y1 + y2 + y3) * 0.28 * rm
+        let er_s = ((y0 - y1) * 0.26 + (y2 - y3) * 0.22) * rm
+        l += er_m + er_s; r += er_m - er_s
+        if fl_g > 0.0 {
+            let pk = arxf_pink3(mut t.fl_pk, rng_bipolar(mut t.rng))
+            let rt = (t.fl_lp.step_lp(pk) * 1.10 + pk * 0.05) * fl_g
+            l += rt; r += rt
+        }
+        let mid = 0.5 * (l + r)
+        let side = t.side_hp2.step_hp(t.side_hp1.step_hp(0.5 * (l - r))) * t.width
+        out.l[i] = t.dc_l.step((mid + side) * 0.72)
+        out.r[i] = t.dc_r.step((mid - side) * 0.72)
+    }
+    if ctx.hi == QUANTUM {
+        for i in 0..4 { t.fdn_lp[i].flush() }
+        t.side_hp1.flush(); t.side_hp2.flush(); t.dc_l.flush(); t.dc_r.flush(); t.fl_lp.flush()
+    }
+}

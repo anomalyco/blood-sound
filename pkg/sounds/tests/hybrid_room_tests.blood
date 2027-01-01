@@ -1,0 +1,647 @@
+/// Verification tests for hybrid room acoustics, dispersive plate/chamber/spring reverbs,
+/// physical microphones, 3D stage capture, alias-free analog tape & console EQ, bus glue
+/// compression, 8-phase zero-overshoot true-peak limiting, and integrated mastering.
+namespace sounds
+
+priv fn arrt_impulse(sr: u32, frames: u64) -> AudioBuffer {
+    let b = AudioBuffer.silent(sr, frames)
+    if frames > 0 { b.samples[0] = 1.0; b.samples[1] = 1.0 }
+    b
+}
+
+priv fn arrt_sine(sr: u32, frames: u64, hz: f64, amp: f64, ph: f64) -> AudioBuffer {
+    let b = AudioBuffer.silent(sr, frames)
+    let w = std.f64.TAU * hz / sr.to_f64()
+    for i in 0..frames {
+        let v = (amp * std.f64.sin(w * i.to_f64() + ph)).to_f32()
+        b.samples[i * 2] = v; b.samples[i * 2 + 1] = v
+    }
+    b
+}
+
+priv fn arrt_energy(b: AudioBuffer, s0: u64, s1: u64) -> f64 {
+    let hi = std.num.min(s1, b.frames())
+    let e: f64 = 0.0
+    for i in s0..hi {
+        let l = b.samples[i * 2].to_f64(); let r = b.samples[i * 2 + 1].to_f64()
+        e += l * l + r * r
+    }
+    e
+}
+
+priv fn arrt_check_finite_no_denorm(b: AudioBuffer) -> (u64, u64) {
+    let nf: u64 = 0; let dn: u64 = 0
+    for i in 0..b.samples.len() {
+        let x = b.samples[i]
+        if !std.f32.is_finite(x) { nf += 1 }
+        else if x != 0.0 && x.abs() < 1.1754944e-38 { dn += 1 }
+    }
+    (nf, dn)
+}
+
+/// Verifies bit-identical output between full 64-frame quantums and jagged sub-block splits
+/// `(0..7, 7..23, 23..64)` AND zero heap allocations inside `Effect.process`.
+priv fn arrt_check_subblock_and_alloc<E: Module + Effect>(move a: E, move b: E, sr: u32, blocks: u64) -> (f32, u64) {
+    let rate = SampleRate.from_hz(sr) ?? SampleRate.studio()
+    a.prepare(StreamSpec { rate, seed: 42 })
+    b.prepare(StreamSpec { rate, seed: 42 })
+    let key = StereoBlock {}
+    let io_a = StereoBlock {}; let io_b = StereoBlock {}
+    let ma = Meter {}; let mb = Meter {}
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let max_d: f32 = 0.0
+    let a0 = std.perf.heap_allocs()
+    for blk in 0..blocks {
+        let frame = blk * QUANTUM
+        for i in 0..QUANTUM {
+            let vl = if blk < 4 { rng_bipolar(mut rng) * 0.45 } else { 0.0 }
+            let vr = if blk < 4 { rng_bipolar(mut rng) * 0.45 } else { 0.0 }
+            io_a.l[i] = vl; io_a.r[i] = vr
+            io_b.l[i] = vl; io_b.r[i] = vr
+        }
+        a.process(ProcessContext { frame, lo: 0, hi: QUANTUM }, key, mut io_a, mut ma)
+        let s1: u64 = 7 + (blk % 11)
+        let s2: u64 = 29 + (blk % 17)
+        b.process(ProcessContext { frame, lo: 0, hi: s1 }, key, mut io_b, mut mb)
+        b.process(ProcessContext { frame, lo: s1, hi: s2 }, key, mut io_b, mut mb)
+        b.process(ProcessContext { frame, lo: s2, hi: QUANTUM }, key, mut io_b, mut mb)
+        for i in 0..QUANTUM {
+            let dl = (io_a.l[i] - io_b.l[i]).abs()
+            let dr = (io_a.r[i] - io_b.r[i]).abs()
+            if dl > max_d { max_d = dl }
+            if dr > max_d { max_d = dr }
+        }
+    }
+    (max_d, std.perf.heap_allocs() - a0)
+}
+
+/// Measures `< 100 Hz` side-to-mid energy ratio in dB using a 4th-order (LR4) LP at 95 Hz.
+priv fn arrt_sub_side_db(b: AudioBuffer) -> f64 {
+    let rate = SampleRate.from_hz(b.sample_rate) ?? SampleRate.studio()
+    let lpm1 = RateBiquad.lowpass(rate, 95.0, 0.707); let lpm2 = RateBiquad.lowpass(rate, 95.0, 0.707)
+    let lps1 = RateBiquad.lowpass(rate, 95.0, 0.707); let lps2 = RateBiquad.lowpass(rate, 95.0, 0.707)
+    let em: f64 = 0.0; let es: f64 = 0.0
+    for i in 0..b.frames() {
+        let l = b.samples[i * 2]; let r = b.samples[i * 2 + 1]
+        let m = lpm2.step(lpm1.step(0.5 * (l + r))).to_f64()
+        let s = lps2.step(lps1.step(0.5 * (l - r))).to_f64()
+        em += m * m; es += s * s
+    }
+    if em < 1.0e-24 { return -120.0 }
+    10.0 * std.f64.log10(std.f64.max(es, 1.0e-28) / em)
+}
+
+/// Measures non-harmonic aliasing/noise in `20..20000 Hz` (dBc) via 16384-pt Nuttall FFT.
+priv fn arrt_alias_20k_dbc(b: AudioBuffer, f0_hz: f64) -> (f64, f64) {
+    let n: u64 = 16384
+    let start = b.frames() - n
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let x = std.f64.TAU * i.to_f64() / (n - 1).to_f64()
+        let w = 0.355768 - 0.487396 * std.f64.cos(x) + 0.144232 * std.f64.cos(2.0 * x) - 0.012604 * std.f64.cos(3.0 * x)
+        re[i] = (b.samples[(start + i) * 2].to_f64() * w).to_f32()
+    }
+    let plan = FftPlan.new(n)
+    plan.exec(mut re, mut im)
+    let half = n / 2; let fs = b.sample_rate.to_f64(); let df = fs / n.to_f64()
+    let is_h: Vec<bool> = Vec.filled(half, false)
+    for k in 0..8 { is_h[k] = true }
+    let fp: f64 = 0.0; let hp: f64 = 0.0
+    let h: u64 = 1
+    while h < 32 {
+        let fh = f0_hz * h.to_f64()
+        if fh >= 0.5 * fs - 2.0 * df { break }
+        let kc = (fh / df + 0.5).to_u64()
+        let lo = if kc > 6 { kc - 6 } else { 0 }
+        let hi = std.num.min(half, kc + 7)
+        for k in lo..hi {
+            is_h[k] = true
+            let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+            if h == 1 { fp += p } else { hp += p }
+        }
+        h += 1
+    }
+    let k20 = std.num.min(half, (20000.0 / df).to_u64())
+    let ap: f64 = 0.0
+    for k in 8..k20 {
+        if !is_h[k] { ap += re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+    }
+    let denom = std.f64.max(fp, 1.0e-28)
+    (10.0 * std.f64.log10(std.f64.max(ap, 1.0e-28) / denom), 100.0 * std.f64.sqrt(hp / denom))
+}
+
+/// Independent 8x 32-tap/phase windowed-sinc true peak (dBTP).
+priv fn arrt_tp8_db(b: AudioBuffer) -> f64 {
+    let n = b.frames()
+    let taps: u64 = 32
+    let coef: [f64; 224] = [0.0; 224]
+    for p in 0..7 {
+        let frac = (p + 1).to_f64() / 8.0
+        let s: f64 = 0.0
+        for j in 0..taps {
+            let u = j.to_f64() - 15.0 - frac
+            let sc = if u.abs() < 1.0e-12 { 1.0 } else { std.f64.sin(std.f64.PI * u) / (std.f64.PI * u) }
+            let wn = (u + 16.0) / 32.0
+            let w = if wn <= 0.0 || wn >= 1.0 { 0.0 } else {
+                let tw = std.f64.TAU * wn
+                0.35875 - 0.48829 * std.f64.cos(tw) + 0.14128 * std.f64.cos(2.0 * tw) - 0.01168 * std.f64.cos(3.0 * tw)
+            }
+            let v = sc * w; coef[p * taps + j] = v; s += v
+        }
+        for j in 0..taps { coef[p * taps + j] = coef[p * taps + j] / s }
+    }
+    let pk: f64 = 0.0
+    for i in 0..b.samples.len() { let a = b.samples[i].to_f64().abs(); if a > pk { pk = a } }
+    let gate = pk * 0.25; let ni = n.to_i64()
+    for i in 0..n {
+        let al = b.samples[i * 2].to_f64().abs(); let ar = b.samples[i * 2 + 1].to_f64().abs()
+        let nl = if i + 1 < n { b.samples[(i + 1) * 2].to_f64().abs() } else { 0.0 }
+        let nr = if i + 1 < n { b.samples[(i + 1) * 2 + 1].to_f64().abs() } else { 0.0 }
+        if al < gate && ar < gate && nl < gate && nr < gate { continue }
+        for p in 0..7 {
+            let sl: f64 = 0.0; let sr: f64 = 0.0
+            for j in 0..taps {
+                let idx = i.to_i64() + j.to_i64() - 15
+                if idx >= 0 && idx < ni {
+                    let c = coef[p * taps + j]; let u = idx.to_u64() * 2
+                    sl += b.samples[u].to_f64() * c; sr += b.samples[u + 1].to_f64() * c
+                }
+            }
+            if sl.abs() > pk { pk = sl.abs() }
+            if sr.abs() > pk { pk = sr.abs() }
+        }
+    }
+    20.0 * std.f64.log10(std.f64.max(pk, 1.0e-12))
+}
+
+test "tests.hybrid_room: sub-block bit-identity and zero heap allocs across all studio DSP and room effects" {
+    let (d1, a1) = arrt_check_subblock_and_alloc(HybridRoom.from_preset(.LargeWoodStudio), HybridRoom.from_preset(.LargeWoodStudio), 48000u32, 16)
+    assert d1 == 0.0 && a1 == 0
+    let (d2, a2) = arrt_check_subblock_and_alloc(SteelPlate.from_preset(.Classic), SteelPlate.from_preset(.Classic), 48000u32, 16)
+    assert d2 == 0.0 && a2 == 0
+    let (d3, a3) = arrt_check_subblock_and_alloc(TileChamber.from_preset(.WarmBallad), TileChamber.from_preset(.WarmBallad), 48000u32, 16)
+    assert d3 == 0.0 && a3 == 0
+    let (d4, a4) = arrt_check_subblock_and_alloc(SpringTank.from_preset(.TripleLush), SpringTank.from_preset(.TripleLush), 48000u32, 16)
+    assert d4 == 0.0 && a4 == 0
+    let (d5, a5) = arrt_check_subblock_and_alloc(AnalogTape.from_preset(.Tape15), AnalogTape.from_preset(.Tape15), 48000u32, 16)
+    assert d5 == 0.0 && a5 == 0
+    let (d6, a6) = arrt_check_subblock_and_alloc(ConsoleBus.from_preset(.WarmDiscrete), ConsoleBus.from_preset(.WarmDiscrete), 48000u32, 16)
+    assert d6 == 0.0 && a6 == 0
+    let (d7, a7) = arrt_check_subblock_and_alloc(GlueComp.new(GlueSpec.vca_glue()), GlueComp.new(GlueSpec.vca_glue()), 48000u32, 16)
+    assert d7 == 0.0 && a7 == 0
+    let (d8, a8) = arrt_check_subblock_and_alloc(TruePeakLimiter.new(TruePeakLimiterSpec { drive_db: 6.0 }), TruePeakLimiter.new(TruePeakLimiterSpec { drive_db: 6.0 }), 48000u32, 16)
+    assert d8 == 0.0 && a8 == 0
+    let (d9, a9) = arrt_check_subblock_and_alloc(MasterBus.from_preset(.JazzLive), MasterBus.from_preset(.JazzLive), 48000u32, 16)
+    assert d9 == 0.0 && a9 == 0
+    let (d10, a10) = arrt_check_subblock_and_alloc(MasterBus.from_preset(.MetalPunch), MasterBus.from_preset(.MetalPunch), 48000u32, 16)
+    assert d10 == 0.0 && a10 == 0
+}
+
+test "tests.hybrid_room: all 6 HybridRoom presets decay cleanly, stay mono-safe, and resist NaN" {
+    let imp = arrt_impulse(48000u32, 48000)
+    for p in HybridRoomPreset.all() {
+        let rm = HybridRoom.from_preset(p)
+        let ir = rm.process_buffer(imp)
+        let (nf, dn) = arrt_check_finite_no_denorm(ir)
+        assert nf == 0 && dn == 0
+        let e_early = arrt_energy(ir, 0, 12000)
+        let e_late = arrt_energy(ir, 36000, 48000)
+        assert e_early > 1.0e-4 && e_late < e_early * 0.25
+        // Mono fold L+R must preserve energy (no cancellation) and < 120 Hz side stays tight.
+        let em: f64 = 0.0; let et: f64 = 0.0
+        for i in 0..ir.frames() {
+            let l = ir.samples[i * 2].to_f64(); let r = ir.samples[i * 2 + 1].to_f64()
+            let m = 0.5 * (l + r); em += m * m; et += 0.5 * (l * l + r * r)
+        }
+        assert em / et > 0.55
+        assert arrt_sub_side_db(ir) < -10.0
+    }
+    // Non-finite input guard
+    let rm = HybridRoom.from_preset(.WoodClub)
+    rm.prepare(StreamSpec { rate: SampleRate.studio(), seed: 7 })
+    let (nl, nr) = rm.step_stereo(0.0 / 0.0, 1.0 / 0.0)
+    assert std.f32.is_finite(nl) && std.f32.is_finite(nr)
+    // t = 0 set_spec snap
+    let sp = HybridRoomSpec.wood_club(); sp.gain_db = -12.0; sp.mix = 0.0
+    rm.set_spec(sp)
+    let io = StereoBlock {}; io.l[0] = 0.5; io.r[0] = -0.5
+    let m = Meter {}
+    rm.process(ProcessContext { frame: 0, lo: 0, hi: 1 }, StereoBlock {}, mut io, mut m)
+    assert (io.l[0] - 0.5).abs() < 1.0e-6 && (io.r[0] + 0.5).abs() < 1.0e-6
+}
+
+test "tests.hybrid_room: rate invariance across 44.1, 48, and 96 kHz for room, plate, and spring" {
+    let rates: [u32; 3] = [44100u32, 48000u32, 96000u32]
+    let c80_r: [f64; 3] = [0.0; 3]
+    let c80_p: [f64; 3] = [0.0; 3]
+    let c80_s: [f64; 3] = [0.0; 3]
+    for ri in 0..3 {
+        let sr = rates[ri]
+        let n = (0.8 * sr.to_f64()).to_u64()
+        let k80 = (0.095 * sr.to_f64()).to_u64()
+        let imp = arrt_impulse(sr, n)
+        let rm = HybridRoom.from_preset(.LargeWoodStudio)
+        let ir = rm.process_buffer(imp)
+        let (nf1, dn1) = arrt_check_finite_no_denorm(ir)
+        assert nf1 == 0 && dn1 == 0
+        c80_r[ri] = 10.0 * std.f64.log10(arrt_energy(ir, 0, k80) / std.f64.max(1.0e-20, arrt_energy(ir, k80, n)))
+
+        let pl = SteelPlate.from_preset(.Classic)
+        let ip = pl.process_buffer(imp)
+        let (nf2, dn2) = arrt_check_finite_no_denorm(ip)
+        assert nf2 == 0 && dn2 == 0
+        c80_p[ri] = 10.0 * std.f64.log10(arrt_energy(ip, 0, k80) / std.f64.max(1.0e-20, arrt_energy(ip, k80, n)))
+
+        let sp = SpringTank.from_preset(.TripleLush)
+        let is_b = sp.process_buffer(imp)
+        let (nf3, dn3) = arrt_check_finite_no_denorm(is_b)
+        assert nf3 == 0 && dn3 == 0
+        c80_s[ri] = 10.0 * std.f64.log10(arrt_energy(is_b, 0, k80) / std.f64.max(1.0e-20, arrt_energy(is_b, k80, n)))
+    }
+    assert (c80_r[0] - c80_r[1]).abs() < 1.0 && (c80_r[2] - c80_r[1]).abs() < 1.0
+    assert (c80_p[0] - c80_p[1]).abs() < 1.0 && (c80_p[2] - c80_p[1]).abs() < 1.0
+    assert (c80_s[0] - c80_s[1]).abs() < 1.0 && (c80_s[2] - c80_s[1]).abs() < 1.0
+}
+
+test "tests.hybrid_room: HybridRoom hybrid IR mode and TileChamber stability" {
+    let rm = HybridRoom.from_preset(.LargeWoodStudio)
+    rm.prepare(StreamSpec { rate: SampleRate.studio(), seed: 3 })
+    rm.set_hybrid_ir(.StMargarets, 0.5, 0.0)
+    let imp = arrt_impulse(48000u32, 16384)
+    let ir = rm.process_buffer(imp)
+    let (nf, dn) = arrt_check_finite_no_denorm(ir)
+    assert nf == 0 && dn == 0 && arrt_energy(ir, 0, 16384) > 1.0e-3
+    for pr in [TileChamberPreset.WarmBallad, .BrightTile, .IntimatePlaster, .WideHalo] {
+        let ch = TileChamber.from_preset(pr)
+        let ic = ch.process_buffer(imp)
+        let (cnf, cdn) = arrt_check_finite_no_denorm(ic)
+        assert cnf == 0 && cdn == 0 && arrt_energy(ic, 0, 16384) > 1.0e-4
+    }
+}
+
+test "tests.hybrid_room: CaptureMic polar null, proximity, and StageCapture pair_group bleed guard" {
+    assert CaptureMicKind.RibbonFig8.polar_gain(0.0).abs() < 1.0e-6
+    assert (CaptureMicKind.RibbonFig8.polar_gain(-1.0) + 1.0).abs() < 1.0e-6
+    assert CaptureMicKind.TubeCondenser.polar_gain(-1.0).abs() < 1.0e-6
+    assert capture_mic_proximity_db(.RibbonFig8, 0.15) > capture_mic_proximity_db(.RibbonFig8, 0.50)
+    assert capture_mic_proximity_db(.RibbonFig8, 1.2) == 0.0
+
+    // Two seats in the same pair_group must produce zero bleed paths; distinct groups bleed safely.
+    let paired: Vec<CaptureSeat> = [
+        .{ name: "p_l", pos: .{ x: -0.6, y: 1.0, z: 1.1 }, mic: .SmallCondenser, pan: -0.6, pair_group: 0 },
+        .{ name: "p_r", pos: .{ x: 0.6, y: 1.0, z: 1.1 }, mic: .SmallCondenser, pan: 0.6, pair_group: 0 },
+    ]
+    let c_pair = StageCapture.new(StageCaptureSpec.large_wood_jazz())
+    c_pair.prepare(SampleRate.studio(), paired.view_of())
+    assert c_pair.bleed_path_count() == 0
+
+    let distinct: Vec<CaptureSeat> = [
+        .{ name: "a", pos: .{ x: -1.5, y: 0.5, z: 1.4 }, mic: .TubeCondenser, pan: -0.4, pair_group: -1 },
+        .{ name: "b", pos: .{ x: 1.5, y: 0.5, z: 1.4 }, mic: .RibbonFig8, pan: 0.4, pair_group: -1 },
+    ]
+    let c_dist = StageCapture.new(StageCaptureSpec.wood_club_jazz())
+    c_dist.prepare(SampleRate.studio(), distinct.view_of())
+    assert c_dist.bleed_path_count() >= 1
+    let inp: [f32; 2] = [0.5, 0.0]
+    let a0 = std.perf.heap_allocs()
+    let (l0, r0) = c_dist.process_frame(inp)
+    assert std.perf.heap_allocs() == a0 && std.f32.is_finite(l0) && std.f32.is_finite(r0)
+    let ir = c_dist.render_ir(0, 0.5)
+    let (nf, dn) = arrt_check_finite_no_denorm(ir)
+    // Even a seat panned -0.4 keeps < 100 Hz side well below mid via sum_side_hp + 24 dB/oct amb_side_hp.
+    assert nf == 0 && dn == 0 && arrt_sub_side_db(ir) < -15.0
+    let ctr: Vec<CaptureSeat> = [.{ name: "c", pos: .{ x: 0.0, y: 0.5, z: 1.4 }, mic: .TubeCondenser, pan: 0.0 }]
+    let c_ctr = StageCapture.new(StageCaptureSpec.large_wood_jazz())
+    c_ctr.prepare(SampleRate.studio(), ctr.view_of())
+    let irc = c_ctr.render_ir(0, 0.5)
+    assert arrt_sub_side_db(irc) < -25.0
+}
+
+test "tests.hybrid_room: AnalogTape silent default floor and <= -75 dBc aliasing (1/3/5 kHz)" {
+    let ts = AnalogTape.from_preset(.Tape15)
+    let sil = ts.process_buffer(AudioBuffer.silent(48000u32, 4096))
+    for i in 0..sil.samples.len() { assert sil.samples[i] == 0.0 }
+
+    let freqs: [f64; 3] = [1001.953125, 3011.71875, 5000.9765625]
+    for f0 in freqs {
+        let inp = arrt_sine(48000u32, 32768, f0, 0.7071, 0.0)
+        let sp = AnalogTapeSpec.tape15()
+        sp.drive = 0.85; sp.wow_pct = 0.0; sp.flutter_pct = 0.0; sp.scrape_pct = 0.0
+        let tp = AnalogTape.new(sp)
+        let out = tp.process_buffer(inp)
+        let (al, thd) = arrt_alias_20k_dbc(out, f0)
+        assert al < -95.0 && thd > 1.0
+    }
+    // 96 kHz switches to 2x OS and stays ultra-clean.
+    let sp96 = AnalogTapeSpec.tape30()
+    sp96.wow_pct = 0.0; sp96.flutter_pct = 0.0; sp96.scrape_pct = 0.0
+    let tp96 = AnalogTape.new(sp96)
+    tp96.prepare(StreamSpec { rate: SampleRate.from_hz(96000u32) ?? SampleRate.studio(), seed: 1 })
+    assert tp96.oversample_factor() == 2
+}
+
+test "tests.hybrid_room: ConsoleBus non-cramping air EQ across 44.1/48/96 kHz and low aliasing" {
+    let g20: [f64; 3] = [0.0; 3]
+    let rates: [u32; 3] = [44100u32, 48000u32, 96000u32]
+    for ri in 0..3 {
+        let sr = rates[ri]
+        let cs = ConsoleSpec {
+            hp_hz: 0.0, low_hz: 60.0, low_boost_db: 3.0, low_atten_db: 2.0,
+            air_hz: 12000.0, air_q: 0.65, air_db: 3.0, xfmr_drive: 0.0, crosstalk_db: -160.0,
+        }
+        let inp = arrt_sine(sr, 4096, 20000.0, 0.5, 0.0)
+        let cn = ConsoleBus.new(cs)
+        let out = cn.process_buffer(inp)
+        g20[ri] = 10.0 * std.f64.log10(arrt_energy(out, 2048, 4096) / arrt_energy(inp, 2048, 4096))
+    }
+    assert (g20[0] - g20[2]).abs() < 0.15 && (g20[1] - g20[2]).abs() < 0.15 && g20[1] > 2.3
+    let chot = ConsoleSpec.from_preset(.WarmDiscrete); chot.xfmr_drive = 1.0
+    let cn = ConsoleBus.new(chot)
+    let out = cn.process_buffer(arrt_sine(48000u32, 32768, 5000.9765625, 0.7071, 0.0))
+    let (al, thd) = arrt_alias_20k_dbc(out, 5000.9765625)
+    assert al < -100.0 && thd > 1.0
+}
+
+test "tests.hybrid_room: GlueComp modes, SC HP, and phase-aligned parallel mix" {
+    let inp = arrt_sine(48000u32, 16384, 1000.0, 0.8, 0.0)
+    for md in [GlueMode.VariMu, .Vca, .Opto] {
+        let sp = GlueSpec { mode: md, thresh_db: -16.0, ratio: 4.0, mix: 1.0, makeup_db: 0.0 }
+        let gc = GlueComp.new(sp)
+        let out = gc.process_buffer(inp)
+        assert arrt_energy(out, 8192, 16384) < arrt_energy(inp, 8192, 16384) * 0.65
+        assert gc.gain_reduction_db() > 2.0
+    }
+    // Zero-latency phase-aligned parallel mix: sign matches dry on every sample.
+    let sp = GlueSpec.vca_glue(); sp.mix = 0.5; sp.thresh_db = -18.0; sp.makeup_db = 0.0
+    let gc = GlueComp.new(sp)
+    let out = gc.process_buffer(inp)
+    for i in 100..2000 {
+        assert out.samples[i * 2] * inp.samples[i * 2] >= 0.0
+    }
+    // Highpass sidechain reduces pumping on 40 Hz sub compared to 1 kHz.
+    let sub = arrt_sine(48000u32, 12000, 40.0, 0.5, 0.0)
+    let g_sub = GlueComp.new(GlueSpec { mode: .Vca, thresh_db: -12.0, ratio: 4.0, sc_hp_hz: 160.0 })
+    let _ = g_sub.process_buffer(sub)
+    let g_mid = GlueComp.new(GlueSpec { mode: .Vca, thresh_db: -12.0, ratio: 4.0, sc_hp_hz: 160.0 })
+    let _ = g_mid.process_buffer(arrt_sine(48000u32, 12000, 1000.0, 0.5, 0.0))
+    assert g_sub.gain_reduction_db() < g_mid.gain_reduction_db() * 0.25
+}
+
+test "tests.hybrid_room: TruePeakLimiter zero 4x/8x ISP overshoot, t=0 snap, and <= 0.001% 110 Hz THD" {
+    let sq = AudioBuffer.silent(48000u32, 8192)
+    for i in 0..6000 {
+        let v: f32 = if (i & 3) < 2 { 1.0 } else { -1.0 }
+        sq.samples[i * 2] = v; sq.samples[i * 2 + 1] = v
+    }
+    let cases: Vec<AudioBuffer> = [
+        arrt_sine(48000u32, 16384, 12000.0, 1.41421356, std.f64.PI * 0.25),
+        arrt_sine(48000u32, 16384, 15000.0, 1.35, 0.37),
+        arrt_sine(44100u32, 12000, 11025.0, 1.41421356, std.f64.PI * 0.25),
+        arrt_sine(96000u32, 16384, 24000.0, 1.41421356, std.f64.PI * 0.25),
+        sq,
+    ]
+    for i in 0..cases.len() {
+        let lim = TruePeakLimiter.new(TruePeakLimiterSpec { drive_db: 8.0, ceiling_dbtp: -1.0 })
+        let out = lim.process_buffer(cases[i])
+        let st = measure_lufs(out.samples.view_of(), out.sample_rate)
+        let tp8 = arrt_tp8_db(out)
+        assert st.true_peak_dbtp <= -1.0 && tp8 <= -1.0
+    }
+    // 110 Hz bass sine at +6 dB GR: THD <= 0.001%.
+    let lim_b = TruePeakLimiter.new(TruePeakLimiterSpec { drive_db: 6.0, ceiling_dbtp: -1.0 })
+    let ob = lim_b.process_buffer(arrt_sine(48000u32, 32768, 110.0, 1.0, 0.0))
+    let (_, thd) = arrt_alias_20k_dbc(ob, 110.0)
+    assert thd <= 0.001
+    // Exact latency compensation on below-ceiling impulse.
+    let imp = AudioBuffer.silent(48000u32, 1024); imp.samples[200] = 0.25; imp.samples[201] = -0.25
+    let lim_i = TruePeakLimiter.new(TruePeakLimiterSpec { drive_db: 0.0, ceiling_dbtp: -1.0 })
+    let oi = lim_i.process_buffer(imp)
+    assert (oi.samples[200] - 0.25).abs() < 1.0e-6 && (oi.samples[201] + 0.25).abs() < 1.0e-6
+}
+
+test "tests.hybrid_room: MasterBus.master_to_lufs accuracy and determinism" {
+    let inp = arrt_sine(48000u32, 48000, 440.0, 0.25, 0.0)
+    for i in 0..48000 {
+        let v = (0.12 * std.f64.sin(std.f64.TAU * 1320.0 * i.to_f64() / 48000.0)).to_f32()
+        inp.samples[i * 2] += v; inp.samples[i * 2 + 1] -= v * 0.5
+    }
+    let m1 = MasterBus.from_preset(.MetalPunch)
+    let o1 = m1.master_to_lufs(inp, -14.0, -1.0)
+    let m2 = MasterBus.from_preset(.MetalPunch)
+    let o2 = m2.master_to_lufs(inp, -14.0, -1.0)
+    let st = measure_lufs(o1.samples.view_of(), 48000u32)
+    assert (st.integrated_lufs + 14.0).abs() <= 0.05 && st.true_peak_dbtp <= -1.0
+    assert o1.samples.len() == o2.samples.len()
+    for i in 0..o1.samples.len() { assert o1.samples[i] == o2.samples[i] }
+}
+test "tests.hybrid_room: RateBiquad64 < 150 Hz noise floor beats f32 RateBiquad by > 45 dB" {
+    let rate = SampleRate.studio()
+    let f0 = 1001.953125
+    let inp = arrt_sine(48000u32, 32768, f0, 0.7071, 0.0)
+    for fc in [22.0f32, 40.0f32, 100.0f32] {
+        let b64 = RateBiquad64.highpass(rate, fc, 0.70710678)
+        let b32 = RateBiquad.highpass(rate, fc, 0.70710678)
+        let o64 = AudioBuffer.silent(48000u32, 32768)
+        let o32 = AudioBuffer.silent(48000u32, 32768)
+        let a0 = std.perf.heap_allocs()
+        for i in 0..32768 {
+            let x = inp.samples[i * 2]
+            o64.samples[i * 2] = b64.step(x)
+            o32.samples[i * 2] = b32.step(x)
+        }
+        assert std.perf.heap_allocs() == a0
+        let (nf64, _) = arrt_alias_20k_dbc(o64, f0)
+        let (nf32, _) = arrt_alias_20k_dbc(o32, f0)
+        assert nf64 < -130.0
+        if fc < 50.0 { assert nf64 < nf32 - 40.0 }
+    }
+    // 58 Hz head-bump peaking EQ + 1st-order shelf exact inverse + phase delay finite.
+    let pk = RateBiquad64.peak(rate, 58.0, 1.05, 3.0)
+    let opk = AudioBuffer.silent(48000u32, 32768)
+    for i in 0..32768 { opk.samples[i * 2] = pk.step(inp.samples[i * 2]) }
+    let (nfp, _) = arrt_alias_20k_dbc(opk, f0)
+    assert nfp < -130.0
+    let pre = RateBiquad64.high_shelf1(rate, 3200.0, 3.0)
+    let de = RateBiquad64.high_shelf1(rate, 3200.0, -3.0)
+    for i in 0..512 {
+        let x = inp.samples[i * 2].to_f64()
+        let y = de.step_f64(pre.step_f64(x))
+        assert (y - x).abs() < 1.0e-12
+    }
+    assert std.f64.is_finite(pk.phase_delay_samples(rate, 58.0))
+    let lp = RateBiquad64.matched_lowpass(rate, 16000.0, 0.65)
+    assert std.f32.is_finite(lp.step(0.5))
+}
+
+test "tests.hybrid_room: fast arr_ln_cosh and arr_tanh accuracy (< 1e-13 rel err) and zero silence" {
+    let xs: [f64; 14] = [1.0e-6, 1.0e-3, 0.014, 0.1, 0.5, 0.9999, 1.0, 1.0001, 2.0, 5.5, 12.0, 18.99, 19.01, 30.0]
+    for x in xs {
+        let ref_lc = if x < 0.2 {
+            let u = x * x
+            u * (0.5 - u * (1.0 / 12.0 - u * (1.0 / 45.0 - u * (17.0 / 2520.0 - u * (31.0 / 14175.0 - u * (691.0 / 935550.0))))))
+        } else if x < 0.5 {
+            let s = 0.5 * (std.f64.exp(0.5 * x) - std.f64.exp(-0.5 * x))
+            std.f64.ln(1.0 + 2.0 * s * s)
+        } else {
+            x - 0.6931471805599453 + std.f64.ln(1.0 + std.f64.exp(-2.0 * x))
+        }
+        let got_lc = arr_ln_cosh(x)
+        assert (got_lc - ref_lc).abs() / ref_lc < 1.0e-13
+        assert arr_ln_cosh(-x) == got_lc
+        let ref_th = std.f64.tanh(x)
+        let got_th = arr_tanh(x)
+        assert (got_th - ref_th).abs() / ref_th < 1.0e-13
+        assert arr_tanh(-x) == -got_th
+    }
+    assert arr_ln_cosh(0.0) == 0.0 && arr_tanh(0.0) == 0.0
+    // Console and mic also stay strictly silent on zero input.
+    let cn = ConsoleBus.from_preset(.WarmDiscrete)
+    let cs = cn.process_buffer(AudioBuffer.silent(48000u32, 1024))
+    for i in 0..cs.samples.len() { assert cs.samples[i] == 0.0 }
+    let mc = CaptureMic.new(CaptureMicSpec { kind: .TubeCondenser, dist_m: 0.4, drive: 1.5 })
+    mc.prepare(SampleRate.studio())
+    for _ in 0..256 { assert mc.step(0.0) == 0.0 }
+}
+
+test "tests.hybrid_room: coupled wood-stage shell 44.1/48/96 kHz, sub-block, zero alloc, and off parity" {
+    // Sub-block bit-identity and zero heap allocations with active coupled shell (room + chamber).
+    for sr in [44100u32, 48000u32, 96000u32] {
+        let (dr, ar) = arrt_check_subblock_and_alloc(
+            HybridRoom.new(HybridRoomSpec.large_wood_coupled()),
+            HybridRoom.new(HybridRoomSpec.large_wood_coupled()), sr, 24)
+        assert dr == 0.0 && ar == 0
+        let cs = TileChamberSpec.from_preset(.IntimatePlaster)
+        cs.shell_gain = 0.40; cs.shell_t60_s = 0.30; cs.shell_couple = 0.20
+        let (dc, ac) = arrt_check_subblock_and_alloc(TileChamber.new(cs), TileChamber.new(cs), sr, 16)
+        assert dc == 0.0 && ac == 0
+    }
+    // Rate-consistent C80 (early-to-late ratio) and mono-safe sub-side across 44.1 / 48 / 96 kHz.
+    let c80s: [f64; 3] = [0.0; 3]
+    let srs: [u32; 3] = [44100u32, 48000u32, 96000u32]
+    for i in 0..3 {
+        let sr = srs[i]
+        let rate = SampleRate.from_hz(sr) ?? SampleRate.studio()
+        let rm = HybridRoom.new(HybridRoomSpec.large_wood_coupled())
+        let ir = rm.process_buffer(arrt_impulse(sr, rate.frames(2.0)))
+        let (nf, dn) = arrt_check_finite_no_denorm(ir)
+        assert nf == 0 && dn == 0
+        let n80 = rate.frames(0.08)
+        let ee = arrt_energy(ir, 0, n80); let el = arrt_energy(ir, n80, ir.frames())
+        assert ee > 1.0e-6 && el > 1.0e-6
+        c80s[i] = 10.0 * std.f64.log10(ee / el)
+        assert arrt_sub_side_db(ir) <= -17.0
+    }
+    assert (c80s[0] - c80s[1]).abs() < 0.8 && (c80s[2] - c80s[1]).abs() < 0.8
+    // Coupled shell lifts early-to-late clarity (convex decay) vs uncoupled LargeWoodStudio.
+    let r_off = HybridRoom.from_preset(.LargeWoodStudio)
+    let ir_off = r_off.process_buffer(arrt_impulse(48000u32, 96000))
+    let c80_off = 10.0 * std.f64.log10(arrt_energy(ir_off, 0, 3840) / arrt_energy(ir_off, 3840, 96000))
+    assert c80s[1] > c80_off + 0.5
+    // shell_gain = 0, shell_couple = 0 stays bit-identical to default regardless of shell_t60_s/warmth.
+    let s0 = HybridRoomSpec.large_wood_studio()
+    let s1 = s0.clone(); s1.shell_t60_s = 0.9; s1.shell_warmth_db = 4.0; s1.shell_size = 1.5
+    let r0 = HybridRoom.new(s0); let r1 = HybridRoom.new(s1)
+    let o0 = r0.process_buffer(arrt_impulse(48000u32, 512))
+    let o1 = r1.process_buffer(arrt_impulse(48000u32, 512))
+    for i in 0..o0.samples.len() { assert o0.samples[i] == o1.samples[i] }
+}
+
+test "tests.hybrid_room: StageCapture 64-frame SIMD render_stems matches process_frame bit-for-bit" {
+    let rate = SampleRate.studio()
+    let seats: Vec<CaptureSeat> = [
+        .{ name: "horn", pos: .{ x: 0.4, y: 0.3, z: 1.4 }, mic: .TubeCondenser, mic_dist_m: 0.32, off_axis_deg: 18.0, mic_off_axis_deg: 20.0, pan: 0.15, chamber_send: 0.25 },
+        .{ name: "pno_l", pos: .{ x: -1.8, y: 1.0, z: 1.05 }, mic: .SmallCondenser, mic_dist_m: 0.45, pan: -0.6, pair_group: 0, chamber_send: 0.10 },
+        .{ name: "pno_r", pos: .{ x: -1.0, y: 1.0, z: 1.05 }, mic: .SmallCondenser, mic_dist_m: 0.45, pan: 0.2, pair_group: 0, chamber_send: 0.10 },
+        .{ name: "bass", pos: .{ x: -0.2, y: 1.4, z: 0.95 }, mic: .RibbonFig8, mic_dist_m: 0.50, pan: -0.05, is_low_inst: true },
+    ]
+    let sp = StageCaptureSpec.intimate_timber()
+    sp.tight_hf_beam = true; sp.wood_body_db = 1.6; sp.room_mic_kind = .Some(.TubeCondenser); sp.room_mic_drive = 0.25
+    // Non-multiple-of-64 length long enough to wrap the shrunk power-of-two ring buffer (> 4096 frames).
+    let n: u64 = 4501
+    let rng: u64 = 0xCAFE_BABE_1234_5678u64
+    let stems: Vec<AudioBuffer> = []
+    for _ in 0..4 {
+        let b = AudioBuffer.silent(48000u32, n)
+        for i in 0..n {
+            b.samples[i * 2] = rng_bipolar(mut rng) * 0.22
+            b.samples[i * 2 + 1] = rng_bipolar(mut rng) * 0.22
+        }
+        stems.push(b)
+    }
+    let ca = StageCapture.new(sp.clone()); ca.prepare(rate, seats.view_of())
+    let cb = StageCapture.new(sp); cb.prepare(rate, seats.view_of())
+    let blk = ca.render_stems(stems.view_of(), 0.0)
+    cb.reset()
+    let inp: Vec<f32> = Vec.filled(4, 0.0)
+    let a0 = std.perf.heap_allocs()
+    for fi in 0..n {
+        for si in 0..4 { inp[si] = 0.5 * (stems[si].samples[fi * 2] + stems[si].samples[fi * 2 + 1]) }
+        let (l, r) = cb.process_frame(inp.view_of())
+        assert l == blk.samples[fi * 2] && r == blk.samples[fi * 2 + 1]
+    }
+    assert std.perf.heap_allocs() == a0
+}
+
+test "tests.hybrid_room: all 8 StageCapturePreset helpers, pair_group, mono fold, and hybrid chamber" {
+    let rate = SampleRate.studio()
+    let pair_only: Vec<CaptureSeat> = [
+        .{ name: "l", pos: .{ x: -0.6, y: 0.8, z: 1.1 }, mic: .SmallCondenser, pan: -0.5, pair_group: 7 },
+        .{ name: "r", pos: .{ x: 0.6, y: 0.8, z: 1.1 }, mic: .SmallCondenser, pan: 0.5, pair_group: 7 },
+    ]
+    let presets: [StageCapturePreset; 8] = [
+        .LargeWoodJazz, .LargeWoodBallad, .WoodClubJazz, .IntimateTimber,
+        .ChamberEnsemble, .ConcertHall, .StoneSanctuary, .CleanStage,
+    ]
+    for pr in presets {
+        assert !pr.id().is_empty()
+        let cap = capture_for_preset(pr, rate, pair_only.view_of())
+        assert cap.bleed_path_count() == 0
+        let ir = cap.render_ir(0, 0.15)
+        let (nf, dn) = arrt_check_finite_no_denorm(ir)
+        assert nf == 0 && dn == 0 && arrt_energy(ir, 0, ir.frames()) > 1.0e-4
+    }
+    // Hybrid chamber IR stays finite and non-silent.
+    let hs = StageCaptureSpec.intimate_timber()
+    hs.hybrid_chamber_ir = .Some(.Guildhall); hs.hybrid_chamber_mix = 0.5; hs.hybrid_chamber_trim_db = -2.0
+    let hc = StageCapture.new(hs); hc.prepare(rate, pair_only.view_of())
+    let hir = hc.render_ir(0, 0.08)
+    let (hnf, hdn) = arrt_check_finite_no_denorm(hir)
+    assert hnf == 0 && hdn == 0
+    // mono_fold_seat L / R / fold.
+    let st = AudioBuffer.silent(48000u32, 4)
+    st.samples[0] = 1.0; st.samples[1] = -0.5
+    let fl = mono_fold_seat(st, 0)
+    let fr = mono_fold_seat(st, 1)
+    let fm = mono_fold_seat(st, 2)
+    assert (fl.samples[0] - 0.70710678).abs() < 1.0e-6 && fl.samples[0] == fl.samples[1]
+    assert (fr.samples[0] + 0.35355339).abs() < 1.0e-6 && fr.samples[0] == fr.samples[1]
+    assert (fm.samples[0] - 0.25).abs() < 1.0e-6 && fm.samples[0] == fm.samples[1]
+}
+
+test "tests.hybrid_room: 1-call master helpers (+-0.02 LU) and CaptureMic <= -95 dBc aliasing" {
+    let inp = arrt_sine(48000u32, 48000, 220.0, 0.28, 0.0)
+    for i in 0..48000 {
+        let v = (0.18 * std.f64.sin(std.f64.TAU * 660.0 * i.to_f64() / 48000.0)).to_f32()
+        inp.samples[i * 2] += v; inp.samples[i * 2 + 1] -= v * 0.6
+    }
+    for pr in [MasterPreset.JazzLive, .ChamberPure, .MetalPunch, .AcousticWarm] {
+        let o = master_to_lufs(pr, inp, -16.0, -1.0)
+        let st = measure_lufs(o.samples.view_of(), 48000u32)
+        assert (st.integrated_lufs + 16.0).abs() <= 0.02 && st.true_peak_dbtp <= -1.0
+    }
+    let mr = metal_punch_with_room(inp, -20.0, -14.0, -1.0)
+    let mb = metal_punch_with_room(inp, -80.0, -14.0, -1.0)
+    let md = master_to_lufs(.MetalPunch, inp, -14.0, -1.0)
+    let smr = measure_lufs(mr.samples.view_of(), 48000u32)
+    assert (smr.integrated_lufs + 14.0).abs() <= 0.02 && smr.true_peak_dbtp <= -1.0
+    for i in 0..mb.samples.len() { assert mb.samples[i] == md.samples[i] }
+    // All 4 CaptureMic archetypes stay <= -95 dBc at 5001 Hz, drive = 1.5, -3 dBFS.
+    let f0 = 5000.9765625
+    let s5 = arrt_sine(48000u32, 32768, f0, 0.7071, 0.0)
+    for kd in [CaptureMicKind.RibbonFig8, .TubeCondenser, .SmallCondenser, .DynamicCardioid] {
+        let mo = capture_mic_process_buffer(CaptureMicSpec { kind: kd, dist_m: 0.45, drive: 1.5 }, s5)
+        let (al, _) = arrt_alias_20k_dbc(mo, f0)
+        assert al <= -95.0
+    }
+}

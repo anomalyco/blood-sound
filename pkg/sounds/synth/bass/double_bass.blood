@@ -1,0 +1,686 @@
+/// Research 4-string (plus C1 extension) jazz upright bass `Playable` (`DoubleBass`).
+///
+/// Additive successor to [[UprightBass]] built for AR7: zero raw PCM, rate-aware,
+/// zero heap allocation in `send`/`run`, sub-block bit-identical. Supports physical
+/// finger-slip release + slow spruce-corpus bloom, coherent Bode-compensated pluck phases,
+/// 24-partial secondary polarization, asymmetric fleshy finger-pull body excitation,
+/// calibrated 24-band stereo-capable residual, fretless curved-ebony "mwah" + 4x-oversampled
+/// unilateral barrier, 32-mode open-string sympathy, two-stage connected walking-bass release,
+/// alternating index/middle finger round-robin, and frequency-dependent stereo radiation.
+///
+/// Touch lanes match [[UprightBass]]: `Pressure` = palm mute, `Place` = vibrato depth,
+/// `Bright` = pluck position/tilt (neutral 0.5), `Speed` = extra dig/growl above 0.5,
+/// `Bend` = `+-12 st` fretless slide. Optional `note.channel` `1..=4` hints `E/C, A, D, G`.
+namespace sounds
+
+priv const ARU_STRINGS: u64 = 4
+priv const ARU_SLOTS: u64 = 2
+priv const ARU_VOICES: u64 = 8
+priv const ARU_NOISE_STEP: u64 = 16
+priv const ARU_MAX_TOKENS: u64 = 64
+priv const ARU_PARAMS: u64 = 10
+
+@derive(Copy)
+priv struct AruToken {
+    key: u8 = 0u8
+    channel: u8 = 0u8
+    gen: u64 = 0
+}
+
+/// Rate-aware, zero-allocation 4-string upright bass `Playable` (AR7 v4).
+pub struct DoubleBass {
+    priv spec: DoubleBassSpec
+    priv init_spec: DoubleBassSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1
+    priv voices: Vec<AruVoice> = []
+    priv body_lut: Vec<f32> = []
+    priv bode_ph: Vec<f32> = []
+    priv body_ov: Vec<u8> = []
+    priv res_ov: Vec<u8> = []
+    priv cur_slot: [u64; 4] = [0; 4]
+    /// Last emitted `(bridge, buzz)` sample per voice slot and 4 ms steal-residual latch (3rd fast note).
+    priv v_last_s: [f32; 8] = [0.0; 8]
+    priv v_last_b: [f32; 8] = [0.0; 8]
+    priv steal_s: f32 = 0.0
+    priv steal_b: f32 = 0.0
+    priv steal_dec: f32 = 0.96
+    priv hand_pos: f32 = 2.0
+    priv last_on_frame: u64 = 0
+    priv has_prev_onset: bool = false
+    priv last_key: u8 = 0u8
+    priv finger: u8 = 0u8
+    priv next_gen: u64 = 1
+    priv tok: [AruToken; 64] = [AruToken {}; 64]
+    priv tok_len: u64 = 0
+    priv sustain: bool = false
+    priv body: AruBody = AruBody {}
+    priv noise: AruNoiseBank = AruNoiseBank {}
+    priv plate: AruSprucePlate = AruSprucePlate {}
+    priv wood: AruWoodQuad = AruWoodQuad {}
+    priv hall: AruHallSide = AruHallSide {}
+    priv shf: AruSparseHf = AruSparseHf {}
+    priv last_fret: i32 = 0
+    priv last_str: u64 = 0
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv comp: Chain
+    priv room: Chain
+    priv table: ParamTable
+    priv last_phys: [f32; 10] = [0.0; 10]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_sync_params(mut u: DoubleBass) {
+    u.pending_sync = false
+    let n = std.num.min(ARU_PARAMS, u.table.len())
+    for i in 0..n {
+        let v = u.table.physical_at(i)
+        if v == u.last_phys[i] { continue }
+        u.last_phys[i] = v
+        match i {
+            0 => u.spec.gain_db = v
+            1 => u.spec.body_mix = v
+            2 => u.spec.buzz = v
+            3 => u.spec.sympathy = v
+            4 => {
+                u.spec.noise_db = v
+                let ng = db_to_lin(v)
+                for vi in 0..u.voices.len() { if u.voices[vi].live { u.voices[vi].noise_gain = ng } }
+            }
+            5 => u.spec.transient = v
+            6 => u.spec.release_ms = v
+            7 => {
+                u.spec.vib_cents = v
+                for vi in 0..u.voices.len() {
+                    if u.voices[vi].live && !u.voices[vi].is_open { u.voices[vi].vib_max_c = v }
+                }
+            }
+            8 => u.spec.aim_cents = v
+            9 => {
+                u.spec.room_mix = v
+                if !u.spec.dry { u.room.set_mix(0, clamp_f32(v, 0.0, 0.6)) }
+            }
+            _ => {}
+        }
+    }
+    u.table.clear_dirty()
+}
+
+/// Creates a new [[DoubleBass]] from `spec`.
+pub fn DoubleBass.new(raw_spec: DoubleBassSpec) -> DoubleBass {
+    let spec = aru_resolve_mic(raw_spec)
+    let cs = ChainSpec.new()
+    if !spec.dry && spec.prod_warmth > 0.01 {
+        let w = clamp_f32(spec.prod_warmth, 0.0, 1.0)
+        // Warm ribbon + close condenser studio contour (subtle proximity weight, smooth top).
+        cs.then(.Eq(EqSpec {
+            hp_hz: 26.0, low_hz: 95.0, low_db: 1.4 * w,
+            mid1_hz: 360.0, mid1_q: 1.1, mid1_db: -1.2 * w,
+            mid2_hz: 1650.0, mid2_q: 0.9, mid2_db: 1.1 * w,
+            high_hz: 7200.0, high_db: -2.2 * w, lp_hz: 14500.0,
+        }))
+        cs.then(.Comp(CompSpec { thresh_db: -10.5, ratio: 1.65, attack_ms: 26.0, release_ms: 190.0, knee_db: 7.0, hp_hz: 55.0 }))
+    } else {
+        cs.then(.Comp(CompSpec { thresh_db: -4.5, ratio: 1.25, attack_ms: 30.0, release_ms: 220.0, knee_db: 6.0, hp_hz: 30.0 }))
+    }
+    let rs = ChainSpec.new()
+    if !spec.dry && spec.room_mix > 0.001 {
+        rs.blend(.Room(RoomSpec { t60_s: 0.62, size: 0.50, predelay_ms: 7.5, damp: 0.52, hp_hz: 95.0 }), clamp_f32(spec.room_mix, 0.0, 0.6), .DryUnity)
+    }
+    let table = ParamTable.new()
+    let rows = aru_param_descs(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => ParamGroup {} }
+    let last_phys: [f32; 10] = [0.0; 10]
+    let n = std.num.min(ARU_PARAMS, table.len())
+    for i in 0..n { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    DoubleBass { spec: spec.clone(), init_spec: spec.clone(), comp: Chain.from_spec(cs), room: Chain.from_spec(rs), table, last_phys }
+}
+
+/// Sets the global tuning multiplier (zero-alloc when called after `prepare`).
+@budget(max_heap_allocs: 0)
+pub fn DoubleBass.set_pitch(mut u: DoubleBass, ratio: f64) {
+    if !std.f64.is_finite(ratio) { return }
+    let next = clamp_f64(ratio, 0.5, 2.0)
+    let changed = next != u.pitch
+    u.pitch = next
+    if changed && !u.voices.is_empty() {
+        aru_body_tune_symp(mut u.body, u.rate, u.pitch)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_tok_push(mut u: DoubleBass, note: NoteRef) -> u64 {
+    let g = u.next_gen
+    u.next_gen = if g == std.u64.MAX { 1u64 } else { g + 1u64 }
+    if u.tok_len >= ARU_MAX_TOKENS {
+        let drop_i: u64 = 0
+        for i in 0..u.tok_len {
+            let tg = u.tok[i].gen
+            for vi in 0..u.voices.len() {
+                if u.voices[vi].live && u.voices[vi].held && u.voices[vi].gen == tg { break }
+            } else { drop_i = i; break }
+        }
+        for j in drop_i..(u.tok_len - 1) { u.tok[j] = u.tok[j + 1] }
+        u.tok_len -= 1
+    }
+    u.tok[u.tok_len] = AruToken { key: note.key, channel: note.channel, gen: g }
+    u.tok_len += 1
+    g
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_tok_pop(mut u: DoubleBass, note: NoteRef) -> u64 {
+    for i in 0..u.tok_len {
+        if u.tok[i].key == note.key && u.tok[i].channel == note.channel {
+            let g = u.tok[i].gen
+            for j in i..(u.tok_len - 1) { u.tok[j] = u.tok[j + 1] }
+            u.tok_len -= 1
+            return g
+        }
+    }
+    0u64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn aru_symp_mask(u: DoubleBass) -> (u32, bool) {
+    let open_mask: u32 = 0xFu32
+    let any_held = u.sustain
+    for s in 0..ARU_STRINGS {
+        for sl in 0..ARU_SLOTS {
+            let vi = s * ARU_SLOTS + sl
+            if u.voices[vi].live && u.voices[vi].held {
+                any_held = true
+                open_mask = open_mask & (0xFu32 ^ (1u32 << s.to_u32()))
+            }
+        }
+    }
+    (open_mask, any_held)
+}
+
+priv fn aru_pick_string(u: DoubleBass, note: NoteRef, is_chord: bool) -> (u64, u8) {
+    let k = note.key.to_i32()
+    if k < 28 { return (0, 0u8) }
+    if note.channel >= 1u8 && note.channel <= 4u8 {
+        let hs = (note.channel - 1u8).to_u64()
+        if k >= UB_OPEN_MIDI5[hs + 1] && k - UB_OPEN_MIDI5[hs + 1] <= 24 {
+            return (hs, (hs + 1).to_u8())
+        }
+    }
+    let best_s: u64 = 3; let best_cost: f32 = 1.0e9
+    for s in 0..ARU_STRINGS {
+        let fret = k - UB_OPEN_MIDI5[s + 1]
+        if fret < 0 || (s < 3 && fret > 14) { continue }
+        let ff = fret.to_f32()
+        let cost = if fret == 0 {
+            if u.hand_pos <= 4.5 { 0.35 } else { 2.4 }
+        } else {
+            (ff - u.hand_pos).abs() + (if fret > 7 && s < 3 { 1.4 * (ff - 7.0) } else { 0.0 }) + 0.12 * ff
+        }
+        let vi = s * ARU_SLOTS + u.cur_slot[s]
+        let busy = if vi < u.voices.len() { u.voices[vi].live && u.voices[vi].held } else { false }
+        let c2 = if is_chord && busy { cost + 12.0 } else { cost }
+        if c2 < best_cost { best_cost = c2; best_s = s }
+    }
+    (best_s, (best_s + 1).to_u8())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_note_on(mut u: DoubleBass, note: NoteRef, vel: f32, frame: u64) {
+    if u.voices.len() < ARU_VOICES { return }
+    let v = clamp_f32(if std.f32.is_finite(vel) { vel } else { 0.0 }, 0.0, 1.0)
+    if !(v > 0.0) { aru_note_off(mut u, note, 0.5); return }
+    let dt_prev = if u.has_prev_onset && frame >= u.last_on_frame { (frame - u.last_on_frame).to_f64() * u.rate.dt() } else { 1.0 }
+    let is_chord = u.has_prev_onset && dt_prev < 0.038
+    let had_prev = u.has_prev_onset
+    let prev_key = u.last_key
+    u.last_on_frame = frame; u.has_prev_onset = true; u.last_key = note.key
+    // Alternate index/middle finger on walking/fast passages; reset to index after a long rest.
+    let fing: u8 = if !had_prev || dt_prev > 1.2 { 2u8 } else if u.finger >= 2u8 { 1u8 } else { 1u8 - u.finger }
+    u.finger = fing
+
+    let (s, sid) = aru_pick_string(u, note, is_chord)
+    let fret = std.num.max(0, note.key.to_i32() - UB_OPEN_MIDI5[sid.to_u64()])
+    let prev_fret = u.last_fret; let prev_str = u.last_str
+    u.last_fret = fret; u.last_str = s
+    if fret > 0 { u.hand_pos = clamp_f32(0.55 * u.hand_pos + 0.45 * fret.to_f32(), 1.0, 12.0) }
+
+    let sp = u.spec
+    let prev_i = s * ARU_SLOTS + u.cur_slot[s]
+    let leg_st: f32 = 0.0; let leg_ms: f32 = 0.0
+    if u.voices[prev_i].live {
+        let dk = (note.key.to_i32() - u.voices[prev_i].note.key.to_i32()).abs()
+        let prev_e = u.voices[prev_i].energy_est
+        if u.voices[prev_i].held && u.voices[prev_i].age_s > 0.045 && dk >= 1 && dk <= 5 && fret > 0 {
+            leg_st = (u.voices[prev_i].note.key.to_i32() - note.key.to_i32()).to_f32()
+            leg_ms = 34.0 + 5.0 * dk.to_f32()
+            aru_voice_damp(mut u.voices[prev_i], u.rate, 0.068, 0.0)
+        } else {
+            let sd = 0.001 * clamp_f32(sp.same_damp_ms, 28.0, 260.0)
+            aru_voice_damp(mut u.voices[prev_i], u.rate, sd, 0.0)
+            if prev_e > 0.008 && sp.transient > 0.0 {
+                let mg = clamp_f32(prev_e * 0.075 * sp.transient, 0.0, 0.015)
+                aru_noise_trigger(mut u.noise, 2u8, mg, -0.5)
+            }
+        }
+        u.voices[prev_i].held = false
+    }
+
+    if !is_chord && !u.sustain {
+        let cd = 0.001 * clamp_f32(sp.cross_damp_ms, 60.0, 480.0)
+        for os in 0..ARU_STRINGS {
+            if os == s { continue }
+            for sl in 0..ARU_SLOTS {
+                let oi = os * ARU_SLOTS + sl
+                if !u.voices[oi].live { continue }
+                if u.voices[oi].held && u.voices[oi].age_s < 0.070 { continue }
+                let cons = u.voices[oi].is_open && ub_consonant(u.voices[oi].note.key, note.key)
+                let t60: f32 = if cons { cd * 1.58 } else if u.voices[oi].held { cd * 1.18 } else { cd }
+                aru_voice_damp(mut u.voices[oi], u.rate, t60, 0.0)
+            }
+        }
+    }
+
+    let scoop_c: f32 = if sp.scoop_cents > 0.1 && had_prev && dt_prev < 0.85 && leg_ms == 0.0 && fret > 0 {
+        let dk = note.key.to_i32() - prev_key.to_i32()
+        if dk >= 1 && dk <= 5 { -sp.scoop_cents * clamp_f32(dk.to_f32() * 0.45, 0.4, 1.0) } else { 0.0 }
+    } else { 0.0 }
+
+    let next_slot = 1 - u.cur_slot[s]
+    u.cur_slot[s] = next_slot
+    let vi = s * ARU_SLOTS + next_slot
+    if u.voices[vi].live {
+        u.steal_s += u.v_last_s[vi]
+        u.steal_b += u.v_last_b[vi]
+    }
+    u.v_last_s[vi] = 0.0; u.v_last_b[vi] = 0.0
+    let hz = (440.0 * std.f64.pow(2.0, (note.key.to_f64() - 69.0) / 12.0) * u.pitch).to_f32()
+    let nseed = splitmix64_next(mut u.seed)
+    aru_voice_strike(mut u.voices[vi], u.rate, AruPluck {
+        note, sid, hz, vel: v, seed: nseed, finger: fing,
+        aim_cents: sp.aim_cents, vib_cents: sp.vib_cents,
+        buzz_amt: sp.buzz, buzz_thr: sp.buzz_thr, buzz_lp_hz: sp.buzz_lp_hz,
+        mwah: sp.mwah, noise_gain: db_to_lin(sp.noise_db),
+        atk_mode: sp.atk_mode, rel_lo_ms: sp.rel_lo_ms, rel_hi_ms: sp.rel_hi_ms,
+        bloom_depth: sp.bloom_depth, bloom_ms: sp.bloom_ms,
+        phase_mode: sp.phase_mode, phase_jit: sp.phase_jit,
+        ou_scale: sp.ou_scale, ou_shim_scale: sp.ou_shim_scale,
+        pol2_cap: sp.pol2_cap, pol2_rate: sp.pol2_rate, pol2_n: sp.pol2_n.to_u64(),
+        pol2_max_hz: sp.pol2_max_hz, nat_vib_c: sp.nat_vib_c,
+        drop_scale: sp.drop_scale, hp_pad_db: sp.hp_pad_db, res_1_2k_db: sp.res_1_2k_db,
+        res_mid_db: sp.res_mid_db, res_lo_db: sp.res_lo_db,
+        res_hf_slope: sp.res_hf_slope, res_hf_off: sp.res_hf_off,
+        res_tail_rate: sp.res_tail_rate, res_atk_db: sp.res_atk_db, res_sus_db: sp.res_sus_db,
+        string_char: sp.string_char, finger_alt: sp.finger_alt,
+        sustain_scale: sp.sustain_scale * (if had_prev && dt_prev < 1.15 && sp.walk_legato > 0.001 { 1.0 + (sp.walk_sustain - 1.0) * sp.walk_legato } else { 1.0 }),
+        dyn_db: sp.dyn_db,
+        legato_from_st: leg_st, legato_ms: leg_ms, scoop_c, scoop_ms: 42.0,
+        atk_xover_hz: sp.atk_xover_hz,
+        res_hf_onset_s: 0.001 * sp.res_hf_onset_ms, res_hf_tau_s: 0.001 * sp.res_hf_tau_ms,
+        res_hf_sus_db: sp.res_hf_sus_db, res_hf_band0: sp.res_hf_band0.to_u64(),
+        res_air_slope: sp.res_air_slope, res_vel_db: sp.res_vel_db,
+        vib_hz_base: sp.vib_hz_base, vib_onset_s: sp.vib_onset_s, vib_am_db: sp.vib_am_db,
+        mwah_hz_sc: sp.mwah_hz_sc, p_env_live: sp.p_env_live,
+        walk_floor_db: sp.walk_floor_db, walk_legato: sp.walk_legato,
+        res_atk_s: 0.001 * sp.res_atk_ms, smooth_live: sp.smooth_live,
+        pp_res_db: sp.pp_res_db, pp_warm_db: sp.pp_warm_db, pp_sus_sc: sp.pp_sus_sc,
+    }, u.bode_ph.view_of(), u.res_ov.view_of())
+    u.voices[vi].gen = aru_tok_push(mut u, note)
+
+    let tr = sp.transient
+    if tr > 0.0 {
+        let ng = u.voices[vi].note_gain
+        let j = 0.82 + 0.36 * rng_u01(mut u.seed)
+        let f_sc: f32 = if fing >= 2u8 { 1.0 } else if (fing & 1u8) == 0u8 { 1.0 - 0.06 * sp.finger_alt } else { 1.0 + 0.06 * sp.finger_alt }
+        if leg_ms > 0.0 {
+            aru_noise_trigger(mut u.noise, 2u8, ng * 0.035 * tr * j, -0.95)
+        } else if u.voices[vi].is_ghost {
+            aru_noise_trigger(mut u.noise, 2u8, ng * 0.90 * tr * j, -0.55)
+            if sp.pull_mode == 0u8 {
+                aru_body_kick_legacy(mut u.body, ng * 0.42 * tr * j, 74.0 + 16.0 * s.to_f32(), u.rate)
+            } else {
+                aru_body_pull(mut u.body, ng * 0.52 * tr * sp.pull_gain * j, sp.pull_rise_ms * 1.15, sp.pull_fall_ms, sp.pull_lp_hz * 0.85, u.rate)
+            }
+        } else {
+            let fret_f = std.num.max(0.0, note.key.to_f32() - UB_OPEN_MIDI5[s + 1].to_f32())
+            let hp_u = clamp_f32((fret_f - (if s < 3 { 4.0 } else { 14.0 })) / 4.0, 0.0, 1.0)
+            let extra = std.num.max(0.0, tr - 0.85)
+            let hcd = clamp_f32(sp.hp_click_damp, 0.0, 0.96)
+            let cg = ng * (0.018 + 0.054 * v * v) * (tr + 1.05 * extra) * (1.0 - hcd * hp_u) * sp.ev_click_sc * j * f_sc
+            aru_noise_trigger(mut u.noise, 0u8, cg, -0.68 + 0.55 * v + 0.75 * extra - 0.65 * hp_u)
+            let tg = ng * (0.058 + 0.088 * v) * tr * sp.ev_thump_sc * j
+            aru_noise_trigger(mut u.noise, 1u8, tg, -0.95 + 0.30 * v)
+            let hi_sc = 1.0 - 0.38 * clamp_f32((note.key.to_f32() - 43.0) / 16.0, 0.0, 1.0)
+            if sp.pull_mode == 0u8 {
+                aru_body_kick_legacy(mut u.body, ng * (0.18 + 0.24 * v) * tr * hi_sc * j, 62.0 + 11.0 * s.to_f32(), u.rate)
+            } else {
+                // Physical asymmetric finger-pull: softer/wider on pp & thick strings, crisper on ff.
+                let v_sc = 1.25 - 0.38 * v
+                let s_sc = 1.12 - 0.08 * s.to_f32()
+                let pa = ng * (0.20 + 0.38 * v) * tr * sp.pull_gain * hi_sc * j * f_sc
+                let lp = sp.pull_lp_hz * (0.72 + 0.58 * v) * (1.0 - 0.28 * hp_u)
+                aru_body_pull(mut u.body, pa, sp.pull_rise_ms * v_sc * s_sc, sp.pull_fall_ms * v_sc, lp, u.rate)
+            }
+            let sl_thr = clamp_f32(0.85 - 0.20 * extra + 0.10 * hp_u, 0.60, 0.95)
+            if v > sl_thr && sp.ev_slap_sc > 0.0 {
+                let sg = ng * ((v - sl_thr) / (1.0 - sl_thr)) * (0.026 * tr + 0.068 * extra) * (1.0 - hcd * hp_u) * sp.ev_slap_sc * j
+                aru_noise_trigger(mut u.noise, 3u8, sg, -0.60 + 0.70 * extra - 0.5 * hp_u)
+            }
+            if sp.plate_flesh > 0.001 {
+                let fa = ng * (0.025 + 0.095 * v * v) * tr * sp.plate_flesh * (1.0 - 0.65 * hcd * hp_u) * j * f_sc
+                aru_plate_trigger(mut u.plate, 0u8, fa, v * (1.0 - 0.35 * hp_u), sp.plate_dur_sc, mut u.seed)
+            }
+            if sp.plate_clack > 0.001 && v > sp.plate_clack_thr {
+                let cu = (v - sp.plate_clack_thr) / std.num.max(0.08, 1.0 - sp.plate_clack_thr)
+                let ca = ng * (0.06 + 0.28 * cu * std.f32.sqrt(cu)) * tr * sp.plate_clack * (1.0 - 0.75 * hcd * hp_u) * j * f_sc
+                aru_plate_trigger(mut u.plate, 1u8, ca, 0.35 + 0.85 * cu, sp.plate_dur_sc, mut u.seed)
+            }
+            if sp.plate_shift > 0.001 && had_prev && dt_prev < 0.95 && fret > 0 {
+                let df = (fret - prev_fret).abs()
+                if (s == prev_str && df >= 2) || (s != prev_str && df >= 1) {
+                    let su = clamp_f32(df.to_f32() / 5.0, 0.25, 1.0)
+                    let sa = ng * 0.055 * su * tr * sp.plate_shift * j
+                    aru_plate_trigger(mut u.plate, 2u8, sa, 0.4 + 0.4 * su, sp.plate_dur_sc * (0.9 + 0.5 * su), mut u.seed)
+                }
+            }
+        }
+        if u.voices[vi].is_ghost && (sp.plate_flesh > 0.001 || sp.plate_clack > 0.001) {
+            let ga = ng * 0.18 * tr * std.num.max(sp.plate_flesh, 0.6 * sp.plate_clack) * j
+            aru_plate_trigger(mut u.plate, 3u8, ga, 0.35, sp.plate_dur_sc, mut u.seed)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_note_off(mut u: DoubleBass, note: NoteRef, rel_vel: f32) {
+    let g = aru_tok_pop(mut u, note)
+    if g == 0u64 { return }
+    let rv = clamp_f32(if std.f32.is_finite(rel_vel) { rel_vel } else { 0.5 }, 0.0, 1.0)
+    for i in 0..u.voices.len() {
+        if !u.voices[i].live || !u.voices[i].held || u.voices[i].gen != g { continue }
+        u.voices[i].held = false
+        if !u.sustain {
+            let base = 0.001 * clamp_f32(u.spec.release_ms, 60.0, 900.0)
+            let is_short = u.voices[i].age_s < 0.18
+            let short_sc: f32 = if is_short { clamp_f32(u.spec.short_rel_sc, 0.35, 1.2) } else { 1.0 }
+            let rv_sc = 1.15 - 0.30 * rv
+            let hold_s = if u.voices[i].is_ghost { 0.0 } else { 0.001 * clamp_f32(u.spec.rel_hold_ms, 0.0, 140.0) * (if is_short { 0.65 } else { 1.0 }) }
+            aru_voice_damp(mut u.voices[i], u.rate, base * short_sc * rv_sc, hold_s)
+            if !u.voices[i].is_open && u.voices[i].energy_est > 0.015 && u.spec.transient > 0.0 {
+                let rds = 1.0 - clamp_f32(u.spec.rel_damp_soft, 0.0, 0.95) * clamp_f32((0.72 - u.voices[i].vel) / 0.45, 0.0, 1.0)
+                let mg = clamp_f32(u.voices[i].energy_est * 0.05 * u.spec.transient * rds, 0.0, 0.010)
+                aru_noise_trigger(mut u.noise, 2u8, mg, -0.75)
+                if u.spec.plate_shift > 0.001 {
+                    let la = clamp_f32(u.voices[i].energy_est * 0.16 * u.spec.plate_shift * u.spec.transient * rds, 0.0, 0.025)
+                    aru_plate_trigger(mut u.plate, 2u8, la, 0.45 * rds, u.spec.plate_dur_sc * 0.85, mut u.seed)
+                }
+            }
+        }
+        break
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_touch(mut u: DoubleBass, target: Option<NoteRef>, axis: TouchAxis, to: f32, over_ms: f32) {
+    let sr = u.rate.hz_f32()
+    let val = clamp_f32(to, 0.0, 1.0)
+    for i in 0..u.voices.len() {
+        if !u.voices[i].live { continue }
+        if target is .Some(nr) {
+            if u.voices[i].note.key != nr.key || u.voices[i].note.channel != nr.channel { continue }
+        }
+        match axis {
+            .Pressure => rd_ramp_aim(mut u.voices[i].palm, val, over_ms, sr)
+            .Place => rd_ramp_aim(mut u.voices[i].place, val, over_ms, sr)
+            .Bright => rd_ramp_aim(mut u.voices[i].bright, val, over_ms, sr)
+            .Speed => rd_ramp_aim(mut u.voices[i].dig, val, over_ms, sr)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_bend(mut u: DoubleBass, target: Option<NoteRef>, st: f32, over_ms: f32) {
+    let sr = u.rate.hz_f32()
+    let val = clamp_f32(if std.f32.is_finite(st) { st } else { 0.0 }, -12.0, 12.0)
+    for i in 0..u.voices.len() {
+        if !u.voices[i].live { continue }
+        if target is .Some(nr) {
+            if u.voices[i].note.key != nr.key || u.voices[i].note.channel != nr.channel { continue }
+        }
+        rd_ramp_aim(mut u.voices[i].bend, val, over_ms, sr)
+    }
+}
+
+impl Playable for DoubleBass {
+    fn supports(_u: Self, _rate: SampleRate) -> bool { true }
+
+    fn prepare(mut u: Self, spec: StreamSpec) {
+        u.rate = spec.rate
+        let sp = u.spec
+        u.body_ov.clear(); u.res_ov.clear()
+        let bp: u8 = sp.body_profile
+        let rp: u8 = if sp.use_fitted_body { sp.res_profile } else { 0u8 }
+        if rp == 1u8 {
+            let tmp: Vec<u8> = Vec.filled(24 * 240, 255u8)
+            let _ = h2_b64_decode_into(ARU_UB_RES_B64, mut tmp[0..tmp.len()]); u.res_ov = tmp
+        }
+        let (blut, bph) = aru_build_body_tables(u.rate, sp, bp)
+        u.body_lut = blut; u.bode_ph = bph
+        u.voices.clear()
+        for _ in 0..ARU_VOICES {
+            let v = AruVoice {}
+            aru_voice_prepare(mut v, u.rate, sp.buzz_lp_hz)
+            u.voices.push(v)
+        }
+        aru_body_prepare(mut u.body, u.rate, u.pitch, AruBodyConfig {
+            lo_db: sp.eq_lo_db, lo_hz: sp.eq_lo_hz,
+            b1_db: sp.eq_b1_db, b1_hz: sp.eq_b1_hz,
+            box_db: sp.eq_box_db, box_hz: sp.eq_box_hz, box_q: sp.eq_box_q,
+            bark_db: sp.eq_bark_db, bark_hz: sp.eq_bark_hz,
+            air_db: sp.eq_air_db, air_hz: sp.eq_air_hz,
+            stereo_width: sp.stereo_width, stereo_itd_ms: sp.stereo_itd_ms,
+            stereo_xover_hz: sp.stereo_xover_hz,
+            symp_rel_s: 0.001 * sp.symp_rel_ms, symp_8h: sp.symp_8h,
+            mode_q_scale: sp.mode_q_scale, use_fitted_modes: sp.use_fitted_modes,
+            mono_safe_st: sp.mono_safe_st,
+        })
+        aru_noise_prepare(mut u.noise, u.rate, sp)
+        aru_plate_prepare(
+            mut u.plate, u.rate, sp.plate_q_sc, sp.plate_tilt_db,
+            sp.plate_res_mix, sp.plate_comb, sp.stereo_width, sp.plate_air_hz,
+        )
+        u.plate.tr_dir = clamp_f32(sp.plate_dir, 0.0, 0.85)
+        u.plate.sparse_tr = clamp_f32(sp.plate_sparse, 0.0, 1.0)
+        let hfs = clamp_f32(sp.hf_sparse, 0.0, 1.0)
+        u.noise.hf_keep = 1.0 - hfs
+        u.noise.hf_band0 = if hfs > 0.001 { std.num.clamp(sp.hf_band0.to_u64(), 12u64, 22u64) } else { 24u64 }
+        aru_shf_prepare(mut u.shf, u.rate, hfs, sp)
+        aru_wood_prepare(mut u.wood, u.rate, sp.wood_a0, sp.wood_b1, sp.wood_hill, sp.wood_hill_hz)
+        aru_hall_prepare(mut u.hall, u.rate, if sp.stereo_width > 0.01 { sp.hall_side } else { 0.0 }, sp.hall_hp_hz, sp.hall_lp_hz)
+        u.steal_dec = spec.rate.radius(0.004)
+        u.dc_l.prepare(u.rate, 10.0); u.dc_r.prepare(u.rate, 10.0)
+        u.table.prepare(u.rate)
+        u.comp.prepare(spec); u.room.prepare(spec)
+        u.reset(spec.seed)
+    }
+
+    fn reset(mut u: Self, seed: u64) {
+        if u.touched {
+            u.spec = u.init_spec.clone()
+            let n = std.num.min(ARU_PARAMS, u.table.len())
+            for i in 0..n {
+                let nm = u.table.descs_view()[i].to_norm(u.table.descs_view()[i].nominal)
+                u.table.snap_idx(i, nm)
+                u.last_phys[i] = u.table.physical_at(i)
+            }
+            u.table.clear_dirty()
+            if !u.spec.dry { u.room.set_mix(0, clamp_f32(u.spec.room_mix, 0.0, 0.6)) }
+            u.touched = false; u.pending_sync = false
+        }
+        u.seed = if seed == 0 { 1u64 } else { seed }
+        for i in 0..u.voices.len() { aru_voice_reset(mut u.voices[i]) }
+        for s in 0..ARU_STRINGS { u.cur_slot[s] = 0 }
+        u.v_last_s = [0.0; 8]; u.v_last_b = [0.0; 8]; u.steal_s = 0.0; u.steal_b = 0.0
+        u.hand_pos = 2.0; u.last_on_frame = 0; u.has_prev_onset = false
+        u.last_key = 0u8; u.finger = 0u8
+        u.next_gen = 1; u.tok_len = 0; u.sustain = false
+        u.last_fret = 0; u.last_str = 0
+        aru_body_reset(mut u.body); aru_noise_reset(mut u.noise, u.seed)
+        aru_plate_reset(mut u.plate, u.seed); aru_wood_reset(mut u.wood); aru_hall_reset(mut u.hall); aru_shf_reset(mut u.shf, u.seed)
+        u.dc_l.reset(); u.dc_r.reset()
+        u.comp.reset(u.seed); u.room.reset(u.seed)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut u: Self, g: Gesture, frame: u64) {
+        match g {
+            .NoteOn { note, vel } => {
+                if u.touched && u.pending_sync { aru_sync_params(mut u) }
+                aru_note_on(mut u, note, vel.raw(), frame)
+            }
+            .NoteOff { note, vel } => aru_note_off(mut u, note, vel.raw())
+            .Touch { note, axis, to, over_ms } => aru_touch(mut u, note, axis, to.raw(), over_ms)
+            .Bend { note, semitones, over_ms } => aru_bend(mut u, note, semitones, over_ms)
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    u.sustain = down
+                    if !down {
+                        let t60 = 0.001 * clamp_f32(u.spec.release_ms, 60.0, 900.0)
+                        for i in 0..u.voices.len() {
+                            if u.voices[i].live && !u.voices[i].held { aru_voice_damp(mut u.voices[i], u.rate, t60, 0.0) }
+                        }
+                    }
+                }
+            }
+            .SetParam { id, to } => {
+                // Snap immediately at t=0 or before the first note so the opening note never glides from default.
+                if frame == 0u64 || !u.has_prev_onset {
+                    if u.table.snap(id, to) { u.touched = true; aru_sync_params(mut u) }
+                } else if u.table.aim(id, to) {
+                    u.touched = true; u.pending_sync = true
+                }
+            }
+            .RampParam { id, to, over_ms } => {
+                if u.table.aim_over(id, to, over_ms) { u.touched = true; u.pending_sync = true }
+            }
+            .AllNotesOff => {
+                u.sustain = false; u.tok_len = 0; u.has_prev_onset = false
+                for i in 0..u.voices.len() {
+                    if u.voices[i].live { u.voices[i].held = false; aru_voice_damp(mut u.voices[i], u.rate, 0.045, 0.0) }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut u: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 {
+            if u.touched {
+                let changed = u.table.step_quantum()
+                if changed || u.pending_sync { aru_sync_params(mut u) }
+            }
+            for i in 0..u.voices.len() { if u.voices[i].live { aru_voice_flush(mut u.voices[i]) } }
+            aru_body_flush(mut u.body); aru_noise_flush(mut u.noise)
+            aru_plate_flush(mut u.plate); aru_wood_flush(mut u.wood); aru_hall_flush(mut u.hall); aru_shf_flush(mut u.shf)
+            u.dc_l.flush(); u.dc_r.flush()
+            if !(u.steal_s.abs() > 1.0e-18) { u.steal_s = 0.0 }
+            if !(u.steal_b.abs() > 1.0e-18) { u.steal_b = 0.0 }
+        }
+        let (open_mask, any_held) = aru_symp_mask(u)
+        let body_mix = clamp_f32(u.spec.body_mix, 0.0, 1.0)
+        let symp_mix = clamp_f32(u.spec.sympathy, 0.0, 1.0)
+        let rate = u.rate
+        for i in ctx.lo..hi {
+            let now = ctx.frame + i
+            let bridge: f32 = 0.0; let buzz_sum: f32 = 0.0
+            let ps_sig: f32 = 0.0; let ps_hz: f32 = 65.0; let ps_e: f32 = 0.0; let retired = false
+            for vi in 0..ARU_VOICES {
+                if !u.voices[vi].live { continue }
+                let (ys, yb) = aru_voice_step(mut u.voices[vi], rate, u.body_lut.view_of())
+                if u.voices[vi].live { u.v_last_s[vi] = ys; u.v_last_b[vi] = yb }
+                else { u.v_last_s[vi] = 0.0; u.v_last_b[vi] = 0.0; retired = true }
+                bridge += ys; buzz_sum += yb
+                if u.voices[vi].energy_est > ps_e {
+                    ps_e = u.voices[vi].energy_est; ps_sig = u.voices[vi].last_f0_sig; ps_hz = u.voices[vi].cur_hz
+                }
+            }
+            if u.steal_s != 0.0 || u.steal_b != 0.0 {
+                bridge += u.steal_s; buzz_sum += u.steal_b
+                u.steal_s *= u.steal_dec; u.steal_b *= u.steal_dec
+            }
+            if retired { let (om, ah) = aru_symp_mask(u); open_mask = om; any_held = ah }
+            if (now & (ARU_NOISE_STEP - 1)) == 0 {
+                let rpw: [f32; 24] = [0.0; 24]
+                let sl_sp: f32 = 0.0; let sl_g: f32 = 0.0
+                for vi in 0..ARU_VOICES {
+                    if !u.voices[vi].live { continue }
+                    for b in 0..24 { rpw[b] += u.voices[vi].res_pw[b] }
+                    if u.voices[vi].slide_speed > sl_sp && !u.voices[vi].is_open {
+                        sl_sp = u.voices[vi].slide_speed; sl_g = u.voices[vi].energy_est
+                    }
+                }
+                aru_noise_aim(mut u.noise, rpw, sl_sp, sl_g, ARU_NOISE_STEP)
+                if u.shf.amt > 0.001 { aru_shf_aim(mut u.shf, u.noise.last_pw, ARU_NOISE_STEP) }
+            }
+            let (n_body, nll, nlr, nhl0, nhr0) = aru_noise_step_split(mut u.noise, ps_sig)
+            let (nhl1, nhr1) = if u.noise.live { aru_plate_color_res(mut u.plate, nhl0, nhr0) } else { (0.0f32, 0.0f32) }
+            let (nhl, nhr) = aru_shf_filter_res(mut u.shf, nhl1, nhr1)
+            let (shl, shr) = aru_shf_step(mut u.shf, ps_sig, ps_hz)
+            let (pt_b, ptl, ptr) = aru_plate_step_tr(mut u.plate)
+            let br_in = bridge + 0.24 * buzz_sum
+            let wd = aru_wood_step(mut u.wood, br_in + 0.5 * pt_b)
+            let (bl0, br0) = aru_body_step(mut u.body, br_in + wd, n_body + 0.85 * buzz_sum + pt_b, body_mix, symp_mix, open_mask, any_held)
+            let (bl1, br1) = aru_hall_step(mut u.hall, bl0 + nll + nhl + shl + ptl, br0 + nlr + nhr + shr + ptr)
+            let (bl, br) = aru_shf_sub_hp(mut u.shf, bl1, br1)
+            out.l[i] = u.dc_l.step(bl)
+            out.r[i] = u.dc_r.step(br)
+        }
+        let quiet = StereoBlock {}
+        u.comp.process(ctx, quiet, mut out)
+        u.room.process(ctx, quiet, mut out)
+        let gain = db_to_lin(u.spec.gain_db) * (if u.spec.invert_pol { -1.0 } else { 1.0 })
+        let warm = if !u.spec.dry { clamp_f32(u.spec.prod_warmth, 0.0, 1.0) * 0.14 } else { 0.0 }
+        for i in ctx.lo..hi {
+            let xl = out.l[i] * gain; let xr = out.r[i] * gain
+            if warm > 0.001 {
+                // Subtle even/odd transformer coloration (zero-DC gentle soft curve).
+                xl = xl + warm * (tanh7(xl * 1.6) * 0.625 - xl)
+                xr = xr + warm * (tanh7(xr * 1.6) * 0.625 - xr)
+            }
+            let al = xl.abs(); let ar = xr.abs()
+            out.l[i] = if al <= 0.78 { xl } else { (if xl < 0.0 { -1.0 } else { 1.0 }) * (0.78 + 0.20 * tanh7((al - 0.78) * 5.0)) }
+            out.r[i] = if ar <= 0.78 { xr } else { (if xr < 0.0 { -1.0 } else { 1.0 }) * (0.78 + 0.20 * tanh7((ar - 0.78) * 5.0)) }
+        }
+    }
+
+    fn latency(u: Self) -> u32 { u.comp.latency() + u.room.latency() }
+    fn tail_s(u: Self) -> f32 {
+        u.room.tail_s() + 0.001 * (clamp_f32(u.spec.release_ms, 60.0, 900.0) * 1.98 + clamp_f32(u.spec.rel_hold_ms, 0.0, 140.0)) + 0.05
+    }
+}
+
+/// Renders [[DoubleBass]] offline with an explicit [[DoubleBassSpec]].
+pub fn render_double_bass(
+    tl: Timeline, dur_s: f64, bspec: DoubleBassSpec, rate: SampleRate, seed: u64, bpm: f64, cents: f64,
+) -> AudioBuffer fails { SoundError } {
+    let clean_dur = if std.f64.is_finite(dur_s) && dur_s > 0.0 { dur_s } else { 0.0 }
+    let total = rate.frames(clean_dur)
+    if total == 0 || total > 0x1FFF_FFFFu64 { return AudioBuffer.silent(rate.hz_u32(), 0) }
+    let bass = DoubleBass.new(bspec)
+    let tc = if std.f64.is_finite(cents) { cents } else { 0.0 }
+    bass.set_pitch(std.f64.pow(2.0, tc / 1200.0))
+    let stream = Stream.open(move bass, StreamSpec { rate, taps: .Off, seed, trace_s: 0.0 }) catch {
+        RateError { hz } => fail sound_err("unsupported sample rate: $hz")
+    }
+    stream.set_bpm(bpm.to_f32())
+    stream.bounce(tl, clean_dur).audio
+}
