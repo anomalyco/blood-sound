@@ -5,9 +5,10 @@ repair, and beat-synced score engine in pure Blood (`0.0.30`, pinned in `workspa
 
 - **Commands:** `./scripts/sounds help`, `check [--release|--debug] [--skip-tests]` (defaults to `--release`),
   `pkg-smoke`, `load`, `lint`, `dag`, `test [--only PAT]`, `list`, `build <name>`, `render <example> [out.wav]`,
-  `compose <patch>`, `inspect <wav> [--out <png>]`, `diff <ref.wav> <syn.wav> <out.png>`,
+  `compose <patch>`, `render-midi <in.mid> <out.wav> [flags]`, `render-cues <cues.json> <out.wav> [flags]`,
+  `inspect <wav> [--out <png>]`, `diff <ref.wav> <syn.wav> <out.png>`,
   `ratchet <score|judge>`, `match <wav> [--out <patch.blood>]`, `qa <wav>`, `loop-verify <wav>`,
-  `spec <wav> <png>`, `voice-clean <in> <out>`, `voice-mod <in> <out>`, `speak "<text>" <out>`, `transcribe <in>`,
+  `spec <wav> <png>`, `voice-clean <in> [<out>] [--diagnose] [--auto] [flags]`, `voice-mod <in> <out>`, `speak "<text>" <out>`, `transcribe <in>`,
   `prosody <in>`, `drums [--list|--style ...]`, `instruments`, `sfx [--list|<id> <out>]`, `audit [flags]`, `patch-fit`,
   `drum-fit`, `tone-lab`, `hit-lab`, `ear-lab`, `horn-lab`, `bass-lab`, `drum-jazz-lab`,
   `band <list|chart out.wav|ir ...>`, `ab-pack`, `audition <out_dir>`,
@@ -26,8 +27,7 @@ Eleven workspace members: four `main`-free library packages and seven strict lea
 another member's `deps` cannot `provide { std.sys.Host }` in `main`):
 
 - `pkg/sounds/` (`sounds`, `namespace sounds`, `caps: []`): `core/`, `dsp/` (`fx/`, `room/`,
-  `data/`), `phys/` (`piano/`, `electric/`, `foley/`, `data/`), `synth/` (`exciter/`, `horn/`,
-  `drum/`, `bass/`, `bowed/`, `guitar/`, `keys/`, `mallet/`, `pluck/`, `poly/`, `reeds/`, `texture/`, `vocal/`, `wind/`, `data/`), `voice/`, `score/` (`speech/`), `tests/`.
+  `data/`; 130 `Chain` FX), `phys/` (`piano/`, `electric/`, `foley/` with 240 `sfx_catalog` presets, `data/`), `synth/` (`atlas/`, `bass/`, `bowed/`, `drum/` with 16 kits / 41 pieces, `exciter/`, `experimental/`, `folk/`, `guitar/`, `heritage/`, `horn/`, `keys/`, `luthier/`, `mallet/`, `modern/`, `orch/`, `pluck/`, `poly/`, `reeds/`, `studio_keys/`, `texture/`, `vocal/`, `wind/`, `world/`, `data/`; 209 catalog instruments), `voice/` (11 `CleanPreset`s), `score/` (`speech/`, `CueSheet`, GM MIDI renderer), `tests/`.
 - `pkg/sounds/io/` (`sounds.io`, `namespace sounds.io`, `caps: [.Fs]`): `io.blood` (`read_wav`,
   `write_wav`, `write_wav_mono`, `write_wav_i16`, `render_wav`, `render_loop_wav`, `load_kit_dir`).
 - `pkg/sounds/verify/` (`sounds.verify`, `namespace sounds.verify`, `caps: []`): QA, `ear/`,
@@ -43,18 +43,18 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
   `drum_jazz_lab`, `tanpura_lab`, `drum_harness`, `smf`, `phrase_drive`, `patch/`, `piano/`,
   `sfx/`.
 - `live/` (`sounds.live`, `namespace sounds.live`, `caps: []`): zero-alloc, zero-`unsafe` C ABI
-  live MIDI piano engine (`ffi:` `@export` list in `live/package.blood` only), macOS C11 host
+  live MIDI piano engine (all 7 pianos, incl. `close_grand`; `ffi:` `@export` list in `live/package.blood` only), macOS C11 host
   `blood-piano` (`live/macos/`), and freestanding `wasm32` `AudioWorklet`
   (`live/web/piano_worklet.js`, silent test `live/web/piano_worklet_test.mjs`).
 - `plugins/` (`sounds.plugins`, `namespace sounds.plugins`, `caps: []`): zero-alloc, zero-`unsafe`
-  C ABI multi-plugin DAW suite (40 plugins: 12 instruments, 28 effects; `ffi:` `@export` list in
+  C ABI multi-plugin DAW suite (130 plugins: 31 instruments, 99 effects; `ffi:` `@export` list in
   `plugins/package.blood` only, compiled with `--rt-prefix bs_plug_rt`), with C/C++/CMake wrappers
   for CLAP, VST3, AUv2, and LV2.
 - `studio/` (`sounds_studio`, `sounds_studio.main`): keep at `studio/` and `studio/web/`. Never
   commit `studio-data/` or real voice recordings. Keep `std.sys.Env` out of `od_*` `needs` rows
   (`ops_dsp.blood` runs inside a forked worker).
 - `tools/sounds_ctl/` (`sounds_ctl`, `sounds_ctl.main`): `main`, `host`, `dag`, `examples`,
-  `guards`, `guards_tests`, `pkg_smoke`.
+  `guards`, `guards_code`, `guards_tests`, `lex`, `pkg_smoke`.
 
 ## Hard invariants (`./scripts/sounds check`)
 
@@ -65,7 +65,7 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
   (only `ffi:` in `live/package.blood` and `plugins/package.blood` for `@export`). Zero Python across the repo. See
   [docs/style.md](docs/style.md) and [docs/GLOSSARY.md](docs/GLOSSARY.md).
 - **Explicit visibility.** Zero bare top-level items (`^(fn|struct|enum|const|trait) `), enforced
-  by `guards.blood`. Use free `priv fn` across sibling files because `priv fn Type.method` is
+  by `guards.blood` / `guards_code.blood`. Use free `priv fn` across sibling files because `priv fn Type.method` is
   file-local in Blood `0.0.30` (and dot-calls on a `priv struct` are also file-local).
 - **Strict prefix-compile DAG.** `core < dsp < phys < synth < voice < score < tests`, tests
   included. Lower batches never import higher batches. `Batch "tests"` carries
@@ -75,8 +75,9 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
   and every DSP inner loop carry `@budget(max_heap_allocs: 0)`. Allocate before the kernel
   (`Studio.set_events` / `prepare`), never inside it. Gate once-per-quantum updates on
   `ctx.lo == 0` and end-of-quantum updates on `ctx.hi == QUANTUM` for sub-block bit-identity.
-- **SIMD & denormal discipline.** `std.simd.f32x4` with `+1.0e-18` denormal bias. Every per-sample
-  `exp(-1/N)` goes through `fast_exp`.
+- **SIMD & denormal discipline.** `std.simd.f32x4` with `+1.0e-18` denormal bias. Use `ft_mul_add4`
+  instead of raw `std.simd.f32x4.fma` (enforced by guards for `wasm32` speed with zero native
+  bit-diff). Every per-sample `exp(-1/N)` goes through `fast_exp`.
 - **File budgets.** Every `.blood` file stays `<= 750` non-test lines (`<= 800` total).
 - **Silence on host machines.** Never play audio on speakers in tests, scripts, or examples. Every
   bounce runs offline to deterministic WAV and validates through `sounds.verify.QaReport` and
@@ -86,10 +87,11 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
   and trumpet EQ in the horn tables were adjusted after fitting, so do not regenerate them from
   raw fits. Fit only from CC0, CC-BY (credited in `THIRD-PARTY-NOTICES.md`), or unrestricted
   sources, on `train` splits only; a holdout is opened once.
-- **Stable IDs.** Keep `rhodes_mk1`, `wurlitzer_200`, and all 28 `band` chart IDs (the 19
+- **Stable IDs.** Keep `rhodes_mk1`, `wurlitzer_200`, and all 34 `band` chart IDs (the 19
   original jazz/ensemble charts including `amber_lamp`, `cedar_mode`, `vanguard_waltz`, and the
-  `*_w10` charts, plus the 9 chamber/folk/orchestral charts) intact for saved Studio projects and
-  A/B continuity.
+  `*_w10` charts, the 9 chamber/folk/orchestral charts, and the 6 dark miniature charts
+  `basalt_pass`, `iron_milonga`, `rain_on_copper`, `salt_vespers`, `cold_telemetry`,
+  `monsoon_courtyard`) intact for saved Studio projects and A/B continuity.
 
 ## Key conventions
 
@@ -116,17 +118,18 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
   `vocal_tract`).
 - **`priv` prefixes** (keep unique within each namespace):
   - `pkg/sounds/core/`: `rt_`, `bk_`, `ev_`, `pr_`, `ps_`, `ft_`, `cr_`, `wav_`, `trp_` (`TRP_`), `mid_` (`MID_`)
-  - `pkg/sounds/dsp/`: `cl_`, `sl_`, `ch_`, `chx_` (`Chx*`), `ch3_`, `fc_`, `fe_`, `fs_`, `mm_`, `ry_`, `fg_`, `cn_`, `r3_`, `rf_`, `rsc_`, `rir_`, `mk_`, `tm_`, `csl_`, `fa_` (`FA_`), `arr_` (`ARR_`), `ared_` (`ARED_`, `ARE_CAB_` in `data/`), `peq_` (`PEQ_`), `lpe_` (`LPE_`), `ccp_` (`CCP_`), `mbc_` (`MBC_`), `mbs_` (`MBS_`), `gex_` (`GEX_`), `tsh_` (`TSH_`), `scl_` (`SCL_`), `sti_` (`STI_`), `cde_` (`CDE_`), `lfc_` (`LFC_`), `fmd_` (`FMD_`), `fpp_` (`FPP_`), `ffq_` (`FFQ_`), `fdl_` (`FDL_`), `fdm_` (`FDM_`), `fcv_` (`FCV_`), `fbf_` (`FBF_`), `fpd_` (`FPD_`), `fpb_` (`FPB_`), `mxg_` (`MXG_`), `mrt_` (`MRT_`), `tst_` (`TST_`), `deq_` (`DEQ_`), `ffm_` (`FFM_`), `sbh_` (`SBH_`), `fps_` (`FPS_`), `mfx_` (`MFX_`), `tlq_` (`TLQ_`), `bcr_` (`BCR_`), `mrs_` (`MRS_`), `irv_` (`IRV_`), `rdc_` (`RDC_`), `rdh_` (`RDH_`), `rdk_` (`RDK_`), `rdn_` (`RDN_`), `rdp_` (`RDP_`), `rds_` (`RDS_`), `rhm_` (`RHM_`), `rpr_` (`RPR_`), `rpt_` (`RPT_`), `rvc_` (`RVC_`)
-  - `pkg/sounds/phys/`: `wg_`, `pq_`, `pv_`, `pg_`, `pj_`, `ec_`, `sb_`, `sy_`, `fp_`, `op_`, `pd_`, `sx_`, `sm_`, `sh_`, `kb_`, `wh_`, `tc_`, `pn_`, `pb_`, `ps2_`, `pa2_`, `arkp_` (`ARKP_`, `ARK_TINE_`/`ARK_REED_`/`ARK_STN_` in `data/`), `xp_` (`XP_`), `im_` (`IM_`), `sht_` (`SHT_`), `lq_` (`LQ_`), `fst_` (`FST_`), `clt_` (`CLT_`), `msx_` (`MSX_`), `amb_` (`AMB_`), `sfxc_`, `arxf_` (`ARXF_`), `frt_` (`FRT_`), `bdf_` (`BDF_`), `cmb_` (`CMB_`), `fna_` (`FNA_`), `vhc_` (`VHC_`)
-  - `pkg/sounds/synth/`: `pl_`, `bo_`, `ml_`, `ns_`, `tr_`, `ew_`, `hb_`, `hn_`, `mt_`, `mb_`, `ss_`, `pk_`, `bd_`, `cp_`, `po_`, `st_`, `rs_`, `pt_`, `en_`, `lg_`, `cat_`, `dp_`, `dpm_`, `dpl_`, `dv_`, `dcy_`, `dbk_`, `dba_`, `dk_`, `eh_`, `ht_`, `ks_`, `sk_`, `ru_`, `wb_`, `fr_`, `sn_`, `my_`, `og_`, `hv_`, `hv2_` (`HV2_`), `mrg_` (`MRG_`), `HD_`, `HD2_`, `SD_`, `h2_`, `ht2_`, `hm_`, `hr_`, `h4_`, `h4i_`, `h5_`, `ub_`, `ubd_`, `ubs_`, `ub3_`, `ub4_` (`UB4_`), `su_`, `cy_`, `cy3_`, `br_`, `br2_`, `sw_`, `dj_`, `hc_`, `hm3_`, `bl_`, `bld_` (`BLD_`), `mbx_` (`MBX_`), `dbp_`, `ddm_`, `ww_`, `wwd_`, `rd_`, `acc_`, `bro_`, `ppo_`, `mnd_`, `bw_`, `bwd_` (`BWD_`), `chs_` (`CHS_`), `plk_`, `pld_` (`PLD_`), `lb_`, `lbd_` (`LBD_`), `brs_` (`BRS_`), `wp_`, `mg_` (`MG_`), `pba_` (`PBA_`), `vgl_` (`VGL_`), `vtr_` (`VTR_`), `g2p_`, `vtl_`, `chd_` (`CHD_`), `chr_` (`CHR_`), `ara_` (`ARA_`), `are_` (`ARE_`), `areb_`, `ark_` (`ARK_`, `ARK_ACC_` in `data/`), `aru_` (`ARU_`), `arx_` (`ARX_`), `bgp_` (`BGP_`), `hap_` (`HAP_`), `ard_` (`ARD_`), `arm_` (`ARM_`), `armp_` (`ARMP_`), `arh_` (`ARH_`), `ars_` (`ARS_`), `arw_` (`ARW_`), `anp_` (`ANP_`), `fm6_` (`FM6_`), `wvt_` (`WVT_`), `wco_` (`WCO_`), `ads_` (`ADS_`), `arp_` (`ARP_`), `psc_`, `gpk_` (`GPK_`), `gam_` (`GAM_`), `gep_`, `gel_` (`GEL_`), `gac_` (`GAC_`), `gwl_` (`GWL_`), `gst_` (`GST_`), `gct_`, `cats_`, `vfm_` (`VFM_`), `bws_` (`BWS_`), `tnp_` (`TNP_`)
-  - `pkg/sounds/voice/`: `vs_`, `vy_`, `vr_`, `vx_`, `vd_`, `vk_`, `ve_`, `vc_`, `vp_`, `vo_`, `vf_`, `vt_`, `py_`, `pw_`, `arxv_` (`ARXV_`), `arxv5_` (`ARXV5_`), `vdc_` (`VDC_`), `vcr_`, `vwd_` (`VWD_`), `vsg_` (`VSG_`), `vrs_` (`VRS_`), `vpr_` (`VPR_`), `vfx2_` (`VFX2_`), `vtb_` (`VTB_`), `vcl_` (`VCL_`)
-  - `pkg/sounds/score/`: `sp_`, `sa_`, `scr_`, `smx_` (`SMX_`, `mix.blood`), `skt_` (`sketch.blood`), `sq_`, `syr_`, `sgv_`, `sgh_`, `sghn_`, `ck_`, `mf_`, `rg_`, `rk_` (`RK_`), `pc_`, `shp_`, `shs_`
-  - `pkg/sounds/tests/`: `lw_`, `ct_`, `p3_`, `p4_`, `hq_`, `hq2_`, `kt_`, `rq_`, `oq_`, `tg_`, `rt3_`, `rt4_`, `rt10_`, `uq_`, `ub10_`, `dq_`, `mx9_`, `dl9_`, `dl9e_`, `dr9_`, `dr10_`, `hn9_`, `hn10_`, `hb10_`, `hr10_`, `hpt_`, `blt_`, `dr11_`, `dr12_`, `wwt_`, `rdt_`, `gtt_`, `bwt_`, `plt_`, `syrt_`, `lbt_`, `mtt_`, `arrt_`, `arrt7_`, `vct_`, `arat_`, `arat7_`, `aret_`, `arkt_`, `ark7_`, `arut_`, `sfxt_`, `arxt_`, `frtt_`, `ardt_`, `armt_`, `arm7t_`, `arht_`, `arht7_`, `arst_`, `arst7_`, `arwt_`, `arwt7_`, `plkt_`, `dfxt_`, `dfxt2_`, `cfxt_`, `cfx2_`, `dawt_`, `psyt_`, `gft_`, `vrt2_`, `vst2_`, `chnt_`, `gckt_`, `soht_`, `fxat_` (`FXAT_`), `shht_`, `aspt_`, `fx3t_`, `bfwt_`, `rvft_`, `rvrt_`, `snat_`, `tnpt_`
+  - `pkg/sounds/dsp/`: `cl_`, `sl_`, `ch_`, `chx_` (`Chx*`), `ch3_`, `fc_`, `fe_`, `fs_`, `mm_`, `ry_`, `fg_`, `cn_`, `r3_`, `rf_`, `rsc_`, `rir_`, `mk_`, `tm_`, `csl_`, `fa_` (`FA_`), `arr_` (`ARR_`), `ared_` (`ARED_`, `ARE_CAB_` in `data/`), `peq_` (`PEQ_`), `lpe_` (`LPE_`), `ccp_` (`CCP_`), `mbc_` (`MBC_`), `mbs_` (`MBS_`), `gex_` (`GEX_`), `tsh_` (`TSH_`), `scl_` (`SCL_`), `sti_` (`STI_`), `cde_` (`CDE_`), `lfc_` (`LFC_`), `fmd_` (`FMD_`), `fpp_` (`FPP_`), `ffq_` (`FFQ_`), `fdl_` (`FDL_`), `fdm_` (`FDM_`), `fcv_` (`FCV_`), `fbf_` (`FBF_`), `fpd_` (`FPD_`), `fpb_` (`FPB_`), `mxg_` (`MXG_`), `mrt_` (`MRT_`), `tst_` (`TST_`), `deq_` (`DEQ_`), `ffm_` (`FFM_`), `sbh_` (`SBH_`), `fps_` (`FPS_`), `mfx_` (`MFX_`), `tlq_` (`TLQ_`), `bcr_` (`BCR_`), `mrs_` (`MRS_`), `irv_` (`IRV_`), `rdc_` (`RDC_`), `rdh_` (`RDH_`), `rdk_` (`RDK_`), `rdn_` (`RDN_`), `rdp_` (`RDP_`), `rds_` (`RDS_`), `rhm_` (`RHM_`), `rpr_` (`RPR_`), `rpt_` (`RPT_`), `rvc_` (`RVC_`), `rdv_` (`RDV_`), `rdb_` (`RDB_`), `rtb_` (`RTB_`), `grd_` (`GRD_`), `spb_` (`SPB_`), `psq_` (`PSQ_`), `dmc_` (`DMC_`), `dck_` (`DCK_`), `dpp_` (`DPP_`), `tpe_` (`TPE_`), `udc_` (`UDC_`), `msc_` (`MSC_`), `tsp_` (`TSP_`), `rwd_` (`RWD_`), `rck_` (`RCK_`), `rlv_` (`RLV_`), `bnp_` (`BNP_`), `brp_` (`BRP_`), `cbk_` (`CBK_`), `rsg_` (`RSG_`), `ch4_`, `vdb_` (`VDB_`), `rdr_` (`RDR_`), `rbz_` (`RBZ_`), `rde_` (`RDE_`), `htm_` (`HTM_`), `ovb_` (`OVB_`), `rvv_` (`RVV_`), `pdl_` (`PDL_`), `msq_` (`MSQ_`), `asw_` (`ASW_`), `mdt_` (`MDT_`), `ch5_`, `ch6_`, `ch7_`, `pha_` (`PHA_`), `spc_` (`SPC_`), `geq_` (`GEQ_`), `sps_` (`SPS_`), `stf_` (`STF_`), `tpr_` (`TPR_`), `mbi_` (`MBI_`), `spf_` (`SPF_`), `raz_` (`RAZ_`), `mbl_` (`MBL_`), `ch8_` (`Ch8*`), `tzf_` (`TZF_`), `apd_` (`APD_`), `mbt_` (`MBT_`), `spdl_` (`SPDL_`), `mss_` (`MSS_`), `dtl_` (`DTL_`), `rmd_` (`RMD_`), `rfb_` (`RFB_`), `hcf_` (`HCF_`), `mbg_` (`MBG_`), `ch9_` (`Ch9*`), `slt_` (`SLT_`), `blv_` (`BLV_`), `enc_` (`ENC_`), `spp_` (`SPP_`), `rhp_` (`RHP_`), `pst_` (`PST_`), `dfl_` (`DFL_`), `tfs_` (`TFS_`), `hfb_` (`HFB_`), `bdr_` (`BDR_`), `ch10_`
+  - `pkg/sounds/phys/`: `wg_`, `pq_`, `pv_`, `pg_`, `pj_`, `ec_`, `sb_`, `sy_`, `fp_`, `op_`, `pd_`, `sx_`, `sm_`, `sh_`, `kb_`, `wh_`, `tc_`, `pn_`, `pb_`, `ps2_`, `pa2_`, `arkp_` (`ARKP_`, `ARK_TINE_`/`ARK_REED_`/`ARK_STN_` in `data/`), `xp_` (`XP_`), `im_` (`IM_`), `sht_` (`SHT_`), `lq_` (`LQ_`), `fst_` (`FST_`), `clt_` (`CLT_`), `msx_` (`MSX_`), `amb_` (`AMB_`), `sfxc_`, `arxf_` (`ARXF_`), `frt_` (`FRT_`), `bdf_` (`BDF_`), `cmb_` (`CMB_`), `fna_` (`FNA_`), `vhc_` (`VHC_`), `prp_` (`PRP_`), `scf_` (`SCF_`), `cnm_` (`CNM_`), `arc_` (`ARC_`), `crd_` (`CRD_`), `spt_` (`SPT_`), `hrr_` (`HRR_`), `wks_` (`WKS_`), `hhd_` (`HHD_`), `elm_` (`ELM_`), `sfxc2_` (`SFXC2_`)
+  - `pkg/sounds/synth/`: `pl_`, `bo_`, `ml_`, `ns_`, `tr_`, `ew_`, `hb_`, `hn_`, `mt_`, `mb_`, `ss_`, `pk_`, `bd_`, `cp_`, `po_`, `st_`, `rs_`, `pt_`, `en_`, `lg_`, `cat_`, `dp_`, `dpm_`, `dpl_`, `dv_`, `dcy_`, `dbk_`, `dba_`, `dk_`, `eh_`, `ht_`, `ks_`, `sk_`, `ru_`, `wb_`, `fr_`, `sn_`, `my_`, `og_`, `hv_`, `hv2_` (`HV2_`), `mrg_` (`MRG_`), `HD_`, `HD2_`, `SD_`, `h2_`, `ht2_`, `hm_`, `hr_`, `h4_`, `h4i_`, `h5_`, `ub_`, `ubd_`, `ubs_`, `ub3_`, `ub4_` (`UB4_`), `su_`, `cy_`, `cy3_`, `br_`, `br2_`, `sw_`, `dj_`, `hc_`, `hm3_`, `bl_`, `bld_` (`BLD_`), `mbx_` (`MBX_`), `dbp_`, `ddm_`, `ww_`, `wwd_`, `rd_`, `acc_`, `bro_`, `ppo_`, `mnd_`, `bw_`, `bwd_` (`BWD_`), `chs_` (`CHS_`), `plk_`, `pld_` (`PLD_`), `lb_`, `lbd_` (`LBD_`), `brs_` (`BRS_`), `wp_`, `mg_` (`MG_`), `pba_` (`PBA_`), `vgl_` (`VGL_`), `vtr_` (`VTR_`), `g2p_`, `vtl_`, `chd_` (`CHD_`), `chr_` (`CHR_`), `ara_` (`ARA_`), `are_` (`ARE_`), `areb_`, `ark_` (`ARK_`, `ARK_ACC_` in `data/`), `aru_` (`ARU_`), `arx_` (`ARX_`), `bgp_` (`BGP_`), `hap_` (`HAP_`), `ard_` (`ARD_`), `arm_` (`ARM_`), `armp_` (`ARMP_`), `arh_` (`ARH_`), `ars_` (`ARS_`), `arw_` (`ARW_`), `anp_` (`ANP_`), `fm6_` (`FM6_`), `wvt_` (`WVT_`), `wco_` (`WCO_`), `ads_` (`ADS_`), `arp_` (`ARP_`), `psc_`, `gpk_` (`GPK_`), `gam_` (`GAM_`), `gep_`, `gel_` (`GEL_`), `gac_` (`GAC_`), `gwl_` (`GWL_`), `gst_` (`GST_`), `gct_`, `cats_`, `vfm_` (`VFM_`), `bws_` (`BWS_`), `tnp_` (`TNP_`), `wlw_` (`WLW_`), `wlr_` (`WLR_`), `wlm_` (`WLM_`), `wld_` (`WLD_`), `wlc_`, `ork_` (`ORK_`), `orf_` (`ORF_`), `ohd_` (`OHD_`), `orw_` (`ORW_`), `orc_` (`ORC_`), `stm_` (`STM_`), `tpk_` (`TPK_`), `pds_` (`PDS_`), `adv_` (`ADV_`), `vcs_` (`VCS_`), `mdc_` (`MDC_`), `flb_` (`FLB_`), `flw_` (`FLW_`), `flr_` (`FLR_`), `flp_` (`FLP_`), `fls_` (`FLS_`), `flc_` (`FLC_`), `skb_` (`SKB_`), `ske_` (`SKE_`), `skc_` (`SKC_`), `skv_` (`SKV_`), `skp_` (`SKP_`), `skk_` (`SKK_`), `hrb_` (`HRB_`), `hrg_` (`HRG_`), `hrw_` (`HRW_`), `hrp_` (`HRP_`), `hrm_` (`HRM_`), `hrc_` (`HRC_`), `grn_` (`GRN_`), `chp_` (`CHP_`), `pmr_` (`PMR_`), `kps_` (`KPS_`), `xpc_` (`XPC_`), `atp_` (`ATP_`), `atw_` (`ATW_`), `atb_` (`ATB_`), `atg_` (`ATG_`), `atr_` (`ATR_`), `atc_` (`ATC_`), `cate_` (`CATE_`), `stx_`, `lth_` (`LTH_`), `lta_` (`LTA_`), `lte_` (`LTE_`), `ltc_` (`LTC_`)
+  - `pkg/sounds/voice/`: `vs_`, `vy_`, `vr_`, `vx_`, `vd_`, `vk_`, `ve_`, `vc_`, `vp_`, `vo_`, `vf_`, `vt_`, `py_`, `pw_`, `arxv_` (`ARXV_`), `arxv5_` (`ARXV5_`), `vdc_` (`VDC_`), `vcr_`, `vwd_` (`VWD_`), `vsg_` (`VSG_`), `vrs_` (`VRS_`), `vpr_` (`VPR_`), `vfx2_` (`VFX2_`), `vtb_` (`VTB_`), `vcl_` (`VCL_`), `vrm_` (`VRM_`)
+  - `pkg/sounds/score/`: `sp_`, `sa_`, `scr_`, `smx_` (`SMX_`, `mix.blood`), `skt_` (`sketch.blood`), `sq_`, `syr_`, `sgv_`, `sgh_`, `sghn_`, `ck_`, `mf_`, `rg_`, `rk_` (`RK_`), `pc_`, `shp_`, `shs_`, `cue_` (`CUE_`), `smf_` (`SMF_`)
+  - `pkg/sounds/tests/`: `lw_`, `ct_`, `p3_`, `p4_`, `hq_`, `hq2_`, `kt_`, `rq_`, `oq_`, `tg_`, `rt3_`, `rt4_`, `rt10_`, `uq_`, `ub10_`, `dq_`, `mx9_`, `dl9_`, `dl9e_`, `dr9_`, `dr10_`, `hn9_`, `hn10_`, `hb10_`, `hr10_`, `hpt_`, `blt_`, `dr11_`, `dr12_`, `wwt_`, `rdt_`, `gtt_`, `bwt_`, `plt_`, `syrt_`, `lbt_`, `mtt_`, `arrt_`, `arrt7_`, `vct_`, `arat_`, `arat7_`, `aret_`, `arkt_`, `ark7_`, `arut_`, `sfxt_`, `arxt_`, `frtt_`, `ardt_`, `armt_`, `arm7t_`, `arht_`, `arht7_`, `arst_`, `arst7_`, `arwt_`, `arwt7_`, `plkt_`, `dfxt_`, `dfxt2_`, `cfxt_`, `cfx2_`, `dawt_`, `psyt_`, `gft_`, `vrt2_`, `vst2_`, `chnt_`, `gckt_`, `soht_`, `fxat_` (`FXAT_`), `shht_`, `aspt_`, `fx3t_`, `bfwt_`, `rvft_`, `rvrt_`, `snat_`, `tnpt_` (`TNPT_`), `wlat_`, `wlbt_`, `fx4t_` (`FX4T_`), `fx4b_`, `prpt_`, `snct_`, `pf3t_`, `fx5t_` (`FX5T_`), `fx5b_`, `gv3t_`, `mdst_` (`MDST_`), `ch4t_`, `wlct_`, `fx6t_` (`FX6T_`), `fx6b_` (`FX6B_`), `dhct_`, `skbt_` (`SKBT_`), `ch5t_`, `wldt_` (`WLDT_`), `xpst_` (`XPST_`), `pf4t_`, `sawt_`, `wh2t_` (`WH2T_`), `fx7t_` (`FX7T_`), `fx7b_` (`FX7B_`), `epgt_` (`EPGT_`), `pp2t_` (`PP2T_`), `pf5t_` (`PF5T_`), `sfet_` (`SFET_`), `sfdt_` (`SFDT_`), `ch8t_` (`Ch8t*`), `vc3t_`, `wlet_` (`WLET_`), `cw3t_` (`CW3T_`), `fx8t_` (`FX8T_`), `fx8b_` (`FX8B_`), `csmt_`, `hwht_` (`HWHT_`), `a19t_` (`A19T_`), `ch9t_` (`Ch9t*`), `dk16t_` (`DK16T_`), `sxh3t_` (`SXH3T_`), `pf6t_` (`PF6T_`), `sxh4t_` (`SXH4T_`), `txht_` (`TXHT_`), `sobt_` (`SOBT_`), `ltht_` (`LTHT_`), `crdht_` (`CRDHT_`), `fx9t_` (`FX9T_`), `vr2t_` (`VR2T_`), `ch10t_`, `pf7t_` (`PF7T_`), `whc3t_` (`WHC3T_`)
   - `pkg/sounds/io/`: `sio_` (`SIO_`)
   - `pkg/sounds/verify/`: `cv_`, `pa_`, `lr_`, `sg_`, `ax_`, `cs_`, `in_`, `mc_`, `psh_`, `dm_`, `tk_`, `tn_`, `tb_`, `hf_`, `hf2_` (`HF2_`), `hf4_`, `hf4i_`, `hf5_`, `hj_`, `sf_`, `sf_ub_`, `dy_`, `ea_`, `ez_`, `eo_`, `et_`, `es_`, `er_`, `epy_`, `hx_`, `eq_`, `ew10_`, `qi_`, `qa_`, `sgt_`
-  - `pkg/sounds/stage/`: `sg_`, `sgs_`, `sgc_`, `ws_`, `gtr_`, `wse_`, `wrl_`, `wcn_`, `wvg_` (`WVG_`), `wbf_` (`WBF_`), `wml_` (`WML_`), `whl_` (`WHL_`), `wck_` (`WCK_`), `wnt_` (`WNT_`), `psl_` (`PSL_`), `ppr_` (`PPR_`), `pp2_` (`PP2_`), `sgm_`, `sgmt_`, `sgp_` (`SGP_`), `pvc_`, `ppy_`, `pgt_`
+  - `pkg/sounds/stage/`: `sg_`, `sgs_`, `sgc_`, `ws_`, `gtr_`, `wse_`, `wrl_`, `wcn_`, `wvg_` (`WVG_`), `wbf_` (`WBF_`), `wml_` (`WML_`), `whl_` (`WHL_`), `wck_` (`WCK_`), `wnt_` (`WNT_`), `psl_` (`PSL_`), `ppr_` (`PPR_`), `pp2_` (`PP2_`), `sgm_`, `sgmt_`, `sgp_` (`SGP_`), `pvc_`, `ppy_`, `pgt_`, `sgm2_` (`SGM2_`), `pwo_`, `phr_`, `psk_`, `pmd_`, `pxp_`, `w3a_` (`W3A_`), `w3b_` (`W3B_`), `w3c_` (`W3C_`), `w3d_` (`W3D_`), `w3e_` (`W3E_`), `w3f_` (`W3F_`), `nc3t_` (`NC3T_`), `pat_`, `plu_`
   - `live/`: `lv_` (`LV_`), `lt_`
   - `plugins/`: `plg_` (`PLG_`, `Plg*`), `plgt_`
-  - `labs/`: `fxb3_` (`fx_bench_wave3.blood`)
+  - `cli/lab/`: `lmc_`
+  - `labs/`: `fxb3_` (`fx_bench_wave3.blood`), `tnl_` (`TNL_`)
   - `studio/`: `md_`, `mi_`, `mp_`, `hp_`, `hs_`, `jb_`, `om_`, `oa_`, `op_`, `jq_`, `od_`, `rx_`, `ro_`, `cx_`
   - `tools/sounds_ctl/`: `sc_`

@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
         fprintf(pf, "    rdfs:comment \""); write_escaped(pf, desc); fprintf(pf, "\" ;\n");
         fprintf(pf, "    doap:license <https://opensource.org/licenses/MIT> ;\n");
         fprintf(pf, "    doap:maintainer [ foaf:name \"Anomaly\" ; foaf:homepage <https://github.com/anomalyco/blood-sound> ] ;\n");
-        fprintf(pf, "    lv2:minorVersion 2 ;\n");
+        fprintf(pf, "    lv2:minorVersion 3 ;\n");
         fprintf(pf, "    lv2:microVersion 0 ;\n");
         fprintf(pf, "    lv2:optionalFeature lv2:hardRTCapable ;\n");
         if (is_inst) {

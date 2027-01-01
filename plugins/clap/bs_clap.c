@@ -1347,7 +1347,7 @@ bool CLAP_ABI bs_clap_entry_init(const char *plugin_path) {
         m->desc.url = "https://github.com/anomalyco/blood-sound";
         m->desc.manual_url = "https://github.com/anomalyco/blood-sound/blob/main/plugins/README.md";
         m->desc.support_url = "https://github.com/anomalyco/blood-sound/issues";
-        m->desc.version = "0.2.0";
+        m->desc.version = "0.3.0";
         m->desc.description = m->desc_text;
         m->desc.features = m->features;
     }

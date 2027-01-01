@@ -139,5 +139,15 @@ For a loop, use `sounds.LoopSpec.bars(groove.grid, 4u32, 2u32)` with `Score.boun
 reverb tail back onto the start. Then run `./scripts/sounds loop-verify` on the file.
 
 In `examples/`, `sounds_examples.runner.render_example` does the bounce, WAV and QA report for a
-`Score` in one call. [bgrep_groove.blood](../../../examples/scores/bgrep_groove.blood) shows a
-complete cue, and [dsl_demo.blood](../../../examples/scores/dsl_demo.blood) shows a complete `Piece`.
+`Score` in one call. [bgrep_groove.blood](https://github.com/anomalyco/blood-sound/blob/main/examples/scores/bgrep_groove.blood) shows a
+complete cue, and [dsl_demo.blood](https://github.com/anomalyco/blood-sound/blob/main/examples/scores/dsl_demo.blood) shows a complete `Piece`.
+
+## Render a MIDI file or JSON cue sheet
+
+For existing Standard MIDI Files (Type 0/1, 128-program GM mapping plus channel overrides) or
+frame-synced JSON cue lists, run the offline CLI directly without writing a Blood file:
+
+```sh
+./scripts/sounds render-midi song.mid target/song.wav --map 0=jazz_grand,1=upright_bass --beat-map target/beats.json --fps 60
+./scripts/sounds render-cues cues.json target/cues.wav --stems target/stems --sync-out target/sync.json --fps 60
+```

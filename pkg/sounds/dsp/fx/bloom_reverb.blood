@@ -1,0 +1,461 @@
+/// Real-time zero-allocation slow-swelling ambient cloud reverb
+/// (`BloomReverb`, `BloomReverbSpec`). Uses a rising-weight 6-tap pre-bloom
+/// delay and 4-stage cascaded Schroeder allpass input diffusers per channel
+/// (no octave pitch-shifting) feeding an 8-line modulated orthogonal Hadamard
+/// FDN, click-free bounded `freeze`, and smooth input-triggered self-ducking
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const BLV_LINES: u64 = 8
+priv const BLV_APS: u64 = 4
+priv const BLV_TAPS: u64 = 6
+priv const BLV_MAX_BLOOM_S: f64 = 1.25
+priv const BLV_MAX_FDN_S: f64 = 0.18
+priv const BLV_MAX_AP_S: f64 = 0.08
+priv const BLV_WHT_SCALE: f32 = 0.35355339
+priv const BLV_IN_CLAMP: f32 = 16.0
+priv const BLV_DUCK_THRESH: f32 = 0.015
+
+priv const BLV_TAP_POS: [f64; 6] = [0.14, 0.29, 0.46, 0.64, 0.82, 1.00]
+priv const BLV_TAP_W: [f32; 6] = [0.07, 0.13, 0.21, 0.29, 0.36, 0.42]
+priv const BLV_AP_MS_L: [f64; 4] = [11.3, 19.7, 31.1, 47.9]
+priv const BLV_AP_MS_R: [f64; 4] = [13.1, 22.3, 34.7, 52.1]
+priv const BLV_FDN_MS: [f64; 8] = [37.3, 43.9, 53.1, 61.7, 71.9, 83.3, 97.1, 109.7]
+
+/// Configuration for [[BloomReverb]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BloomReverbSpec {
+    /// Slow-attack bloom swell window in milliseconds (`20..=1200`).
+    pub bloom_ms: f32 = 320.0
+    /// Nominal RT60 decay time in seconds (`0.8..=40.0`).
+    pub decay_s: f32 = 6.0
+    /// Tank delay-line size multiplier (`0.25..=1.5`).
+    pub size: f32 = 0.75
+    /// Tank modulation depth in `0..=1`.
+    pub mod_depth: f32 = 0.35
+    /// Tank modulation rate in Hz (`0.05..=3.0`).
+    pub mod_rate_hz: f32 = 0.35
+    /// Input and tank low-cut frequency in Hz (`20..=600`).
+    pub low_cut_hz: f32 = 110.0
+    /// Tank high-frequency damping cutoff in Hz (`800..=18000`).
+    pub high_damp_hz: f32 = 5500.0
+    /// Maximum input-triggered wet self-ducking in dB (`0..=24`).
+    pub duck_db: f32 = 0.0
+    /// Stereo wet width multiplier in `0..=1.5`.
+    pub width: f32 = 1.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 0.45
+    /// When true, smoothly closes tank input and holds a bounded infinite tail.
+    pub freeze: bool = false
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Lush, slow-rising ambient cloud suited to pads and sparse plucks.
+pub fn BloomReverbSpec.slow_cloud() -> BloomReverbSpec {
+    BloomReverbSpec {
+        bloom_ms: 420.0, decay_s: 8.5, size: 0.9, mod_depth: 0.4,
+        mod_rate_hz: 0.32, low_cut_hz: 120.0, high_damp_hz: 5200.0,
+        width: 1.15, mix: 0.5,
+    }
+}
+
+/// Cavernous, softly damped hall mist with moderate bloom.
+pub fn BloomReverbSpec.cathedral_mist() -> BloomReverbSpec {
+    BloomReverbSpec {
+        bloom_ms: 220.0, decay_s: 12.0, size: 1.2, mod_depth: 0.3,
+        mod_rate_hz: 0.24, low_cut_hz: 95.0, high_damp_hz: 4400.0,
+        width: 1.2, mix: 0.42,
+    }
+}
+
+/// Self-ducking vocal and guitar glow that swells cleanly between phrases.
+pub fn BloomReverbSpec.vocal_halo() -> BloomReverbSpec {
+    BloomReverbSpec {
+        bloom_ms: 280.0, decay_s: 5.5, size: 0.8, mod_depth: 0.35,
+        mod_rate_hz: 0.4, low_cut_hz: 180.0, high_damp_hz: 6200.0,
+        duck_db: 10.0, width: 1.1, mix: 0.45,
+    }
+}
+
+/// Very long, deep-blooming drone bed for cinematic beds.
+pub fn BloomReverbSpec.endless_horizon() -> BloomReverbSpec {
+    BloomReverbSpec {
+        bloom_ms: 850.0, decay_s: 26.0, size: 1.35, mod_depth: 0.5,
+        mod_rate_hz: 0.18, low_cut_hz: 80.0, high_damp_hz: 3800.0,
+        width: 1.3, mix: 0.6,
+    }
+}
+
+/// Zero-latency slow-swelling ambient cloud reverb (`Module` + `Effect`).
+pub struct BloomReverb {
+    priv spec: BloomReverbSpec
+    priv rate: SampleRate
+    priv pre_l: RateDelay
+    priv pre_r: RateDelay
+    priv ap_l: [RateDelay; 4]
+    priv ap_r: [RateDelay; 4]
+    priv ap_len_l: [u64; 4]
+    priv ap_len_r: [u64; 4]
+    priv tap_len: [u64; 6]
+    priv fdn: [RateDelay; 8]
+    priv fdn_base: [f32; 8]
+    priv fdn_g: [f32; 8]
+    priv damp: [RatePole; 8]
+    priv hp_in_l: RatePole
+    priv hp_in_r: RatePole
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv mod_ph: f32
+    priv mod_inc: f32
+    priv mod_amp: f32
+    priv duck_env: f32
+    priv duck_atk: f32
+    priv duck_rel: f32
+    priv duck_min_g: f32
+    priv frz_tgt: f32
+    priv frz_cur: f32
+    priv frz_a: f32
+    priv width_tgt: f32
+    priv width_cur: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv sm_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn blv_ap_step(mut dl: RateDelay, len: u64, g: f32, x: f32) -> f32 {
+    let d = dl.read_int(len)
+    let v = x + g * d + DENORM_BIAS
+    dl.write(v)
+    d - g * v
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blv_recalc(mut e: BloomReverb) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let bloom_s = peq_san_f32(sp.bloom_ms, 320.0, 20.0, 1200.0).to_f64() * 0.001
+    let decay_s = peq_san_f32(sp.decay_s, 6.0, 0.8, 40.0).to_f64()
+    let size = peq_san_f32(sp.size, 0.75, 0.25, 1.5).to_f64()
+    let m_depth = peq_san_f32(sp.mod_depth, 0.35, 0.0, 1.0).to_f64()
+    let m_rate = peq_san_f32(sp.mod_rate_hz, 0.35, 0.05, 3.0).to_f64()
+    let nyq = (sr * 0.45).to_f32()
+    let lc = peq_san_f32(sp.low_cut_hz, 110.0, 20.0, std.f32.min(600.0, nyq * 0.25))
+    let hd = peq_san_f32(sp.high_damp_hz, 5500.0, 800.0, std.f32.min(18000.0, nyq))
+
+    for t in 0..BLV_TAPS {
+        let s = std.f64.round(BLV_TAP_POS[t] * bloom_s * sr).to_u64()
+        e.tap_len[t] = std.num.max(s, 2)
+    }
+
+    let ap_sc = 0.55 + 0.45 * size
+    for k in 0..BLV_APS {
+        let ll = std.f64.round(BLV_AP_MS_L[k] * 0.001 * ap_sc * sr).to_u64()
+        let lr = std.f64.round(BLV_AP_MS_R[k] * 0.001 * ap_sc * sr).to_u64()
+        e.ap_len_l[k] = std.num.max(ll, 8)
+        e.ap_len_r[k] = std.num.max(lr, 8)
+    }
+
+    let max_mod_s = 0.0022 * m_depth * (0.5 + 0.5 * size)
+    e.mod_amp = (max_mod_s * sr).to_f32()
+    e.mod_inc = (m_rate / sr).to_f32()
+
+    for k in 0..BLV_LINES {
+        let ds = BLV_FDN_MS[k] * 0.001 * size
+        let base = std.f64.max(ds * sr, (e.mod_amp.to_f64()) + 16.0)
+        e.fdn_base[k] = base.to_f32()
+        let g = std.f64.pow(10.0, -3.0 * (base / sr) / decay_s)
+        e.fdn_g[k] = clamp_f64(g, 0.1, 0.9994).to_f32()
+        e.damp[k].set_lp(r, hd)
+    }
+
+    e.hp_in_l.set_lp(r, lc)
+    e.hp_in_r.set_lp(r, lc)
+    let ddb = peq_san_f32(sp.duck_db, 0.0, 0.0, 24.0)
+    e.duck_min_g = if ddb <= 0.001 { 1.0 } else { db_to_lin(-ddb) }
+    e.duck_atk = r.smooth_alpha(8.0, 1)
+    e.duck_rel = r.smooth_alpha(280.0, 1)
+    e.frz_tgt = if sp.freeze { 1.0 } else { 0.0 }
+    e.frz_a = r.smooth_alpha(30.0, 1)
+    e.width_tgt = peq_san_f32(sp.width, 1.0, 0.0, 1.5)
+    e.mix_tgt = peq_san_f32(sp.mix, 0.45, 0.0, 1.0)
+    e.sm_a = r.smooth_alpha(12.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blv_snap(mut e: BloomReverb) {
+    e.frz_cur = e.frz_tgt
+    e.width_cur = e.width_tgt
+    e.mix_cur = e.mix_tgt
+}
+
+/// Creates a new [[BloomReverb]]; call `prepare` before `process`.
+pub fn BloomReverb.new(spec: BloomReverbSpec) -> BloomReverb {
+    let e = BloomReverb {
+        spec,
+        rate: SampleRate.studio(),
+        pre_l: RateDelay.new(), pre_r: RateDelay.new(),
+        ap_l: [RateDelay.new(), RateDelay.new(), RateDelay.new(), RateDelay.new()],
+        ap_r: [RateDelay.new(), RateDelay.new(), RateDelay.new(), RateDelay.new()],
+        ap_len_l: [128; 4], ap_len_r: [128; 4],
+        tap_len: [64; 6],
+        fdn: [
+            RateDelay.new(), RateDelay.new(), RateDelay.new(), RateDelay.new(),
+            RateDelay.new(), RateDelay.new(), RateDelay.new(), RateDelay.new(),
+        ],
+        fdn_base: [1024.0; 8], fdn_g: [0.9; 8],
+        damp: [
+            RatePole.new(), RatePole.new(), RatePole.new(), RatePole.new(),
+            RatePole.new(), RatePole.new(), RatePole.new(), RatePole.new(),
+        ],
+        hp_in_l: RatePole.new(), hp_in_r: RatePole.new(),
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        mod_ph: 0.0, mod_inc: 0.00001, mod_amp: 10.0,
+        duck_env: 0.0, duck_atk: 0.002, duck_rel: 0.0001, duck_min_g: 1.0,
+        frz_tgt: 0.0, frz_cur: 0.0, frz_a: 0.001,
+        width_tgt: 1.0, width_cur: 1.0,
+        mix_tgt: 0.45, mix_cur: 0.45, sm_a: 0.002,
+        ready: false,
+    }
+    blv_recalc(mut e)
+    blv_snap(mut e)
+    e
+}
+
+/// Updates reverb parameters live without allocating or clearing the tail.
+@budget(max_heap_allocs: 0)
+pub fn BloomReverb.set_spec(mut e: BloomReverb, spec: BloomReverbSpec) {
+    e.spec = spec
+    blv_recalc(mut e)
+}
+
+/// Returns the current [[BloomReverbSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn BloomReverb.spec(e: BloomReverb) -> BloomReverbSpec {
+    e.spec
+}
+
+impl Module for BloomReverb {
+    fn prepare(mut e: BloomReverb, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.pre_l.prepare(spec.rate, BLV_MAX_BLOOM_S)
+        e.pre_r.prepare(spec.rate, BLV_MAX_BLOOM_S)
+        for k in 0..BLV_APS {
+            e.ap_l[k].prepare(spec.rate, BLV_MAX_AP_S)
+            e.ap_r[k].prepare(spec.rate, BLV_MAX_AP_S)
+        }
+        for k in 0..BLV_LINES {
+            e.fdn[k].prepare(spec.rate, BLV_MAX_FDN_S)
+        }
+        e.dc_l.prepare(spec.rate, 18.0)
+        e.dc_r.prepare(spec.rate, 18.0)
+        e.ready = true
+        blv_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: BloomReverb, _seed: u64) {
+        e.pre_l.reset(); e.pre_r.reset()
+        for k in 0..BLV_APS { e.ap_l[k].reset(); e.ap_r[k].reset() }
+        for k in 0..BLV_LINES { e.fdn[k].reset(); e.damp[k].reset() }
+        e.hp_in_l.reset(); e.hp_in_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.mod_ph = 0.0
+        e.duck_env = 0.0
+        blv_snap(mut e)
+    }
+
+    fn describe(e: BloomReverb, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "bloom_ms", label: "Bloom", lo: 20.0, hi: 1200.0, nominal: s.bloom_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "decay_s", label: "Decay", lo: 0.8, hi: 40.0, nominal: s.decay_s, scale: .Log, unit: .Sec, role: .Mix })
+        rows.push(ParamDesc { key: "size", label: "Size", lo: 0.25, hi: 1.5, nominal: s.size, role: .Mix })
+        rows.push(ParamDesc { key: "mod_depth", label: "Mod Depth", lo: 0.0, hi: 1.0, nominal: s.mod_depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mod_rate_hz", label: "Mod Rate", lo: 0.05, hi: 3.0, nominal: s.mod_rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "low_cut_hz", label: "Low Cut", lo: 20.0, hi: 600.0, nominal: s.low_cut_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_damp_hz", label: "HF Damp", lo: 800.0, hi: 18000.0, nominal: s.high_damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "duck_db", label: "Duck", lo: 0.0, hi: 24.0, nominal: s.duck_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 1.5, nominal: s.width, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "freeze", label: "Freeze", lo: 0.0, hi: 1.0, nominal: if s.freeze { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: BloomReverb, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.bloom_ms = v[0]; s.decay_s = v[1]; s.size = v[2]
+        s.mod_depth = v[3]; s.mod_rate_hz = v[4]
+        s.low_cut_hz = v[5]; s.high_damp_hz = v[6]
+        s.duck_db = v[7]; s.width = v[8]; s.mix = v[9]
+        s.freeze = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for BloomReverb {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: BloomReverb, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_in_l.flush(); e.hp_in_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+            for k in 0..BLV_LINES { e.damp[k].flush() }
+            e.duck_env = cl_flush_f32(e.duck_env)
+        }
+
+        let sa = e.sm_a
+        let fa = e.frz_a
+        let mtgt = e.mix_tgt
+        let wtgt = e.width_tgt
+        let ftgt = e.frz_tgt
+        let m_inc = e.mod_inc
+        let m_amp = e.mod_amp
+        let d_min = e.duck_min_g
+        let d_atk = e.duck_atk
+        let d_rel = e.duck_rel
+        let bypass = e.spec.bypass
+        let off_a = std.simd.f32x4.from_array([0.0, 0.125, 0.25, 0.375])
+        let off_b = std.simd.f32x4.from_array([0.5, 0.625, 0.75, 0.875])
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let cl = clamp_f32(xl, -BLV_IN_CLAMP, BLV_IN_CLAMP)
+            let cr = clamp_f32(xr, -BLV_IN_CLAMP, BLV_IN_CLAMP)
+
+            e.frz_cur = e.frz_cur + fa * (ftgt - e.frz_cur)
+            e.width_cur = e.width_cur + sa * (wtgt - e.width_cur)
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+
+            let pk = std.f32.max(cl.abs(), cr.abs())
+            let da = if pk > e.duck_env { d_atk } else { d_rel }
+            e.duck_env = e.duck_env + da * (pk - e.duck_env)
+
+            let hl = e.hp_in_l.step_hp(cl)
+            let hr = e.hp_in_r.step_hp(cr)
+            e.pre_l.write(hl)
+            e.pre_r.write(hr)
+
+            // Rising-weight 6-tap pre-bloom dissolves sharp transients into a slow swell.
+            let sl: f32 = 0.0
+            let sr_s: f32 = 0.0
+            for t in 0..BLV_TAPS {
+                let tl = e.tap_len[t]
+                let w = BLV_TAP_W[t]
+                let sgn = if (t & 1) == 0 { w } else { -w }
+                sl = sl + e.pre_l.read_int(tl) * w
+                sr_s = sr_s + e.pre_r.read_int(tl) * sgn
+            }
+
+            // 4-stage cascaded allpass input diffusion.
+            let dl_in = sl * 0.65
+            let dr_in = sr_s * 0.65
+            dl_in = blv_ap_step(mut e.ap_l[0], e.ap_len_l[0], 0.66, dl_in)
+            dl_in = blv_ap_step(mut e.ap_l[1], e.ap_len_l[1], 0.64, dl_in)
+            dl_in = blv_ap_step(mut e.ap_l[2], e.ap_len_l[2], 0.62, dl_in)
+            dl_in = blv_ap_step(mut e.ap_l[3], e.ap_len_l[3], 0.60, dl_in)
+            dr_in = blv_ap_step(mut e.ap_r[0], e.ap_len_r[0], 0.66, dr_in)
+            dr_in = blv_ap_step(mut e.ap_r[1], e.ap_len_r[1], 0.64, dr_in)
+            dr_in = blv_ap_step(mut e.ap_r[2], e.ap_len_r[2], 0.62, dr_in)
+            dr_in = blv_ap_step(mut e.ap_r[3], e.ap_len_r[3], 0.60, dr_in)
+
+            let frz = e.frz_cur
+            let in_g = 1.0 - frz
+            let inj_l = dl_in * in_g
+            let inj_r = dr_in * in_g
+
+            let ph = e.mod_ph
+            let ph_v = std.simd.f32x4.splat(ph)
+            let ma = std.simd.f32x4.to_array(fast_sin01_x4(ph_v + off_a))
+            let mb = std.simd.f32x4.to_array(fast_sin01_x4(ph_v + off_b))
+            let nph = ph + m_inc
+            e.mod_ph = if nph >= 1.0 { nph - 1.0 } else { nph }
+
+            let r_v: [f32; 8] = [0.0; 8]
+            for k in 0..BLV_LINES {
+                let mv = if k < 4 { ma[k] } else { mb[k - 4] }
+                let raw = e.fdn[k].read_lin(e.fdn_base[k] + mv * m_amp)
+                let lp = e.damp[k].step_lp(raw)
+                // In freeze mode, gently bypass HF damping and hold just below unity.
+                let flt = lp + frz * (raw - lp) * 0.92
+                let gk = e.fdn_g[k] + frz * (0.9996 - e.fdn_g[k])
+                r_v[k] = flt * gk
+            }
+
+            // Orthogonal 8x8 Walsh-Hadamard transform (3 butterfly stages).
+            let a0 = r_v[0] + r_v[1]; let a1 = r_v[0] - r_v[1]
+            let a2 = r_v[2] + r_v[3]; let a3 = r_v[2] - r_v[3]
+            let a4 = r_v[4] + r_v[5]; let a5 = r_v[4] - r_v[5]
+            let a6 = r_v[6] + r_v[7]; let a7 = r_v[6] - r_v[7]
+
+            let b0 = a0 + a2; let b1 = a1 + a3; let b2 = a0 - a2; let b3 = a1 - a3
+            let b4 = a4 + a6; let b5 = a5 + a7; let b6 = a4 - a6; let b7 = a5 - a7
+
+            let h0 = (b0 + b4) * BLV_WHT_SCALE
+            let h1 = (b1 + b5) * BLV_WHT_SCALE
+            let h2 = (b2 + b6) * BLV_WHT_SCALE
+            let h3 = (b3 + b7) * BLV_WHT_SCALE
+            let h4 = (b0 - b4) * BLV_WHT_SCALE
+            let h5 = (b1 - b5) * BLV_WHT_SCALE
+            let h6 = (b2 - b6) * BLV_WHT_SCALE
+            let h7 = (b3 - b7) * BLV_WHT_SCALE
+
+            // Soft-bounded write prevents runaway during freeze or huge input spikes.
+            e.fdn[0].write(clamp_f32(h0 + inj_l, -4.0, 4.0) + DENORM_BIAS)
+            e.fdn[1].write(clamp_f32(h1 + inj_r, -4.0, 4.0) + DENORM_BIAS)
+            e.fdn[2].write(clamp_f32(h2 + inj_l * 0.7, -4.0, 4.0) + DENORM_BIAS)
+            e.fdn[3].write(clamp_f32(h3 - inj_r * 0.7, -4.0, 4.0) + DENORM_BIAS)
+            e.fdn[4].write(clamp_f32(h4 - inj_l * 0.5, -4.0, 4.0) + DENORM_BIAS)
+            e.fdn[5].write(clamp_f32(h5 + inj_r * 0.5, -4.0, 4.0) + DENORM_BIAS)
+            e.fdn[6].write(clamp_f32(h6 + inj_r * 0.35, -4.0, 4.0) + DENORM_BIAS)
+            e.fdn[7].write(clamp_f32(h7 - inj_l * 0.35, -4.0, 4.0) + DENORM_BIAS)
+
+            let raw_l = 0.45 * (r_v[0] + r_v[2] - r_v[4] + r_v[6]) + 0.18 * (r_v[1] - r_v[5])
+            let raw_r = 0.45 * (r_v[1] + r_v[3] - r_v[5] + r_v[7]) + 0.18 * (r_v[0] - r_v[4])
+            let out_l = e.dc_l.step(raw_l)
+            let out_r = e.dc_r.step(raw_r)
+
+            let mid = 0.5 * (out_l + out_r)
+            let side = 0.5 * (out_l - out_r) * e.width_cur
+
+            let duck_g: f32 = 1.0
+            if d_min < 0.9999 && e.duck_env > BLV_DUCK_THRESH {
+                let u = clamp_f32((e.duck_env - BLV_DUCK_THRESH) / 0.25, 0.0, 1.0)
+                duck_g = 1.0 + u * (d_min - 1.0)
+            }
+            let wl = (mid + side) * duck_g
+            let wr = (mid - side) * duck_g
+
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: BloomReverb) -> u32 { 0u32 }
+    fn tail_s(e: BloomReverb) -> f32 {
+        let b = peq_san_f32(e.spec.bloom_ms, 320.0, 20.0, 1200.0) * 0.001
+        let d = peq_san_f32(e.spec.decay_s, 6.0, 0.8, 40.0)
+        b + d
+    }
+}
