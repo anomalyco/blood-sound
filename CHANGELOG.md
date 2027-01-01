@@ -4,7 +4,7 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
-Targets Blood `0.0.29`. Expands the catalog to 91 instruments across 11 families (81 in `Piece` and
+Targets Blood `0.0.29`. Expands the catalog to 92 instruments across 11 families (82 in `Piece` and
 10 `Score` synths), 10 drum kit styles (41 pieces), and 143 procedural SFX presets, with no sampled
 notes.
 
@@ -32,6 +32,11 @@ notes.
   parametric partial tables only). The other tone fields ring along at their own pitch whichever key
   is struck, `Pressure` lays the hand on the field, and the keys between the fields are built from
   their neighbors.
+- **Dan tranh:** `dan_tranh`, the Vietnamese zither with 16 steel strings on movable bridges, fitted
+  from CC0 1.0 recordings (13 of 16 strings, parametric tables only). Bends and the `Place` and
+  `Speed` lanes are its left hand, which presses the ringing string behind the bridge, so the shake
+  only ever raises the pitch (`StruckSpec.press_cents`). `hit_lab struck` can follow strings that
+  start far too sharp (`--glide`) and keep the other strings that ring along (`--along`).
 - **Studio-grade pianos, keys, organs, guitars, bass, and amps (#11):** additive engines alongside
   the existing `0.1.0` catalog defaults: `StudioFeltUpright`, `StudioModalGrand`,
   `StudioWaveguideGrand`, `FeltGrand`, opt-in `FastJazzGrand`, `TinePiano`, `ReedPiano`,

@@ -16,7 +16,7 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 91 instruments, and
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 92 instruments, and
    `./scripts/sounds sfx --list --json` lists the 143 procedural SFX presets.
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
@@ -48,7 +48,7 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 81 of the 91 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
+`Piece` accepts 82 of the 92 catalog IDs. `analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`,
 `braam`, `modal_wood`, `modal_metal`, `modal_glass` and `swell` are `Score` synths. `catalog_render`
 rejects them with an error pointing to `render_instrument_notes`.
 
@@ -66,6 +66,7 @@ Four lanes shape a note after it starts. Values run from 0 to 1.
 | Horns and saxes | Loudness | Growl above 0.5 | Vibrato depth |
 | Bowed cello, rubbed and brushed bodies | Loudness | Hand or bow speed | Vibrato depth |
 | Plucked strings and basses | Palm mute | Varies | Varies |
+| `dan_tranh` | Hand damping | Speed of the left-hand shake | Depth of the shake, up to 3 semitones above the string |
 | `tonewheel_organ` | Swell pedal | Rotary speaker, slow to fast | Not used |
 | `bagpipe` | Bag squeeze around 0.5, mostly pitch | Not used | Finger vibrato depth |
 | Voices (`choir_*`, `solo_singer`, `throat_singer`, `vocal_tract`) | Loudness (defaults to velocity) | Vibrato depth (fry above 0.7 on `vocal_tract`) | Vowel morph `Ah..Mm` (overtone on `throat_singer`) |

@@ -20,7 +20,7 @@ result and draw it as a PNG without playing it.
 
 ## What's inside
 
-- **Instruments.** 91 catalog entries in 11 families (7 pianos, 20 strings, 10 horns, 10 voices,
+- **Instruments.** 92 catalog entries in 11 families (7 pianos, 21 strings, 10 horns, 10 voices,
   9 woodwinds, 11 mallets, 6 keys and organs, 10 synths, 8 hybrids, plates and found objects), plus
   standalone studio-grade piano, key, organ, guitar, bass and texture engines, and 41 drum pieces in
   10 styles.
@@ -57,7 +57,7 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 91 instruments and 10 kits
+./scripts/sounds instruments                                     # 92 instruments and 10 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
 ./scripts/sounds drums --list                                    # 41 pieces, 10 styles
 ./scripts/sounds sfx --list                                      # 143 procedural SFX presets
