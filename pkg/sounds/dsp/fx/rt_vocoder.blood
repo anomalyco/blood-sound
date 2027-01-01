@@ -1,0 +1,442 @@
+/// Real-time zero-allocation channel vocoder (`LiveVocoder`, `LiveVocoderSpec`, `CarrierMode`).
+/// Pre-allocates 24 `RateSvf` analysis/synthesis bands (selectable 8, 16, or 24), band-limited
+/// PolyBLEP internal carriers (saw, pulse, chord, noise) or external sidechain `key`, formant
+/// shifting, and HF unvoiced/sibilance noise injection with zero latency
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RVC_MAX_BANDS: u64 = 24
+priv const RVC_LO_HZ: f64 = 100.0
+priv const RVC_HI_HZ: f64 = 8500.0
+priv const RVC_SIB_HZ: f32 = 4500.0
+
+/// Carrier source for [[LiveVocoder]].
+@derive(Copy, Eq, Show)
+pub enum CarrierMode {
+    /// Band-limited PolyBLEP sawtooth (subtle stereo detune with `stereo_spread`).
+    Saw
+    /// Band-limited PolyBLEP square/pulse wave.
+    Pulse
+    /// Open 4-voice power-fifth chord (root, +7, +12, +19 st).
+    ChordFifth
+    /// Rich 4-voice minor-seventh saw chord (root, +3, +7, +10 st).
+    ChordMin7
+    /// Rich 4-voice major-seventh saw chord (root, +4, +7, +11 st).
+    ChordMaj7
+    /// Stereo white noise (whisper/breath vocoder).
+    Noise
+    /// External stereo sidechain supplied through `Effect.process`'s `key` block.
+    Sidechain
+}
+
+/// Configuration for [[LiveVocoder]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveVocoderSpec {
+    /// Internal carrier fundamental frequency in Hz (`20..=2000`).
+    pub carrier_hz: f32 = 110.0
+    /// Synthesis filterbank formant shift in semitones (`-12..=+12`).
+    pub formant_shift_st: f32 = 0.0
+    /// Unvoiced/sibilance HF noise injection in `0..=1` for crisp consonants.
+    pub unvoiced_mix: f32 = 0.35
+    /// Envelope-follower attack time in ms (`0.2..=100`).
+    pub attack_ms: f32 = 3.0
+    /// Envelope-follower release time in ms (`2..=500`).
+    pub release_ms: f32 = 25.0
+    /// Bandpass filter Q (`1..=20`).
+    pub bandwidth_q: f32 = 6.0
+    /// Alternating odd/even band stereo spread in `0..=1`.
+    pub stereo_spread: f32 = 0.4
+    /// Dry/wet blend in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Carrier source mode.
+    pub carrier: CarrierMode = .Saw
+    /// Active band count; snapped to `8`, `16`, or `24`.
+    pub bands: u8 = 16u8
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Intelligible 16-band vocal sawtooth vocoder preset.
+pub fn LiveVocoderSpec.vocal() -> LiveVocoderSpec {
+    LiveVocoderSpec {
+        carrier: .Saw, bands: 16u8, carrier_hz: 110.0,
+        unvoiced_mix: 0.4, attack_ms: 2.5, release_ms: 22.0,
+        bandwidth_q: 6.0, stereo_spread: 0.45, mix: 1.0,
+    }
+}
+
+/// Lush 24-band minor-seventh chord vocoder preset.
+pub fn LiveVocoderSpec.chord() -> LiveVocoderSpec {
+    LiveVocoderSpec {
+        carrier: .ChordMin7, bands: 24u8, carrier_hz: 130.81,
+        unvoiced_mix: 0.3, attack_ms: 4.0, release_ms: 40.0,
+        bandwidth_q: 7.5, stereo_spread: 0.75, mix: 1.0,
+    }
+}
+
+/// Crisp 16-band external-sidechain vocoder preset.
+pub fn LiveVocoderSpec.sidechain() -> LiveVocoderSpec {
+    LiveVocoderSpec {
+        carrier: .Sidechain, bands: 16u8,
+        unvoiced_mix: 0.35, attack_ms: 2.5, release_ms: 25.0,
+        bandwidth_q: 6.0, stereo_spread: 0.5, mix: 1.0,
+    }
+}
+
+/// Zero-latency 8/16/24-band real-time channel vocoder (`Module` + `Effect`).
+pub struct LiveVocoder {
+    priv spec: LiveVocoderSpec
+    priv rate: SampleRate
+    priv n_bands: u64
+    priv mod_bp: [RateSvf; 24]
+    priv car_l: [RateSvf; 24]
+    priv car_r: [RateSvf; 24]
+    priv env: [f32; 24]
+    priv pan_l: [f32; 24]
+    priv pan_r: [f32; 24]
+    priv sib_mod: RateSvf
+    priv sib_ns_l: RateSvf
+    priv sib_ns_r: RateSvf
+    priv hf_env: f32
+    priv full_env: f32
+    priv ph_l: [f64; 4]
+    priv ph_r: [f64; 4]
+    priv inc_l: [f64; 4]
+    priv inc_r: [f64; 4]
+    priv rng_l: u64
+    priv rng_r: u64
+    priv inv_q: f32
+    priv makeup: f32
+    priv a_att: f32
+    priv a_rel: f32
+    priv a_sib: f32
+    priv unvoiced: f32
+    priv mix: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rvc_polyblep(t: f64, dt: f64) -> f64 {
+    if !(dt > 0.0) { return 0.0 }
+    if t < dt {
+        let u = t / dt
+        u + u - u * u - 1.0
+    } else if t > 1.0 - dt {
+        let u = (t - 1.0) / dt
+        u * u + u + u + 1.0
+    } else {
+        0.0
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rvc_saw(t: f64, dt: f64) -> f32 {
+    (2.0 * t - 1.0 - rvc_polyblep(t, dt)).to_f32()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rvc_pulse(t: f64, dt: f64) -> f32 {
+    let raw = if t < 0.5 { 1.0 } else { -1.0 }
+    let t2 = if t + 0.5 >= 1.0 { t - 0.5 } else { t + 0.5 }
+    (raw + rvc_polyblep(t, dt) - rvc_polyblep(t2, dt)).to_f32()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rvc_adv(ph: f64, inc: f64) -> f64 {
+    let p = ph + inc
+    if p >= 1.0 { p - std.f64.floor(p) } else { p }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rvc_snap_bands(b: u8) -> u64 {
+    if b <= 10u8 { 8 } else if b <= 20u8 { 16 } else { 24 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rvc_recalc(mut e: LiveVocoder) {
+    let sr = e.rate.hz()
+    let nyq = sr * 0.44
+    let nb = rvc_snap_bands(e.spec.bands)
+    e.n_bands = nb
+    let q = peq_san_f32(e.spec.bandwidth_q, 6.0, 1.0, 20.0)
+    e.inv_q = 1.0 / q
+    let shift_st = peq_san_f32(e.spec.formant_shift_st, 0.0, -12.0, 12.0)
+    let shift = fast_exp2(shift_st * (1.0 / 12.0)).to_f64()
+    let hi_hz = std.f64.max(RVC_LO_HZ * 2.0, std.f64.min(RVC_HI_HZ, nyq))
+    let ratio = hi_hz / RVC_LO_HZ
+    let denom = (nb - 1).to_f64()
+    let spread = peq_san_f32(e.spec.stereo_spread, 0.4, 0.0, 1.0)
+    for b in 0..nb {
+        let f_mod = RVC_LO_HZ * std.f64.pow(ratio, b.to_f64() / denom)
+        let f_car = clamp_f64(f_mod * shift, 60.0, nyq)
+        e.mod_bp[b].set(e.rate, f_mod.to_f32(), q)
+        e.car_l[b].set(e.rate, f_car.to_f32(), q)
+        e.car_r[b].set(e.rate, f_car.to_f32(), q)
+        let sgn: f32 = if (b & 1) == 0 { -1.0 } else { 1.0 }
+        let (pl, pr) = equal_power_pan(sgn * spread * 0.7)
+        e.pan_l[b] = pl
+        e.pan_r[b] = pr
+    }
+    let sib_fc = std.f32.min(RVC_SIB_HZ, (sr * 0.36).to_f32())
+    e.sib_mod.set(e.rate, sib_fc, 0.70710678)
+    e.sib_ns_l.set(e.rate, sib_fc, 0.70710678)
+    e.sib_ns_r.set(e.rate, sib_fc, 0.70710678)
+
+    let base_hz = peq_san_f32(e.spec.carrier_hz, 110.0, 20.0, std.f32.min(2000.0, (sr * 0.4).to_f32())).to_f64()
+    let semis: [f32; 4] = match e.spec.carrier {
+        .ChordFifth => [0.0, 7.0, 12.0, 19.0]
+        .ChordMin7 => [0.0, 3.0, 7.0, 10.0]
+        .ChordMaj7 => [0.0, 4.0, 7.0, 11.0]
+        _ => [0.0, 0.0, 0.0, 0.0]
+    }
+    let det = 0.002 * spread.to_f64()
+    for v in 0..4 {
+        let fv = base_hz * fast_exp2(semis[v] * (1.0 / 12.0)).to_f64()
+        let fl = clamp_f64(fv * (1.0 - det), 10.0, sr * 0.45)
+        let fr = clamp_f64(fv * (1.0 + det), 10.0, sr * 0.45)
+        e.inc_l[v] = fl / sr
+        e.inc_r[v] = fr / sr
+    }
+    e.makeup = (3.2 * std.f64.sqrt(q.to_f64() / nb.to_f64())).to_f32()
+    e.a_att = e.rate.smooth_alpha(peq_san_f32(e.spec.attack_ms, 3.0, 0.2, 100.0), 1)
+    e.a_rel = e.rate.smooth_alpha(peq_san_f32(e.spec.release_ms, 25.0, 2.0, 500.0), 1)
+    e.a_sib = e.rate.smooth_alpha(4.0, 1)
+    e.unvoiced = peq_san_f32(e.spec.unvoiced_mix, 0.35, 0.0, 1.0)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rvc_step_carrier(mut e: LiveVocoder, kl: f32, kr: f32) -> (f32, f32) {
+    match e.spec.carrier {
+        .Saw => {
+            let l = rvc_saw(e.ph_l[0], e.inc_l[0])
+            let r = rvc_saw(e.ph_r[0], e.inc_r[0])
+            e.ph_l[0] = rvc_adv(e.ph_l[0], e.inc_l[0])
+            e.ph_r[0] = rvc_adv(e.ph_r[0], e.inc_r[0])
+            (l, r)
+        }
+        .Pulse => {
+            let l = rvc_pulse(e.ph_l[0], e.inc_l[0])
+            let r = rvc_pulse(e.ph_r[0], e.inc_r[0])
+            e.ph_l[0] = rvc_adv(e.ph_l[0], e.inc_l[0])
+            e.ph_r[0] = rvc_adv(e.ph_r[0], e.inc_r[0])
+            (l, r)
+        }
+        .ChordFifth | .ChordMin7 | .ChordMaj7 => {
+            let sl: f32 = 0.0
+            let sr: f32 = 0.0
+            for v in 0..4 {
+                sl += rvc_saw(e.ph_l[v], e.inc_l[v])
+                sr += rvc_saw(e.ph_r[v], e.inc_r[v])
+                e.ph_l[v] = rvc_adv(e.ph_l[v], e.inc_l[v])
+                e.ph_r[v] = rvc_adv(e.ph_r[v], e.inc_r[v])
+            }
+            (sl * 0.45, sr * 0.45)
+        }
+        .Noise => (rng_bipolar(mut e.rng_l), rng_bipolar(mut e.rng_r))
+        .Sidechain => (kl, kr)
+    }
+}
+
+/// Creates a [[LiveVocoder]] from `spec` (call `prepare` before `process`).
+pub fn LiveVocoder.new(spec: LiveVocoderSpec) -> LiveVocoder {
+    let s = RateSvf.new()
+    let e = LiveVocoder {
+        spec,
+        rate: SampleRate.studio(),
+        n_bands: 16,
+        mod_bp: [s; 24],
+        car_l: [s; 24],
+        car_r: [s; 24],
+        env: [0.0; 24],
+        pan_l: [1.0; 24],
+        pan_r: [1.0; 24],
+        sib_mod: s,
+        sib_ns_l: s,
+        sib_ns_r: s,
+        hf_env: 0.0,
+        full_env: 0.0,
+        ph_l: [0.0; 4],
+        ph_r: [0.0; 4],
+        inc_l: [0.0; 4],
+        inc_r: [0.0; 4],
+        rng_l: 0x1357_9BDF_2468_ACE0u64,
+        rng_r: 0xFDB9_7531_ECA8_6420u64,
+        inv_q: 1.0 / 6.0,
+        makeup: 2.0,
+        a_att: 0.007,
+        a_rel: 0.001,
+        a_sib: 0.005,
+        unvoiced: 0.35,
+        mix: 1.0,
+    }
+    rvc_recalc(mut e)
+    e
+}
+
+/// Updates vocoder parameters live without reallocating or resetting oscillator/filter state.
+@budget(max_heap_allocs: 0)
+pub fn LiveVocoder.set_spec(mut e: LiveVocoder, spec: LiveVocoderSpec) {
+    e.spec = spec
+    rvc_recalc(mut e)
+}
+
+/// Returns the current [[LiveVocoderSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveVocoder.spec(e: LiveVocoder) -> LiveVocoderSpec {
+    e.spec
+}
+
+impl Module for LiveVocoder {
+    fn prepare(mut e: LiveVocoder, spec: StreamSpec) {
+        e.rate = spec.rate
+        rvc_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveVocoder, seed: u64) {
+        for b in 0..RVC_MAX_BANDS {
+            e.mod_bp[b].reset()
+            e.car_l[b].reset()
+            e.car_r[b].reset()
+            e.env[b] = 0.0
+        }
+        e.sib_mod.reset()
+        e.sib_ns_l.reset()
+        e.sib_ns_r.reset()
+        e.hf_env = 0.0
+        e.full_env = 0.0
+        e.ph_l = [0.0; 4]
+        e.ph_r = [0.0; 4]
+        e.rng_l = hash_event_seed(seed, 17u32, 1u32)
+        e.rng_r = hash_event_seed(seed, 17u32, 2u32)
+    }
+
+    fn describe(e: LiveVocoder, mut rows: Vec<ParamDesc>) {
+        let cm: f32 = match e.spec.carrier {
+            .Saw => 0.0
+            .Pulse => 1.0
+            .ChordFifth => 2.0
+            .ChordMin7 => 3.0
+            .ChordMaj7 => 4.0
+            .Noise => 5.0
+            .Sidechain => 6.0
+        }
+        rows.push(ParamDesc { key: "carrier", label: "Carrier", lo: 0.0, hi: 6.0, nominal: cm, scale: .Choice, choices: "Saw|Pulse|Fifth|Min7|Maj7|Noise|Sidechain", role: .Mix })
+        rows.push(ParamDesc { key: "bands", label: "Bands", lo: 8.0, hi: 24.0, nominal: e.spec.bands.to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "carrier_hz", label: "Carrier Freq", lo: 20.0, hi: 2000.0, nominal: e.spec.carrier_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "formant_shift_st", label: "Formant", lo: -12.0, hi: 12.0, nominal: e.spec.formant_shift_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "unvoiced_mix", label: "Unvoiced", lo: 0.0, hi: 1.0, nominal: e.spec.unvoiced_mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.2, hi: 100.0, nominal: e.spec.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 2.0, hi: 500.0, nominal: e.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "bandwidth_q", label: "Bandwidth Q", lo: 1.0, hi: 20.0, nominal: e.spec.bandwidth_q, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_spread", label: "Spread", lo: 0.0, hi: 1.0, nominal: e.spec.stereo_spread, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveVocoder, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        let ci = clamp_f32(std.f32.floor(v[0] + 0.5), 0.0, 6.0).to_u64()
+        s.carrier = match ci {
+            0 => .Saw
+            1 => .Pulse
+            2 => .ChordFifth
+            3 => .ChordMin7
+            4 => .ChordMaj7
+            5 => .Noise
+            _ => .Sidechain
+        }
+        s.bands = rvc_snap_bands(clamp_f32(std.f32.floor(v[1] + 0.5), 8.0, 24.0).to_u64().to_u8()).to_u8()
+        s.carrier_hz = v[2]; s.formant_shift_st = v[3]; s.unvoiced_mix = v[4]
+        s.attack_ms = v[5]; s.release_ms = v[6]; s.bandwidth_q = v[7]
+        s.stereo_spread = v[8]; s.mix = v[9]; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveVocoder {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveVocoder, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        let nb = e.n_bands
+        if lo == 0 {
+            for b in 0..nb {
+                e.mod_bp[b].flush()
+                e.car_l[b].flush()
+                e.car_r[b].flush()
+                e.env[b] = denorm_guard(e.env[b])
+            }
+            e.sib_mod.flush()
+            e.sib_ns_l.flush()
+            e.sib_ns_r.flush()
+            e.hf_env = denorm_guard(e.hf_env)
+            e.full_env = denorm_guard(e.full_env)
+        }
+        let inv_q = e.inv_q
+        let aa = e.a_att
+        let ar = e.a_rel
+        let asib = e.a_sib
+        let mk = e.makeup
+        let uv = e.unvoiced
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let kl = if std.f32.is_finite(key.l[i]) { key.l[i] } else { 0.0 }
+            let kr = if std.f32.is_finite(key.r[i]) { key.r[i] } else { 0.0 }
+            let mod_m = 0.5 * (xl + xr)
+            let (cl, cr) = rvc_step_carrier(mut e, kl, kr)
+            let sl: f32 = 0.0
+            let sr: f32 = 0.0
+            for b in 0..nb {
+                let mb = (e.mod_bp[b].step_bp(mod_m) * inv_q).abs()
+                let prev = e.env[b]
+                let a = if mb > prev { aa } else { ar }
+                let ev = prev + a * (mb - prev)
+                e.env[b] = ev
+                let bl = e.car_l[b].step_bp(cl) * inv_q
+                let br = e.car_r[b].step_bp(cr) * inv_q
+                sl += bl * ev * e.pan_l[b]
+                sr += br * ev * e.pan_r[b]
+            }
+            let wl = sl * mk
+            let wr = sr * mk
+            if uv > 0.0 {
+                let hf = e.sib_mod.step_hp(mod_m).abs()
+                e.hf_env = e.hf_env + asib * (hf - e.hf_env)
+                e.full_env = e.full_env + asib * (mod_m.abs() - e.full_env)
+                let sib_ratio = clamp_f32((e.hf_env / (e.full_env + 1.0e-5) - 0.2) * 2.0, 0.0, 1.0)
+                let nl = e.sib_ns_l.step_hp(rng_bipolar(mut e.rng_l))
+                let nr = e.sib_ns_r.step_hp(rng_bipolar(mut e.rng_r))
+                let ng = uv * sib_ratio * e.hf_env * 1.4
+                wl = wl + nl * ng
+                wr = wr + nr * ng
+            }
+            if pass {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else if mix >= 1.0 {
+                io.l[i] = arr_flush_out(wl)
+                io.r[i] = arr_flush_out(wr)
+            } else {
+                io.l[i] = arr_flush_out(xl * dry_g + wl * mix)
+                io.r[i] = arr_flush_out(xr * dry_g + wr * mix)
+            }
+        }
+    }
+
+    fn latency(_e: LiveVocoder) -> u32 { 0u32 }
+    fn tail_s(_e: LiveVocoder) -> f32 { 0.05 }
+}
