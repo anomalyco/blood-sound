@@ -139,5 +139,5 @@ For a loop, use `sounds.LoopSpec.bars(groove.grid, 4u32, 2u32)` with `Score.boun
 reverb tail back onto the start. Then run `./scripts/sounds loop-verify` on the file.
 
 In `examples/`, `sounds_examples.runner.render_example` does the bounce, WAV and QA report for a
-`Score` in one call. [bgrep_groove.blood](../../../examples/scores/bgrep_groove.blood) shows a
-complete cue, and [dsl_demo.blood](../../../examples/scores/dsl_demo.blood) shows a complete `Piece`.
+`Score` in one call. [bgrep_groove.blood](https://github.com/anomalyco/blood-sound/blob/main/examples/scores/bgrep_groove.blood) shows a
+complete cue, and [dsl_demo.blood](https://github.com/anomalyco/blood-sound/blob/main/examples/scores/dsl_demo.blood) shows a complete `Piece`.
