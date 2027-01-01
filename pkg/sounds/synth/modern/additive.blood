@@ -233,6 +233,14 @@ priv struct AdvVoice {
     last_r: f32 = 0.0
 }
 
+priv struct AdvTables {
+    log2_k: [f32; 64] = [0.0; 64], prof_a: [f32; 64] = [0.0; 64], prof_b: [f32; 64] = [0.0; 64], stretch: [f32; 64] = [1.0; 64]
+    pa: AdditiveProfile = .Saw, pb: AdditiveProfile = .Saw, inh: f32 = -1.0, ready: bool = false
+}
+
+@derive(Copy)
+priv struct AdvRunConfig { dt: f32, pitch_ratio: f32, me_amt: f32, vs: f32, lo: u64, hi: u64 }
+
 /// 8-voice, 64-partial SIMD spectral-morph additive synthesizer.
 pub struct AdditiveSynth {
     priv spec: AdditiveSpec
@@ -257,6 +265,7 @@ pub struct AdditiveSynth {
     priv last_phys: [f32; 8] = [0.0; 8]
     priv touched: bool = false
     priv pending_sync: bool = false
+    priv tbl: AdvTables = AdvTables {}
 }
 
 @budget(max_heap_allocs: 0)
@@ -329,6 +338,7 @@ priv fn adv_prepare_impl(mut s: AdditiveSynth, spec: StreamSpec) {
     s.dc_r.prepare(spec.rate, 12.0)
     s.spill_mul = fast_exp(-1.0 / std.num.max(1.0, 0.004 * spec.rate.hz_f32()))
     s.table.prepare(spec.rate)
+    adv_ensure_tables(mut s)
     adv_reset_impl(mut s, spec.seed)
 }
 
@@ -435,133 +445,145 @@ priv struct AdvCtrlState {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn adv_refresh_partials(mut v: AdvVoice, sp: AdditiveSpec, cs_in: AdvCtrlState) {
-    let inh = clamp_f32(sp.inharmonicity, 0.0, 1.0)
-    let b_stiff = inh * inh * 0.012
+priv fn adv_ensure_tables(mut s: AdditiveSynth) {
+    let pa = s.spec.profile_a; let pb = s.spec.profile_b; let inh = clamp_f32(s.spec.inharmonicity, 0.0, 1.0)
+    if !s.tbl.ready {
+        for idx in 0..64 { s.tbl.log2_k[idx] = std.f32.ln((idx + 1).to_f32()) * 1.44269504 }
+    }
+    if !s.tbl.ready || s.tbl.pa != pa || s.tbl.pb != pb {
+        for idx in 0..64 {
+            s.tbl.prof_a[idx] = adv_profile_amp(pa, idx + 1)
+            s.tbl.prof_b[idx] = adv_profile_amp(pb, idx + 1)
+        }
+        s.tbl.pa = pa; s.tbl.pb = pb
+    }
+    if !s.tbl.ready || s.tbl.inh != inh {
+        let b_stiff = inh * inh * 0.012
+        for idx in 0..64 {
+            let kf = (idx + 1).to_f32()
+            s.tbl.stretch[idx] = if b_stiff > 1.0e-7 { std.f32.sqrt(1.0 + b_stiff * kf * kf) } else { 1.0 }
+        }
+        s.tbl.inh = inh
+    }
+    s.tbl.ready = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn adv_refresh_partials(mut v: AdvVoice, sp: AdditiveSpec, tbl: AdvTables, cs_in: AdvCtrlState) {
     let oe = clamp_f32(sp.odd_even, -1.0, 1.0)
+    let oe_odd = 1.0 - mdc_max_f32(0.0, oe) * 0.82; let oe_even = 1.0 - mdc_max_f32(0.0, -oe) * 0.82
     let f_hz = mdc_safe_f32(sp.formant_hz, 120.0, 12000.0, 1200.0)
     let f_q = mdc_safe_f32(sp.formant_q, 0.3, 8.0, 1.5)
-    let f_amt = clamp_f32(sp.formant_amt, 0.0, 1.0)
+    let f_amt = clamp_f32(sp.formant_amt, 0.0, 1.0); let use_fm = f_amt > 1.0e-4
+    let f_base = 1.0 - f_amt * 0.55; let f_gain = f_amt * 1.35
     let skew = clamp_f32(sp.decay_skew, -1.0, 1.0)
     let drift_c = clamp_f32(sp.drift_cents, 0.0, 30.0)
+    let drift_mod = 0.65 + 0.35 * cs_in.drift_lfo
     let spr = clamp_f32(sp.spread, 0.0, 1.0) * 0.55
     let tilt_exp = cs_in.tilt_db * (1.0 / 6.0206)
     let inv_n = std.simd.f32x4.splat(1.0 / ADV_CTRL_LEN.to_f32())
-    let c15 = std.simd.f32x4.splat(1.5)
-    let c05 = std.simd.f32x4.splat(0.5)
-    let ns = v.note_s
-    let last_live: u64 = 0
+    let c15 = std.simd.f32x4.splat(1.5); let c05 = std.simd.f32x4.splat(0.5)
+    let zero = std.simd.f32x4.splat(0.0); let one = std.simd.f32x4.splat(1.0)
+    let lim = std.simd.f32x4.splat(0.45); let qtr = std.simd.f32x4.splat(0.25)
+    let ns = v.note_s; let last_live: u64 = 0
 
     for q in 0..ADV_QUADS {
-        // One Newton-Raphson step keeps quadrature oscillators on the unit circle (no sqrt, no fma).
         let r0 = v.re[q]; let i0 = v.im[q]
-        let r2 = r0 * r0 + i0 * i0
-        let inv_r = c15 - c05 * r2
-        v.re[q] = r0 * inv_r
-        v.im[q] = i0 * inv_r
-
-        let ca: [f32; 4] = [1.0; 4]
-        let sa: [f32; 4] = [0.0; 4]
-        let la: [f32; 4] = [0.0; 4]
-        let ra: [f32; 4] = [0.0; 4]
-        let any_live = false
+        let inv_r = c15 - c05 * (r0 * r0 + i0 * i0)
+        v.re[q] = r0 * inv_r; v.im[q] = i0 * inv_r
+        let nfa: [f32; 4] = [0.5; 4]; let la: [f32; 4] = [0.0; 4]; let ra: [f32; 4] = [0.0; 4]
+        let any_live = false; let any_nf = false
         for j in 0..4 {
-            let idx = q * 4 + j
-            let k = idx + 1
-            let kf = k.to_f32()
-            let stretch = if b_stiff > 1.0e-7 { std.f32.sqrt(1.0 + b_stiff * kf * kf) } else { 1.0 }
-            let dc = if k == 1 { v.det_k[idx] * drift_c * 0.25 } else { v.det_k[idx] * drift_c * (0.65 + 0.35 * cs_in.drift_lfo) }
-            let fk = cs_in.hz0 * kf * stretch * fast_exp2(dc * (1.0 / 1200.0))
+            let idx = q * 4 + j; let k = idx + 1; let kf = k.to_f32()
+            let dc = if k == 1 { v.det_k[idx] * drift_c * 0.25 } else { v.det_k[idx] * drift_c * drift_mod }
+            let fk = cs_in.hz0 * kf * tbl.stretch[idx] * fast_exp2(dc * (1.0 / 1200.0))
             let nf = fk * cs_in.dt
             if nf < 0.45 {
-                let nyq = mdc_nyq_taper(nf)
-                let pa = adv_profile_amp(sp.profile_a, k)
-                let pb = adv_profile_amp(sp.profile_b, k)
-                let a = pa + cs_in.morph * (pb - pa)
+                nfa[j] = nf; any_nf = true
+                let pa = tbl.prof_a[idx]; let a = pa + cs_in.morph * (tbl.prof_b[idx] - pa)
                 let odd = (k & 1) == 1
-                let oe_g = if k == 1 { 1.0 } else if odd { 1.0 - std.num.max(0.0, oe) * 0.82 } else { 1.0 - std.num.max(0.0, -oe) * 0.82 }
-                let log2_k = std.f32.ln(kf) * 1.44269504
+                let oe_g = if k == 1 { 1.0 } else if odd { oe_odd } else { oe_even }
+                let log2_k = tbl.log2_k[idx]
                 let tilt_g = fast_exp2(tilt_exp * log2_k)
-                let sk_g = if skew > 0.01 {
-                    fast_exp(-ns * skew * (kf - 1.0) * 0.55)
-                } else if skew < -0.01 {
-                    let rate_b = 1.0 / (0.04 + (-skew) * log2_k * 0.38)
-                    if k == 1 { 1.0 } else { 0.12 + 0.88 * (1.0 - fast_exp(-ns * rate_b)) }
+                let sk_g = if skew > 0.01 { mdc_exp_neg(-ns * skew * (kf - 1.0) * 0.55) }
+                    else if skew < -0.01 {
+                        if k == 1 { 1.0 } else { 0.12 + 0.88 * (1.0 - mdc_exp_neg(-ns * (1.0 / (0.04 + (-skew) * log2_k * 0.38)))) }
+                    } else { 1.0 }
+                let fm_g = if use_fm {
+                    let oct_d = std.f32.ln(mdc_max_f32(fk, 20.0) / f_hz) * 1.44269504 * f_q
+                    f_base + f_gain * mdc_exp_neg(-oct_d * oct_d)
                 } else { 1.0 }
-                let fm_g = if f_amt > 1.0e-4 {
-                    let oct_d = std.f32.ln(std.num.max(fk, 20.0) / f_hz) * 1.44269504 * f_q
-                    let bump = fast_exp(-oct_d * oct_d)
-                    (1.0 - f_amt * 0.55) + f_amt * 1.35 * bump
-                } else { 1.0 }
-                let amp = a * oe_g * tilt_g * sk_g * fm_g * nyq
+                let amp = a * oe_g * tilt_g * sk_g * fm_g * mdc_nyq_taper(nf)
                 if amp > 1.0e-6 {
                     any_live = true
                     let pan = if k == 1 { 0.0 } else if odd { -spr } else { spr }
-                    let p_scale = clamp_f32(log2_k * 0.25, 0.2, 1.0)
-                    let pn = pan * p_scale
-                    la[j] = amp * (1.0 - pn)
-                    ra[j] = amp * (1.0 + pn)
+                    let pn = pan * clamp_f32(log2_k * 0.25, 0.2, 1.0)
+                    la[j] = amp * (1.0 - pn); ra[j] = amp * (1.0 + pn)
                 }
-                ca[j] = mdc_cos01(nf)
-                sa[j] = fast_sin01(nf)
             }
         }
-        v.cs[q] = std.simd.f32x4.from_array(ca)
-        v.sn[q] = std.simd.f32x4.from_array(sa)
-        let tl = std.simd.f32x4.from_array(la)
-        let tr = std.simd.f32x4.from_array(ra)
-        v.dgl[q] = (tl - v.gl[q]) * inv_n
-        v.dgr[q] = (tr - v.gr[q]) * inv_n
-        let prev_l = std.simd.f32x4.reduce_add(std.simd.f32x4.max(v.gl[q], std.simd.f32x4.splat(0.0) - v.gl[q]))
+        if any_nf {
+            let nfv = std.simd.f32x4.from_array(nfa); let ok = nfv < lim
+            v.cs[q] = std.simd.f32x4.select(ok, mdc_sin01_unit_x4(nfv + qtr), one)
+            v.sn[q] = std.simd.f32x4.select(ok, mdc_sin01_unit_x4(nfv), zero)
+        } else { v.cs[q] = one; v.sn[q] = zero }
+        v.dgl[q] = (std.simd.f32x4.from_array(la) - v.gl[q]) * inv_n
+        v.dgr[q] = (std.simd.f32x4.from_array(ra) - v.gr[q]) * inv_n
+        let prev_l = std.simd.f32x4.reduce_add(std.simd.f32x4.max(v.gl[q], zero - v.gl[q]))
         if any_live || prev_l > 1.0e-6 { last_live = q + 1 }
     }
     v.active_quads = last_live
 }
 
-@inline
 @budget(max_heap_allocs: 0)
-priv fn adv_step_voice(mut v: AdvVoice, sp: AdditiveSpec, rate: SampleRate, pitch_ratio: f32) -> (f32, f32) {
-    let dt = rate.dt_f32()
-    let br = anp_ramp_tick(mut v.bright)
-    let pr = anp_ramp_tick(mut v.pressure)
-    let pl = anp_ramp_tick(mut v.place)
-    let spd = anp_ramp_tick(mut v.speed)
-    let bend = anp_ramp_tick(mut v.bend_st)
-    let ae = anp_adsr_tick(mut v.amp_env)
-    let me = anp_adsr_tick(mut v.morph_env)
-
-    v.drift_p = wrap01(v.drift_p + (0.28 + spd * 1.4) * dt)
-    if v.ctrl_cnt == 0u32 {
-        let hz0 = anp_pitch_hz(v.note.key.to_f32(), pitch_ratio, bend + v.tol_cents * 0.01)
-        let morph = clamp_f32(sp.morph + me * clamp_f32(sp.morph_env_amt, -1.0, 1.0) + pl * 0.65, 0.0, 1.0)
-        let tilt = clamp_f32(sp.tilt_db + (br - 0.5) * 9.0 + pr * 2.5 + (v.vel - 0.5) * 2.2, -14.0, 6.0)
-        let dlfo = fast_sin01(v.drift_p)
-        adv_refresh_partials(mut v, sp, AdvCtrlState { hz0, dt, morph, tilt_db: tilt, drift_lfo: dlfo })
+priv fn adv_run_voice(mut v: AdvVoice, sp: AdditiveSpec, tbl: AdvTables, cfg: AdvRunConfig, mut out: StereoBlock) {
+    let dt = cfg.dt; let key_f = v.note.key.to_f32(); let tol_st = v.tol_cents * 0.01
+    let vel_base = 1.0 - cfg.vs + cfg.vs * v.vel; let vel_tilt = (v.vel - 0.5) * 2.2
+    let zero = std.simd.f32x4.splat(0.0)
+    let vg_buf: [f32; 64] = [0.0; 64]
+    let acc_l: [simd<f32, 4>; 64] = [zero; 64]; let acc_r: [simd<f32, 4>; 64] = [zero; 64]
+    let pos = cfg.lo; let yl = v.last_l; let yr = v.last_r
+    while pos < cfg.hi {
+        let rem_blk = cfg.hi - pos
+        let rem_ctrl = if v.ctrl_cnt == 0u32 { ADV_CTRL_LEN.to_u64() } else { (ADV_CTRL_LEN - v.ctrl_cnt).to_u64() }
+        let seg = if rem_blk < rem_ctrl { rem_blk } else { rem_ctrl }
+        let seg_n = if seg > QUANTUM { QUANTUM } else { seg }
+        for k in 0..seg_n {
+            let br = anp_ramp_tick(mut v.bright); let pr = anp_ramp_tick(mut v.pressure)
+            let pl = anp_ramp_tick(mut v.place); let spd = anp_ramp_tick(mut v.speed)
+            let bend = anp_ramp_tick(mut v.bend_st)
+            let ae = anp_adsr_tick(mut v.amp_env); let me = anp_adsr_tick(mut v.morph_env)
+            v.drift_p = mdc_wrap01_step(v.drift_p + (0.28 + spd * 1.4) * dt)
+            if v.ctrl_cnt == 0u32 {
+                let hz0 = anp_pitch_hz(key_f, cfg.pitch_ratio, bend + tol_st)
+                let morph = clamp_f32(sp.morph + me * cfg.me_amt + pl * 0.65, 0.0, 1.0)
+                let tilt = clamp_f32(sp.tilt_db + (br - 0.5) * 9.0 + pr * 2.5 + vel_tilt, -14.0, 6.0)
+                adv_refresh_partials(mut v, sp, tbl, AdvCtrlState { hz0, dt, morph, tilt_db: tilt, drift_lfo: mdc_sin01_fast(v.drift_p) })
+            }
+            v.ctrl_cnt = if v.ctrl_cnt + 1u32 >= ADV_CTRL_LEN { 0u32 } else { v.ctrl_cnt + 1u32 }
+            v.note_s += dt
+            vg_buf[k] = vel_base * (1.0 + pr * 0.32) * ae
+            acc_l[k] = zero; acc_r[k] = zero
+        }
+        let nq = if v.active_quads > ADV_QUADS { ADV_QUADS } else { v.active_quads }
+        for q in 0..nq {
+            let r0 = v.re[q]; let i0 = v.im[q]; let c = v.cs[q]; let sn = v.sn[q]
+            let gl = v.gl[q]; let gr = v.gr[q]; let dgl = v.dgl[q]; let dgr = v.dgr[q]
+            for k in 0..seg_n {
+                let r1 = r0 * c - i0 * sn; let i1 = r0 * sn + i0 * c
+                r0 = r1; i0 = i1; gl = gl + dgl; gr = gr + dgr
+                acc_l[k] = acc_l[k] + i1 * gl; acc_r[k] = acc_r[k] + i1 * gr
+            }
+            v.re[q] = r0; v.im[q] = i0; v.gl[q] = gl; v.gr[q] = gr
+        }
+        for k in 0..seg_n {
+            let vg = vg_buf[k]
+            yl = std.simd.f32x4.reduce_add(acc_l[k]) * vg; yr = std.simd.f32x4.reduce_add(acc_r[k]) * vg
+            let o = pos + k; out.l[o] = out.l[o] + yl; out.r[o] = out.r[o] + yr
+        }
+        pos += seg_n
     }
-    v.ctrl_cnt = if v.ctrl_cnt + 1u32 >= ADV_CTRL_LEN { 0u32 } else { v.ctrl_cnt + 1u32 }
-    v.note_s += dt
-
-    let acc_l = std.simd.f32x4.splat(0.0)
-    let acc_r = std.simd.f32x4.splat(0.0)
-    let nq = v.active_quads
-    for q in 0..nq {
-        let r0 = v.re[q]; let i0 = v.im[q]
-        let c = v.cs[q]; let sn = v.sn[q]
-        let r1 = r0 * c - i0 * sn
-        let i1 = r0 * sn + i0 * c
-        v.re[q] = r1; v.im[q] = i1
-        let gl = v.gl[q] + v.dgl[q]
-        let gr = v.gr[q] + v.dgr[q]
-        v.gl[q] = gl; v.gr[q] = gr
-        acc_l = acc_l + i1 * gl
-        acc_r = acc_r + i1 * gr
-    }
-    let vs = clamp_f32(sp.vel_sens, 0.0, 1.0)
-    let vg = (1.0 - vs + vs * v.vel) * (1.0 + pr * 0.32) * ae
-    let yl = std.simd.f32x4.reduce_add(acc_l) * vg
-    let yr = std.simd.f32x4.reduce_add(acc_r) * vg
     v.last_l = yl; v.last_r = yr
-    (yl, yr)
 }
 
 impl Module for AdditiveSynth {
@@ -682,21 +704,25 @@ impl Playable for AdditiveSynth {
             let changed = s.table.step_quantum()
             if changed || s.pending_sync { adv_sync_params(mut s) }
         }
-        let sp = s.spec.clone()
-        let gain = db_to_lin(clamp_f32(sp.gain_db, -36.0, 12.0)) * 0.16
-
-        for i in ctx.lo..hi {
-            let sl = s.spill_l; let sr_s = s.spill_r
-            s.spill_l *= s.spill_mul; s.spill_r *= s.spill_mul
-            for vi in 0..ADV_MAX_VOICES {
-                if !s.voices[vi].active { continue }
-                let (vl, vr) = adv_step_voice(mut s.voices[vi], sp, s.rate, s.pitch_ratio)
-                sl += vl; sr_s += vr
-            }
-            out.l[i] = s.dc_l.step(sl * gain)
-            out.r[i] = s.dc_r.step(sr_s * gain)
+        adv_ensure_tables(mut s)
+        let cfg = AdvRunConfig {
+            dt: s.rate.dt_f32(), pitch_ratio: s.pitch_ratio,
+            me_amt: clamp_f32(s.spec.morph_env_amt, -1.0, 1.0), vs: clamp_f32(s.spec.vel_sens, 0.0, 1.0),
+            lo: ctx.lo, hi,
         }
-        mdc_finish_run(mut s.fx, ctx, mut out, if sp.dry { 1u8 } else { 0u8 })
+        let gain = db_to_lin(clamp_f32(s.spec.gain_db, -36.0, 12.0)) * 0.16
+        let dry_flag = if s.spec.dry { 1u8 } else { 0u8 }
+        for i in ctx.lo..hi {
+            out.l[i] = s.spill_l; out.r[i] = s.spill_r
+            s.spill_l *= s.spill_mul; s.spill_r *= s.spill_mul
+        }
+        for vi in 0..ADV_MAX_VOICES {
+            if s.voices[vi].active { adv_run_voice(mut s.voices[vi], s.spec, s.tbl, cfg, mut out) }
+        }
+        for i in ctx.lo..hi {
+            out.l[i] = s.dc_l.step(out.l[i] * gain); out.r[i] = s.dc_r.step(out.r[i] * gain)
+        }
+        mdc_finish_run(mut s.fx, ctx, mut out, dry_flag)
 
         if hi == QUANTUM {
             s.spill_l = denorm_guard(s.spill_l); s.spill_r = denorm_guard(s.spill_r)
