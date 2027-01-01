@@ -186,8 +186,9 @@ raw audio, PCM, samples, or residual fragments are retained or redistributed in 
 | World winds, mallets, and percussion | `pkg/sounds/synth/world/*.blood` | Freesound CC0 1.0 and VCSL CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | World and orchestral pack B (keys, strings, percussion, winds) | `pkg/sounds/synth/orch/*.blood` | Freesound CC0 1.0, VCSL CC0 1.0 (cajon), and University of Iowa MIS 2012 (unrestricted, Bb bass clarinet) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
 | Folk and orchestral pack C (horns, winds, reeds, toy piano, shamisen) | `pkg/sounds/synth/folk/*.blood` | Freesound CC0 1.0 and University of Iowa MIS 2014 (unrestricted, soprano sax, alto flute, bassoon) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
+| Studio basses and specialty keyboards | `pkg/sounds/synth/studio_keys/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
-### 1.5 Offline Parametric Tuning References (Freesound CC BY 3.0 / 4.0)
+### 1.5 Offline Parametric Tuning References (CC BY 3.0 / 4.0)
 
 In addition to the CC0 1.0 references above, the Freesound recordings below were used strictly
 offline for parametric tuning and acoustic evaluation of the listed procedural engines (zero raw
@@ -195,7 +196,7 @@ audio, PCM, samples, or residual fragments are retained or redistributed in this
 modifications consist solely of deriving scalar physical-model parameters and evaluating
 synthesized output).
 
-| Source (Freesound) | Author | Engine / File Scope | License |
+| Source | Author | Engine / File Scope | License |
 | --- | --- | --- | --- |
 | [Freesound 84870](https://freesound.org/people/Draconihype/sounds/84870/) | Draconihype | `shakuhachi` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 61498](https://freesound.org/people/UncleSigmund/sounds/61498/) | UncleSigmund | `shakuhachi` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
@@ -227,6 +228,9 @@ synthesized output).
 | [Freesound 656169](https://freesound.org/s/656169/) ("Flugelhorn-trumpet.mp3") | pietermelisse | `flugelhorn` (`pkg/sounds/synth/folk/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 116053](https://freesound.org/s/116053/) ("enprovaze-3.wav") | xserra | `flugelhorn` (`pkg/sounds/synth/folk/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 195521](https://freesound.org/s/195521/) ("Ueno Shamisen - Japan") | RTB45 | `shamisen` (`pkg/sounds/synth/folk/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [GregSullivan.E-Pianos (CP80)](https://github.com/sfzinstruments/GregSullivan.E-Pianos) | Greg Sullivan (SFZ mapping by kinwie) | `electric_grand` (`pkg/sounds/synth/studio_keys/`; 6 notes: `042-F#2-F`, `050-D3-F`, `057-A3-F`, `060-C4-MP`, `063-D#4-FF`, `065-F4-F`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 12672](https://freesound.org/people/WIM/sounds/12672/) ("tuning clavichord.wav") | WIM | `clavichord` (`pkg/sounds/synth/studio_keys/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 261538](https://freesound.org/people/Thalamus_Lab/sounds/261538/) ("Clavicordio - String effect 2") | Thalamus_Lab | `clavichord` (`pkg/sounds/synth/studio_keys/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
 
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
