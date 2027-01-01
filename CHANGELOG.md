@@ -14,6 +14,15 @@ All notable changes to `blood-sound` are documented in this file.
   added `Bright`, `Pressure` (palm mute), and `Bend` (up to 2 semitones of tension glide) plus six
   automatable `tanpura.*` parameters (`sa_key`, `first`, `jawari`, `pluck_at`, `body`, `gain_db`),
   and tightened CLI argument validation in `labs/tanpura_lab.blood`.
+- **Bowed double bass:** `bowed_bass` plays from C1 up on `SoloString` (`BowedKind.Bass`), fitted from CC0 1.0
+  recordings (237 to 238 instruments), with a stage seat and a solo phrase. Every stroke opens and closes like one
+  of a bassist, and no two on a key are alike in color, start and grip (`BowedStringSpec.hand`, `aim_c`).
+  `Speed` above 0.7 plays a bow tremolo (`trem_from`). Every seed is another player (`player_var`), so several
+  can share a note without phasing. All of it is off for the other strings. General MIDI program 44,
+  "Contrabass", now plays `bowed_bass` instead of the plucked `upright_bass`, which stays as it was.
+- **Slurs under one bow:** with `BowStrokeSpec.carry` a slurred note on the solo strings keeps the color, hair and
+  weight that is sounding, also on the next string. `ease_off_s` lets the bow take its weight off at the end of a
+  note. Both are off by default and on for `bowed_bass`.
 - **Concert bass drum and a wooden stick on it:** `ConcertBass`, which is also the `Kick` of the
   `orchestral` kit, is refitted from seven recorded strengths, so its deep notes ring on longer, closer
   to the real drum. A `zone` above 0.55 strikes it with a wooden snare stick instead of the soft beater: a hard

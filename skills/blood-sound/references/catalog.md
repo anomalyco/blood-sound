@@ -3,12 +3,12 @@
 `./scripts/sounds instruments --json` prints the current list with descriptions. If this page and the
 command disagree, trust the command.
 
-## Instruments: 210 in 11 families
+## Instruments: 211 in 11 families
 
 | Family | Count | IDs |
 | --- | ---: | --- |
 | Synths | 59 | **`Piece` (49):** `acid_mono_bass` `add_crystal_bell` `add_ice_pad` `add_spectral_organ` `analog_drum_kit` `chip_arp_chord` `chip_pulse_lead` `chip_tri_bass` `chip_wave_bell` `dark_brass_poly` `dark_string_machine` `ensemble_brass_strings` `fm_brass_swell` `fm_glass_bell` `fm_slap_bass` `fm_tine_keys` `gran_broken_glass` `gran_cloud_pad` `gran_frozen_choir` `gran_shimmer_dust` `hollow_pwm_keys` `ks_detuned_keys` `ks_infinite_sustain` `ks_metallic_harp` `ks_obsidian_pluck` `modal_bowed_plate` `modal_dark_membrane` `modal_glass_marimba` `modal_hollow_pipe` `pd_glass_keys` `pd_hollow_pad` `pd_reso_bass` `sync_lead` `tape_brass` `tape_choir` `tape_flute` `tape_strings` `theremin` `vec_drifting_glass` `vec_hybrid_pluck` `vec_obsidian_pad` `vintage_string_ensemble` `warm_poly_pad` `wc_folded_lead` `wc_vactrol_pluck` `wide_unison_saw` `wt_evolving_pad` `wt_glass_keys` `wt_growl_bass` · **`Score` (10):** `analog_sub` `braam` `cinema_boom` `fm_pluck` `glass` `modal_glass` `modal_metal` `modal_wood` `reese` `swell` |
-| Strings | 59 | `acoustic_bass_guitar` `acoustic_guitar` `baritone_guitar` `bouzouki` `bowed_cello` `bridge_crunch` `chamber_strings` `coil_guitar` `concert_harp` `dan_tranh` `doom_fuzz_guitar` `electric_bass` `erhu` `extended_drop_guitar` `five_string_bass` `flamenco_guitar` `folk_harp` `fretless_bass` `fuzz_bass` `guzheng` `hammered_dulcimer` `high_gain_guitar` `hollowbody_guitar` `hurdy_gurdy` `jazz_guitar` `kora` `koto` `lead_guitar` `lute` `mandolin` `manouche_guitar` `neck_humbucker` `nyckelharpa` `nylon_guitar` `octave_bass_guitar` `oud` `parlor_guitar` `pedal_steel` `picked_bass` `pipa` `pizzicato_strings` `psaltery` `resonator_guitar` `shamisen` `single_coil_clean` `single_coil_quack` `single_coil_twang` `sitar` `slap_bass` `slide_guitar` `soapbar_guitar` `solo_violin` `surf_trem_guitar` `tanpura` `twelve_string_electric` `twelve_string_guitar` `ukulele` `upright_bass` `viola` |
+| Strings | 60 | `acoustic_bass_guitar` `acoustic_guitar` `baritone_guitar` `bouzouki` `bowed_bass` `bowed_cello` `bridge_crunch` `chamber_strings` `coil_guitar` `concert_harp` `dan_tranh` `doom_fuzz_guitar` `electric_bass` `erhu` `extended_drop_guitar` `five_string_bass` `flamenco_guitar` `folk_harp` `fretless_bass` `fuzz_bass` `guzheng` `hammered_dulcimer` `high_gain_guitar` `hollowbody_guitar` `hurdy_gurdy` `jazz_guitar` `kora` `koto` `lead_guitar` `lute` `mandolin` `manouche_guitar` `neck_humbucker` `nyckelharpa` `nylon_guitar` `octave_bass_guitar` `oud` `parlor_guitar` `pedal_steel` `picked_bass` `pipa` `pizzicato_strings` `psaltery` `resonator_guitar` `shamisen` `single_coil_clean` `single_coil_quack` `single_coil_twang` `sitar` `slap_bass` `slide_guitar` `soapbar_guitar` `solo_violin` `surf_trem_guitar` `tanpura` `twelve_string_electric` `twelve_string_guitar` `ukulele` `upright_bass` `viola` |
 | Woodwinds | 19 | `alto_flute` `bagpipe` `bansuri` `bass_clarinet` `bassoon` `clarinet` `concert_flute` `contrabassoon` `didgeridoo` `duduk` `english_horn` `harmonica` `oboe` `ocarina` `pan_flute` `piccolo` `recorder` `shakuhachi` `tin_whistle` |
 | Mallets | 18 | `cajon` `celesta` `crotales` `djembe` `glockenspiel` `hand_chimes` `handpan` `kalimba` `marimba` `music_box` `singing_bowl` `steel_drum` `taiko` `tam_tam` `timpani` `tubular_bells` `vibraphone` `xylophone` |
 | Keys | 16 | `accordion` `bandoneon` `barrel_organ` `clavichord` `combo_organ` `concertina` `electric_grand` `felt_grand` `harmonium` `harpsichord` `melodica` `pipe_organ` `tack_piano` `tangent_clav` `tonewheel_organ` `toy_piano` |
@@ -21,12 +21,12 @@ command disagree, trust the command.
 
 Of the 59 `Synths`, 49 are playable `Piece` entries (including `theremin` and GM-mapped
 `analog_drum_kit`, notes 36 to 51) and 10 belong to `Score` (render those 10 with `Score` methods
-or `render_instrument_notes`). All 200 non-`Score` entries work in `Piece`, `catalog_render` and
+or `render_instrument_notes`). All 201 non-`Score` entries work in `Piece`, `catalog_render` and
 `catalog_params`. Five additional engines stay outside the main catalog as standalone modules:
 `banjo` (`guitar_family_entries()`), `tabla` and `steelpan` (`world_catalog()`), `glass_armonica`
 (`heritage_entries()`) and `gamelan` (`atlas_entries()`).
 
-`./scripts/sounds compose <id>` renders a short phrase for any of the 210 (defaulting to
+`./scripts/sounds compose <id>` renders a short phrase for any of the 211 (defaulting to
 `EngineGen.Studio`). Add `--classic` for `0.1.0` engines, `--dyn` for soft, medium and loud, or
 `--dry` to remove the room. `Chain` provides 130 rate-aware effects (119 compact 64-byte `Fx`
 variants plus 11 `FxExt`-only variants), and `plugins/` packages 130 DAW plugins (31 instruments,
