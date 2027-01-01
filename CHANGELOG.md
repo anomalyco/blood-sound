@@ -6,6 +6,12 @@ All notable changes to `blood-sound` are documented in this file.
 
 ### Added
 
+- **String section tremolo:** `Speed` above 0.6 turns a held note of `chamber_strings` into bow tremolo
+  (full at 1), so a `Piece` can move from one into the other. Every player has a speed of their own, and
+  every stroke starts the string anew. While it lasts, back desks join in: eleven violins, seven violas, and
+  six cellos in all. In a MIDI file, CC92 (Tremolo Depth) and GM program 44 (0-based, Tremolo Strings)
+  play it.
+  Notes without tremolo sound as before.
 - **Tanpura catalog wiring and expression (#164, thanks `@nrynss`, closes #77):** wired `tanpura`
   (four-string drone with a physically modeled flat jawari bridge and cotton thread) into the main
   catalog (209 to 210 instruments, 200 playable in `Piece`) with a stage seat and an original
