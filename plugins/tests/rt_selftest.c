@@ -40,7 +40,7 @@
 
 #define NUM_WORKERS 4
 #define MAX_BLK 1024
-#define MAX_PLUGINS 128
+#define MAX_PLUGINS 256
 #define MAX_EV 32
 #define MAX_STATE 1024
 
