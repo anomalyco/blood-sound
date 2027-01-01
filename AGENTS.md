@@ -115,7 +115,7 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
   - `pkg/sounds/tests/`: `lw_`, `ct_`, `p3_`, `p4_`, `hq_`, `hq2_`, `kt_`, `rq_`, `oq_`, `tg_`, `rt3_`, `rt4_`, `rt10_`, `uq_`, `ub10_`, `dq_`, `mx9_`, `dl9_`, `dl9e_`, `dr9_`, `dr10_`, `hn9_`, `hn10_`, `hb10_`, `hr10_`, `hpt_`, `blt_`, `dr11_`, `wwt_`, `rdt_`, `gtt_`, `bwt_`, `plt_`, `syrt_`, `lbt_`
   - `pkg/sounds/io/`: `sio_` (`SIO_`)
   - `pkg/sounds/verify/`: `cv_`, `pa_`, `lr_`, `sg_`, `ax_`, `cs_`, `in_`, `mc_`, `psh_`, `dm_`, `tk_`, `tn_`, `tb_`, `hf_`, `hf4_`, `hf4i_`, `hf5_`, `hj_`, `sf_`, `sf_ub_`, `dy_`, `ea_`, `ez_`, `eo_`, `et_`, `es_`, `er_`, `epy_`, `hx_`, `eq_`, `ew10_`, `qi_`, `qa_`, `sgt_`
-  - `pkg/sounds/stage/`: `sg_`, `sgs_`, `sgc_`, `ws_`, `gtr_`, `wse_`, `wrl_`, `wcn_`, `wvg_` (`WVG_`), `wbf_` (`WBF_`), `wml_` (`WML_`), `whl_` (`WHL_`), `wck_` (`WCK_`), `wnt_` (`WNT_`), `psl_` (`PSL_`)
+  - `pkg/sounds/stage/`: `sg_`, `sgs_`, `sgc_`, `ws_`, `gtr_`, `wse_`, `wrl_`, `wcn_`, `wvg_` (`WVG_`), `wbf_` (`WBF_`), `wml_` (`WML_`), `whl_` (`WHL_`), `wck_` (`WCK_`), `wnt_` (`WNT_`), `psl_` (`PSL_`), `ppr_` (`PPR_`), `pp2_` (`PP2_`)
   - `live/`: `lv_` (`LV_`), `lt_`
   - `studio/`: `md_`, `mi_`, `mp_`, `hp_`, `hs_`, `jb_`, `om_`, `oa_`, `op_`, `jq_`, `od_`, `rx_`, `ro_`, `cx_`
   - `tools/sounds_ctl/`: `sc_`
