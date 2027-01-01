@@ -1,0 +1,515 @@
+/// Offline partial microscope for stiff-string and tine/reed pianos (no playback). Tracks every
+/// resolvable partial of one note through its real two-stage decay instead of scoring a blurred
+/// spectrum: tuning, inharmonicity, onset level, prompt and aftersound rates, beating, stereo
+/// side/mid ratio, and phase. The same estimator measures recordings and synthesis, so its bias
+/// cancels in every comparison.
+namespace sounds_labs.piano_metrics
+
+@derive(Copy)
+pub struct PartialFit {
+    pub n: u64 = 0
+    pub hz: f64 = 0.0
+    pub snr_db: f32 = 0.0
+    pub level_db: f32 = -120.0 // mid amplitude (dBFS peak) of the fitted envelope at the onset
+    pub prompt: f32 = 0.0      // dB/s, positive while decaying
+    pub after: f32 = 0.0       // dB/s
+    pub after_db: f32 = -60.0  // aftersound power at the onset relative to the whole partial
+    pub fit_err: f32 = 0.0     // rms dB
+    pub mod_db: f32 = 0.0      // rms beating around the fit, 0.3..2.2 s
+    pub side_re: f32 = 0.0     // coherent side/mid ratio over the first 0.5 s
+    pub side_im: f32 = 0.0
+    pub side_db: f32 = -60.0   // total side/mid power, coherent or not
+    pub phase: f32 = 0.0       // mid phase at the onset, radians (cosine convention)
+}
+
+pub struct NoteFit {
+    pub tag: str
+    pub midi: u8
+    pub vel: f32
+    pub f0: f64
+    pub b: f64
+    pub rms_db: f32
+    pub parts: Vec<PartialFit>
+}
+
+pub struct PartialPlans {
+    pub big: sounds.FftPlan
+    pub small: sounds.FftPlan
+    priv rates: Vec<f32> // shared log-spaced decay grid, dB/s
+}
+
+pub fn PartialPlans.new() -> PartialPlans {
+    let rates: Vec<f32> = []
+    for i in 0..44 { rates.push((0.35 * std.f64.pow(1.19, i.to_f64())).to_f32()) }
+    PartialPlans { big: sounds.FftPlan.new(65536), small: sounds.FftPlan.new(16384), rates }
+}
+
+/// First mid-channel sample at 1.5% of the peak (the locked scorers' onset rule).
+pub fn note_onset(x: [f32], frames: u64) -> u64 {
+    let peak: f32 = 0.0
+    for i in 0..frames { peak = std.num.max(peak, (x[2 * i] + x[2 * i + 1]).abs()) }
+    for i in 0..frames { if (x[2 * i] + x[2 * i + 1]).abs() >= 0.015 * peak { return i } }
+    0
+}
+
+/// First sample of the hammer's sound. In soft, close recordings the key's own rustle can start tens
+/// of milliseconds before the strike and trip `note_onset`; the strike is where the level climbs
+/// clear of that rustle for good. Low strings build up over most of a period, which is not rustle.
+pub fn strike_onset(x: [f32], frames: u64, midi: u8) -> u64 {
+    let first = note_onset(x, frames)
+    let hop: u64 = 24
+    let look = std.num.min((frames - first) / hop, 1400u64)
+    if look < 40 { return first }
+    let env: Vec<f32> = Vec.with_capacity(look)
+    let peak: f32 = 0.0
+    for k in 0..look {
+        let m: f32 = 0.0
+        for i in (first + k * hop)..(first + (k + 1) * hop) { m = std.num.max(m, (x[2 * i] + x[2 * i + 1]).abs()) }
+        env.push(m)
+        peak = std.num.max(peak, m)
+    }
+    let top: u64 = 0
+    while top < look && env[top] < 0.22 * peak { top += 1 }
+    // A real attack covers this climb within a few milliseconds.
+    if top < 24 { return first }
+    let rustle: f32 = 0.0
+    for k in 0..(top - 16) { rustle = std.num.max(rustle, env[k]) }
+    let k = top
+    while k > 0 && env[k - 1] > std.num.max(1.25 * rustle, 0.02 * peak) { k -= 1 }
+    let period_ms = 1000.0 / (440.0 * std.f64.pow(2.0, (midi.to_f64() - 69.0) / 12.0))
+    if (k * hop).to_f64() / 48.0 < 0.75 * period_ms + 4.0 { first } else { first + k * hop }
+}
+
+// Typical log10(B); only a weak prior for notes with too few partials to measure it.
+priv fn pm_prior_lb(midi: u8) -> f64 {
+    let m: [f64; 9] = [21.0, 27.0, 36.0, 45.0, 54.0, 66.0, 75.0, 90.0, 105.0]
+    let y: [f64; 9] = [-3.40, -3.60, -3.90, -3.98, -3.65, -3.32, -2.99, -2.33, -1.85]
+    let x = midi.to_f64()
+    if x <= m[0] { return y[0] }
+    for i in 1..9 {
+        if x <= m[i] { return y[i - 1] + (y[i] - y[i - 1]) * (x - m[i - 1]) / (m[i] - m[i - 1]) }
+    }
+    y[8] + 0.032 * (x - 105.0)
+}
+
+priv struct PmSpectrum {
+    priv mag: Vec<f32>
+    priv bin: f64
+}
+
+priv fn pm_spectrum(plan: sounds.FftPlan, x: [f32], frames: u64, start: u64) -> PmSpectrum {
+    let n = plan.n
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let take = if frames > start { std.num.min(n, frames - start) } else { 0 }
+    let step = std.f64.TAU / std.num.max(1u64, take).to_f64()
+    for i in 0..take {
+        let w = (0.5 - 0.5 * std.f64.cos(i.to_f64() * step)).to_f32()
+        re[i] = 0.5 * (x[2 * (start + i)] + x[2 * (start + i) + 1]) * w
+    }
+    plan.exec(mut re, mut im)
+    let mag: Vec<f32> = Vec.with_capacity(n / 2)
+    for k in 0..(n / 2) { mag.push(std.f32.sqrt(re[k] * re[k] + im[k] * im[k]) + 1.0e-12) }
+    PmSpectrum { mag, bin: sounds.SR_F64 / n.to_f64() }
+}
+
+priv fn pm_peak(s: PmSpectrum, lo: f64, hi: f64) -> (f64, f32) {
+    let top = s.mag.len() - 2
+    let a = std.num.clamp((lo / s.bin).to_u64(), 1u64, top)
+    let b = std.num.clamp((hi / s.bin + 1.0).to_u64(), a, top)
+    let best = a
+    for k in a..=b { if s.mag[k] > s.mag[best] { best = k } }
+    let y0 = std.f64.ln(s.mag[best - 1].to_f64())
+    let y1 = std.f64.ln(s.mag[best].to_f64())
+    let y2 = std.f64.ln(s.mag[best + 1].to_f64())
+    let den = y0 - 2.0 * y1 + y2
+    let d = if den < -1.0e-9 { sounds.clamp_f64(0.5 * (y0 - y2) / den, -0.5, 0.5) } else { 0.0 }
+    ((best.to_f64() + d) * s.bin, s.mag[best])
+}
+
+// Mean magnitude halfway to the neighboring partials: the local floor a line must rise above.
+priv fn pm_gap(s: PmSpectrum, hz: f64, f0: f64) -> f32 {
+    let sum: f32 = 0.0
+    let count: f32 = 0.0
+    for side in 0..2 {
+        let c = if side == 0 { hz - 0.5 * f0 } else { hz + 0.5 * f0 }
+        let half = std.num.max(2.0, 0.10 * f0 / s.bin)
+        let a = std.num.max(1.0, c / s.bin - half).to_u64()
+        let b = std.num.min((c / s.bin + half).to_u64(), s.mag.len() - 1)
+        for k in a..=b { sum += s.mag[k]; count += 1.0 }
+    }
+    sum / std.num.max(count, 1.0) + 1.0e-12
+}
+
+/// Robust `(f0, B)`: coarse 2-D comb search with a weak inharmonicity prior, then weighted least
+/// squares on tracked peaks. Harmonic instruments pass `stiff = false`.
+priv fn pm_f0_b(s: PmSpectrum, midi: u8, stiff: bool) -> (f64, f64) {
+    let et = 440.0 * std.f64.pow(2.0, (midi.to_f64() - 69.0) / 12.0)
+    let prior = pm_prior_lb(midi)
+    let count = std.num.clamp((9000.0 / et).to_u64(), 1u64, 18u64)
+    let best: f64 = -1.0e9
+    let f0 = et
+    let b: f64 = if stiff { std.f64.pow(10.0, prior) } else { 0.0 }
+    let steps: u64 = if stiff { 33 } else { 1 }
+    for ci in 0..75 {
+        let cents = -50.0 + 1.6 * ci.to_f64()
+        let f1 = et * std.f64.pow(2.0, cents / 1200.0)
+        for bi in 0..steps {
+            let lb = prior - 0.80 + 0.05 * bi.to_f64()
+            let bb = if stiff { std.f64.pow(10.0, lb) } else { 0.0 }
+            let base = f1 / std.f64.sqrt(1.0 + bb)
+            let score = if stiff { -1.4 * (lb - prior) * (lb - prior) } else { 0.0 }
+            for n in 1..=count {
+                let hz = sounds.inharmonic_hz(base, n, bb)
+                if hz > 14000.0 { break }
+                let k = (hz / s.bin + 0.5).to_u64()
+                let m = std.num.max(s.mag[k], 0.8 * std.num.max(s.mag[k - 1], s.mag[k + 1]))
+                let r = std.f64.ln((m / pm_gap(s, hz, et)).to_f64())
+                score += sounds.clamp_f64(r, 0.0, 4.5) / std.f64.sqrt(1.0 + 0.10 * n.to_f64())
+            }
+            if score > best { best = score; f0 = base; b = bb }
+        }
+    }
+    for pass in 0..3 {
+        let sw: f64 = 0.0; let sx: f64 = 0.0; let sy: f64 = 0.0; let sxx: f64 = 0.0; let sxy: f64 = 0.0
+        let used: u64 = 0
+        for n in 1..=(count + 8) {
+            let pred = sounds.inharmonic_hz(f0, n, b)
+            if pred > 14000.0 { break }
+            let tol = std.num.max(2.2 * s.bin, pred * (if pass == 0 { 0.0060 } else { 0.0030 }))
+            let (hz, m) = pm_peak(s, pred - tol, pred + tol)
+            let snr = m / pm_gap(s, hz, et)
+            if snr < 5.0 { continue }
+            let x = (n * n).to_f64()
+            let y = (hz / n.to_f64()) * (hz / n.to_f64())
+            let w = std.f64.ln(snr.to_f64()) * (if n == 1 { 0.6 } else { 1.0 })
+            sw += w; sx += w * x; sy += w * y; sxx += w * x * x; sxy += w * x * y
+            used += 1
+        }
+        if used == 0 { break }
+        if !stiff { f0 = std.f64.sqrt(sy / sw); continue }
+        if used >= 4 {
+            let slope = (sw * sxy - sx * sy) / (sw * sxx - sx * sx)
+            let icpt = (sy - slope * sx) / sw
+            if icpt > et * et * 0.93 && icpt < et * et * 1.08 {
+                f0 = std.f64.sqrt(icpt)
+                b = sounds.clamp_f64(slope / icpt, 2.0e-5, 0.045)
+            }
+        } else {
+            f0 = std.f64.sqrt(sy / sw / (1.0 + b * sx / sw))
+        }
+    }
+    (f0, b)
+}
+
+/// Robust `(f0, B)` of one recording, measured just after the hammer has left.
+pub fn note_tuning(plans: PartialPlans, x: [f32], frames: u64, midi: u8, stiff: bool) -> (f64, f64) {
+    let on = note_onset(x, frames)
+    let spec = if midi < 72 { pm_spectrum(plans.big, x, frames, on + 1440) } else { pm_spectrum(plans.small, x, frames, on + 960) }
+    pm_f0_b(spec, midi, stiff)
+}
+
+/// Strongest line within `reach` partial spacings of `pred` (never less than 1.6 bins) and its height
+/// over the gaps beside it, dB.
+pub fn partial_peak(plans: PartialPlans, x: [f32], frames: u64, on: u64, midi: u8, f0: f64, pred: f64, reach: f64) -> (f64, f64) {
+    let spec = if midi < 72 { pm_spectrum(plans.big, x, frames, on + 1440) } else { pm_spectrum(plans.small, x, frames, on + 960) }
+    let tol = std.num.max(1.6 * spec.bin, reach * f0)
+    let (hz, m) = pm_peak(spec, pred - tol, pred + tol)
+    (hz, 20.0 * std.f64.log10((m / pm_gap(spec, hz, f0)).to_f64()))
+}
+
+priv struct PmTrack {
+    priv t: Vec<f32> = []
+    priv db: Vec<f32> = []
+    priv w: Vec<f32> = []
+}
+
+// Two decaying powers, exhaustive over a shared log grid of rates and mixes, robust to beating.
+priv fn pm_two_stage(p: PartialPlans, tr: PmTrack, mut out: PartialFit) {
+    let n = tr.t.len()
+    if n < 4 { return }
+    let nr = p.rates.len()
+    let tab: Vec<f32> = Vec.with_capacity(nr * n)
+    for r in p.rates { for t in tr.t { tab.push(sounds.fast_exp(-r * t * 0.23025851)) } }
+    let mixes: [f32; 12] = [0.0, 0.0016, 0.004, 0.01, 0.022, 0.045, 0.085, 0.15, 0.25, 0.38, 0.55, 0.75]
+    let best: f32 = 1.0e12
+    let err: Vec<f32> = Vec.filled(n, 0.0)
+    for hi in 0..nr {
+        for mi in 0..12 {
+            let mix = mixes[mi]
+            let top = if mi == 0 { 1 } else { hi }
+            for lo in 0..top {
+                let sum: f32 = 0.0
+                let sw: f32 = 0.0
+                for j in 0..n {
+                    let v = (1.0 - mix) * tab[hi * n + j] + mix * tab[lo * n + j]
+                    let e = tr.db[j] - 3.01029996 * sounds.fast_log2_pos(std.num.max(v, 1.0e-16))
+                    err[j] = e
+                    sum += tr.w[j] * e
+                    sw += tr.w[j]
+                }
+                let level = sum / sw
+                let loss: f32 = 0.0
+                for j in 0..n {
+                    let e = (err[j] - level).abs()
+                    loss += tr.w[j] * (if e < 3.0 { e * e } else { 6.0 * e - 9.0 })
+                }
+                // Prefer one decay unless the second stage earns its two extra parameters.
+                loss = loss / sw + (if mi == 0 { 0.0 } else { 0.03 })
+                if loss < best {
+                    best = loss
+                    out.level_db = level
+                    out.prompt = p.rates[hi]
+                    out.after = if mi == 0 { p.rates[hi] } else { p.rates[lo] }
+                    out.after_db = if mi == 0 { 0.0 } else { 3.01029996 * sounds.fast_log2_pos(mix) }
+                }
+            }
+        }
+    }
+    out.fit_err = std.f32.sqrt(best)
+    let mix = sounds.fast_exp(out.after_db * 0.23025851)
+    let sq: f32 = 0.0
+    let count: f32 = 0.0
+    for j in 0..n {
+        if tr.t[j] < 0.3 || tr.t[j] > 2.2 { continue }
+        let v = (1.0 - mix) * sounds.fast_exp(-out.prompt * tr.t[j] * 0.23025851) + mix * sounds.fast_exp(-out.after * tr.t[j] * 0.23025851)
+        let e = tr.db[j] - out.level_db - 3.01029996 * sounds.fast_log2_pos(std.num.max(v, 1.0e-16))
+        sq += e * e
+        count += 1.0
+    }
+    if count > 0.0 { out.mod_db = std.f32.sqrt(sq / count) }
+}
+
+/// Measures one note. `hint` = `(f0, B)` skips pitch estimation (used on synthesis with known
+/// tuning, or to force the reference's comb). `max_hz` bounds the highest tracked partial.
+pub fn analyze_note(
+    plans: PartialPlans, x: [f32], frames: u64, tag: str, midi: u8, vel: f32,
+    stiff: bool, hint: Option<(f64, f64)>, max_hz: f64,
+) -> NoteFit {
+    let on = note_onset(x, frames)
+    let len = frames - on
+    let spec = if midi < 72 { pm_spectrum(plans.big, x, frames, on + 1440) } else { pm_spectrum(plans.small, x, frames, on + 960) }
+    let (f0, b) = if hint is .Some(h) { h } else { pm_f0_b(spec, midi, stiff) }
+    let sq: f64 = 0.0
+    let nr = std.num.min(len, 144000u64)
+    for i in on..(on + nr) {
+        let m = 0.5 * (x[2 * i] + x[2 * i + 1]).to_f64()
+        sq += m * m
+    }
+    let fit = NoteFit {
+        tag: tag.clone(), midi, vel, f0, b
+        rms_db: (10.0 * std.f64.log10(sq / nr.to_f64() + 1.0e-18)).to_f32()
+        parts: []
+    }
+    let win_n = (sounds.clamp_f64(4.2 / f0, 0.011, 0.150) * sounds.SR_F64).to_u64() & ~1u64
+    if len < win_n + 960 { return fit }
+    let win: Vec<f32> = Vec.with_capacity(win_n)
+    let wsum: f32 = 0.0
+    for i in 0..win_n {
+        let v = (0.5 - 0.5 * std.f64.cos(std.f64.TAU * (i.to_f64() + 0.5) / win_n.to_f64())).to_f32()
+        win.push(v); wsum += v
+    }
+    let half = win_n / 2
+    let centers: Vec<u64> = []
+    let c = half
+    while c + half < len && c < 480000 {
+        centers.push(c)
+        c += if c < 4800 { 192 } else if c < 24000 { 480 } else if c < 144000 { 1440 } else { 4800 }
+    }
+    let use_n = std.num.min(len, centers[centers.len() - 1] + half + 1)
+    let bb: Vec<f32> = Vec.filled(use_n * 4, 0.0)
+    for n in 1..=110 {
+        let pred = sounds.inharmonic_hz(f0, n, b)
+        if pred > max_hz { break }
+        let tol = std.num.max(1.6 * spec.bin, std.num.min(pred * 0.0022, 0.2 * f0))
+        let (hz, m) = pm_peak(spec, pred - tol, pred + tol)
+        let snr = 20.0 * std.f64.log10((m / pm_gap(spec, hz, f0)).to_f64())
+        let part = PartialFit { n, hz, snr_db: snr.to_f32() }
+        if snr < 6.0 { fit.parts.push(part); continue }
+        // Demodulate both channels to DC once; every hop is then a plain windowed mean.
+        let w = -std.f64.TAU * hz / sounds.SR_F64
+        let (cr, ci) = (std.f64.cos(w), std.f64.sin(w))
+        let re: f64 = 1.0
+        let im: f64 = 0.0
+        for i in 0..use_n {
+            let (rr, ri) = (re.to_f32(), im.to_f32())
+            let l = x[2 * (on + i)]
+            let r = x[2 * (on + i) + 1]
+            bb[4 * i] = 0.5 * (l + r) * rr
+            bb[4 * i + 1] = 0.5 * (l + r) * ri
+            bb[4 * i + 2] = 0.5 * (l - r) * rr
+            bb[4 * i + 3] = 0.5 * (l - r) * ri
+            let nr2 = re * cr - im * ci
+            im = re * ci + im * cr
+            re = nr2
+            if (i & 4095) == 4095 { let g = 1.0 / std.f64.sqrt(re * re + im * im); re = re * g; im = im * g }
+        }
+        let tr = PmTrack {}
+        let smm: f64 = 0.0; let sss: f64 = 0.0; let xr: f64 = 0.0; let xi: f64 = 0.0
+        let pr: f64 = 0.0; let pi: f64 = 0.0
+        let peak: f32 = -200.0
+        let tail: f32 = 1.0e9
+        for j in 0..centers.len() {
+            let a = centers[j] - half
+            let s: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+            for i in 0..win_n {
+                let q = 4 * (a + i)
+                s = std.simd.f32x4.fma(std.simd.f32x4.from_array([bb[q], bb[q + 1], bb[q + 2], bb[q + 3]]), std.simd.f32x4.splat(win[i]), s)
+            }
+            let v = std.simd.f32x4.to_array(s)
+            let g = 2.0 / wsum
+            let (mr, mi, sr, si) = (v[0] * g, v[1] * g, v[2] * g, v[3] * g)
+            let pow = mr * mr + mi * mi
+            let t = centers[j].to_f32() / 48000.0
+            let db = 3.01029996 * sounds.fast_log2_pos(std.num.max(pow, 1.0e-18))
+            if t < 0.5 {
+                smm += pow.to_f64(); sss += (sr * sr + si * si).to_f64()
+                xr += (sr * mr + si * mi).to_f64(); xi += (si * mr - sr * mi).to_f64()
+            }
+            if j < 3 { pr += mr.to_f64(); pi += mi.to_f64() }
+            peak = std.num.max(peak, db)
+            tail = std.num.min(tail, db)
+            let gap = if j == 0 { 0.004 } else { t - tr.t[tr.t.len() - 1] }
+            tr.t.push(t); tr.db.push(db); tr.w.push(gap / (t + 0.12))
+        }
+        // Stop at the recording's own floor; the last stretch of a dead note is only noise.
+        let floor_db = std.num.max(peak - 62.0, tail + 5.0)
+        let end: u64 = 0
+        while end < tr.t.len() && (tr.db[end] > floor_db || tr.t[end] < 0.06) { end += 1 }
+        if end < tr.t.len() / 3 {
+            let k = end
+            while k < tr.t.len() && k < end + 12 { if tr.db[k] > floor_db + 4.0 { end = k + 1 }; k += 1 }
+        }
+        tr.t.truncate(end); tr.db.truncate(end); tr.w.truncate(end)
+        pm_two_stage(plans, tr, mut part)
+        if smm > 1.0e-18 {
+            part.side_re = (xr / smm).to_f32()
+            part.side_im = (xi / smm).to_f32()
+            part.side_db = (10.0 * std.f64.log10(sss / smm + 1.0e-9)).to_f32()
+        }
+        part.phase = std.f64.atan2(pi, pr).to_f32()
+        fit.parts.push(part)
+    }
+    fit
+}
+
+priv fn pm_println(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("piano_metrics: cannot write to stdout") }
+}
+
+pub fn fit_rows(f: NoteFit) -> str {
+    let et = 440.0 * std.f64.pow(2.0, (f.midi.to_f64() - 69.0) / 12.0)
+    let f1c = 1200.0 * std.f64.log2(f.f0 * std.f64.sqrt(1.0 + f.b) / et)
+    let head = "${f.tag}\t${f.midi}\t${sounds.fmt_fixed(f.vel, 2u32)}\t${sounds.fmt_fixed(f1c.to_f32(), 2u32)}\t${sounds.fmt_fixed(std.f64.log10(f.b + 1.0e-9).to_f32(), 3u32)}\t${sounds.fmt_fixed(f.rms_db, 2u32)}"
+    let out = ""
+    for p in f.parts {
+        let dev = 1200.0 * std.f64.log2(p.hz / sounds.inharmonic_hz(f.f0, p.n, f.b))
+        out.push("${head}\t${p.n}\t${sounds.fmt_fixed(p.hz.to_f32(), 2u32)}\t${sounds.fmt_fixed(dev.to_f32(), 2u32)}\t${sounds.fmt_fixed(p.snr_db, 1u32)}\t${sounds.fmt_fixed(p.level_db, 2u32)}\t${sounds.fmt_fixed(p.prompt, 2u32)}\t${sounds.fmt_fixed(p.after, 2u32)}\t${sounds.fmt_fixed(p.after_db, 1u32)}\t${sounds.fmt_fixed(p.fit_err, 2u32)}\t${sounds.fmt_fixed(p.mod_db, 2u32)}\t${sounds.fmt_fixed(p.side_re, 3u32)}\t${sounds.fmt_fixed(p.side_im, 3u32)}\t${sounds.fmt_fixed(p.side_db, 1u32)}\t${sounds.fmt_fixed(p.phase, 3u32)}\n")
+    }
+    out
+}
+
+pub struct MetricClip {
+    pub tag: str
+    pub midi: u8
+    pub vel: f32
+    pub wav: str
+    pub noise_db: f32
+}
+
+/// Splits nothing may be fitted to, trimmed from or played on: notes kept for one final score, and notes
+/// already used up by one.
+pub fn is_sealed(split: str) -> bool { split == "holdout" || split == "spent" || split == "sanity" }
+
+/// One take, whole or not at all. Unreadable, cut-off, empty and off-rate files are refused with the reason
+/// on stderr, so that nobody measures a stump.
+pub fn read_take(path: str) -> Option<sounds.AudioBuffer> needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read ${path}"); return .None } }
+    let b = try { sounds.decode_wav(bytes.view_of())? } catch { sounds.SoundError { detail } => { std.sys.Stdio.eprintln("${path}: ${detail}"); return .None } }
+    // The header says how long the file ought to be.
+    let told = 8 + bytes[4].to_u64() + (bytes[5].to_u64() << 8) + (bytes[6].to_u64() << 16) + (bytes[7].to_u64() << 24)
+    if told > bytes.len() + 1 { std.sys.Stdio.eprintln("${path}: cut off after ${bytes.len()} of ${told} bytes"); return .None }
+    if b.sample_rate != sounds.SR || b.frames() < 4800 { std.sys.Stdio.eprintln("${path}: need at least 0.1 s at 48 kHz"); return .None }
+    .Some(b)
+}
+
+/// Reads manifest rows of one split. Tools that fit, trim or play check `is_sealed` first.
+pub fn metric_clips(manifest: str, split: str, long: bool) -> Vec<MetricClip> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<MetricClip> = []
+    let text = try { std.sys.Fs.read_text(manifest)? } catch { _ => { std.sys.Stdio.eprintln("cannot read ${manifest}"); return out } }
+    let dir = std.path.parent(manifest) ?? "."
+    for raw in text.lines() {
+        let cols = raw.split("\t")
+        if cols.len() < 8 || cols[0] != split { continue }
+        let rel = if long { cols[7].replace("wav/", "long/") } else { cols[7].clone() }
+        out.push(MetricClip {
+            tag: "${cols[2]}_${cols[4]}", midi: (std.num.parse_u64(cols[1]) ?? 60).to_u8()
+            vel: (std.num.parse_f64(cols[3]) ?? 0.6).to_f32(), wav: std.path.join(dir, rel)
+            noise_db: if cols.len() >= 12 { (std.num.parse_f64(cols[11]) ?? -120.0).to_f32() } else { -120.0 }
+        })
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } { pm_cli() }
+}
+
+priv fn pm_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 3 || args[0] != "partials" {
+        std.sys.Stdio.eprintln("usage: piano_metrics partials <manifest.tsv> <split> [--short] [--harmonic]")
+        return 1
+    }
+    let long = !args.contains("--short")
+    let stiff = !args.contains("--harmonic")
+    let clips = metric_clips(args[1], args[2], long)
+    if clips.is_empty() { std.sys.Stdio.eprintln("no '${args[2]}' takes in ${args[1]}"); return 1 }
+    let bufs: Vec<sounds.AudioBuffer> = []
+    for c in clips {
+        let .Some(b) = read_take(c.wav) else { return 1 }
+        bufs.push(b)
+    }
+    let plans = PartialPlans.new()
+    let idx: Vec<u64> = []
+    for i in 0..clips.len() { idx.push(i) }
+    let rows = std.tasks.par_map(idx.view_of()) { i =>
+        let c = clips[i]
+        fit_rows(analyze_note(plans, bufs[i].samples.view_of(), bufs[i].frames(), c.tag, c.midi, c.vel, stiff, .None, 13000.0))
+    }
+    pm_println("tag\tmidi\tvel\tf1c\tlogB\trms\tn\thz\tdev_c\tsnr\tlevel\tprompt\tafter\tafter_db\terr\tmod\ts_re\ts_im\tside_db\tphase")
+    for r in rows { try { std.sys.Stdio.write_out(r)? } catch { std.sys.IoError { .. } => return 1 } }
+    0
+}
+
+test "piano metrics: a take is read whole or not at all" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let whole = sounds.encode_wav_i24(sounds.AudioBuffer.silent(sounds.SR, 9600))
+        std.sys.Fs.write("/a.wav", whole)?
+        let .Some(b) = read_take("/a.wav") else { assert false; return }
+        assert b.frames() == 9600
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let half: Vec<u8> = []
+        for i in 0..(whole.len() / 2) { half.push(whole[i]) }
+        let short = sounds.encode_wav_i24(sounds.AudioBuffer.silent(sounds.SR, 960))
+        let slow = sounds.encode_wav_i24(sounds.AudioBuffer.silent(44100, 9600))
+        for bytes in [half, short, slow, [], std.bytes.of_str("not a recording")] {
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Fs.write("/a.wav", bytes)?
+            assert read_take("/a.wav").is_none()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("/a.wav")
+        }
+        assert read_take("/b.wav").is_none()
+    }
+}
+
+test "piano metrics: missing words, splits and takes end in a message" {
+    for line in ["", "partials", "partials /m.tsv", "other /m.tsv train", "partials /m.tsv none", "partials /no.tsv train", "partials /m.tsv train"] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.PoolTasks } {
+            std.sys.Fs.write("/m.tsv", std.bytes.of_str("train\t60\tC4\t0.60\tmf\t0\tnone\twav/60.wav\n"))?
+            for w in line.split(" ") { if w.len() > 0 { std.sys.Env.Test.push_arg(w) } }
+            assert pm_cli() != 0
+            assert std.sys.Stdio.Capture.stderr_text()?.len() > 0 && std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}

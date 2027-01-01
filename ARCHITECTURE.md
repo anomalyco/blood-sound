@@ -1,0 +1,158 @@
+# Architecture
+
+`blood-sound` is a deterministic, offline-first audio synthesis, voice-processing, and scoring
+workspace written in pure Blood (`0.0.29`). All DSP, verification, server, and CLI code is Blood
+with zero `unsafe` and zero Python; `pkg/sounds*` remain 100% pure Blood with zero C FFI. The only
+non-Blood files are `studio/web/` (HTML/CSS/JS and an `AudioWorklet` recorder),
+`live/web/piano_worklet.js` (and its silent test `live/web/piano_worklet_test.mjs`), the C11 CoreAudio/CoreMIDI host and AppKit/Swift GUI in `live/macos/`
+(the sole interactive audio/MIDI host), and the 15-line `scripts/sounds` bootstrap shim.
+
+## Workspace Members
+
+In Blood, a workspace member listed in another member's `deps` cannot `provide { std.sys.Host }` in
+`main`. The 10-member workspace therefore separates four `main`-free library packages under `pkg/` (none
+may wire a live host `provide`) from six strict leaf members that own binary or C ABI entry points:
+
+| Member | Package | `caps` | Deps | Role |
+| --- | --- | --- | --- | --- |
+| `pkg/sounds` | `sounds` | `[]` | none | Runtime DSP, instruments, foley, voice suite, score DSL, pure WAV codecs |
+| `pkg/sounds/io` | `sounds.io` | `[.Fs]` | `sounds` | Filesystem WAV read/write, score bounce-to-WAV, kit-directory loader |
+| `pkg/sounds/verify` | `sounds.verify` | `[]` | `sounds` | QA, perceptual scoring, offline fitters, Pareto ratchet, PNG sheets |
+| `pkg/sounds/stage` | `sounds.stage` | `[.Fs, .Stdio, .Env, .Scheduler]` | `sounds`, `io`, `verify` | Shared offline I/O, mastering, band stage, 28 charts, phrases, patches, harnesses |
+| `cli` | `sounds_cli` | host (no net) | `sounds`, `io`, `verify`, `stage` | User-facing CLIs: `lab`, `band`, `ab_pack` |
+| `examples` | `sounds_examples` | host (no net) | `sounds`, `io`, `verify`, `stage` | Runnable offline showcases (`scores/`, `pianos/`, `sfx/`) |
+| `labs` | `sounds_labs` | host (no net) | `sounds`, `io`, `verify`, `stage` | Offline fitting, calibration, and scoring CLIs |
+| `live` | `sounds.live` | `[]` (`ffi:` exports) | `sounds` | Zero-alloc, zero-`unsafe` C ABI live piano engine, `live/macos/` (`blood-piano` and `Blood Piano.app`), and `live/web/` |
+| `studio` | `sounds_studio` | host + net + proc | `sounds`, `io`, `verify` | Local HTTP/1.1 server, job queue, CLI, and `studio/web/` |
+| `tools/sounds_ctl` | `sounds_ctl` | fs/stdio/clock/env/proc | none | Workspace gate, DAG checker, `pkg-smoke`, and runner behind `scripts/sounds` |
+
+## Strict Prefix-Compile DAG (`pkg/sounds`)
+
+`pkg/sounds` keeps a single flat `namespace sounds` with shallow internal subfolders (at most one
+level inside each batch) and a strict 7-batch prefix-compile order, tests included:
+
+```text
+core < dsp < phys < synth < voice < score < tests
+```
+
+`./scripts/sounds dag` enforces this in two ways: it checks `blood map pkg/sounds --deps` for
+backward edges (mapping subfolders to their owning batch and ignoring nested packages
+`pkg/sounds/io`, `pkg/sounds/verify`, and `pkg/sounds/stage`), and it stages and compiles every prefix `core`,
+`core < dsp`, ..., `core < ... < score` in isolation.
+
+- **`core/`**: `AudioBuffer`, WAV codec (16-bit TPDF and 24-bit PCM), `SampleRate`, planar 64-frame
+  `StereoBlock`, `ProcessContext`, `Timeline`/`Event`/`Gesture`, `ScalarTrack`/`PointTrack`
+  automation curves, `ParamTable` and `Preset` morphing, `fast_math` (including exact per-sample
+  `fast_exp`), FFT, `BeatGrid`, and harmony primitives.
+- **`dsp/`**: rate-aware filter/delay/K-weight cells (`cells.blood`), `Slot<F>` and typed-pool
+  `Chain`, `ModMatrix`, `fx/` (`dynamics`, `grit`, `rotary`, `space`, `tone`), oscillators,
+  filters, saturation, `Convolver`/`StereoConvolver`, `room/` (`Room3d`, 32-line FDN, early
+  scattering, measured IR loader), `data/` (4 embedded CC-BY IRs), `MicPreamp`, `TapeMachine`, and
+  the 64-frame `Studio` console (`console.blood`, `kernel.blood`, `events.blood`, `riser.blood`).
+- **`phys/`**: 48 kHz physical-modeling primitives, `Soundboard2D`, `SympatheticBank`,
+  `KeyedInstrument`, `piano/` (`WaveguideGrand`, `ModalGrand`, `FeltUpright`, 64-voice
+  `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
+  `TactileSynth`), and `data/` (generated parametric tables).
+- **`synth/`**: sample-rate-aware composable synthesis (74 catalog instruments), `exciter/`,
+  `horn/` (H+N+T v4 engine with bandwidth-enhanced partials, OU liveness, `HornFir`, dedicated
+  Harmon table support, and `HarmonCavity`), `low_brass.blood`, `woodwinds.blood`, `bowed.blood`,
+  and shared `wind_polish.blood`, `reeds/` (64-harmonic `Accordion`, `BarrelOrgan`, `PipeOrgan`,
+  and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 9 styles,
+  shared nonlinear cymbal plates, 2-hand 2D wire-brush snare), `bass/` (4-string 192-partial
+  `UprightBass`), `data/` (generated parametric tables and Harmon mute FIR), `Mandolin`,
+  `Harpsichord`, `ChamberStrings`, `MusicBox`, `bells.blood`, `plucked.blood`, `TonewheelOrgan`,
+  `BrassSection`, `Resampled<P>`, and `catalog.blood`.
+- **`voice/`**: COLA STFT/ISTFT, zero-phase `f64` filtering, LPC/LSAR gap interpolation, voice
+  repair (`clean_voice`, 8 `CleanPreset`s), pitch tracking and voice mods (`mod_voice`, 10
+  `ModPreset`s, 24-band ERB vocoder), melody/key/beat transcription, and speech prosody extraction
+  with monotonic-DP word alignment.
+- **`score/`**: typed cue specs (`BoomSpec`, `BraamSpec`, `ReeseSpec`, `GlassSpec`, `SwellCue`,
+  `DrumSpec`, `ModalSpec`), strict cell-ladder step DSL (`Score.lint`), `KitBank.procedural()`, `Score.play` and `Score.audio`,
+  `BeatClock`/`Motif`/`Piece` automation DSL with typed rigs and `HornPlayer`, `synth_render`,
+  `sketch_song` (11 moods), and `speech/` (`groove`, `harmony`, `horns`).
+- **`tests/`**: `Batch "tests"` (`marks: [.Test, .Leaf]`), covering laws, sub-block bit-identity,
+  multi-rate parity, and warm-bounce zero-allocation checks.
+
+## Zero-Allocation 64-Frame Kernel
+
+- Control updates run on fixed `QUANTUM = 64`-frame boundaries.
+- `Studio.render_block`, `Stream.process`, `Stream.process_from`, and DSP inner loops carry
+  `@budget(max_heap_allocs: 0)`. Warm-bounce tests assert `heap_allocs() == 0` (and
+  `buffer_copies() == 0` on `Stream`).
+- Work that allocates (such as pre-rendering reverse swells) runs before the kernel in
+  `Studio.set_events` or `prepare`.
+- `Stream` splits arbitrary host block sizes on absolute 64-frame boundaries and event frames,
+  gating once-per-quantum updates on `ctx.lo == 0` and end-of-quantum updates on
+  `ctx.hi == QUANTUM` for sub-block bit-identity.
+- Parallel voices, FM operators, modal resonators, and FDN reverb lines use `std.simd.f32x4` with
+  `+1.0e-18` denormal bias. Every per-sample `exp(-1/N)` decay uses `fast_exp`.
+
+## Two-Port Synthesis and Measured-Table Families
+
+New synthesis modules are sample-rate-aware (taking `SampleRate` in `Module.prepare`, never
+hardcoding `48000`):
+
+- **Per-voice contact** is two-way per-sample via `Port { v, y, g }` (`Exciter`, `Resonator`,
+  `Pickup`).
+- **Per-instrument output** is one-way in `<= 64`-frame planar `StereoBlock`s through `SharedBody`
+  and `Chain` (`Slot<F>`, `MixLaw.DryUnity`, latched K-weighted `BypassMode.LevelMatched`, `Tap`,
+  `GrTrace`, `ModMatrix`).
+- **Recipes are enums, state is typed storage.** `Patch` selects `ExciterSpec`, `ResonatorSpec`,
+  `PickupSpec`, `BodySpec`, `VoicePlan`, and `ChainSpec`; `Any*` and `Chain` hold typed pools
+  selected by a tag (no `dyn Trait`). Downstream callers can also compose the static layer directly
+  (`Coupled<E, R, P>`, `Instrument<V, B>`, `Slot<F>`).
+- **Measured instruments, never note samples.** Acoustic families (`horns`, `low_brass`,
+  `woodwinds`, `bowed`, `ChamberStrings`, `strings`, `plucked`, `Mandolin`, `Harpsichord`,
+  `mallets`, `bells`, `MusicBox`, `reeds/`, `friction`, `organ`, `DrumKit`, `UprightBass`, and
+  the `phys/` pianos) play fitted parametric
+  tables plus deterministic per-note variation. Fixed-rate 48 kHz engines adapt to any host
+  `SampleRate` through `Resampled<P>` (32-tap, 256-phase windowed sinc).
+
+## `Room3d` and Shared-Room Capture
+
+`CatalogRenderSpec.dry` strips baked-in room and hall stages so players can be placed together in
+`Room3d` (`pkg/sounds/dsp/room/`): 3D image-source early reflections, causal per-mic early diffuse
+scattering, a 32-line FDN with 6-stage allpass input diffusion, optional zero-latency partitioned
+FFT convolution with the four embedded direct-stripped `MeasuredIr` spaces (with
+`10 * log10(48000 / rate)` wet-gain compensation) or an external IR, post-mic echo chamber sends,
+off-axis `MicPreamp` voicing (`Flat`, `LargeTubeCondenser`, `TubeCondenser`, `VintageRibbon`,
+`FigureEightRibbon`, `SmallCondenser`) with pre-saturation `pad_db`, and `TapeMachine` with
+unity-compensated `headroom_db`.
+
+## Verification (`pkg/sounds/verify`)
+
+Keeping `sounds.verify` in its own `caps: []` package keeps the runtime `sounds` library lean while
+giving `cli`, `examples`, `labs`, and `studio` shared measurement code:
+
+- `qa.blood`: ITU-R BS.1770-4 LUFS (dual-mono convention on decoded mono WAVs), 4x true peak, LRA,
+  Welch FFT spectral balance, stereo correlation, DC offset, click detection, and
+  `stitched_wrap_clicks` for cyclic loops.
+- `ear/`: 17-axis calibrated Real-Ears perceptual scoring, 5-band HNR, onset/texture/psychoacoustic
+  axes, ISO-style IR metrics, and group-stratified CV probes.
+- `fit/`: offline table fitters for horns (LS SMS + IR deconvolution + mute), upright bass, drums,
+  struck strings, and hits, plus `optimizer.blood` (`SepCmaEs` and masked DE).
+- `pareto.blood`, `axes.blood`, `ledger.blood`: 16-axis Pareto ratchet (exit codes `0..4`) that
+  never auto-keeps `.Holdout` or `.Spent` splits.
+- `sheet/`: pure-Blood 24-bit RGB LZ77 PNG encoder (`canvas.blood`) producing `1440x900` inspect,
+  diff, and prosody contact sheets.
+
+## Sounds Studio (`studio/`)
+
+`sounds_studio.main` serves `studio/web/` on `127.0.0.1:8533` using non-blocking `std.sys.Net` and
+`std.sys.Poll`, with HTTP `Range` (206), `Host`/`Origin` checks, atomic `.lock/` project writes,
+`inbox.jsonl`, blinded `rx-ab` sets, prosody word alignment, and zero-recompile JSON arrangements
+(`render-plan`). Heavy DSP runs in a background `PoolTasks` worker (`ops_dsp.blood`); all `od_*`
+functions keep `std.sys.Env` out of their `needs` rows so they remain safe inside forked workers.
+
+## Live MIDI Piano (`live/`)
+
+`sounds.live` (`caps: []`, zero `unsafe`/`std.Unsafe`, `ffi:` export list in `live/package.blood`
+only) wraps all 6 procedural pianos in `Stream<Resampled<LegacyKeyed<P>>>` with optional
+`StereoConvolver` measured-IR rooms behind an opaque `std.hot` handle (`bs_piano_*`). It compiles
+both as a native `staticlib` (`./scripts/sounds live-build`) for the C11 CoreAudio/CoreMIDI host
+`blood-piano` in `live/macos/` and the standalone AppKit/Swift `Blood Piano.app` GUI in
+`live/macos/app/` (the sole interactive audio/MIDI host; CoreAudio's IO callback only reads a
+lock-free SPSC ring fed by an owned DSP worker thread, and `Blood Piano.app` starts CoreAudio
+lazily and honors `BLOOD_SOUND_SILENT=1`) and as a freestanding
+`wasm32-unknown-unknown` `cdylib` (`./scripts/sounds live-wasm`) driven by
+`live/web/piano_worklet.js` and verified silently by `live/web/piano_worklet_test.mjs`. `pkg/sounds*` remain 100% pure Blood with zero FFI.

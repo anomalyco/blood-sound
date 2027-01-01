@@ -1,0 +1,573 @@
+/// Composable patch evaluator, reference inspector and diff sheets. The fitter lives in
+/// `patch_fit.blood`, the catalog audit in `patch_audit.blood`.
+///   params <patch_id>
+///   inspect-refs <manifest.tsv> [--split all|train|val|holdout] [--min-hz F] [--max-hz F]
+///   Add --rr to eval for real takes paired by the _rr.wav suffix (no synthesis).
+///   eval <patch_id> <manifest.tsv> [--split train|val|holdout|all] [--preset <file>]
+///        [--card <out.json>] [--diffs <out_dir>] [--max-diffs N] [--per-clip] [--stiff B]
+///   fit <patch_id> <manifest.tsv> [--train train] [--val val] [--gens 40] [--pop 16]
+///       [--sigma 0.18] [--seed 1] [--init <preset>] [--out <preset>]
+///       [--only <prefix,prefix>] [--card <out.json>] [--loss r2|timbre|wind] [--stiff B]
+///   audit-catalog [--out <dir>] [--json]
+namespace sounds_labs.patch_harness
+
+priv const PTH_PRE_S: f64 = 0.002
+priv const PTH_SEED: u64 = 20261227
+
+priv struct PthRow {
+    tag: str, split: str, inst: str, midi: u8, f0_hz: f32,
+    vel: f32, dur_s: f64, artic: str, wav_path: str,
+}
+
+priv struct PthClip { row: PthRow, buf: sounds.AudioBuffer, r2: sounds.verify.R2RefClip, is_mono: bool }
+priv struct PthParam { key: str, desc: sounds.ParamDesc, init_phys: f32, init_norm: f32 }
+
+priv fn pth_out(s: str) needs { std.sys.Stdio } { sounds.stage.io.println(s) }
+priv fn pth_err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("patch_harness: ${s}") }
+priv fn pth_u64(s: str, fb: u64) -> u64 { std.num.parse_u64(s.trim()) ?? fb }
+priv fn pth_f32(s: str, fb: f32) -> f32 { (std.num.parse_f64(s.trim()) ?? fb.to_f64()).to_f32() }
+priv fn pth_f64(s: str, fb: f64) -> f64 { std.num.parse_f64(s.trim()) ?? fb }
+priv fn pth_fmt(v: f32, d: u32) -> str {
+    if !std.f32.is_finite(v) { return "null" }
+    sounds.fmt_fixed(v, d)
+}
+
+priv fn pth_arg(args: [str], flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+    }
+    .None
+}
+
+priv fn pth_flag(args: [str], flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+priv fn pth_pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn pth_read_text(file: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Some(std.sys.Fs.read_text(file)?) } catch {
+        std.sys.IoError { .. } => { pth_err("cannot read '${file}'"); .None }
+        std.Malformed { .. } => { pth_err("invalid UTF-8 in '${file}'"); .None }
+    }
+}
+
+priv fn pth_split_tab(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '\t' { out.push(cur); cur = "" }
+        else if b != '\r' { cur.push(line[i..(i + 1)]) }
+    }
+    out.push(cur)
+    out
+}
+priv fn pth_stage_of(key: str) -> str {
+    for i in 0..key.len() { if key.byte(i) == '.' { return key[0..i].clone() } }
+    "root"
+}
+priv fn pth_clone_row(r: PthRow) -> PthRow {
+    PthRow {
+        tag: r.tag.clone(), split: r.split.clone(), inst: r.inst.clone(), midi: r.midi,
+        f0_hz: r.f0_hz, vel: r.vel, dur_s: r.dur_s, artic: r.artic.clone(), wav_path: r.wav_path.clone(),
+    }
+}
+
+priv fn pth_clone_desc(d: sounds.ParamDesc) -> sounds.ParamDesc {
+    sounds.ParamDesc {
+        key: d.key.clone(), label: d.label.clone(), lo: d.lo, hi: d.hi, nominal: d.nominal,
+        scale: d.scale, unit: d.unit, role: d.role, apply: d.apply, smooth_ms: d.smooth_ms,
+        choices: d.choices.clone(),
+    }
+}
+
+priv fn pth_read_manifest(file: str, split: str) -> Option<Vec<PthRow>> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = pth_read_text(file) else { return .None }
+    let rows: Vec<PthRow> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let cols = pth_split_tab(line)
+        if cols.len() < 9 || (cols[0] == "tag" && cols[1] == "split") { continue }
+        if split != "all" && cols[1] != split { continue }
+        let m_raw = pth_u64(cols[3], 60)
+        let dur = pth_f64(cols[6], 1.5)
+        rows.push(PthRow {
+            tag: cols[0].clone(), split: cols[1].clone(), inst: cols[2].clone(),
+            midi: (if m_raw > 127 { 127u64 } else { m_raw }).to_u8(),
+            f0_hz: pth_f32(cols[4], 0.0),
+            vel: sounds.clamp_f32(pth_f32(cols[5], 0.7), 0.05, 1.0),
+            dur_s: if dur > 0.05 { dur } else { 0.05 },
+            artic: cols[7].clone(), wav_path: cols[8].clone(),
+        })
+    }
+    .Some(rows)
+}
+
+priv fn pth_is_mono(buf: sounds.AudioBuffer) -> bool {
+    let n = buf.frames()
+    if n == 0 { return true }
+    let s = buf.samples.view_of()
+    let step: u64 = if n > 4096 { n / 2048 } else { 1 }
+    let max_d: f32 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let d = (s[i * 2] - s[i * 2 + 1]).abs()
+        if d > max_d { max_d = d }
+        i += step
+    }
+    max_d < 1.0e-5
+}
+
+priv fn pth_rms_peak_db(buf: sounds.AudioBuffer) -> (f32, f32) {
+    let s = buf.samples.view_of()
+    if s.is_empty() { return (-120.0, -120.0) }
+    let sum: f64 = 0.0; let pk: f64 = 0.0
+    for i in 0..s.len() {
+        let v = s[i].to_f64(); let a = v.abs()
+        if a > pk { pk = a }
+        sum += v * v
+    }
+    (sounds.lin_to_db(std.f64.sqrt(sum / s.len().to_f64())), sounds.lin_to_db(pk))
+}
+
+priv fn pth_measure_f0(buf: sounds.AudioBuffer, min_hz: f32, max_hz: f32) -> f32 {
+    let sr = sounds.SampleRate.from_hz(buf.sample_rate) catch {
+        sounds.RateError { .. } => sounds.SampleRate.studio()
+    }
+    let mono = sounds.voice_mono_input(buf)
+    let tr = sounds.track_pitch(mono.view_of(), sr, sounds.PitchSpec { min_hz, max_hz, hop_ms: 5.0, voiced_max: 0.45 })
+    let f0 = tr.median_hz()
+    if f0 > 1.0 && std.f32.is_finite(f0) { f0 } else { sounds.verify.estimate_f0_hz(buf, min_hz, max_hz) }
+}
+
+priv fn pth_harm_mode(id: str) -> sounds.verify.HarmonicMode {
+    if id == "marimba" || id == "vibraphone" || id == "kalimba" || id == "bowed_vibes" { .Cantilever }
+    else if id == "brushed_bronze" || id == "mug_kit" { .Unpitched }
+    else { .StiffString }
+}
+
+priv fn pth_load_clips(plans: sounds.verify.R2Plans, rows: [PthRow], mode: sounds.verify.HarmonicMode) -> Vec<PthClip> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<PthClip> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let buf = try { sounds.io.read_wav(r.wav_path)? } catch {
+            sounds.SoundError { detail } => { pth_err("skip '${r.wav_path}': ${detail}"); continue }
+        }
+        let mono = pth_is_mono(buf)
+        let src = sounds.verify.R2Source { stereo: !mono, calibrated: false, noise_db: -120.0 }
+        let r2 = sounds.verify.R2RefClip.from_buffer(plans, r.tag, r.midi, r.vel, mode, buf, src)
+        out.push(PthClip { row: pth_clone_row(r), buf, r2, is_mono: mono })
+    }
+    out
+}
+
+priv fn pth_load_preset(file: str) -> Option<sounds.Preset> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = pth_read_text(file) else { return .None }
+    try { .Some(sounds.Preset.from_text(text)?) } catch {
+        sounds.PresetError { detail } => { pth_err("bad preset '${file}': ${detail}"); .None }
+    }
+}
+
+priv fn pth_apply_preset(mut eng: sounds.Engine, p: sounds.Preset) {
+    for i in 0..p.values.len() { let _ = eng.snap_param_key(p.values[i].key, p.values[i].value) }
+    eng.sync_params()
+}
+
+priv fn pth_find_patch(patch_id: str) -> Option<sounds.Patch> {
+    try { .Some(sounds.catalog_patch(patch_id)?) } catch {
+        sounds.SoundError { .. } => sounds.horn_patch(patch_id)
+    }
+}
+
+priv fn pth_open_stream(patch_id: str, preset: Option<sounds.Preset>, seed: u64) -> Option<sounds.Stream<sounds.Engine>> {
+    let .Some(patch) = pth_find_patch(patch_id) else { return .None }
+    let eng = sounds.Engine.new(move patch)
+    if preset is .Some(pr) { pth_apply_preset(mut eng, pr) }
+    let sspec = sounds.StreamSpec { rate: sounds.SampleRate.studio(), taps: .Off, seed, trace_s: 0.0 }
+    try { .Some(sounds.Stream.open(move eng, sspec)?) } catch { sounds.RateError { .. } => .None }
+}
+
+priv fn pth_tuning_cents(midi: u8, f0_hz: f32) -> f64 {
+    if !(f0_hz > 10.0) || !std.f32.is_finite(f0_hz) { return 0.0 }
+    let c = 1200.0 * std.f64.log2(f0_hz.to_f64() / sounds.midi_to_hz(midi.to_f32()).to_f64())
+    if c.abs() <= 100.0 { c } else { 0.0 }
+}
+
+priv fn pth_stac_gate(buf: sounds.AudioBuffer, total_s: f64) -> f64 {
+    let sr = if buf.sample_rate == 0u32 { 48000u64 } else { buf.sample_rate.to_u64() }
+    let hop = std.num.max(1u64, sr / 50)
+    let nf = buf.frames()
+    let nw = std.num.min(30u64, nf / hop)
+    if nw < 2 { return sounds.clamp_f64(total_s * 0.5, 0.08, 0.20) }
+    let s = buf.samples.view_of()
+    let pk: f64 = 0.0; let last: u64 = 0
+    for w in 0..nw {
+        let sum: f64 = 0.0
+        for i in (w * hop)..((w + 1) * hop) { let m = 0.5 * (s[i * 2] + s[i * 2 + 1]).to_f64(); sum += m * m }
+        if sum > pk { pk = sum }
+    }
+    if !(pk > 1.0e-12) { return 0.16 }
+    for w in 0..nw {
+        let sum: f64 = 0.0
+        for i in (w * hop)..((w + 1) * hop) { let m = 0.5 * (s[i * 2] + s[i * 2 + 1]).to_f64(); sum += m * m }
+        if sum >= pk * 0.25 { last = w + 1 }
+    }
+    sounds.clamp_f64(last.to_f64() * 0.02 - 0.02, 0.08, 0.24)
+}
+
+priv fn pth_note_dur(artic: str, total_s: f64, buf: sounds.AudioBuffer) -> f64 {
+    if artic == "stac" { pth_stac_gate(buf, total_s) }
+    else if artic == "pizz" || artic == "hit" { if total_s > 0.15 { total_s - 0.05 } else { 0.10 } }
+    else if total_s > 0.23 { total_s - 0.08 } else { 0.15 }
+}
+
+priv fn pth_render_clip(mut st: sounds.Stream<sounds.Engine>, c: PthClip, seed: u64) -> sounds.AudioBuffer {
+    let cents = pth_tuning_cents(c.row.midi, c.row.f0_hz)
+    st.play.set_tuning_hz((440.0 * std.f64.pow(2.0, cents / 1200.0)).to_f32())
+    st.play.sync_params()
+    st.reset(seed ^ c.row.midi.to_u64())
+    let ref_s = c.buf.frames().to_f64() / st.rate().hz()
+    let total_s = if ref_s > 0.05 { ref_s } else { c.row.dur_s }
+    let tl = sounds.Timeline.new()
+    tl.note(PTH_PRE_S, pth_note_dur(c.row.artic, total_s, c.buf), c.row.midi, c.row.vel)
+    st.bounce(tl, total_s).audio
+}
+
+priv fn pth_render_all(patch_id: str, clips: [PthClip], preset: Option<sounds.Preset>, seed: u64) -> Option<Vec<sounds.AudioBuffer>> {
+    let out: Vec<sounds.AudioBuffer> = Vec.with_capacity(clips.len())
+    let st_opt = pth_open_stream(patch_id, preset, seed)
+    if st_opt is .Some(_) {
+        let .Some(st) = st_opt else { return .None }
+        for i in 0..clips.len() { out.push(pth_render_clip(mut st, clips[i], seed)) }
+        return .Some(out)
+    }
+    if preset is .Some(_) || !sounds.is_known_instrument(patch_id) { return .None }
+    let rate = sounds.SampleRate.studio()
+    let ped: Vec<sounds.PedalEvent> = []
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let ref_s = c.buf.frames().to_f64() / rate.hz()
+        let total_s = if ref_s > 0.05 { ref_s } else { c.row.dur_s }
+        let notes: Vec<sounds.SynthNote> = [sounds.SynthNote {
+            at_s: PTH_PRE_S, dur_s: pth_note_dur(c.row.artic, total_s, c.buf),
+            midi: c.row.midi.to_f32(), vel: c.row.vel,
+        }]
+        let spec = sounds.SynthRenderSpec {
+            rate, tuning_cents: pth_tuning_cents(c.row.midi, c.row.f0_hz).to_f32(),
+            seed: seed ^ c.row.midi.to_u64(),
+        }
+        let b = try { sounds.render_instrument_notes(patch_id, notes.view_of(), ped.view_of(), total_s, spec)? } catch {
+            sounds.SoundError { .. } => return .None
+        }
+        out.push(b)
+    }
+    .Some(out)
+}
+
+/// Partial-tracking analysis of one clip at the pitch of its row.
+priv fn pth_tone(buf: sounds.AudioBuffer, r: PthRow, stiff: f32) -> sounds.verify.TimbreClip {
+    let f0 = if r.f0_hz > 10.0 { r.f0_hz } else { sounds.midi_to_hz(r.midi.to_f32()) }
+    sounds.verify.TimbreClip.analyze(buf, f0, stiff, 2.6)
+}
+
+/// Prints the timbre judge beside the legacy distance, and how loudness, brightness and breath follow
+/// the stroke. Each pair reads ours/recorded.
+priv fn pth_tone_report(patch_id: str, split: str, clips: [PthClip], syns: [sounds.AudioBuffer], stiff: f32) needs { std.sys.Stdio } {
+    let refs: Vec<sounds.verify.TimbreClip> = Vec.with_capacity(clips.len())
+    let ours: Vec<sounds.verify.TimbreClip> = Vec.with_capacity(clips.len())
+    let scores: Vec<sounds.verify.TimbreScore> = []
+    let peaks: Vec<f32> = []
+    for i in 0..clips.len() {
+        let a = pth_tone(clips[i].buf, clips[i].row, stiff)
+        let b = pth_tone(syns[i], clips[i].row, stiff)
+        scores.push(sounds.verify.timbre_score(a, b))
+        let (_, peak) = pth_rms_peak_db(clips[i].buf)
+        peaks.push(peak)
+        refs.push(a)
+        ours.push(b)
+    }
+    let mean = sounds.verify.timbre_mean(scores.view_of())
+    let line = "TIMBRE ${patch_id}:${split} n=${clips.len()} total=${pth_fmt(mean.total, 3u32)}"
+    let terms = mean.terms()
+    let labels = sounds.verify.timbre_labels()
+    for k in 0..8 { line.push(" ${labels[k]}=${pth_fmt(terms[k].to_f32(), 2u32)}") }
+    pth_out(line)
+    let leveled = sounds.verify.levels_are_real(peaks.view_of())
+    let (e_loud, e_bright, e_clean, n) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for i in 0..clips.len() {
+        // The softest take of a pitch, once, against its loudest.
+        let lo = i
+        let hi = i
+        let first = true
+        for j in 0..clips.len() {
+            if clips[j].row.midi != clips[i].row.midi { continue }
+            if j < i { first = false }
+            if clips[j].row.vel < clips[lo].row.vel { lo = j }
+            if clips[j].row.vel > clips[hi].row.vel { hi = j }
+        }
+        if !first || clips[hi].row.vel - clips[lo].row.vel < 0.2 { continue }
+        let want = sounds.verify.DynamicSpan.of(refs[lo].stats, refs[hi].stats)
+        let have = sounds.verify.DynamicSpan.of(ours[lo].stats, ours[hi].stats)
+        let loud = if leveled { "/${pth_fmt(want.loud_db, 1u32)}" } else { "" }
+        pth_out("SPAN m${clips[i].row.midi} v${pth_fmt(clips[lo].row.vel, 2u32)}-${pth_fmt(clips[hi].row.vel, 2u32)} loud=${pth_fmt(have.loud_db, 1u32)}${loud} bright=${pth_fmt(have.bright_oct, 2u32)}/${pth_fmt(want.bright_oct, 2u32)} clean=${pth_fmt(have.clean_db, 1u32)}/${pth_fmt(want.clean_db, 1u32)}")
+        e_loud += (have.loud_db - want.loud_db).abs()
+        e_bright += (have.bright_oct - want.bright_oct).abs()
+        e_clean += (have.clean_db - want.clean_db).abs()
+        n += 1.0
+    }
+    if n > 0.0 {
+        let loud = if leveled { "${pth_fmt(e_loud / n, 1u32)} dB" } else { "not judged, the recordings were normalized" }
+        pth_out("SPAN mean error: loud=${loud} bright=${pth_fmt(e_bright / n, 2u32)} oct clean=${pth_fmt(e_clean / n, 1u32)} dB")
+    }
+}
+priv fn pth_push_vel_groups(mut card: sounds.verify.ScoreCard, clips: [PthClip], axes: [sounds.verify.ClipAxes]) {
+    let seen: Vec<u8> = []
+    for i in 0..clips.len() {
+        let m = clips[i].row.midi
+        let dup = false
+        for s in seen { if s == m { dup = true } }
+        if dup { continue }
+        seen.push(m)
+        let vels: Vec<f32> = []; let rc: Vec<f32> = []; let sc: Vec<f32> = []
+        let rr: Vec<f32> = []; let sr: Vec<f32> = []
+        for j in 0..clips.len() {
+            if clips[j].row.midi == m {
+                vels.push(clips[j].row.vel); rc.push(axes[j].ref_centroid_hz); sc.push(axes[j].syn_centroid_hz)
+                rr.push(axes[j].ref_rms_db); sr.push(axes[j].syn_rms_db)
+            }
+        }
+        if vels.len() >= 2 {
+            sounds.verify.push_velocity_axes(mut card, "m${m}", sounds.verify.Bucket.from_midi(m), vels.view_of(), rc.view_of(), sc.view_of(), rr.view_of(), sr.view_of(), false)
+        }
+    }
+}
+
+priv fn pth_cmd_params(av: [str]) -> u8 needs { std.sys.Stdio } {
+    if av.len() < 2 { pth_err("usage: params <patch_id>"); return 1u8 }
+    let .Some(patch) = pth_find_patch(av[1]) else { pth_err("unknown patch '${av[1]}'"); return 1u8 }
+    let eng = sounds.Engine.new(move patch)
+    let snap = eng.snapshot_preset("cur")
+    let ds = eng.params_view()
+    pth_out("idx\tkey\tname\tmin\tmax\tdefault\tcur\tfittable\tstage")
+    for i in 0..ds.len() {
+        let d = ds[i]
+        let cur = snap.value_of(d.key) ?? d.nominal
+        let fit = if d.is_fittable() { "yes" } else { "no" }
+        pth_out("${i}\t${d.key}\t${d.label}\t${pth_fmt(d.lo, 4u32)}\t${pth_fmt(d.hi, 4u32)}\t${pth_fmt(d.nominal, 4u32)}\t${pth_fmt(cur, 4u32)}\t${fit}\t${pth_stage_of(d.key)}")
+    }
+    pth_out("# ${av[1]}: total=${ds.len()} fittable=${eng.fittable_indices().len()}")
+    0u8
+}
+
+priv fn pth_cmd_inspect(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if av.len() < 2 { pth_err("usage: inspect-refs <manifest.tsv> [--split all|train|val|holdout]"); return 1u8 }
+    let split = pth_arg(av, "--split") ?? "all"
+    let min_hz = pth_f32(pth_arg(av, "--min-hz") ?? "30.0", 30.0)
+    let max_hz = pth_f32(pth_arg(av, "--max-hz") ?? "2400.0", 2400.0)
+    let .Some(rows) = pth_read_manifest(av[1], split) else { return 1u8 }
+    pth_out("tag\tsplit\tinst\tartic\tvel\tf0_hz\tmidi\tcents\trms_db\tpeak_db\tcent_hz\tdur_s\tonset_ms\tpath")
+    let ok = true
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let buf = try { sounds.io.read_wav(r.wav_path)? } catch {
+            sounds.SoundError { detail } => { pth_err("${r.tag}: ${detail}"); ok = false; continue }
+        }
+        let sr = if buf.sample_rate == 0u32 { 48000u32 } else { buf.sample_rate }
+        let dur_s = (buf.frames().to_f64() / sr.to_f64()).to_f32()
+        let onset_ms = (sounds.verify.find_onset_frame(buf, 0.02).to_f64() * 1000.0 / sr.to_f64()).to_f32()
+        let f0 = pth_measure_f0(buf, min_hz, max_hz)
+        let mf = if f0 > 1.0 { sounds.hz_to_midi(f0) } else { 0.0 }
+        let m_i = if f0 > 1.0 { std.f64.round(mf.to_f64()).to_i64() } else { 0 }
+        let cents = if f0 > 1.0 { (mf - m_i.to_f32()) * 100.0 } else { 0.0 }
+        let (rms_db, pk_db) = pth_rms_peak_db(buf)
+        let win = if dur_s > 0.6 { 0.5 } else if dur_s * 0.8 > 0.02 { dur_s * 0.8 } else { 0.02 }
+        let cent = sounds.verify.compute_centroid_hz(buf, onset_ms * 0.001, win)
+        pth_out("${r.tag}\t${r.split}\t${r.inst}\t${r.artic}\t${pth_fmt(r.vel, 2u32)}\t${pth_fmt(f0, 2u32)}\t${m_i}\t${pth_fmt(cents, 1u32)}\t${pth_fmt(rms_db, 1u32)}\t${pth_fmt(pk_db, 1u32)}\t${pth_fmt(cent, 0u32)}\t${pth_fmt(dur_s, 3u32)}\t${pth_fmt(onset_ms, 2u32)}\t${r.wav_path}")
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn pth_card_split(split: str, clips: [PthClip]) -> sounds.verify.Split {
+    if sounds.verify.Split.from_name(split) is .Some(sp) { return sp }
+    for i in 0..clips.len() {
+        let rs = clips[i].row.split.trim()
+        if rs.starts_with("spent") { return .Spent }
+        if rs.starts_with("holdout") { return .Holdout }
+    }
+    if split.trim().starts_with("spent") { .Spent }
+    else if split.trim().starts_with("holdout") || split.trim() == "all" { .Holdout }
+    else { .Train }
+}
+
+priv fn pth_measure_warm_allocs(patch_id: str, preset: Option<sounds.Preset>, midi: u8, seed: u64) -> Option<(u64, u64)> {
+    let .Some(st) = pth_open_stream(patch_id, preset, seed) else { return .None }
+    let tl = sounds.Timeline.new()
+    tl.note(0.005, 0.12, midi, 0.78)
+    let evs = tl.to_events(st.rate())
+    let l: [f32; 512] = [0.0; 512]; let r: [f32; 512] = [0.0; 512]
+    st.reset(seed)
+    let cur: u64 = 0
+    for _b in 0..16 { st.process_from(evs.view_of(), mut cur, mut l, mut r) }
+    st.reset(seed); cur = 0
+    let a0 = std.perf.heap_allocs(); let c0 = std.perf.buffer_copies()
+    for _b in 0..16 { st.process_from(evs.view_of(), mut cur, mut l, mut r) }
+    .Some((std.perf.heap_allocs() - a0, std.perf.buffer_copies() - c0))
+}
+
+priv fn pth_eval_clips(
+    patch_id: str, split: str, plans: sounds.verify.R2Plans, clips: [PthClip],
+    preset: Option<sounds.Preset>, per_clip: bool, diffs_dir: Option<str>, max_diffs: u64, stiff: f32,
+) -> Option<sounds.verify.ScoreCard> needs { std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let .Some(syns) = pth_render_all(patch_id, clips, preset, PTH_SEED) else {
+        pth_err("unknown composable patch '${patch_id}'")
+        return .None
+    }
+    let dt_ns = (std.perf.now_ns() - t0).to_f64()
+    let card = sounds.verify.ScoreCard.new(patch_id, pth_card_split(split, clips))
+    let scr = sounds.verify.R2Scratch.new()
+    let axes_all: Vec<sounds.verify.ClipAxes> = Vec.with_capacity(clips.len())
+    let vpts: Vec<sounds.verify.VelPoint> = Vec.with_capacity(clips.len())
+    let s_tot: f64 = 0.0; let s_erb: f64 = 0.0; let s_cep: f64 = 0.0; let s_atk: f64 = 0.0
+    let s_hnr: f64 = 0.0; let s_pdb: f64 = 0.0; let s_cnt: f64 = 0.0; let audio_ns: f64 = 0.0
+    let nans: u64 = 0; let clicks: u64 = 0; let max_tp: f32 = -120.0; let max_dc: f32 = 0.0
+    let pitched = !(pth_harm_mode(patch_id) is .Unpitched)
+    if per_clip { pth_out("tag\tmidi\tvel\tr2\terb\tcep\tatk\thnr\tpdb\tcents\tspec_db\tonset_db\tcent_s/r") }
+    for i in 0..clips.len() {
+        let c = clips[i]; let syn = syns[i]
+        audio_ns += syn.frames().to_f64() * 1_000_000_000.0 / 48000.0
+        let r2 = sounds.verify.score_r2_clip(plans, c.r2, syn.samples.view_of(), syn.frames(), mut scr)
+        let meta = sounds.verify.ClipMeta {
+            name: c.row.tag.clone(), midi: c.row.midi, f0_hz: c.row.f0_hz, vel: c.row.vel,
+            bucket: sounds.verify.Bucket.from_midi(c.row.midi), pitched, is_mono_ref: c.is_mono,
+        }
+        let ax = sounds.verify.measure_clip_axes(c.buf, syn, meta)
+        sounds.verify.push_clip_axes(mut card, meta, ax)
+        let qa = sounds.verify.analyze_qa(syn, -18.0, 20.0, -1.0)
+        nans += r2.nan_count + sounds.stage.io.count_nans(syn)
+        clicks += qa.click_count
+        if qa.true_peak_dbtp > max_tp { max_tp = qa.true_peak_dbtp }
+        if qa.dc_offset.abs() > max_dc { max_dc = qa.dc_offset.abs() }
+        s_tot += r2.total.to_f64(); s_erb += r2.erb_db.to_f64(); s_cep += r2.cep_db.to_f64()
+        s_atk += r2.attack_db.to_f64(); s_hnr += r2.hnr_db.to_f64()
+        s_pdb += r2.partial_db.to_f64(); s_cnt += r2.cents.to_f64()
+        if per_clip {
+            pth_out("${c.row.tag}\t${c.row.midi}\t${pth_fmt(c.row.vel, 2u32)}\t${pth_fmt(r2.total, 3u32)}\t${pth_fmt(r2.erb_db, 2u32)}\t${pth_fmt(r2.cep_db, 2u32)}\t${pth_fmt(r2.attack_db, 2u32)}\t${pth_fmt(r2.hnr_db, 2u32)}\t${pth_fmt(r2.partial_db, 2u32)}\t${pth_fmt(ax.pitch_cents, 1u32)}\t${pth_fmt(ax.spectral_env_db, 2u32)}\t${pth_fmt(ax.onset_20ms_db, 2u32)}\t${pth_fmt(ax.syn_centroid_hz, 0u32)}/${pth_fmt(ax.ref_centroid_hz, 0u32)}")
+        }
+        vpts.push(sounds.verify.VelPoint {
+            label: c.row.tag.clone(), vel: c.row.vel, ref_cent_hz: ax.ref_centroid_hz,
+            syn_cent_hz: ax.syn_centroid_hz, ref_rms_db: ax.ref_rms_db, syn_rms_db: ax.syn_rms_db,
+        })
+        axes_all.push(ax)
+    }
+    pth_push_vel_groups(mut card, clips, axes_all.view_of())
+    let probe_m = if clips.is_empty() { 60u8 } else { clips[0].row.midi }
+    let (allocs, copies) = pth_measure_warm_allocs(patch_id, preset, probe_m, PTH_SEED) ?? (0, 0)
+    card.health = sounds.verify.Health {
+        nans, clicks, allocs, copies, true_peak_dbtp: max_tp, dc_abs: max_dc,
+        rtf: if dt_ns > 0.0 { (audio_ns / dt_ns).to_f32() } else { 0.0 },
+    }
+    let nf = clips.len().to_f64()
+    pth_out("EVAL ${patch_id}:${split} n=${clips.len()} r2=${pth_fmt((s_tot / nf).to_f32(), 3u32)} erb=${pth_fmt((s_erb / nf).to_f32(), 2u32)} cep=${pth_fmt((s_cep / nf).to_f32(), 2u32)} atk=${pth_fmt((s_atk / nf).to_f32(), 2u32)} hnr=${pth_fmt((s_hnr / nf).to_f32(), 2u32)} pdb=${pth_fmt((s_pdb / nf).to_f32(), 2u32)} r2c=${pth_fmt((s_cnt / nf).to_f32(), 1u32)} tp=${pth_fmt(max_tp, 1u32)} clicks=${clicks} nans=${nans}")
+    let ax_line = "AXES"
+    for k in 0..sounds.verify.AXIS_COUNT {
+        if sounds.verify.AxisId.from_index(k) is .Some(aid) {
+            if card.axis_mean(aid) is .Some(mv) { ax_line.push(" ${aid.name()}=${pth_fmt(mv, 2u32)}") }
+        }
+    }
+    pth_out(ax_line)
+    if pitched { pth_tone_report(patch_id, split, clips, syns.view_of(), stiff) }
+    if diffs_dir is .Some(dir) {
+        let lim = std.num.min(max_diffs, clips.len())
+        for i in 0..lim {
+            let c = clips[i]
+            let vp: Vec<sounds.verify.VelPoint> = []
+            for j in 0..vpts.len() {
+                let v = vpts[j]
+                vp.push(sounds.verify.VelPoint { label: v.label.clone(), vel: v.vel, ref_cent_hz: v.ref_cent_hz, syn_cent_hz: v.syn_cent_hz, ref_rms_db: v.ref_rms_db, syn_rms_db: v.syn_rms_db })
+            }
+            let spec = sounds.verify.DiffSheetSpec {
+                title: "${patch_id} vs ${c.row.tag} (${split})",
+                subtitle: "MIDI ${c.row.midi}  f0=${pth_fmt(c.row.f0_hz, 1u32)} Hz  vel=${pth_fmt(c.row.vel, 2u32)}  ${c.row.artic}",
+                f0_hz: if c.row.f0_hz > 10.0 { c.row.f0_hz } else { sounds.midi_to_hz(c.row.midi.to_f32()) },
+                vel_points: vp,
+            }
+            let cv = sounds.verify.render_diff_sheet(c.buf, syns[i], spec)
+            if !sounds.stage.io.write_png_ok("${dir}/${patch_id}_${c.row.tag}.png", cv) { return .None }
+        }
+    }
+    .Some(card)
+}
+
+priv fn pth_cmd_eval(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if av.len() < 3 { pth_err("usage: eval <patch_id> <manifest.tsv> [flags]"); return 1u8 }
+    let split = pth_arg(av, "--split") ?? "train"
+    if pth_arg(av, "--card").is_some() {
+        if sounds.verify.Split.from_name(split).is_none() {
+            pth_err("--card requires a canonical --split (train, val, holdout, or spent), got '${split}'")
+            return 1u8
+        }
+        if pth_find_patch(av[1]).is_none() {
+            pth_err("--card requires a composable Patch (cannot measure warm Stream allocs for '${av[1]}')")
+            return 1u8
+        }
+    }
+    let preset: Option<sounds.Preset> = if pth_arg(av, "--preset") is .Some(pf) {
+        let .Some(p) = pth_load_preset(pf) else { return 1u8 }
+        .Some(p)
+    } else { .None }
+    let .Some(rows) = pth_read_manifest(av[2], split) else { return 1u8 }
+    if rows.is_empty() { pth_err("empty split '${split}'"); return 1u8 }
+    let plans = sounds.verify.R2Plans.new()
+    let clips = pth_load_clips(plans, rows.view_of(), pth_harm_mode(av[1]))
+    if clips.is_empty() { pth_err("no readable clips"); return 1u8 }
+    if pth_flag(av, "--rr") {
+        let scr = sounds.verify.R2Scratch.new()
+        let total: f64 = 0.0
+        let n: u64 = 0
+        for c in clips {
+            if !c.row.wav_path.ends_with(".wav") { continue }
+            let file = "${c.row.wav_path[0..(c.row.wav_path.len() - 4)]}_rr.wav"
+            if !(std.sys.Fs.exists(file) ?? false) { continue }
+            let .Ok(rr) = try sounds.io.read_wav(file) else { return 1u8 }
+            if rr.sample_rate != c.buf.sample_rate { return 1u8 }
+            let sc = sounds.verify.score_r2_clip(plans, c.r2, rr.samples.view_of(), rr.frames(), mut scr)
+            total += sc.total.to_f64()
+            n += 1
+        }
+        if n == 0 { pth_out("RR n=0"); return 0u8 }
+        pth_out("RR n=${n} r2=${pth_fmt((total / n.to_f64()).to_f32(), 3u32)}")
+        return 0u8
+    }
+    let max_diffs = pth_u64(pth_arg(av, "--max-diffs") ?? "1000", 1000)
+    let .Some(card) = pth_eval_clips(av[1], split, plans, clips.view_of(), preset, pth_flag(av, "--per-clip"), pth_arg(av, "--diffs"), max_diffs, pth_f32(pth_arg(av, "--stiff") ?? "0", 0.0)) else { return 1u8 }
+    if pth_arg(av, "--card") is .Some(cp) {
+        if !sounds.stage.io.write_text_ok(cp, card.to_json()) { return 1u8 }
+    }
+    if card.health.nans == 0 { 0u8 } else { 1u8 }
+}
+
+/// CLI entry point for `labs/patch/patch_harness.blood`.
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let av = args.view_of()
+        if av.is_empty() {
+            pth_out("usage: patch_harness <params|inspect-refs|eval|fit|audit-catalog> [args...]")
+            return 0u8
+        }
+        let cmd = av[0]
+        if cmd == "params" { pth_cmd_params(av) }
+        else if cmd == "inspect-refs" { pth_cmd_inspect(av) }
+        else if cmd == "eval" { pth_cmd_eval(av) }
+        else if cmd == "fit" { pth_cmd_fit(av) }
+        else if cmd == "audit-catalog" { pth_cmd_audit(av) }
+        else { pth_err("unknown command '${cmd}'"); 1u8 }
+    }
+}

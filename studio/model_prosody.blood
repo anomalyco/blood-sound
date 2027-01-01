@@ -1,0 +1,767 @@
+/// Per-take `prosody.json` schema, `ProsodyMap` conversion, idempotent transcript word
+/// re-alignment, optional local ASR wiring, and diagnostic prosody-sheet rendering.
+///
+/// All `mp_*` functions keep `std.sys.Env` out of their `needs` rows so they can run inside
+/// `fork`ed `PoolTasks` workers.
+namespace sounds_studio
+
+priv const MP_MAX_WORDS_BYTES: u64 = 8_192
+priv const MP_MAX_WORDS_COUNT: u64 = 1_000
+priv const MP_MAX_DP_CELLS: u64 = 4_000_000
+priv const MP_ALIGN_TOL_MS: f32 = 35.0
+
+/// One timed transcript word stored in `prosody.json`.
+@derive(std.Json, Eq, Show)
+pub struct ProsodyWord {
+    pub word: str
+    pub punct: str = ""
+    pub start_s: f64 = 0.0
+    pub end_s: f64 = 0.0
+    pub anchor_s: f64 = -1.0
+    pub conf: f32 = 1.0
+    pub is_content: bool = true
+    pub syllables_est: u32 = 1u32
+}
+
+/// One extracted acoustic syllable stored in `prosody.json`.
+@derive(std.Json, Eq, Show)
+pub struct ProsodySyllable {
+    pub idx: u32 = 0u32
+    pub onset_s: f64 = 0.0
+    pub p_center_s: f64 = 0.0
+    pub peak_s: f64 = 0.0
+    pub end_s: f64 = 0.0
+    pub f0_start_hz: f32 = 0.0
+    pub f0_mid_hz: f32 = 0.0
+    pub f0_end_hz: f32 = 0.0
+    pub f0_peak_hz: f32 = 0.0
+    pub midi: f32 = 0.0
+    pub cents: f32 = 0.0
+    pub slope_st: f32 = 0.0
+    pub rms_db: f32 = -120.0
+    pub peak_db: f32 = -120.0
+    pub brightness: f32 = 0.0
+    pub stress: f32 = 0.0
+    pub base_stress: f32 = -1.0
+    pub stress_tier: u8 = 0u8
+    pub contour: str = "unvoiced"
+    pub phrase_idx: u32 = 0u32
+    pub word_idx: i32 = -1i32
+    pub syl_in_word: u8 = 0u8
+    pub is_word_start: bool = false
+    pub is_phrase_start: bool = false
+    pub is_phrase_end: bool = false
+    pub lead_transient: str = ""
+    pub lead_transient_s: f64 = -1.0
+    pub word: str = ""
+}
+
+/// One detected speech transient stored in `prosody.json`.
+@derive(std.Json, Eq, Show)
+pub struct ProsodyTransient {
+    pub at_s: f64 = 0.0
+    pub dur_ms: f32 = 0.0
+    pub strength: f32 = 0.0
+    pub centroid_hz: f32 = 0.0
+    pub sharpness: f32 = 0.0
+    pub kind: str = "plosive"
+}
+
+/// One pause-delimited spoken phrase stored in `prosody.json`.
+@derive(std.Json, Eq, Show)
+pub struct ProsodyPhraseJson {
+    pub idx: u32 = 0u32
+    pub start_s: f64 = 0.0
+    pub end_s: f64 = 0.0
+    pub first_syl: u32 = 0u32
+    pub syl_count: u32 = 0u32
+    pub nuclear_syl: u32 = 0u32
+    pub local_bpm: f32 = 0.0
+    pub rate_sps: f32 = 0.0
+    pub f0_mean_hz: f32 = 0.0
+    pub f0_span_st: f32 = 0.0
+    pub final_slope_st: f32 = 0.0
+    pub contour: str = "statement"
+    pub base_contour: str = ""
+}
+
+/// One silent or breath-bearing pause between phrases in `prosody.json`.
+@derive(Copy, std.Json, Eq, Show)
+pub struct ProsodyPauseJson {
+    pub start_s: f64 = 0.0
+    pub end_s: f64 = 0.0
+    pub dur_s: f64 = 0.0
+    pub after_phrase: u32 = 0u32
+    pub has_breath: bool = false
+}
+
+/// Per-take `prosody.json` document.
+@derive(std.Json, Eq, Show)
+pub struct ProsodyFile {
+    pub schema: u32 = STUDIO_SCHEMA
+    pub take_id: str = ""
+    pub source: str = ""
+    pub dur_s: f64 = 0.0
+    pub sample_rate: u32 = 0u32
+    pub transcript: str = ""
+    pub words_source: str = ""
+    pub bpm: f32 = 0.0
+    pub bpm_conf: f32 = 0.0
+    pub downbeat_s: f64 = 0.0
+    pub isochrony: f32 = 0.0
+    pub mean_sps: f32 = 0.0
+    pub f0_median_hz: f32 = 0.0
+    pub f0_lo_hz: f32 = 0.0
+    pub f0_hi_hz: f32 = 0.0
+    pub key_root: u32 = 9u32
+    pub key_scale: str = "minor"
+    pub key_conf: f32 = 0.0
+    pub tuning_cents: f32 = 0.0
+    pub words: Vec<ProsodyWord> = []
+    pub syllables: Vec<ProsodySyllable> = []
+    pub transients: Vec<ProsodyTransient> = []
+    pub phrases: Vec<ProsodyPhraseJson> = []
+    pub pauses: Vec<ProsodyPauseJson> = []
+}
+
+/// Inputs for `mp_render_take_sheet`.
+pub struct MpSheetReq {
+    pub dirs: StudioDirs
+    pub project_id: str
+    pub take_id: str
+    pub idea_id: str = ""
+    pub out_path: str = ""
+    pub start_s: f64 = 0.0
+    pub end_s: f64 = 0.0
+}
+
+priv struct MpOrigin {
+    take_id: str
+    source: str
+}
+
+priv fn mp_capture_base_stresses(pm: sounds.ProsodyMap) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(pm.syllables.len())
+    for i in 0..pm.syllables.len() {
+        out.push(pm.syllables[i].stress)
+    }
+    out
+}
+
+/// Converts a `sounds.ProsodyMap` into its JSON document, recording pre-alignment `base_stress`.
+priv fn mp_from_map(pm: sounds.ProsodyMap, base_stresses: [f32], origin: MpOrigin) -> ProsodyFile {
+    let words: Vec<ProsodyWord> = Vec.with_capacity(pm.words.len())
+    for i in 0..pm.words.len() {
+        let w = pm.words[i].clone()
+        words.push(ProsodyWord {
+            word: w.word, punct: w.punct, start_s: w.start_s, end_s: w.end_s,
+            anchor_s: w.anchor_s, conf: w.conf, is_content: w.is_content,
+            syllables_est: w.syllables_est,
+        })
+    }
+    let syllables: Vec<ProsodySyllable> = Vec.with_capacity(pm.syllables.len())
+    for i in 0..pm.syllables.len() {
+        let s = pm.syllables[i].clone()
+        let bs = if i < base_stresses.len() && base_stresses[i] >= 0.0 { base_stresses[i] } else { s.stress }
+        let lt = match s.lead_transient { .Some(k) => k.name(), .None => "" }
+        syllables.push(ProsodySyllable {
+            idx: s.idx, onset_s: s.onset_s, p_center_s: s.p_center_s, peak_s: s.peak_s, end_s: s.end_s,
+            f0_start_hz: s.f0_start_hz, f0_mid_hz: s.f0_mid_hz, f0_end_hz: s.f0_end_hz, f0_peak_hz: s.f0_peak_hz,
+            midi: s.midi, cents: s.cents, slope_st: s.slope_st,
+            rms_db: s.rms_db, peak_db: s.peak_db, brightness: s.brightness,
+            stress: s.stress, base_stress: bs, stress_tier: s.stress_tier,
+            contour: s.contour.name(), phrase_idx: s.phrase_idx, word_idx: s.word_idx,
+            syl_in_word: s.syl_in_word, is_word_start: s.is_word_start,
+            is_phrase_start: s.is_phrase_start, is_phrase_end: s.is_phrase_end,
+            lead_transient: lt, lead_transient_s: s.lead_transient_s, word: s.word,
+        })
+    }
+    let transients: Vec<ProsodyTransient> = Vec.with_capacity(pm.transients.len())
+    for i in 0..pm.transients.len() {
+        let t = pm.transients[i]
+        transients.push(ProsodyTransient {
+            at_s: t.at_s, dur_ms: t.dur_ms, strength: t.strength,
+            centroid_hz: t.centroid_hz, sharpness: t.sharpness, kind: t.kind.name(),
+        })
+    }
+    let phrases: Vec<ProsodyPhraseJson> = Vec.with_capacity(pm.phrases.len())
+    for i in 0..pm.phrases.len() {
+        let ph = pm.phrases[i]
+        phrases.push(ProsodyPhraseJson {
+            idx: ph.idx, start_s: ph.start_s, end_s: ph.end_s,
+            first_syl: ph.first_syl, syl_count: ph.syl_count, nuclear_syl: ph.nuclear_syl,
+            local_bpm: ph.local_bpm, rate_sps: ph.rate_sps, f0_mean_hz: ph.f0_mean_hz,
+            f0_span_st: ph.f0_span_st, final_slope_st: ph.final_slope_st,
+            contour: ph.contour.name(), base_contour: ph.contour.name(),
+        })
+    }
+    let pauses: Vec<ProsodyPauseJson> = Vec.with_capacity(pm.pauses.len())
+    for i in 0..pm.pauses.len() {
+        let pa = pm.pauses[i]
+        pauses.push(ProsodyPauseJson {
+            start_s: pa.start_s, end_s: pa.end_s, dur_s: pa.dur_s,
+            after_phrase: pa.after_phrase, has_breath: pa.has_breath,
+        })
+    }
+    ProsodyFile {
+        schema: STUDIO_SCHEMA,
+        take_id: origin.take_id.clone(),
+        source: origin.source.clone(),
+        dur_s: pm.dur_s,
+        sample_rate: pm.sample_rate,
+        transcript: pm.transcript.clone(),
+        words_source: pm.words_source.clone(),
+        bpm: pm.bpm,
+        bpm_conf: pm.bpm_conf,
+        downbeat_s: pm.downbeat_s,
+        isochrony: pm.isochrony,
+        mean_sps: pm.mean_sps,
+        f0_median_hz: pm.f0_median_hz,
+        f0_lo_hz: pm.f0_lo_hz,
+        f0_hi_hz: pm.f0_hi_hz,
+        key_root: pm.key.root_pc.to_u32(),
+        key_scale: sounds.scale_kind_name(pm.key.scale),
+        key_conf: pm.key_conf,
+        tuning_cents: pm.tuning_cents,
+        words,
+        syllables,
+        transients,
+        phrases,
+        pauses,
+    }
+}
+
+/// Converts a decoded `ProsodyFile` back into a `sounds.ProsodyMap`.
+priv fn mp_to_map(pf: ProsodyFile) -> sounds.ProsodyMap {
+    let words: Vec<sounds.TimedWord> = Vec.with_capacity(pf.words.len())
+    for i in 0..pf.words.len() {
+        let w = pf.words[i].clone()
+        words.push(sounds.TimedWord {
+            word: w.word, punct: w.punct, start_s: w.start_s, end_s: w.end_s,
+            anchor_s: w.anchor_s, conf: w.conf, syllables_est: w.syllables_est,
+            is_content: w.is_content,
+        })
+    }
+    let syllables: Vec<sounds.Syllable> = Vec.with_capacity(pf.syllables.len())
+    for i in 0..pf.syllables.len() {
+        let s = pf.syllables[i].clone()
+        let lt: Option<sounds.TransientKind> = if s.lead_transient.is_empty() { .None } else { sounds.parse_transient_kind(s.lead_transient) }
+        syllables.push(sounds.Syllable {
+            idx: s.idx, onset_s: s.onset_s, p_center_s: s.p_center_s, peak_s: s.peak_s, end_s: s.end_s,
+            f0_start_hz: s.f0_start_hz, f0_mid_hz: s.f0_mid_hz, f0_end_hz: s.f0_end_hz, f0_peak_hz: s.f0_peak_hz,
+            midi: s.midi, cents: s.cents, slope_st: s.slope_st,
+            rms_db: s.rms_db, peak_db: s.peak_db, brightness: s.brightness,
+            stress: s.stress, stress_tier: s.stress_tier, phrase_idx: s.phrase_idx,
+            word_idx: s.word_idx, syl_in_word: s.syl_in_word,
+            is_phrase_start: s.is_phrase_start, is_phrase_end: s.is_phrase_end,
+            is_word_start: s.is_word_start, contour: sounds.parse_pitch_contour(s.contour),
+            lead_transient: lt, lead_transient_s: s.lead_transient_s, word: s.word,
+        })
+    }
+    let transients: Vec<sounds.SpeechTransient> = Vec.with_capacity(pf.transients.len())
+    for i in 0..pf.transients.len() {
+        let t = pf.transients[i].clone()
+        let kind = sounds.parse_transient_kind(t.kind) ?? .Plosive
+        transients.push(sounds.SpeechTransient {
+            at_s: t.at_s, dur_ms: t.dur_ms, strength: t.strength,
+            centroid_hz: t.centroid_hz, sharpness: t.sharpness, kind,
+        })
+    }
+    let phrases: Vec<sounds.ProsodyPhrase> = Vec.with_capacity(pf.phrases.len())
+    for i in 0..pf.phrases.len() {
+        let ph = pf.phrases[i].clone()
+        phrases.push(sounds.ProsodyPhrase {
+            start_s: ph.start_s, end_s: ph.end_s, idx: ph.idx,
+            first_syl: ph.first_syl, syl_count: ph.syl_count, nuclear_syl: ph.nuclear_syl,
+            local_bpm: ph.local_bpm, rate_sps: ph.rate_sps, f0_mean_hz: ph.f0_mean_hz,
+            f0_span_st: ph.f0_span_st, final_slope_st: ph.final_slope_st,
+            contour: sounds.parse_phrase_contour(ph.contour),
+        })
+    }
+    let pauses: Vec<sounds.SpeechPause> = Vec.with_capacity(pf.pauses.len())
+    for i in 0..pf.pauses.len() {
+        let pa = pf.pauses[i]
+        pauses.push(sounds.SpeechPause {
+            start_s: pa.start_s, end_s: pa.end_s, dur_s: pa.dur_s,
+            after_phrase: pa.after_phrase, has_breath: pa.has_breath,
+        })
+    }
+    sounds.ProsodyMap {
+        dur_s: pf.dur_s,
+        sample_rate: pf.sample_rate,
+        key: od_make_key(pf.key_root, pf.key_scale),
+        key_conf: pf.key_conf,
+        tuning_cents: pf.tuning_cents,
+        f0_median_hz: pf.f0_median_hz,
+        f0_lo_hz: pf.f0_lo_hz,
+        f0_hi_hz: pf.f0_hi_hz,
+        bpm: pf.bpm,
+        bpm_conf: pf.bpm_conf,
+        downbeat_s: pf.downbeat_s,
+        isochrony: pf.isochrony,
+        mean_sps: pf.mean_sps,
+        transcript: pf.transcript.clone(),
+        words_source: pf.words_source.clone(),
+        syllables,
+        transients,
+        phrases,
+        pauses,
+        words,
+    }
+}
+
+priv fn mp_load_prosody_file(file_path: str) -> Option<ProsodyFile> needs { std.sys.Fs } {
+    if file_path.is_empty() { return .None }
+    let txt = std.sys.Fs.read_text(file_path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let r: Result<ProsodyFile, std.json.Bad> = try {
+        .Ok(std.json.decode<ProsodyFile>(txt)?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(pf) => .Some(pf),
+        .Err(_) => .None,
+    }
+}
+
+/// Loads and decodes a `prosody.json` file into a `sounds.ProsodyMap`, returning `.None` if absent or invalid.
+pub fn mp_load_prosody_map(file_path: str) -> Option<sounds.ProsodyMap> needs { std.sys.Fs } {
+    match mp_load_prosody_file(file_path) {
+        .Some(pf) => .Some(mp_to_map(pf)),
+        .None => .None,
+    }
+}
+
+priv fn mp_take_audio_rel(pdir: str, take: TakeMeta) -> (str, str) needs { std.sys.Fs } {
+    let use_clean = !take.clean.is_empty() && (std.sys.Fs.exists("${pdir}/${take.clean}") ?? false)
+    if use_clean { (take.clean.clone(), "clean") } else { (take.raw.clone(), "raw") }
+}
+
+/// Extracts prosody using an already-computed `PitchTrack`, preserving user-edited words or
+/// optionally invoking local ASR (failures are logged to stderr and never fail analysis).
+priv fn mp_extract_with_words(
+    req: OdAnalyzeReq,
+    buf: sounds.AudioBuffer,
+    mono: [f32],
+    sr: sounds.SampleRate,
+    track: sounds.PitchTrack,
+) -> ProsodyFile needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let pm = sounds.extract_prosody(mono, sr, track, sounds.ProsodySpec { known_bpm: req.body.known_bpm })
+    let base_stresses = mp_capture_base_stresses(pm)
+    let base_contours = mp_capture_base_contours(pm)
+    if !req.preserve_user_words.is_empty() && !req.body.retranscribe {
+        sounds.align_transcript_text(mut pm, req.preserve_user_words)
+    } else if req.take_kind == "vocal" && req.asr.enabled() {
+        let raw_words: Vec<OaWord> = try {
+            oa_run_asr(req.asr, buf, req.tmp_dir)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("sounds-studio: asr skipped: ${e.detail()}")
+                []
+            }
+        }
+        if !raw_words.is_empty() {
+            let tw: Vec<sounds.TimedWord> = Vec.with_capacity(raw_words.len())
+            for i in 0..raw_words.len() {
+                let w = raw_words[i].clone()
+                let est = sounds.count_word_syllables(w.word)
+                let content = sounds.is_content_word(w.word)
+                tw.push(sounds.TimedWord {
+                    word: w.word, punct: w.punct, start_s: w.start_s, end_s: w.end_s,
+                    anchor_s: w.anchor_s, conf: w.conf, syllables_est: est, is_content: content,
+                })
+            }
+            sounds.align_timed_words(mut pm, tw.view_of(), "asr")
+        }
+    }
+    let out = mp_from_map(pm, base_stresses.view_of(), MpOrigin { take_id: req.take_id.clone(), source: req.source.clone() })
+    mp_apply_base_contours(mut out, base_contours.view_of())
+    out
+}
+
+/// Loads `prosody.json` for a take, or extracts it from the take's audio if missing.
+priv fn mp_load_or_extract(dirs: StudioDirs, r: JbItemRef) -> (ProsodyFile, sounds.ProsodyMap) needs { std.sys.Fs } fails { StudioError } {
+    let proj = load_project(dirs, r.project_id)?
+    let .Some(take) = jb_find_take(proj, r.item_id) else {
+        fail .NotFound { detail: "take '${r.item_id}' not found" }
+    }
+    let pdir = mi_project_dir(dirs, r.project_id)
+    if !take.prosody.is_empty() {
+        if mp_load_prosody_file("${pdir}/${take.prosody}") is .Some(pf) {
+            let pm = mp_to_map(pf)
+            return (pf, pm)
+        }
+    }
+    let (in_rel, source) = mp_take_audio_rel(pdir, take)
+    let buf = od_read_wav("${pdir}/${in_rel}")?
+    let mono = sounds.voice_mono_input(buf)
+    let sr = sounds.voice_rate(buf)
+    let track = sounds.track_pitch(mono.view_of(), sr, sounds.PitchSpec {})
+    let pm = sounds.extract_prosody(mono.view_of(), sr, track, sounds.ProsodySpec { known_bpm: take.click_bpm })
+    let base = mp_capture_base_stresses(pm)
+    let pf = mp_from_map(pm, base.view_of(), MpOrigin { take_id: take.id.clone(), source })
+    (pf, pm)
+}
+
+@derive(Copy, Eq)
+priv enum MpWordsMode { CachedOnly, AllowExtract }
+
+priv fn mp_capture_base_contours(pm: sounds.ProsodyMap) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(pm.phrases.len())
+    for i in 0..pm.phrases.len() { out.push(pm.phrases[i].contour.name()) }
+    out
+}
+
+priv fn mp_apply_base_contours(mut pf: ProsodyFile, bc: [str]) {
+    for i in 0..pf.phrases.len() {
+        if i < bc.len() && !bc[i].is_empty() { pf.phrases[i].base_contour = bc[i].clone() }
+    }
+}
+
+priv fn mp_count_tokens(text: str) -> u64 {
+    let n: u64 = 0
+    let in_tok = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if ws { in_tok = false } else if !in_tok { in_tok = true; n += 1 }
+    }
+    n
+}
+
+priv fn mp_realign_file(prev_pf: ProsodyFile, text: str) -> ProsodyFile {
+    let pm = mp_to_map(prev_pf)
+    let base: Vec<f32> = Vec.with_capacity(pm.syllables.len())
+    for i in 0..pm.syllables.len() {
+        let saved = if i < prev_pf.syllables.len() { prev_pf.syllables[i].base_stress } else { -1.0 }
+        if saved >= 0.0 { pm.syllables[i].stress = saved; base.push(saved) }
+        else { base.push(pm.syllables[i].stress) }
+    }
+    let base_c: Vec<str> = Vec.with_capacity(pm.phrases.len())
+    for i in 0..pm.phrases.len() {
+        let saved_c = if i < prev_pf.phrases.len() && !prev_pf.phrases[i].base_contour.is_empty() {
+            prev_pf.phrases[i].base_contour.clone()
+        } else {
+            pm.phrases[i].contour.name()
+        }
+        pm.phrases[i].contour = sounds.parse_phrase_contour(saved_c)
+        base_c.push(saved_c)
+    }
+    sounds.align_transcript_text(mut pm, text)
+    let out_pf = mp_from_map(pm, base.view_of(), MpOrigin { take_id: prev_pf.take_id.clone(), source: prev_pf.source.clone() })
+    mp_apply_base_contours(mut out_pf, base_c.view_of())
+    out_pf
+}
+
+/// Reads and decodes a `ProsodyFile`, returning `.None` only when missing (`NotFound`).
+/// Non-`NotFound` I/O errors and invalid UTF-8/JSON fail instead of masking as absence.
+priv fn mp_read_prosody_strict(file_path: str) -> Option<ProsodyFile> needs { std.sys.Fs } fails { StudioError } {
+    let .Some(bs) = mi_read_optional_bytes(file_path)? else { return .None }
+    let txt = std.text.from_utf8_slice(bs.view_of()) catch {
+        std.Malformed { .. } => fail .WriteFailed { detail: "prosody '${file_path}' is not valid UTF-8" }
+    }
+    let pf = std.json.decode<ProsodyFile>(txt) catch {
+        b => fail .WriteFailed { detail: "prosody '${file_path}' JSON invalid: ${b.format()}" }
+    }
+    .Some(pf)
+}
+
+priv fn mp_set_take_words_mode(
+    dirs: StudioDirs,
+    r: JbItemRef,
+    text: str,
+    mode: MpWordsMode,
+) -> (u64, TakeMeta) needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    mp_set_take_words_at(dirs, r, text, mode, mi_project_json_path(dirs, r.project_id))?
+}
+
+priv fn mp_set_take_words_at(
+    dirs: StudioDirs,
+    r: JbItemRef,
+    text: str,
+    mode: MpWordsMode,
+    commit_path: str,
+) -> (u64, TakeMeta) needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    if text.trim().is_empty() {
+        fail .BadInput { detail: "text must not be empty" }
+    }
+    if text.len() > MP_MAX_WORDS_BYTES {
+        fail .BadInput { detail: "text exceeds ${MP_MAX_WORDS_BYTES} bytes" }
+    }
+    let nwords = mp_count_tokens(text)
+    if nwords > MP_MAX_WORDS_COUNT {
+        fail .BadInput { detail: "text exceeds ${MP_MAX_WORDS_COUNT} words" }
+    }
+    let pdir = mi_project_dir(dirs, r.project_id)
+    // Extract missing prosody outside the project lock so slow DSP never stalls other writers.
+    let extracted: Option<ProsodyFile> = if mode == .AllowExtract {
+        let proj0 = load_project(dirs, r.project_id)?
+        let .Some(take0) = jb_find_take(proj0, r.item_id) else {
+            fail .NotFound { detail: "take '${r.item_id}' not found" }
+        }
+        if take0.status != "ready" {
+            fail .Conflict { detail: "take '${r.item_id}' is not ready (${take0.status})" }
+        }
+        let has_cached = if take0.prosody.is_empty() {
+            false
+        } else {
+            mp_read_prosody_strict("${pdir}/${take0.prosody}")?.is_some()
+        }
+        if has_cached { .None } else { let (pf, _) = mp_load_or_extract(dirs, r)?; .Some(pf) }
+    } else {
+        if !md_valid_project_id(r.project_id) {
+            fail .NotFound { detail: "invalid project id '${r.project_id}'" }
+        }
+        if !mi_path_exists_strict(mi_project_json_path(dirs, r.project_id))? {
+            fail .NotFound { detail: "project '${r.project_id}' not found" }
+        }
+        .None
+    }
+    // Stage a fresh immutable prosody sidecar and publish its path + transcript in one
+    // atomic project.json replacement under the project lock.
+    let lock = mi_lock_dir("${pdir}/.lock")?
+    let res: Result<(u64, TakeMeta), StudioError> = try {
+        let proj = mi_read_project_unlocked(dirs, r.project_id)?
+        let ti_opt: Option<u64> = .None
+        for i in 0..proj.takes.len() {
+            if proj.takes[i].id == r.item_id { ti_opt = .Some(i); break }
+        }
+        let .Some(ti) = ti_opt else {
+            fail StudioError.NotFound { detail: "take '${r.item_id}' not found" }
+        }
+        if proj.takes[ti].status != "ready" {
+            fail StudioError.Conflict { detail: "take '${r.item_id}' is not ready (${proj.takes[ti].status})" }
+        }
+        let prev_rel = proj.takes[ti].prosody.clone()
+        let cur_pf: Option<ProsodyFile> = if prev_rel.is_empty() {
+            .None
+        } else {
+            mp_read_prosody_strict("${pdir}/${prev_rel}")?
+        }
+        let prev_pf = match cur_pf {
+            .Some(pf) => pf,
+            .None => {
+                if mode == .CachedOnly {
+                    let msg = if prev_rel.is_empty() { "has no prosody yet" } else { "prosody is missing" }
+                    fail StudioError.Conflict { detail: "take '${r.item_id}' ${msg}; analyze it first" }
+                }
+                match extracted {
+                    .Some(pf) => pf,
+                    .None => { let (pf, _) = mp_load_or_extract(dirs, r)?; pf },
+                }
+            },
+        }
+        let nsyl = prev_pf.syllables.len()
+        if (nwords + 1) > MP_MAX_DP_CELLS / (nsyl + 1) {
+            fail StudioError.BadInput { detail: "transcript is too long to align against ${nsyl} syllables" }
+        }
+        let out_pf = mp_realign_file(prev_pf, text)
+        let p_slot = MiSidecarSlot { pdir: pdir.clone(), take_id: r.item_id.clone(), stem: "prosody" }
+        let new_rel = mi_stage_take_sidecar(p_slot, std.json.encode(out_pf))?
+        proj.takes[ti].prosody = new_rel.clone()
+        proj.takes[ti].transcript = out_pf.transcript.clone()
+        mi_sync_counters(mut proj)
+        proj.rev = proj.rev + 1
+        proj.updated_ms = md_now_ms()
+        mi_write_text_atomic(commit_path, std.json.encode(proj)) catch {
+            e => {
+                std.sys.Fs.remove("${pdir}/${new_rel}") ?? ()
+                fail e
+            }
+        }
+        mi_retire_take_sidecar(p_slot, prev_rel, new_rel)
+        .Ok((proj.rev, proj.takes[ti].clone()))
+    } catch {
+        e => .Err(e),
+    }
+    mi_unlock_dir(move lock)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Re-aligns user-edited transcript `text` onto a take's `prosody.json` idempotently by
+/// restoring each syllable's pre-alignment `base_stress` and phrase `base_contour`.
+pub fn mp_set_take_words(
+    dirs: StudioDirs,
+    r: JbItemRef,
+    text: str,
+) -> (u64, TakeMeta) needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    mp_set_take_words_mode(dirs, r, text, .AllowExtract)?
+}
+
+priv fn mp_collect_idea_overlay(
+    pdir: str,
+    idea: IdeaMeta,
+    shift_s: f64,
+) -> (Vec<sounds.verify.SheetHit>, Vec<sounds.SungNote>) needs { std.sys.Fs } {
+    let hits: Vec<sounds.verify.SheetHit> = []
+    let chords: Vec<sounds.SungNote> = []
+    for i in 0..idea.tracks.len() {
+        let tr = idea.tracks[i].clone()
+        if tr.notes.is_empty() { continue }
+        let txt = std.sys.Fs.read_text("${pdir}/${tr.notes}") catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let dec: Result<NotesFile, std.json.Bad> = try {
+            .Ok(std.json.decode<NotesFile>(txt)?)
+        } catch { e => .Err(e) }
+        let .Ok(nf) = dec else { continue }
+        for j in 0..nf.hits.len() {
+            let h = nf.hits[j].clone()
+            hits.push(sounds.verify.SheetHit { at_s: h.at_s - shift_s, vel: h.vel, lane: h.lane, label: h.piece })
+        }
+        if tr.role == "chords" {
+            for j in 0..nf.notes.len() {
+                let n = nf.notes[j]
+                chords.push(sounds.SungNote {
+                    at_s: n.at_s - shift_s, dur_s: n.dur_s, midi: n.midi,
+                    cents: n.cents, vel: n.vel, conf: n.conf,
+                })
+            }
+        }
+    }
+    (hits, chords)
+}
+
+/// Optionally renders a 1440x900 prosody diagnostic PNG sheet for a take (when `req.out_path` is
+/// non-empty) and computes an `AlignmentReport` when `req.idea_id` is supplied.
+pub fn mp_render_take_sheet(req: MpSheetReq) -> Option<sounds.verify.AlignmentReport> needs { std.sys.Fs } fails { StudioError } {
+    let proj = load_project(req.dirs, req.project_id)?
+    let .Some(take) = jb_find_take(proj, req.take_id) else {
+        fail .NotFound { detail: "take '${req.take_id}' not found" }
+    }
+    let pdir = mi_project_dir(req.dirs, req.project_id)
+    let (in_rel, _) = mp_take_audio_rel(pdir, take)
+    let need_audio = !req.out_path.is_empty() || take.prosody.is_empty()
+    let loaded_pm: Option<sounds.ProsodyMap> = if !take.prosody.is_empty() { mp_load_prosody_map("${pdir}/${take.prosody}") } else { .None }
+    let (buf, track, pm) = if need_audio || (loaded_pm is .None) {
+        let b = od_read_wav("${pdir}/${in_rel}")?
+        let mono = sounds.voice_mono_input(b)
+        let sr = sounds.voice_rate(b)
+        let tr = sounds.track_pitch(mono.view_of(), sr, sounds.PitchSpec {})
+        let m = match loaded_pm {
+            .Some(existing) => existing,
+            .None => sounds.extract_prosody(mono.view_of(), sr, tr, sounds.ProsodySpec { known_bpm: take.click_bpm }),
+        }
+        (b, tr, m)
+    } else {
+        let .Some(existing) = loaded_pm else {
+            fail .NotFound { detail: "prosody missing for '${req.take_id}'" }
+        }
+        let empty = sounds.AudioBuffer.silent(sounds.SampleRate.studio().hz_u32(), 0)
+        let empty_mono: Vec<f32> = []
+        let tr = sounds.track_pitch(empty_mono.view_of(), sounds.SampleRate.studio(), sounds.PitchSpec {})
+        (empty, tr, existing)
+    }
+    let (hits, chords, subtitle, report) = if !req.idea_id.is_empty() {
+        let .Some(idea) = jb_find_idea(proj, req.idea_id) else {
+            fail .NotFound { detail: "idea '${req.idea_id}' not found" }
+        }
+        let shift_s = take.at_s - take.lead_in_s
+        let (hs, cs) = mp_collect_idea_overlay(pdir, idea, shift_s)
+        let rep = sounds.verify.measure_prosody_alignment(pm, hs.view_of(), MP_ALIGN_TOL_MS)
+        let some_rep: Option<sounds.verify.AlignmentReport> = .Some(rep)
+        (hs, cs, "idea ${idea.id} (${idea.name})", some_rep)
+    } else {
+        let hs: Vec<sounds.verify.SheetHit> = []
+        let cs: Vec<sounds.SungNote> = []
+        let none_rep: Option<sounds.verify.AlignmentReport> = .None
+        (hs, cs, "${proj.title} / ${take.name}", none_rep)
+    }
+    if !req.out_path.is_empty() {
+        let parent = std.path.parent(req.out_path) ?? ""
+        if !parent.is_empty() { mi_ensure_dir(parent)? }
+        let spec = sounds.verify.ProsodySheetSpec {
+            title: "Prosody: ${take.id}",
+            subtitle,
+            start_s: req.start_s,
+            end_s: req.end_s,
+        }
+        let cv = sounds.verify.render_prosody_sheet(buf, pm, track, hits.view_of(), chords.view_of(), spec)
+        let png = cv.to_png()
+        mi_write_bytes_atomic(req.out_path, png.view_of())?
+    }
+    report
+}
+
+test "prosody file json round-trip preserves fields and base_stress" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-test-mp-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let pm = sounds.ProsodyMap.empty()
+        pm.dur_s = 1.5
+        pm.sample_rate = 48000u32
+        pm.key = sounds.Key { root_pc: 2u8, scale: .Major }
+        pm.key_conf = 0.75
+        pm.tuning_cents = -6.5
+        pm.bpm = 112.0
+        pm.bpm_conf = 0.6
+        pm.downbeat_s = 0.12
+        pm.isochrony = 0.55
+        pm.mean_sps = 4.2
+        pm.f0_median_hz = 160.0
+        pm.f0_lo_hz = 120.0
+        pm.f0_hi_hz = 220.0
+        pm.transcript = "Hello, world!"
+        pm.words_source = "user"
+        pm.words.push(sounds.TimedWord {
+            word: "Hello", punct: ",", start_s: 0.1, end_s: 0.45,
+            anchor_s: 0.25, conf: 0.9, syllables_est: 2u32, is_content: true,
+        })
+        pm.syllables.push(sounds.Syllable {
+            idx: 0u32, onset_s: 0.1, p_center_s: 0.16, peak_s: 0.2, end_s: 0.3,
+            f0_start_hz: 150.0, f0_mid_hz: 165.0, f0_end_hz: 180.0, f0_peak_hz: 182.0,
+            midi: 52.0, cents: 4.0, slope_st: 3.1, rms_db: -18.0, peak_db: -9.0,
+            brightness: 0.4, stress: 0.85, stress_tier: 2u8, phrase_idx: 0u32,
+            word_idx: 0i32, syl_in_word: 0u8, is_phrase_start: true, is_phrase_end: false,
+            is_word_start: true, contour: .Rise, lead_transient: .Some(.Plosive),
+            lead_transient_s: 0.09, word: "Hello",
+        })
+        pm.transients.push(sounds.SpeechTransient {
+            at_s: 0.09, dur_ms: 12.0, strength: 0.7, centroid_hz: 2400.0, sharpness: 0.8, kind: .Sibilant,
+        })
+        pm.phrases.push(sounds.ProsodyPhrase {
+            start_s: 0.1, end_s: 0.9, idx: 0u32, first_syl: 0u32, syl_count: 1u32, nuclear_syl: 0u32,
+            local_bpm: 112.0, rate_sps: 4.2, f0_mean_hz: 165.0, f0_span_st: 5.0,
+            final_slope_st: 2.5, contour: .Question,
+        })
+        pm.pauses.push(sounds.SpeechPause {
+            start_s: 0.9, end_s: 1.25, dur_s: 0.35, after_phrase: 0u32, has_breath: true,
+        })
+        let base: Vec<f32> = [0.62]
+        let pf = mp_from_map(pm, base.view_of(), MpOrigin { take_id: "take-01", source: "clean" })
+        let fp = "${root}/prosody.json"
+        std.sys.write_text(fp, std.json.encode(pf)) ?? ()
+
+        let .Some(pf_back) = mp_load_prosody_file(fp) else { assert false; return }
+        assert pf_back.syllables.len() == 1
+        assert std.f32.abs(pf_back.syllables[0].base_stress - 0.62) < 1.0e-5
+        assert pf_back.syllables[0].lead_transient == "plosive"
+
+        let .Some(pm_back) = mp_load_prosody_map(fp) else { assert false; return }
+        assert pm_back.transcript == "Hello, world!"
+        assert pm_back.words_source == "user"
+        assert pm_back.key.root_pc == 2u8
+        assert pm_back.key.scale == .Major
+        assert pm_back.words.len() == 1
+        assert pm_back.words[0].word == "Hello"
+        assert pm_back.words[0].punct == ","
+        assert pm_back.words[0].syllables_est == 2u32
+        assert pm_back.syllables.len() == 1
+        assert pm_back.syllables[0].contour == .Rise
+        assert pm_back.syllables[0].lead_transient == .Some(.Plosive)
+        assert pm_back.syllables[0].stress_tier == 2u8
+        assert pm_back.transients.len() == 1
+        assert pm_back.transients[0].kind == .Sibilant
+        assert pm_back.phrases.len() == 1
+        assert pm_back.phrases[0].contour == .Question
+        assert pm_back.pauses.len() == 1
+        assert pm_back.pauses[0].has_breath
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}

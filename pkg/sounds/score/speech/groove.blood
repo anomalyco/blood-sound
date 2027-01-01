@@ -1,0 +1,607 @@
+/// Speech-cadence drum arranger, `BeatRole` mapper, pocket BPM folder, and melody-to-prosody
+/// fallback builder (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SGV_MIN_BPM: f32 = 70.0
+priv const SGV_MAX_BPM: f32 = 132.0
+priv const SGV_FALLBACK_BPM: f32 = 96.0
+priv const SGV_DEDUP_S: f64 = 0.022
+priv const SGV_HAT_CLASH_S: f64 = 0.015
+priv const SGV_GRID_GUARD_S: f64 = 0.045
+
+/// Groove personality for [[arrange_speech_drums]].
+@derive(Copy, Eq, Show)
+pub enum SpeechGrooveMode {
+    /// Expressive solo drummer locked to every syllable and pause.
+    Solo
+    /// Tasteful, lighter jazz/soul drummer supporting chords.
+    Brushes
+    /// Steady groovy 8th/16th hat and ghost pocket with speech-locked accents.
+    Pocket
+    /// Crisp electronic/808 kit with sibilant hats, claps, and punchline crashes.
+    Electronic
+}
+
+/// Configuration for [[arrange_speech_drums]].
+@derive(Copy, Eq, Show)
+pub struct SpeechGrooveSpec {
+    pub mode: SpeechGrooveMode = .Solo
+    pub style: DrumKitStyle = .StudioTight
+    /// `1.0` keeps exact syllable P-centers; `0.0` snaps to the 16th-note pulse grid.
+    pub follow: f32 = 1.0
+    /// `0.0` derives tempo from `pm.bpm` (folded into `[70, 132]` for `Pocket`/`Electronic`).
+    pub bpm: f32 = 0.0
+    pub downbeat_s: f64 = 0.0
+    pub seed: u64 = 1
+}
+
+@derive(Copy, Eq)
+priv enum SgvSib { None, Choke }
+@derive(Copy, Eq)
+priv enum SgvPhrasePos { Mid, Final }
+@derive(Copy)
+priv struct SgvSpan { start_s: f64, end_s: f64 }
+
+@derive(Copy)
+priv struct SgvState {
+    rng: u64, last_crash: f64, last_hat: f64, last_accent_t: f64, open_hat_at: f64,
+    last_accent_kick: bool, ghost_toggle: u32, t1_count: u32,
+}
+
+@derive(Copy)
+priv struct SgvHitContext {
+    t: f64, mode: SpeechGrooveMode, sib: SgvSib, pos: SgvPhrasePos, contour: PhraseContour,
+    f0_mean_hz: f32, f0_lo_hz: f32, f0_hi_hz: f32,
+}
+
+@inline
+priv fn sgv_hit(mut out: Vec<DrumHit>, at_s: f64, piece: DrumPiece, vel: f32) {
+    out.push(DrumHit { at_s, piece, vel })
+}
+
+/// Folds a raw BPM by exact powers of two into `[70, 132]` (fallback `96.0`), keeping the
+/// integer 2:1 pulse ratio intact (only clamping the narrow `132..140` seam to `70.0`).
+/// Pair with 16th-note hats below `92` BPM and 8th-note hats at `>= 92` BPM.
+priv fn fold_pocket_bpm(raw_bpm: f32) -> f32 {
+    if !std.f32.is_finite(raw_bpm) || raw_bpm < 1.0 || raw_bpm > 10000.0 { return SGV_FALLBACK_BPM }
+    let b = raw_bpm
+    while b < SGV_MIN_BPM { b = b * 2.0 }
+    while b > SGV_MAX_BPM { b = b * 0.5 }
+    clamp_f32(b, SGV_MIN_BPM, SGV_MAX_BPM)
+}
+
+/// Maps a `BeatRole` (from `transcribe_beats`) to its primary `DrumPiece`.
+priv fn beat_role_piece(role: BeatRole) -> DrumPiece {
+    match role {
+        .Kick => .Kick, .Snare => .Snare, .ClosedHat => .HatClosed, .OpenHat => .HatOpen,
+        .Rim => .CrossStick, .Clap => .Clap, .Perc => .Cowbell,
+    }
+}
+
+/// Blends `p_center_s` toward the nearest 16th-note grid line according to `follow`.
+/// Keeps `p_center_s` exact (0.0 ms error) when `follow >= 0.999` or `bpm <= 0.0`.
+priv fn sgv_snap_time(p_center_s: f64, follow: f32, bpm: f32, downbeat_s: f64, dur_s: f64) -> f64 {
+    let hi = std.f64.max(0.0, dur_s - 0.04)
+    if !std.f64.is_finite(p_center_s) { return 0.0 }
+    let f = if std.f32.is_finite(follow) { clamp_f64(follow.to_f64(), 0.0, 1.0) } else { 1.0 }
+    if f >= 0.999 || !std.f32.is_finite(bpm) || !(bpm > 0.0) { return clamp_f64(p_center_s, 0.0, hi) }
+    let step = 15.0 / bpm.to_f64()
+    let db = if std.f64.is_finite(downbeat_s) { downbeat_s } else { 0.0 }
+    let grid_t = db + std.f64.round((p_center_s - db) / step) * step
+    clamp_f64(f * p_center_s + (1.0 - f) * grid_t, 0.0, hi)
+}
+
+/// Deep-copies a `ProsodyMap` so callers can own and inspect it without moving `SketchInput`.
+priv fn sgv_clone_prosody(pm: ProsodyMap) -> ProsodyMap {
+    let syls: Vec<Syllable> = Vec.with_capacity(pm.syllables.len())
+    for i in 0..pm.syllables.len() {
+        let s = pm.syllables[i]
+        syls.push(Syllable {
+            idx: s.idx, onset_s: s.onset_s, p_center_s: s.p_center_s, peak_s: s.peak_s, end_s: s.end_s,
+            f0_start_hz: s.f0_start_hz, f0_mid_hz: s.f0_mid_hz, f0_end_hz: s.f0_end_hz, f0_peak_hz: s.f0_peak_hz,
+            midi: s.midi, cents: s.cents, slope_st: s.slope_st, rms_db: s.rms_db, peak_db: s.peak_db,
+            brightness: s.brightness, stress: s.stress, stress_tier: s.stress_tier, phrase_idx: s.phrase_idx,
+            word_idx: s.word_idx, syl_in_word: s.syl_in_word, is_phrase_start: s.is_phrase_start,
+            is_phrase_end: s.is_phrase_end, is_word_start: s.is_word_start, contour: s.contour,
+            lead_transient: s.lead_transient, lead_transient_s: s.lead_transient_s, word: s.word.clone(),
+        })
+    }
+    let words: Vec<TimedWord> = Vec.with_capacity(pm.words.len())
+    for i in 0..pm.words.len() {
+        let w = pm.words[i]
+        words.push(TimedWord {
+            word: w.word.clone(), punct: w.punct.clone(), start_s: w.start_s, end_s: w.end_s,
+            anchor_s: w.anchor_s, conf: w.conf, syllables_est: w.syllables_est, is_content: w.is_content,
+        })
+    }
+    ProsodyMap {
+        dur_s: pm.dur_s, sample_rate: pm.sample_rate, key: pm.key, key_conf: pm.key_conf,
+        tuning_cents: pm.tuning_cents, f0_median_hz: pm.f0_median_hz, f0_lo_hz: pm.f0_lo_hz, f0_hi_hz: pm.f0_hi_hz,
+        bpm: pm.bpm, bpm_conf: pm.bpm_conf, downbeat_s: pm.downbeat_s, isochrony: pm.isochrony, mean_sps: pm.mean_sps,
+        transcript: pm.transcript.clone(), words_source: pm.words_source.clone(),
+        syllables: syls, transients: pm.transients.clone(), phrases: pm.phrases.clone(), pauses: pm.pauses.clone(), words,
+    }
+}
+
+/// Builds a minimal `ProsodyMap` from `mel.notes` (one syllable per note, phrased on gaps `>= 0.20 s`).
+priv fn sgv_prosody_from_melody(mel: SungMelody) -> ProsodyMap {
+    let syls: Vec<Syllable> = []
+    let f0_lo: f32 = 1.0e6; let f0_hi: f32 = 0.0; let f0_sum: f64 = 0.0; let f0_n: u64 = 0
+    for i in 0..mel.notes.len() {
+        let nt = mel.notes[i]
+        if !std.f64.is_finite(nt.at_s) || !std.f64.is_finite(nt.dur_s) || !(nt.dur_s > 0.0) { continue }
+        let at = std.f64.max(0.0, nt.at_s); let en = at + nt.dur_s
+        let hz = if std.f32.is_finite(nt.midi) && nt.midi > 0.0 {
+            (440.0 * std.f64.pow(2.0, (nt.midi.to_f64() - 69.0) / 12.0)).to_f32()
+        } else { 0.0 }
+        if hz > 0.0 {
+            if hz < f0_lo { f0_lo = hz }
+            if hz > f0_hi { f0_hi = hz }
+            f0_sum += hz.to_f64(); f0_n += 1
+        }
+        let v = if std.f32.is_finite(nt.vel) { clamp_f32(nt.vel, 0.1, 1.0) } else { 0.65 }
+        let stress = clamp_f32(0.65 * v + 0.35 * clamp_f32((nt.dur_s / 0.45).to_f32(), 0.0, 1.0), 0.12, 0.98)
+        let tier: u8 = if stress >= 0.72 { 2u8 } else if stress >= 0.45 { 1u8 } else { 0u8 }
+        syls.push(Syllable {
+            idx: syls.len().to_u32(), onset_s: at, p_center_s: at, peak_s: at + nt.dur_s * 0.3, end_s: en,
+            f0_start_hz: hz, f0_mid_hz: hz, f0_end_hz: hz, f0_peak_hz: hz,
+            midi: if hz > 0.0 { nt.midi } else { 0.0 }, cents: nt.cents,
+            rms_db: -24.0 + 14.0 * v, peak_db: -18.0 + 14.0 * v, stress, stress_tier: tier,
+            is_word_start: true, contour: if hz > 0.0 { .Flat } else { .Unvoiced },
+        })
+    }
+    let phrases: Vec<ProsodyPhrase> = []; let pauses: Vec<SpeechPause> = []
+    let n = syls.len(); let p_start: u64 = 0
+    while p_start < n {
+        let p_end = p_start + 1
+        while p_end < n && (syls[p_end].onset_s - syls[p_end - 1].end_s) < 0.20 { p_end += 1 }
+        let pidx = phrases.len().to_u32(); let nuc = p_start; let best_s: f32 = -1.0; let ps: f64 = 0.0; let pn: u64 = 0
+        for k in p_start..p_end {
+            syls[k].phrase_idx = pidx; syls[k].is_phrase_start = k == p_start; syls[k].is_phrase_end = k + 1 == p_end
+            if syls[k].stress >= best_s { best_s = syls[k].stress; nuc = k }
+            if syls[k].f0_mid_hz > 0.0 { ps += syls[k].f0_mid_hz.to_f64(); pn += 1 }
+        }
+        syls[nuc].stress_tier = 3u8
+        let fmean = if pn > 0 { (ps / pn.to_f64()).to_f32() } else { 0.0 }
+        phrases.push(ProsodyPhrase {
+            start_s: syls[p_start].onset_s, end_s: syls[p_end - 1].end_s, idx: pidx,
+            first_syl: p_start.to_u32(), syl_count: (p_end - p_start).to_u32(), nuclear_syl: nuc.to_u32(),
+            local_bpm: 96.0, f0_mean_hz: fmean, contour: .Statement,
+        })
+        if p_end < n {
+            let gs = syls[p_end - 1].end_s; let ge = syls[p_end].onset_s
+            pauses.push(SpeechPause { start_s: gs, end_s: ge, dur_s: std.f64.max(0.0, ge - gs), after_phrase: pidx })
+        }
+        p_start = p_end
+    }
+    ProsodyMap {
+        dur_s: if n > 0 { syls[n - 1].end_s } else { 0.0 }, sample_rate: SampleRate.studio().hz_u32(),
+        key: mel.key, key_conf: mel.key_conf, tuning_cents: mel.tuning_cents,
+        f0_median_hz: if f0_n > 0 { (f0_sum / f0_n.to_f64()).to_f32() } else { 0.0 },
+        f0_lo_hz: if f0_n > 0 { f0_lo } else { 0.0 }, f0_hi_hz: f0_hi,
+        syllables: syls, phrases, pauses,
+    }
+}
+
+@inline
+priv fn sgv_is_hat_or_cym(p: DrumPiece) -> bool {
+    match p { .HatClosed | .HatPedal | .HatHalf | .HatOpen | .Ride | .RideBell | .Crash | .Splash | .Shaker => true, _ => false }
+}
+
+priv fn sgv_stop_windows(pm: ProsodyMap) -> Vec<SgvSpan> {
+    let out: Vec<SgvSpan> = []; let np = pm.phrases.len()
+    for pi in 0..np {
+        let ph = pm.phrases[pi]; let si = ph.first_syl.to_u64()
+        if ph.syl_count != 1u32 || si >= pm.syllables.len() || pm.syllables[si].stress_tier < 2u8 { continue }
+        let s0 = if pi > 0 { pm.phrases[pi - 1].end_s } else { 0.0 }
+        let s1 = if pi + 1 < np { pm.phrases[pi + 1].start_s } else { ph.end_s + 0.6 }
+        out.push(SgvSpan { start_s: s0, end_s: s1 })
+    }
+    out
+}
+
+priv fn sgv_in_spans(t: f64, spans: [SgvSpan]) -> bool {
+    for i in 0..spans.len() { if t >= spans[i].start_s && t <= spans[i].end_s { return true } }
+    false
+}
+
+priv fn sgv_pick_tom(f0_hz: f32, ctx: SgvHitContext) -> DrumPiece {
+    if !(f0_hz > 0.0) { return .TomMid }
+    if ctx.f0_hi_hz > ctx.f0_lo_hz * 1.12 {
+        let u = (f0_hz - ctx.f0_lo_hz) / (ctx.f0_hi_hz - ctx.f0_lo_hz)
+        if u >= 0.62 { .TomHigh } else if u >= 0.30 { .TomMid } else { .TomLow }
+    } else if ctx.f0_mean_hz > 0.0 {
+        if f0_hz > ctx.f0_mean_hz * 1.07 { .TomHigh } else if f0_hz < ctx.f0_mean_hz * 0.94 { .TomLow } else { .TomMid }
+    } else { .TomMid }
+}
+
+priv fn sgv_emit_stop_hit(ctx: SgvHitContext, mut st: SgvState, mut out: Vec<DrumHit>) {
+    let t = ctx.t
+    let choke = ctx.sib == .Choke || (st.open_hat_at >= 0.0 && t - st.open_hat_at >= 0.05 && t - st.open_hat_at <= 0.42)
+    match ctx.mode {
+        .Solo => {
+            sgv_hit(mut out, t, .Kick, 0.90)
+            out.push(DrumHit { at_s: t, piece: .Rimshot, vel: 0.90, flam_ms: 14.0 })
+            sgv_hit(mut out, t, .Splash, 0.62)
+            if choke { sgv_hit(mut out, t, .HatPedal, 0.56) }
+        }
+        .Pocket => {
+            sgv_hit(mut out, t, .Kick, 0.92); sgv_hit(mut out, t, .Rimshot, 0.88); sgv_hit(mut out, t, .Splash, 0.62)
+            if choke { sgv_hit(mut out, t, .HatPedal, 0.56) }
+        }
+        .Electronic => {
+            sgv_hit(mut out, t, .KickSub, 0.90); sgv_hit(mut out, t, .Rimshot, 0.82)
+            sgv_hit(mut out, t, .Clap, 0.70); sgv_hit(mut out, t, .Splash, 0.62)
+            if choke { sgv_hit(mut out, t, .HatClosed, 0.56) }
+        }
+        .Brushes => {
+            sgv_hit(mut out, t, .Kick, 0.58); sgv_hit(mut out, t, .Snare, 0.68); sgv_hit(mut out, t, .Splash, 0.42)
+        }
+    }
+    st.last_crash = t - 0.8; st.last_hat = t; st.last_accent_t = t; st.last_accent_kick = true; st.open_hat_at = -10.0
+}
+
+priv fn sgv_emit_tier3(sy: Syllable, ctx: SgvHitContext, mut st: SgvState, mut out: Vec<DrumHit>) {
+    let t = ctx.t; let s01 = clamp_f32(sy.stress, 0.0, 1.0); let r = rng_u01(mut st.rng)
+    let is_final = ctx.pos == .Final; let had_sib = ctx.sib == .Choke
+    let big_end = ctx.contour == .Exclamation || is_final || (sy.is_phrase_end && ctx.contour == .Statement)
+    let is_open_q = (ctx.contour == .Question || ctx.contour == .Continuation) && !is_final
+    match ctx.mode {
+        .Solo => {
+            sgv_hit(mut out, t, .Kick, 0.84 + 0.11 * s01)
+            if sy.is_phrase_end && ctx.contour == .Statement {
+                out.push(DrumHit { at_s: t, piece: .Snare, vel: 0.84 + 0.10 * s01, flam_ms: 16.0 + 6.0 * r })
+            } else { sgv_hit(mut out, t, .Rimshot, 0.82 + 0.11 * s01) }
+            if is_open_q && !had_sib { sgv_hit(mut out, t, .HatOpen, 0.62); st.open_hat_at = t }
+            else if big_end && t - st.last_crash >= 2.6 { sgv_hit(mut out, t, .Crash, 0.68 + 0.14 * s01); st.last_crash = t }
+            else if t - st.last_crash >= 1.2 { sgv_hit(mut out, t, .Splash, 0.55 + 0.13 * s01); st.last_crash = t - 1.0 }
+            if had_sib { sgv_hit(mut out, t, .HatPedal, 0.52); st.open_hat_at = -10.0 }
+        }
+        .Brushes => {
+            sgv_hit(mut out, t, .Kick, 0.52 + 0.12 * s01)
+            out.push(DrumHit { at_s: t, piece: .Snare, vel: 0.58 + 0.14 * s01, flam_ms: if sy.is_phrase_end { 14.0 } else { 0.0 } })
+            if (sy.is_phrase_end || is_final) && t - st.last_crash >= 3.2 {
+                sgv_hit(mut out, t, if big_end { .Crash } else { .Splash }, 0.42 + 0.10 * s01); st.last_crash = t
+            } else { sgv_hit(mut out, t, .RideBell, 0.48) }
+        }
+        .Pocket => {
+            sgv_hit(mut out, t, .Kick, 0.88 + 0.07 * s01)
+            sgv_hit(mut out, t, if s01 > 0.72 { .Rimshot } else { .Snare }, 0.82 + 0.10 * s01)
+            if t - st.last_crash >= 2.8 {
+                sgv_hit(mut out, t, if big_end { .Crash } else { .Splash }, 0.68 + 0.10 * s01); st.last_crash = t
+            } else if !had_sib { out.push(DrumHit { at_s: t, piece: .HatOpen, vel: 0.58, decay: 0.65 }); st.open_hat_at = t }
+            if had_sib { sgv_hit(mut out, t, .HatPedal, 0.54); st.open_hat_at = -10.0 }
+        }
+        .Electronic => {
+            sgv_hit(mut out, t, .KickSub, 0.88); sgv_hit(mut out, t, .Snare, 0.82); sgv_hit(mut out, t, .Clap, 0.68)
+            if t - st.last_crash >= 3.0 {
+                sgv_hit(mut out, t, if big_end { .Crash } else { .Splash }, 0.68 + 0.10 * s01); st.last_crash = t
+            } else if !had_sib { out.push(DrumHit { at_s: t, piece: .HatOpen, vel: 0.60, decay: 0.68 }); st.open_hat_at = t }
+            if had_sib { sgv_hit(mut out, t, .HatClosed, 0.56); st.open_hat_at = -10.0 }
+        }
+    }
+    st.last_hat = t; st.last_accent_t = t; st.last_accent_kick = true
+}
+
+priv fn sgv_emit_tier2(sy: Syllable, ctx: SgvHitContext, mut st: SgvState, mut out: Vec<DrumHit>) {
+    let t = ctx.t; let s01 = clamp_f32(sy.stress, 0.0, 1.0); let r = rng_u01(mut st.rng)
+    let close_prev = t - st.last_accent_t < 0.45
+    let low_f0 = sy.f0_mid_hz > 0.0 && ctx.f0_mean_hz > 0.0 && sy.f0_mid_hz < ctx.f0_mean_hz * 0.98
+    let use_kick = if close_prev && st.last_accent_kick { false }
+        else if sy.is_phrase_start || low_f0 { true } else { close_prev && !st.last_accent_kick }
+    let hv = 0.52 + 0.16 * s01
+    match ctx.mode {
+        .Solo => {
+            if use_kick { sgv_hit(mut out, t, .Kick, 0.72 + 0.14 * s01) }
+            else { sgv_hit(mut out, t, if sy.stress > 0.72 { .Rimshot } else { .Snare }, 0.68 + 0.16 * s01) }
+            sgv_hit(mut out, t, .HatClosed, hv)
+        }
+        .Brushes => {
+            if use_kick { sgv_hit(mut out, t, .Kick, 0.44 + 0.12 * s01) }
+            else { sgv_hit(mut out, t, .CrossStick, 0.48 + 0.14 * s01) }
+            let hi_f0 = sy.f0_mid_hz > 0.0 && ctx.f0_mean_hz > 0.0 && sy.f0_mid_hz > ctx.f0_mean_hz * 1.08
+            sgv_hit(mut out, t, if hi_f0 && sy.stress > 0.68 { .RideBell } else { .Ride }, 0.42 + 0.12 * s01)
+        }
+        .Pocket => {
+            if use_kick { sgv_hit(mut out, t, .Kick, 0.76 + 0.12 * s01) }
+            else { sgv_hit(mut out, t, if sy.stress > 0.72 { .Rimshot } else { .Snare }, 0.72 + 0.14 * s01) }
+            sgv_hit(mut out, t, .HatClosed, hv - 0.04 * r)
+        }
+        .Electronic => {
+            if use_kick { sgv_hit(mut out, t, .Kick, 0.78 + 0.12 * s01) }
+            else { sgv_hit(mut out, t, .Snare, 0.68 + 0.12 * s01); sgv_hit(mut out, t, .Clap, 0.50 + 0.12 * s01) }
+            sgv_hit(mut out, t, .HatClosed, hv)
+        }
+    }
+    st.last_hat = t; st.last_accent_t = t; st.last_accent_kick = use_kick; st.open_hat_at = -10.0
+}
+
+priv fn sgv_emit_tier1(sy: Syllable, ctx: SgvHitContext, mut st: SgvState, mut out: Vec<DrumHit>) {
+    let t = ctx.t; let s01 = clamp_f32(sy.stress, 0.0, 1.0); let r = rng_u01(mut st.rng)
+    let idx = st.t1_count; st.t1_count = idx + 1u32
+    match ctx.mode {
+        .Solo => {
+            let tom_bias = if !sy.is_word_start || sy.slope_st < -1.0 { 0.56 } else { 0.30 }
+            if r < tom_bias {
+                sgv_hit(mut out, t, sgv_pick_tom(sy.f0_mid_hz, ctx), 0.48 + 0.16 * s01)
+                if ctx.sib == .Choke { sgv_hit(mut out, t, .HatClosed, 0.44); st.open_hat_at = -10.0 }
+            } else {
+                sgv_hit(mut out, t, .HatClosed, 0.40 + 0.14 * s01)
+                if idx % 3u32 == 0u32 { sgv_hit(mut out, t, .Kick, 0.50) }
+                else { sgv_hit(mut out, t, .Snare, 0.38 + 0.14 * s01) }
+                st.last_hat = t; st.open_hat_at = -10.0
+            }
+        }
+        .Brushes => {
+            sgv_hit(mut out, t, .Ride, 0.38 + 0.12 * s01)
+            if idx % 3u32 == 1u32 { sgv_hit(mut out, t, .CrossStick, 0.38 + 0.08 * s01) }
+            else { sgv_hit(mut out, t, .BrushTap, 0.36 + 0.14 * s01) }
+            if idx % 2u32 == 0u32 { sgv_hit(mut out, t, .BrushSweep, 0.40 + 0.14 * s01) }
+            st.last_hat = t
+        }
+        .Pocket | .Electronic => {
+            sgv_hit(mut out, t, .HatClosed, 0.40 + 0.14 * s01)
+            if idx % 2u32 == 0u32 && (t - st.last_accent_t) > 0.18 { sgv_hit(mut out, t, .Kick, 0.58) }
+            else { sgv_hit(mut out, t, .SnareGhost, 0.28 + 0.12 * s01) }
+            st.last_hat = t; st.open_hat_at = -10.0
+        }
+    }
+}
+
+priv fn sgv_emit_tier0(sy: Syllable, ctx: SgvHitContext, mut st: SgvState, mut out: Vec<DrumHit>) {
+    let t = ctx.t; let s01 = clamp_f32(sy.stress * 2.0, 0.0, 1.0); let r = rng_u01(mut st.rng)
+    let ring = st.open_hat_at >= 0.0 && (t - st.open_hat_at) >= 0.05 && (t - st.open_hat_at) <= 0.38
+    let even = (st.ghost_toggle % 2u32) == 0u32; st.ghost_toggle = st.ghost_toggle + 1u32
+    match ctx.mode {
+        .Solo => if ring || !even {
+            sgv_hit(mut out, t, .HatClosed, 0.22 + 0.14 * s01 + 0.02 * r); st.last_hat = t; st.open_hat_at = -10.0
+        } else { sgv_hit(mut out, t, .SnareGhost, 0.18 + 0.14 * s01 + 0.02 * r) }
+        .Brushes => if even { sgv_hit(mut out, t, .BrushTap, 0.20 + 0.14 * s01) }
+            else { sgv_hit(mut out, t, .Ride, 0.24 + 0.10 * s01); st.last_hat = t }
+        .Pocket | .Electronic => if ring || !even {
+            sgv_hit(mut out, t, .HatClosed, 0.24 + 0.12 * s01); st.last_hat = t; st.open_hat_at = -10.0
+        } else { sgv_hit(mut out, t, .SnareGhost, 0.18 + 0.12 * s01) }
+    }
+}
+
+priv fn sgv_push_pickup(mode: SpeechGrooveMode, next_pc: f64, sub: f64, win: SgvSpan, mut rng: u64, mut out: Vec<DrumHit>) {
+    let r = rng_u01(mut rng); let end_t = next_pc - sub
+    if end_t < win.start_s || end_t > win.end_s { return }
+    match mode {
+        .Electronic => {
+            let hs = std.f64.max(win.start_s, end_t - 2.0 * sub); let span = end_t - sub * 0.5 - hs
+            if span >= 0.09 {
+                push_drum_roll(mut out, DrumRollSpec { start_s: hs, piece: .HatClosed, count: 4u32, span_s: span, vel_start: 0.22, vel_end: 0.54 })
+            }
+            sgv_hit(mut out, end_t, .Snare, 0.56)
+        }
+        .Brushes => if end_t - 2.0 * sub >= win.start_s {
+            push_drum_roll(mut out, DrumRollSpec { start_s: end_t - 2.0 * sub, piece: .BrushTap, count: 3u32, span_s: 2.0 * sub, vel_start: 0.22, vel_end: 0.50 })
+        } else { sgv_hit(mut out, end_t, .BrushTap, 0.40) }
+        .Solo | .Pocket => if r < 0.55 {
+            let pcs: [DrumPiece; 4] = [.Snare, .TomHigh, .TomMid, .TomLow]
+            let vels: [f32; 4] = [0.44, 0.52, 0.60, 0.68]
+            for k in 0..4 {
+                let ft = next_pc - (4 - k).to_f64() * sub
+                if ft >= win.start_s && ft <= win.end_s { sgv_hit(mut out, ft, pcs[k], vels[k]) }
+            }
+        } else if end_t - 3.0 * sub >= win.start_s {
+            push_drum_roll(mut out, DrumRollSpec { start_s: end_t - 3.0 * sub, piece: .Snare, count: 4u32, span_s: 3.0 * sub, vel_start: 0.22, vel_end: 0.62 })
+        } else if end_t - 2.0 * sub >= win.start_s {
+            push_drum_roll(mut out, DrumRollSpec { start_s: end_t - 2.0 * sub, piece: .Snare, count: 3u32, span_s: 2.0 * sub, vel_start: 0.24, vel_end: 0.58 })
+        }
+    }
+}
+
+priv fn sgv_add_pause_fills(pm: ProsodyMap, dur_s: f64, eff_bpm: f32, spec: SpeechGrooveSpec, mut rng: u64, mut out: Vec<DrumHit>) {
+    let np = pm.phrases.len(); let ns = pm.syllables.len()
+    for pi in 0..pm.pauses.len() {
+        let pa = pm.pauses[pi]; let prev_i = pa.after_phrase.to_u64(); let next_i = prev_i + 1
+        if next_i >= np { continue }
+        let next_ph = pm.phrases[next_i]; let nsi = next_ph.first_syl.to_u64()
+        if next_ph.syl_count <= 1u32 || nsi >= ns { continue }
+        let nsy = pm.syllables[nsi]
+        let next_pc = sgv_snap_time(nsy.p_center_s, spec.follow, eff_bpm, spec.downbeat_s, dur_s)
+        let pb = pm.phrases[prev_i].local_bpm
+        let lbpm = if pb > 40.0 { pb } else if eff_bpm > 0.0 { eff_bpm } else { fold_pocket_bpm(pm.bpm) }
+        let sub = clamp_f64(15.0 / lbpm.to_f64(), 0.068, 0.135)
+        let earliest = pa.start_s + 0.06
+        let has_lead = nsy.lead_transient is .Some(_) && nsy.lead_transient_s > earliest && nsy.lead_transient_s < next_pc
+        let latest = if has_lead { nsy.lead_transient_s - 0.025 } else { next_pc - 0.025 }
+        if latest <= earliest { continue }
+        let win = SgvSpan { start_s: earliest, end_s: latest }
+        if pa.dur_s >= 0.28 && pa.dur_s < 0.55 {
+            if pi % 2 == 0 {
+                let t1 = next_pc - 2.0 * sub; let t2 = next_pc - sub
+                if t1 >= earliest && t1 <= latest { sgv_hit(mut out, t1, .SnareGhost, 0.24) }
+                if t2 >= earliest && t2 <= latest {
+                    let br = spec.mode == .Brushes
+                    sgv_hit(mut out, t2, if br { .BrushTap } else { .Snare }, if br { 0.38 } else { 0.44 })
+                }
+            }
+        } else if pa.dur_s >= 0.55 && pa.dur_s <= 1.05 {
+            if spec.mode == .Solo || spec.mode == .Brushes {
+                let mid = pa.start_s + pa.dur_s * 0.40
+                if mid >= earliest && mid < next_pc - 4.2 * sub { sgv_hit(mut out, mid, .HatPedal, 0.28) }
+            }
+            if rng_u01(mut rng) < 0.65 { sgv_push_pickup(spec.mode, next_pc, sub, win, mut rng, mut out) }
+        } else if pa.dur_s > 1.05 {
+            let pstep = sub * 2.0; let stop_t = next_pc - 4.5 * sub; let pt = pa.start_s + pstep; let k: u64 = 0
+            while pt < stop_t && pt < latest {
+                if spec.mode == .Solo || spec.mode == .Brushes {
+                    let soft: DrumPiece = if spec.mode == .Brushes { .BrushTap } else { .SnareGhost }
+                    sgv_hit(mut out, pt, if k % 2 == 0 { .HatPedal } else { soft }, if k % 2 == 0 { 0.30 } else { 0.22 })
+                }
+                pt += pstep; k += 1
+            }
+            sgv_push_pickup(spec.mode, next_pc, sub, win, mut rng, mut out)
+        }
+    }
+}
+
+priv fn sgv_add_grid_pulse(pm: ProsodyMap, dur_s: f64, eff_bpm: f32, spec: SpeechGrooveSpec, stops: [SgvSpan], mut out: Vec<DrumHit>) {
+    if !(eff_bpm > 0.0) || pm.syllables.is_empty() { return }
+    let step = if eff_bpm < 92.0 { 15.0 / eff_bpm.to_f64() } else { 30.0 / eff_bpm.to_f64() }
+    let swing = if spec.mode == .Pocket { 0.54 } else { 0.50 }
+    let start_s = std.f64.max(0.0, pm.syllables[0].p_center_s)
+    let end_s = std.f64.min(dur_s - 0.05, pm.syllables[pm.syllables.len() - 1].end_s)
+    let db = if std.f64.is_finite(spec.downbeat_s) { spec.downbeat_s } else { 0.0 }
+    let base_n = out.len(); let k = std.f64.floor((start_s - db) / step).to_i64()
+    loop {
+        let odd = (k & 1) != 0
+        let pbase = db + (if odd { k - 1 } else { k }).to_f64() * step
+        let gt = if odd { pbase + 2.0 * step * swing } else { pbase }
+        if gt > end_s { break }
+        if gt >= start_s && !sgv_in_spans(gt, stops) {
+            let blocked = for i in 0..base_n {
+                let h = out[i]
+                if sgv_is_hat_or_cym(h.piece) && (h.at_s - gt).abs() < SGV_GRID_GUARD_S { break true }
+                if h.piece == .HatOpen && gt > h.at_s && gt - h.at_s < 0.22 { break true }
+            } else { false }
+            if !blocked { sgv_hit(mut out, gt, .HatClosed, if !odd { 0.42 } else { 0.24 }) }
+        }
+        k += 1
+    }
+    let beat_s = 60.0 / eff_bpm.to_f64()
+    for pi in 0..pm.pauses.len() {
+        let pa = pm.pauses[pi]
+        if pa.dur_s <= 0.85 { continue }
+        let b = std.f64.ceil((pa.start_s + 0.16 - db) / beat_s).to_i64()
+        loop {
+            let bt = db + b.to_f64() * beat_s
+            if bt >= pa.end_s - 0.24 || bt >= end_s { break }
+            if !sgv_in_spans(bt, stops) {
+                let near_k = for i in 0..out.len() {
+                    let h = out[i]
+                    if (h.piece == .Kick || h.piece == .KickSub) && (h.at_s - bt).abs() < 0.18 { break true }
+                } else { false }
+                if !near_k {
+                    let ev = (b & 1) == 0
+                    sgv_hit(mut out, bt, if ev { .Kick } else { .HatPedal }, if ev { 0.48 } else { 0.34 })
+                }
+            }
+            b += 1
+        }
+    }
+}
+
+priv fn sgv_sort_hits(mut hits: Vec<DrumHit>) {
+    for i in 1..hits.len() {
+        let cur = hits[i]; let j = i
+        while j > 0 && hits[j - 1].at_s > cur.at_s { hits[j] = hits[j - 1]; j -= 1 }
+        hits[j] = cur
+    }
+}
+
+priv fn sgv_deconflict(mut hits: Vec<DrumHit>) -> Vec<DrumHit> {
+    sgv_sort_hits(mut hits)
+    let n = hits.len(); let keep: Vec<bool> = Vec.filled(n, true)
+    for i in 0..n {
+        if !keep[i] { continue }
+        let j = i + 1
+        while j < n && hits[j].at_s - hits[i].at_s < SGV_DEDUP_S {
+            if keep[j] {
+                let same = hits[j].piece == hits[i].piece
+                let oc = hits[j].at_s - hits[i].at_s < SGV_HAT_CLASH_S
+                    && ((hits[i].piece == .HatOpen && hits[j].piece == .HatClosed)
+                        || (hits[i].piece == .HatClosed && hits[j].piece == .HatOpen))
+                if same || oc {
+                    if hits[j].vel > hits[i].vel { keep[i] = false; break } else { keep[j] = false }
+                }
+            }
+            j += 1
+        }
+    }
+    let out: Vec<DrumHit> = Vec.with_capacity(n)
+    for i in 0..n { if keep[i] { out.push(hits[i]) } }
+    sgv_sort_hits(mut out)
+    out
+}
+
+/// Arranges expressive, limb-realistic `DrumHit`s locked to `pm`'s syllable P-centers, transients, and pauses.
+pub fn arrange_speech_drums(pm: ProsodyMap, dur_s: f64, spec: SpeechGrooveSpec) -> Vec<DrumHit> {
+    if pm.syllables.is_empty() || !std.f64.is_finite(dur_s) || dur_s <= 0.05 { return [] }
+    let eff_bpm = if std.f32.is_finite(spec.bpm) && spec.bpm > 0.0 { clamp_f32(spec.bpm, 40.0, 240.0) }
+        else if spec.mode == .Pocket || spec.mode == .Electronic || spec.follow < 0.999 { fold_pocket_bpm(pm.bpm) }
+        else { 0.0 }
+    let st = SgvState {
+        rng: hash_event_seed(spec.seed + 17, 41u32, 3u32),
+        last_crash: -10.0, last_hat: -10.0, last_accent_t: -10.0, open_hat_at: -10.0,
+        last_accent_kick: false, ghost_toggle: 0u32, t1_count: 0u32,
+    }
+    let out: Vec<DrumHit> = []; let np = pm.phrases.len()
+    for si in 0..pm.syllables.len() {
+        let sy = pm.syllables[si]
+        let t = sgv_snap_time(sy.p_center_s, spec.follow, eff_bpm, spec.downbeat_s, dur_s)
+        if sy.stress_tier == 0u8 && sy.stress < 0.11 && (sy.end_s - sy.p_center_s) < 0.08 {
+            if spec.mode == .Solo && t - st.last_hat >= 0.12 { sgv_hit(mut out, t, .HatClosed, 0.16); st.last_hat = t }
+            continue
+        }
+        let pi = sy.phrase_idx.to_u64(); let has_ph = pi < np
+        let contour: PhraseContour = if has_ph { pm.phrases[pi].contour } else { .Statement }
+        let f0_mean = if has_ph && pm.phrases[pi].f0_mean_hz > 0.0 { pm.phrases[pi].f0_mean_hz } else { pm.f0_median_hz }
+        let pos: SgvPhrasePos = if has_ph && pi + 1 == np { .Final } else { .Mid }
+        let sib_lead = sy.lead_transient is .Some(.Sibilant) && sy.lead_transient_s >= 0.0
+            && (sy.p_center_s - sy.lead_transient_s) >= 0.075 && sy.stress_tier >= 1u8
+        let sib: SgvSib = if sib_lead {
+            let sib_t = std.f64.max(0.0, t - (sy.p_center_s - sy.lead_transient_s))
+            if t - sib_t >= 0.055 {
+                if spec.mode == .Brushes { sgv_hit(mut out, sib_t, .Shaker, 0.26); .None }
+                else {
+                    out.push(DrumHit { at_s: sib_t, piece: .HatOpen, vel: 0.24 + 0.14 * clamp_f32(sy.stress, 0.0, 1.0), decay: 0.42 })
+                    st.open_hat_at = sib_t; st.last_hat = sib_t; .Choke
+                }
+            } else { .None }
+        } else { .None }
+        let ctx = SgvHitContext { t, mode: spec.mode, sib, pos, contour, f0_mean_hz: f0_mean, f0_lo_hz: pm.f0_lo_hz, f0_hi_hz: pm.f0_hi_hz }
+        if has_ph && pm.phrases[pi].syl_count == 1u32 && sy.stress_tier >= 2u8 { sgv_emit_stop_hit(ctx, mut st, mut out) }
+        else if sy.stress_tier >= 3u8 { sgv_emit_tier3(sy, ctx, mut st, mut out) }
+        else if sy.stress_tier == 2u8 { sgv_emit_tier2(sy, ctx, mut st, mut out) }
+        else if sy.stress_tier == 1u8 { sgv_emit_tier1(sy, ctx, mut st, mut out) }
+        else { sgv_emit_tier0(sy, ctx, mut st, mut out) }
+    }
+    let fill_rng = hash_event_seed(spec.seed + 53, 43u32, 7u32)
+    sgv_add_pause_fills(pm, dur_s, eff_bpm, spec, mut fill_rng, mut out)
+    if spec.mode == .Pocket || spec.mode == .Electronic {
+        let stops = sgv_stop_windows(pm)
+        sgv_add_grid_pulse(pm, dur_s, eff_bpm, spec, stops.view_of(), mut out)
+    }
+    sgv_deconflict(mut out)
+}
+
+test "score.speech_groove: fold_pocket_bpm, beat_role_piece, and sibilant open-hat choke" {
+    assert (fold_pocket_bpm(0.0) - 96.0).abs() < 1.0e-4
+    assert (fold_pocket_bpm(140.3) - 70.15).abs() < 1.0e-3
+    assert (fold_pocket_bpm(60.0) - 120.0).abs() < 1.0e-4
+    assert (fold_pocket_bpm(104.0) - 104.0).abs() < 1.0e-4
+    assert (fold_pocket_bpm(180.0) - 90.0).abs() < 1.0e-4
+    let seam = fold_pocket_bpm(136.0)
+    assert seam >= 70.0 && seam <= 132.0
+    assert beat_role_piece(.Kick) == .Kick && beat_role_piece(.Snare) == .Snare
+    assert beat_role_piece(.ClosedHat) == .HatClosed && beat_role_piece(.OpenHat) == .HatOpen
+    assert beat_role_piece(.Rim) == .CrossStick && beat_role_piece(.Clap) == .Clap && beat_role_piece(.Perc) == .Cowbell
+
+    let pm = ProsodyMap {
+        dur_s: 3.0, sample_rate: SampleRate.studio().hz_u32(), key: Key.minor(9u8),
+        bpm: 100.0, f0_median_hz: 115.0, f0_lo_hz: 90.0, f0_hi_hz: 150.0,
+        syllables: [
+            Syllable { idx: 0u32, onset_s: 0.20, p_center_s: 0.25, peak_s: 0.30, end_s: 0.42, f0_mid_hz: 110.0, midi: 45.0, stress: 0.68, stress_tier: 2u8, phrase_idx: 0u32, is_phrase_start: true, is_phrase_end: true },
+            Syllable { idx: 1u32, onset_s: 1.05, p_center_s: 1.20, peak_s: 1.26, end_s: 1.48, f0_mid_hz: 138.0, midi: 49.0, stress: 0.92, stress_tier: 3u8, phrase_idx: 1u32, is_phrase_start: true, is_phrase_end: true, lead_transient: .Some(.Sibilant), lead_transient_s: 1.08, word: "salt" },
+        ],
+        phrases: [
+            ProsodyPhrase { start_s: 0.20, end_s: 0.42, idx: 0u32, first_syl: 0u32, syl_count: 1u32, nuclear_syl: 0u32, local_bpm: 100.0, f0_mean_hz: 110.0 },
+            ProsodyPhrase { start_s: 1.05, end_s: 1.48, idx: 1u32, first_syl: 1u32, syl_count: 1u32, nuclear_syl: 1u32, local_bpm: 100.0, f0_mean_hz: 138.0 },
+        ],
+        pauses: [SpeechPause { start_s: 0.42, end_s: 1.05, dur_s: 0.63, after_phrase: 0u32 }],
+    }
+    let hits = arrange_speech_drums(pm, 3.0, SpeechGrooveSpec { mode: .Solo, follow: 1.0, seed: 9 })
+    let saw_open = false; let saw_choke = false; let saw_pause_fill = false
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if i > 0 { assert h.at_s >= hits[i - 1].at_s }
+        if h.piece == .HatOpen && (h.at_s - 1.08).abs() < 1.0e-4 { saw_open = true }
+        if (h.piece == .HatClosed || h.piece == .HatPedal) && (h.at_s - 1.20).abs() < 1.0e-4 { saw_choke = true }
+        if h.at_s > 0.45 && h.at_s < 1.05 { saw_pause_fill = true }
+    }
+    assert saw_open && saw_choke && !saw_pause_fill
+}

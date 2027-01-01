@@ -1,0 +1,468 @@
+/// Cue, trailer, and hybrid-rack DSL (`Score`); use [[Piece]] for full songs and catalog-instrument
+/// arrangements. Supports step-string drum patterns (`"x..x..x...x.x..."`), velocity ladders
+/// (`"9..6..8...5.7..."`), scale-degree bass & FM pluck lines, exact nanosecond hardware foley cues,
+/// tension risers, and kick-driven sidechain pump.
+namespace sounds
+
+pub struct Score {
+    pub groove: Groove
+    priv key: Key
+    priv dur_ns: u64
+    priv pump_db: f32
+    pub target_lufs: f32
+    pub ceiling_dbtp: f32
+    priv room_air_slot: i32
+    priv room_air_db: f32
+    /// Shared FDN cavern `[t60_s, predelay_ms, damp, size]`, applied when `space_set`.
+    priv space: [f32; 4]
+    priv space_set: bool
+    priv mono_hz: f32
+    /// Pre-master tail fade start (`0` = none): the mix breathes out to silence by `dur_ns`.
+    pub tail_fade_ns: u64
+    priv events: Vec<ScheduledEvent>
+    priv patches: Vec<PatchTrack> = []
+    priv clips: Vec<AudioClip> = []
+    priv bad_cells: Vec<LintIssue> = []
+    priv track_counter: u32
+}
+
+pub fn Score.new(groove: Groove, key: Key, dur_ns: u64) -> Score {
+    Score {
+        groove
+        key
+        dur_ns
+        pump_db: -5.5
+        target_lufs: -16.5
+        ceiling_dbtp: -2.0
+        room_air_slot: -1i32
+        room_air_db: -120.0
+        space: [1.35, 14.0, 0.48, 1.0]
+        space_set: false
+        mono_hz: 120.0
+        tail_fade_ns: 0
+        events: []
+        track_counter: 1u32
+    }
+}
+
+/// Returns any malformed step/velocity cells rejected while building this score.
+pub fn Score.lint(sc: Score) -> Vec<LintIssue> {
+    let out: Vec<LintIssue> = Vec.with_capacity(sc.bad_cells.len())
+    for i in 0..sc.bad_cells.len() {
+        let it = sc.bad_cells.view_of()[i]
+        out.push(LintIssue { level: it.level, code: it.code.clone(), part: it.part.clone(), detail: it.detail.clone() })
+    }
+    out
+}
+
+/// Converts `at_ns` to a studio frame index when it falls strictly inside `[0, sc.dur_ns)`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn scr_frame_in(sc: Score, at_ns: u64) -> Option<u64> {
+    let frame = ns_to_frame(at_ns, SR)
+    if frame < ns_to_frame(sc.dur_ns, SR) { .Some(frame) } else { .None }
+}
+
+/// Allocates the next deterministic per-lane seed tag on `sc`.
+@inline
+priv fn scr_next_track(mut sc: Score) -> u32 {
+    let id = sc.track_counter
+    sc.track_counter += 1u32
+    id
+}
+
+priv fn scr_record_bad_cell(mut sc: Score, lane: str, bar: u32, step: u32, step_ch: u8, vel_ch: u8) {
+    sc.bad_cells.push(LintIssue {
+        level: .Error
+        code: "bad_cell"
+        part: lane.clone()
+        detail: "bar ${bar} step ${step}: invalid cell (step byte ${step_ch}, vel byte ${vel_ch})"
+    })
+}
+
+pub fn Score.sidechain_pump_db(mut sc: Score, db: f32) {
+    sc.pump_db = db
+}
+
+pub fn Score.master_target(mut sc: Score, target_lufs: f32, ceiling_dbtp: f32) {
+    sc.target_lufs = target_lufs
+    sc.ceiling_dbtp = ceiling_dbtp
+}
+
+/// Mixes a continuous studio room-air recording underneath the mastered stems at its natural floor.
+pub fn Score.room_air(mut sc: Score, clip_slot: i32, gain_db: f32) {
+    sc.room_air_slot = clip_slot
+    sc.room_air_db = gain_db
+}
+
+/// Schedules a 16th-note drum pattern across 1-based inclusive bars `[bar_start..=bar_end]`.
+pub fn Score.drums(
+    mut sc: Score,
+    rack: Rack,
+    role: PadRole,
+    bar_start: u32,
+    bar_end: u32,
+    steps: str,
+    vels: str,
+) {
+    sc.drums_panned(rack, role, bar_start, bar_end, steps, vels, 0.0, false, 0.0)
+}
+
+/// Schedules a 16th-note drum pattern with explicit stereo pan and semitone pitch offset.
+pub fn Score.drums_panned(
+    mut sc: Score,
+    rack: Rack,
+    role: PadRole,
+    bar_start: u32,
+    bar_end: u32,
+    steps: str,
+    vels: str,
+    pan: f32,
+    use_pan: bool,
+    pitch_st: f32,
+) {
+    if steps.len() == 0 || bar_end < bar_start || bar_start == 0u32 { return }
+    let tr_id = scr_next_track(mut sc)
+    let spb = sc.groove.grid.steps_per_bar()
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+
+    let b = bar_start
+    while b <= bar_end {
+        for s in 0..spb {
+            let ch = steps.byte(s.to_u64() % steps.len())
+            let v_ch = if vels.len() > 0 { vels.byte(s.to_u64() % vels.len()) } else { '.' }
+            let cell = parse_cell(ch, v_ch, step_default_vel(ch))
+            // A malformed cell is refused by `parse_cell`, recorded for `Score.lint`, and never given a fallback velocity.
+            if cell is .None { scr_record_bad_cell(mut sc, "drums", b, s, ch, v_ch) }
+            if cell is .Some(c) && c.hit {
+                let g_step = (b - 1u32) * spb + s
+                // Kick stays micro-timing locked (`track_id = 0` no jitter on downbeats, 30% elsewhere).
+                let t_ns = if role == .Kick {
+                    sc.groove.grid.bar_step_ns(b, s)
+                } else {
+                    sc.groove.step_time_ns(g_step, tr_id)
+                }
+                let frame = ns_to_frame(t_ns, SR)
+                if frame < total_frames {
+                    sc.events.push(ScheduledEvent {
+                        frame
+                        kind: .Drum
+                        pad_role: role
+                        vel: c.vel
+                        pan
+                        use_pan
+                        pitch_st
+                        tight: rack.tight_v
+                        warm: rack.warm_v
+                        grit: rack.grit_v
+                        room: rack.room_v
+                        punch: rack.punch_v
+                        bright: rack.bright_v
+                        seed: hash_event_seed(sc.groove.seed, tr_id, g_step)
+                    })
+                }
+            }
+        }
+        b += 1u32
+    }
+}
+
+/// Places one typed drum / foley hit (`DrumSpec`) at its exact nanosecond.
+pub fn Score.drum_hit(mut sc: Score, spec: DrumSpec) {
+    let .Some(frame) = scr_frame_in(sc, spec.at_ns) else { return }
+    let tr_id = scr_next_track(mut sc)
+    let rack = spec.rack
+    sc.events.push(ScheduledEvent {
+        frame
+        kind: .Drum
+        pad_role: spec.role
+        vel: clamp_f32(spec.vel, 0.02, 1.25)
+        pan: spec.pan
+        use_pan: spec.pan.abs() > 0.001
+        pitch_st: spec.pitch_st
+        tight: rack.tight_v
+        warm: rack.warm_v
+        grit: rack.grit_v
+        room: rack.room_v
+        punch: rack.punch_v
+        bright: rack.bright_v
+        seed: hash_event_seed(sc.groove.seed, tr_id, frame.to_u32())
+    })
+}
+
+/// Back-compatible positional form of `Score.drum_hit(DrumSpec)`.
+pub fn Score.drum_hit_ns(mut sc: Score, rack: Rack, role: PadRole, at_ns: u64, vel: f32, pitch_st: f32, pan: f32) {
+    sc.drum_hit(DrumSpec { rack, at_ns, role, vel, pitch_st, pan })
+}
+
+/// Triggers one typed 16-mode physical resonator hit (`EventKind.ModalHit`): wood, glass, metal or
+/// membrane body under a mallet/switch excitation, with its own room send.
+pub fn Score.modal_hit(mut sc: Score, spec: ModalSpec) {
+    let .Some(frame) = scr_frame_in(sc, spec.at_ns) else { return }
+    let tr_id = scr_next_track(mut sc)
+    let seed = if spec.seed == 0u64 { hash_event_seed(sc.groove.seed, tr_id, frame.to_u32()) } else { spec.seed }
+    sc.events.push(ScheduledEvent {
+        frame
+        kind: .ModalHit
+        modal_mat: spec.material
+        freq_hz: midi_to_hz(spec.midi)
+        vel: clamp_f32(spec.vel, 0.02, 1.0)
+        pan: clamp_f32(spec.pan, -1.0, 1.0)
+        tight: clamp_f32(spec.tight, 0.0, 1.0)
+        bright: clamp_f32(spec.bright, 0.0, 1.0)
+        room: clamp_f32(spec.room, 0.0, 1.0)
+        seed
+    })
+}
+
+/// One 16th-note scale-degree onset scanned from a degree lane: its global step index, degree,
+/// velocity, and hold length in steps (`'~'` followers, at least 1).
+@derive(Copy)
+priv struct LaneHit {
+    g_step: u32
+    step: u32
+    degree: u8
+    vel: f32
+    hold: u64
+}
+
+/// Scans a `'1'..'9'`/`'a'..'f'`/`'~'`/`'.'` degree lane across `[bar_start..=bar_end]`, resolving every
+/// onset's hold length once for `Score.bass`, `Score.reese`, and `Score.pluck`.
+priv fn degree_lane(mut sc: Score, lane: str, bar_start: u32, bar_end: u32, steps: str, vels: str, default_vel: f32) -> Vec<LaneHit> {
+    let hits: Vec<LaneHit> = []
+    if steps.len() == 0 || bar_end < bar_start || bar_start == 0u32 { return hits }
+    let spb = sc.groove.grid.steps_per_bar()
+    let b = bar_start
+    while b <= bar_end {
+        for s in 0..spb {
+            let ch = steps.byte(s.to_u64() % steps.len())
+            let v_ch = if vels.len() > 0 { vels.byte(s.to_u64() % vels.len()) } else { '.' }
+            let cell = parse_cell(ch, v_ch, default_vel)
+            if cell is .None { scr_record_bad_cell(mut sc, lane, b, s, ch, v_ch) }
+            if cell is .Some(c) && c.degree > 0u8 {
+                let hold: u64 = 1
+                let look = s + 1u32
+                while look < spb && steps.byte(look.to_u64() % steps.len()) == '~' {
+                    hold += 1
+                    look += 1u32
+                }
+                hits.push(LaneHit { g_step: (b - 1u32) * spb + s, step: s, degree: c.degree, vel: c.vel, hold })
+            }
+        }
+        b += 1u32
+    }
+    hits
+}
+
+/// Schedules a 16th-note scale-degree sub-bass pattern (`'1'..'9'` trigger degree, `'~'` holds, `'.'` rests).
+pub fn Score.bass(
+    mut sc: Score,
+    rack: Rack,
+    bar_start: u32,
+    bar_end: u32,
+    degree_steps: str,
+    vels: str,
+    octave: i32,
+    glide_ms: f32,
+) {
+    let step_ns = sc.groove.grid.step_ns()
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+    let hits = degree_lane(mut sc, "bass", bar_start, bar_end, degree_steps, vels, 0.85)
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let frame = ns_to_frame(sc.groove.step_time_ns(h.g_step, 0u32), SR)
+        if frame < total_frames {
+            sc.events.push(ScheduledEvent {
+                frame
+                dur_frames: ns_to_frame((h.hold * step_ns * 88) / 100, SR)
+                kind: .SubBass
+                freq_hz: midi_to_hz(sc.key.degree_midi(h.degree.to_i32(), octave).to_f32())
+                vel: h.vel
+                glide_ms
+                tight: rack.tight_v
+                warm: rack.warm_v
+                grit: rack.grit_v
+                room: rack.room_v
+                punch: rack.punch_v
+                bright: rack.bright_v
+            })
+        }
+    }
+}
+
+/// Schedules an exact nanosecond sub-bass note (`midi_note` fractional for custom drops/bends).
+pub fn Score.bass_note_ns(mut sc: Score, rack: Rack, at_ns: u64, dur_ns: u64, midi_note: f32, vel: f32, glide_ms: f32) {
+    let .Some(frame) = scr_frame_in(sc, at_ns) else { return }
+    sc.events.push(ScheduledEvent {
+        frame
+        dur_frames: ns_to_frame(dur_ns, SR)
+        kind: .SubBass
+        freq_hz: midi_to_hz(midi_note)
+        vel: clamp_f32(vel, 0.02, 1.25)
+        glide_ms
+        tight: rack.tight_v
+        warm: rack.warm_v
+        grit: rack.grit_v
+        room: rack.room_v
+        punch: rack.punch_v
+        bright: rack.bright_v
+    })
+}
+
+/// Schedules a 16th-note 4-op FM glassy arpeggio/pulse pattern across `[bar_start..=bar_end]`.
+pub fn Score.pluck(
+    mut sc: Score,
+    rack: Rack,
+    bar_start: u32,
+    bar_end: u32,
+    degree_steps: str,
+    vels: str,
+    octave: i32,
+) {
+    if degree_steps.len() == 0 || bar_end < bar_start || bar_start == 0u32 { return }
+    let tr_id = scr_next_track(mut sc)
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+    let hits = degree_lane(mut sc, "pluck", bar_start, bar_end, degree_steps, vels, 0.65)
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let frame = ns_to_frame(sc.groove.step_time_ns(h.g_step, tr_id), SR)
+        if frame < total_frames {
+            let midi = sc.key.degree_midi(h.degree.to_i32(), octave)
+            let pan = if (h.step & 1u32) == 0u32 { -0.42 } else { 0.42 }
+            sc.events.push(ScheduledEvent {
+                frame
+                kind: .FmPluck
+                fm_algo: rack.fm_algo
+                freq_hz: midi_to_hz(midi.to_f32())
+                vel: h.vel
+                pan
+                tight: rack.tight_v
+                warm: rack.warm_v
+                grit: rack.grit_v
+                room: rack.room_v
+                punch: rack.punch_v
+                bright: rack.bright_v
+            })
+        }
+    }
+}
+
+/// One fanned chord partial: its staggered onset and tapered velocity.
+@derive(Copy)
+priv struct ChordFan {
+    at_ns: u64
+    vel: f32
+}
+
+/// Fans a chord into `count` partials, each `stagger_ms` after the last with velocity tapered
+/// `vel * (vel_scale - vel_drop * i)`, so the outer voices sit under the root.
+priv fn chord_fan(at_ns: u64, count: u8, vel: f32, stagger_ms: f32, vel_scale: f32, vel_drop: f32) -> Vec<ChordFan> {
+    let fans: Vec<ChordFan> = Vec.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() {
+        fans.push(ChordFan {
+            at_ns: at_ns + ms_to_ns((stagger_ms * i.to_f32()).to_f64())
+            vel: vel * (vel_scale - vel_drop * i.to_f32())
+        })
+    }
+    fans
+}
+
+/// Triggers a voiced multi-note 4-op FM chord stab at `at_ns` with subtle stereo voice spread.
+pub fn Score.pluck_chord_ns(mut sc: Score, rack: Rack, at_ns: u64, chord: Chord, vel: f32, stagger_ms: f32) {
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+    let fans = chord_fan(at_ns, chord.count, vel, stagger_ms, 0.94, 0.06)
+    for i in 0..fans.len() {
+        let frame = ns_to_frame(fans[i].at_ns, SR)
+        if frame < total_frames {
+            sc.events.push(ScheduledEvent {
+                frame
+                kind: .FmPluck
+                fm_algo: rack.fm_algo
+                freq_hz: midi_to_hz(chord.notes[i].to_f32())
+                vel: fans[i].vel
+                pan: -0.45 + 0.30 * i.to_f32()
+                tight: rack.tight_v
+                warm: rack.warm_v
+                grit: rack.grit_v
+                room: rack.room_v
+                punch: rack.punch_v
+                bright: rack.bright_v
+            })
+        }
+    }
+}
+
+/// Places an onset-aligned hybrid hardware foley + modal body cue at exact nanosecond `at_ns`.
+pub fn Score.cue_ns(mut sc: Score, rack: Rack, role: PadRole, at_ns: u64, gain_db: f32, pitch_st: f32, pan: f32) {
+    let vel = clamp_f32(smx_gain_db_lin(gain_db), 0.02, 1.25)
+    sc.drum_hit(DrumSpec { rack, at_ns, role, vel, pitch_st, pan })
+}
+
+/// Triggers a filtered stereo noise + shimmer tension riser spanning `[start_ns, end_ns)`.
+pub fn Score.riser_ns(mut sc: Score, rack: Rack, start_ns: u64, end_ns: u64, gain_db: f32) {
+    if end_ns <= start_ns { return }
+    let .Some(start_f) = scr_frame_in(sc, start_ns) else { return }
+    let dur_f = ns_to_frame(end_ns - start_ns, SR)
+    if dur_f < 64 { return }
+    let tr_id = scr_next_track(mut sc)
+    sc.events.push(ScheduledEvent {
+        frame: start_f
+        dur_frames: dur_f
+        kind: .RiserStart
+        vel: clamp_f32(db_to_lin(gain_db), 0.02, 1.2)
+        bright: rack.bright_v
+        room: rack.room_v
+        seed: hash_event_seed(sc.groove.seed, tr_id, start_f.to_u32())
+    })
+}
+
+/// Triggers an explicit sidechain pump envelope at `at_ns` (useful on ghost kicks or sub drops).
+pub fn Score.sidechain_pulse_ns(mut sc: Score, at_ns: u64, vel: f32) {
+    if scr_frame_in(sc, at_ns) is .Some(frame) {
+        sc.events.push(ScheduledEvent {
+            frame
+            kind: .SidechainPulse
+            vel: clamp_f32(vel, 0.0, 1.0)
+        })
+    }
+}
+test "score.specs: typed drum & modal hits schedule exactly one event; junk cells schedule none" {
+    let g = Groove.straight(120.0)
+    let sc = Score.new(g, Key.d_minor(), g.grid.bars_ns(1u32))
+    sc.drum_hit(DrumSpec { at_ns: 0u64, role: .Kick, vel: 0.9 })
+    sc.modal_hit(ModalSpec { at_ns: ms_to_ns(250.0), midi: 57.0, material: .Metal, vel: 0.7, pan: -0.3 })
+    sc.drums(Rack.braun_kit(), .ClosedHat, 1u32, 1u32, "x.x.x.x.x.x.x.x.", "8463746384637463")
+    sc.sidechain_pulse_ns(ms_to_ns(500.0), 0.8)
+    assert sc.events.len() == 11
+    let n_modal: u64 = 0
+    let n_drum: u64 = 0
+    let n_pulse: u64 = 0
+    for i in 0..sc.events.len() {
+        match sc.events[i].kind {
+            .ModalHit => n_modal += 1
+            .Drum => n_drum += 1
+            .SidechainPulse => n_pulse += 1
+            _ => ()
+        }
+    }
+    assert n_modal == 1 && n_drum == 9 && n_pulse == 1
+    assert (sc.events[1].freq_hz - 220.0).abs() < 0.2 && sc.events[1].modal_mat == .Metal
+
+    // A junk velocity character used to fall through to the 0.78 default and fire a full bar.
+    let bad = Score.new(g, Key.d_minor(), g.grid.bars_ns(1u32))
+    bad.drums(Rack.braun_kit(), .ClosedHat, 1u32, 1u32, "xxxxxxxxxxxxxxxx", "zzzzzzzzzzzzzzzz")
+    assert bad.events.len() == 0
+    assert sc.lint().is_empty()
+    let bad_issues = bad.lint()
+    assert bad_issues.len() == 16 && bad_issues[0].code == "bad_cell" && bad_issues[0].part == "drums"
+    bad.bass(Rack.warm_analog_sub(), 1u32, 1u32, "q...............", "................", 1i32, 0.0)
+    bad.pluck(Rack.glass_fm_pluck(), 1u32, 1u32, "1...............", "z...............", 4i32)
+    assert bad.lint().len() == 18
+
+    // Scale degrees 10..15 ('a'..'f') now reach notes instead of being dropped as rests.
+    let hi = Score.new(g, Key.d_minor(), g.grid.bars_ns(1u32))
+    hi.bass(Rack.warm_analog_sub(), 1u32, 1u32, "a.......f.......", "9.......9.......", 1i32, 0.0)
+    assert hi.events.len() == 2
+    // Degree 10 (F2) sits below degree 15 (D3) in D minor; both are real notes now.
+    assert hi.events[0].freq_hz < hi.events[1].freq_hz && hi.events[0].freq_hz > 60.0
+}

@@ -1,0 +1,614 @@
+/// Deterministic ask/tell fitting of physical constants by differential evolution or separable
+/// CMA-ES. Evaluate a batch in parallel and return losses in the same order.
+namespace sounds.verify
+@derive(Copy)
+priv struct OpAxis {
+    priv index: u64
+    priv lo: f32
+    priv hi: f32
+}
+
+/// Optimize only the free coordinates. Cloning the physical template preserves frozen values
+/// exactly, including those which would lose bits on a trip through normalized coordinates.
+priv struct OpSpace {
+    priv init: Vec<f32>
+    priv axes: Vec<OpAxis>
+}
+
+priv fn op_space(specs: [sounds.ParamSpec], init_vals: [f32], active: [bool]) -> OpSpace {
+    let init: Vec<f32> = Vec.with_capacity(specs.len())
+    let axes: Vec<OpAxis> = []
+    for i in 0..specs.len() {
+        init.push(if i < init_vals.len() { init_vals[i] } else { specs[i].nominal })
+        if (active.len() == 0 || (i < active.len() && active[i])) && specs[i].hi > specs[i].lo {
+            axes.push(OpAxis { index: i, lo: specs[i].lo, hi: specs[i].hi })
+        }
+    }
+    OpSpace { init, axes }
+}
+
+pub struct DeOptimizer {
+    priv space: OpSpace
+    priv pop_size: u64
+    priv pop: Vec<Vec<f32>>     // normalized [0, 1]^dim
+    priv trials: Vec<Vec<f32>>  // current candidate batch in [0, 1]^dim
+    priv fit: Vec<f32>
+    priv best_is_init: bool
+    priv best_loss: f32
+    priv best_norm: Vec<f32>
+    priv gen: u64
+    priv total_gens: u64
+    priv initialized: bool
+    priv sigma: f32
+    priv stale: u64
+    priv rng: u64
+}
+
+priv fn op_gauss(mut rng: u64) -> f32 {
+    let u1 = sounds.clamp_f32(sounds.rng_u01(mut rng), 1.0e-6, 0.999999)
+    let u2 = sounds.rng_u01(mut rng)
+    let r = std.f64.sqrt(-2.0 * std.f64.ln(u1.to_f64())).to_f32()
+    r * sounds.fast_sin01(u2)
+}
+
+priv fn op_de_to_norm(v: f32, lo: f32, hi: f32) -> f32 {
+    let span = hi - lo
+    if span <= 1.0e-12 { 0.5 } else { sounds.clamp_f32((v - lo) / span, 0.0, 1.0) }
+}
+
+priv fn op_de_values(space: OpSpace, norm: [f32], exact_init: bool) -> Vec<f32> {
+    let out = space.init.clone()
+    if !exact_init {
+        for d in 0..space.axes.len() {
+            let axis = space.axes[d]
+            out[axis.index] = axis.lo + sounds.clamp_f32(norm[d], 0.0, 1.0) * (axis.hi - axis.lo)
+        }
+    }
+    out
+}
+
+/// Creates a `DeOptimizer` centered on `init_vals` (member 0 is always the exact `init_vals`).
+/// `init_spread` (`0.05..0.5`) sets the initial normalized Gaussian radius around `init_vals`.
+pub fn DeOptimizer.new(
+    specs: [sounds.ParamSpec],
+    init_vals: [f32],
+    pop_size: u64,
+    total_gens: u64,
+    init_spread: f32,
+    seed: u64,
+) -> DeOptimizer {
+    let all: Vec<bool> = []
+    DeOptimizer.masked(specs, init_vals, pop_size, total_gens, init_spread, seed, all.view_of())
+}
+
+/// Empty mask fits every parameter; otherwise only true entries can change.
+pub fn DeOptimizer.masked(
+    specs: [sounds.ParamSpec],
+    init_vals: [f32],
+    pop_size: u64,
+    total_gens: u64,
+    init_spread: f32,
+    seed: u64,
+    active: [bool],
+) -> DeOptimizer {
+    let space = op_space(specs, init_vals, active)
+    let dim = space.axes.len()
+    let ps = if pop_size < 8 { 8 } else { pop_size }
+    let base: Vec<f32> = Vec.with_capacity(dim)
+    for axis in space.axes {
+        base.push(op_de_to_norm(space.init[axis.index], axis.lo, axis.hi))
+    }
+    let rng = if seed == 0 { 0x51A7_E025_2026_1225 } else { seed }
+    let spread = sounds.clamp_f32(init_spread, 0.01, 0.6)
+    let pop: Vec<Vec<f32>> = Vec.with_capacity(ps)
+    let trials: Vec<Vec<f32>> = Vec.with_capacity(ps)
+    for i in 0..ps {
+        let v: Vec<f32> = Vec.with_capacity(dim)
+        for d in 0..dim {
+            let u = if i == 0 {
+                base[d]
+            } else if i <= ps * 3 / 4 {
+                sounds.clamp_f32(base[d] + op_gauss(mut rng) * spread, 0.0, 1.0)
+            } else {
+                // Quarter of initial population explores more broadly (still anchored mildly).
+                sounds.clamp_f32(base[d] + op_gauss(mut rng) * (spread * 2.2), 0.0, 1.0)
+            }
+            v.push(u)
+        }
+        trials.push(v.clone())
+        pop.push(v)
+    }
+    DeOptimizer {
+        space, pop_size: ps, pop, trials
+        fit: Vec.filled(ps, 1.0e9)
+        best_is_init: true, best_loss: 1.0e9, best_norm: base
+        gen: 0, total_gens: if total_gens == 0 { 1 } else { total_gens }
+        initialized: false, sigma: spread * 0.6, stale: 0, rng
+    }
+}
+
+/// Produces the next batch of `pop_size` candidate parameter vectors in physical units.
+pub fn DeOptimizer.ask_batch(mut opt: DeOptimizer) -> Vec<Vec<f32>> {
+    let ps = opt.pop_size
+    let dim = opt.space.axes.len()
+    if opt.initialized && dim > 0 {
+        let progress = sounds.clamp_f32(opt.gen.to_f32() / opt.total_gens.to_f32(), 0.0, 1.0)
+        let polish_phase = progress > 0.72
+        for i in 0..ps {
+            let cand: Vec<f32> = Vec.with_capacity(dim)
+            if polish_phase && (i & 1) == 0 {
+                // Sparse/full Gaussian local search around global best (1+lambda ES polish).
+                let sparse = (i & 2) == 0
+                let k_pick = (sounds.splitmix64_next(mut opt.rng) % dim)
+                let p_mut = if sparse { sounds.clamp_f32(4.0 / dim.to_f32(), 0.06, 0.5) } else { 1.0 }
+                let sig = if sparse { opt.sigma * 1.4 } else { opt.sigma * 0.55 }
+                for d in 0..dim {
+                    let b = opt.best_norm[d]
+                    let u = if d == k_pick || sounds.rng_u01(mut opt.rng) < p_mut {
+                        sounds.clamp_f32(b + op_gauss(mut opt.rng) * sig, 0.0, 1.0)
+                    } else {
+                        b
+                    }
+                    cand.push(u)
+                }
+            } else {
+                // DE/current-to-best/1/bin with dithered F and CR.
+                let r1 = sounds.splitmix64_next(mut opt.rng) % ps
+                let r2 = sounds.splitmix64_next(mut opt.rng) % ps
+                if r2 == r1 { r2 = (r1 + 1) % ps }
+                let f_w = 0.35 + 0.55 * sounds.rng_u01(mut opt.rng)
+                let cr = if (i % 3) == 0 { 0.25 } else { 0.70 }
+                let j_rand = sounds.splitmix64_next(mut opt.rng) % dim
+                for d in 0..dim {
+                    let xi = opt.pop[i][d]
+                    let u = if d == j_rand || sounds.rng_u01(mut opt.rng) < cr {
+                        let m = xi + f_w * (opt.best_norm[d] - xi) + f_w * (opt.pop[r1][d] - opt.pop[r2][d])
+                        if m < 0.0 { 0.5 * xi } else if m > 1.0 { 0.5 * (xi + 1.0) } else { m }
+                    } else {
+                        xi
+                    }
+                    cand.push(u)
+                }
+            }
+            opt.trials[i] = cand
+        }
+    }
+    let out: Vec<Vec<f32>> = Vec.with_capacity(ps)
+    for i in 0..ps {
+        out.push(op_de_values(opt.space, opt.trials[i].view_of(), !opt.initialized && i == 0))
+    }
+    out
+}
+
+/// Records the scalar losses for the batch most recently returned by `ask_batch()`.
+/// Returns `true` if the global best improved.
+pub fn DeOptimizer.tell_batch(mut opt: DeOptimizer, losses: [f32]) -> bool {
+    let ps = opt.pop_size
+    let improved = false
+    let wins: u64 = 0
+    for i in 0..ps {
+        let raw = if i < losses.len() { losses[i] } else { 1.0e9 }
+        let lv = if std.f32.is_finite(raw) { raw } else { 1.0e9 }
+        if !opt.initialized || lv <= opt.fit[i] {
+            if opt.initialized && lv < opt.fit[i] { wins += 1 }
+            opt.fit[i] = lv
+            opt.pop[i] = opt.trials[i].clone()
+        }
+        if lv < opt.best_loss {
+            opt.best_loss = lv
+            opt.best_is_init = !opt.initialized && i == 0
+            opt.best_norm = opt.trials[i].clone()
+            improved = true
+        }
+    }
+    if opt.initialized {
+        let progress = sounds.clamp_f32(opt.gen.to_f32() / opt.total_gens.to_f32(), 0.0, 1.0)
+        if progress > 0.72 {
+            if improved {
+                opt.stale = 0
+                if wins * 4 > ps {
+                    opt.sigma = sounds.clamp_f32(opt.sigma * 1.18, 0.002, 0.25)
+                }
+            } else {
+                opt.stale += 1
+                opt.sigma = sounds.clamp_f32(opt.sigma * 0.85, 0.0015, 0.25)
+            }
+        }
+        opt.gen += 1
+    } else {
+        opt.initialized = true
+    }
+    improved
+}
+
+pub fn DeOptimizer.best_loss(opt: DeOptimizer) -> f32 { opt.best_loss }
+
+pub fn DeOptimizer.best_params(opt: DeOptimizer) -> Vec<f32> {
+    op_de_values(opt.space, opt.best_norm.view_of(), opt.best_is_init)
+}
+
+// C1 box transform: reflect periodically about -a and 1+a, then ease quadratically
+// into either bound. The interior [a, 1-a] has unit slope. Adapt the unconstrained
+// Gaussian steps, so crossing a mirror never clips or flips the evolution paths.
+priv const OP_EDGE: f64 = 0.05
+
+@inline
+priv fn op_mirror(x: f64) -> f64 {
+    let a = OP_EDGE
+    let width = 1.0 + 2.0 * a
+    let period = 2.0 * width
+    let t = x + a - period * std.f64.floor((x + a) / period)
+    let q = if t > width { period - t } else { t }
+    if q < 2.0 * a { return q * q / (4.0 * a) }
+    if q > 1.0 {
+        let r = width - q
+        return 1.0 - r * r / (4.0 * a)
+    }
+    q - a
+}
+
+@inline
+priv fn op_unmirror(u: f64) -> f64 {
+    let a = OP_EDGE
+    if u < a { return std.f64.sqrt(4.0 * a * u) - a }
+    if u > 1.0 - a { return 1.0 + a - std.f64.sqrt(4.0 * a * (1.0 - u)) }
+    u
+}
+
+priv struct OpRates {
+    priv weights: Vec<f64>
+    priv mu_eff: f64
+    priv cs: f64
+    priv damp: f64
+    priv chi: f64
+    priv cc: f64
+    priv c1: f64
+    priv cmu: f64
+}
+
+priv fn op_rates(dim: u64, pop_size: u64) -> OpRates {
+    let n = if dim == 0 { 1.0 } else { dim.to_f64() }
+    let mu = pop_size / 2
+    let weights: Vec<f64> = Vec.with_capacity(mu)
+    let sum: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..mu {
+        let w = std.f64.ln((mu.to_f64() + 0.5) / (i + 1).to_f64())
+        weights.push(w)
+        sum += w
+        sq += w * w
+    }
+    for i in 0..mu { weights[i] = weights[i] / sum }
+    let mu_eff = sum * sum / sq
+    let cs = (mu_eff + 2.0) / (n + mu_eff + 5.0)
+    let damp = 1.0 + cs + 2.0 * std.num.max(0.0, std.f64.sqrt((mu_eff - 1.0) / (n + 1.0)) - 1.0)
+    let chi = std.f64.sqrt(n) * (1.0 - 0.25 / n + 1.0 / (21.0 * n * n))
+    let cc = (4.0 + mu_eff / n) / (n + 4.0 + 2.0 * mu_eff / n)
+    // Separable CMA learns n variances instead of n(n+1)/2 covariance entries.
+    let scale = (n + 1.5) / 3.0
+    let c1 = scale * 2.0 / ((n + 1.3) * (n + 1.3) + mu_eff)
+    let raw = scale * 2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((n + 2.0) * (n + 2.0) + mu_eff)
+    let cmu = std.num.min(1.0 - c1, raw)
+    OpRates { weights, mu_eff, cs, damp, chi, cc, c1, cmu }
+}
+
+/// Separable CMA-ES with cumulative step-size adaptation and increasing-population restarts.
+/// Internal normalized coordinates and evolution paths are f64; scored parameters are f32.
+pub struct SepCmaEs {
+    priv space: OpSpace
+    priv pop_size: u64
+    priv rates: OpRates
+    priv mean: Vec<f64>
+    priv diag: Vec<f64>
+    priv pc: Vec<f64>
+    priv ps: Vec<f64>
+    priv path_var: f64
+    priv sigma: f64
+    priv spread: f64
+    priv steps: Vec<f64>
+    priv pending: bool
+    priv best: Vec<f32>
+    priv best_loss: f32
+    priv run_loss: f32
+    priv stale: u64
+    priv restarts: u64
+    priv gen: u64
+    priv total_gens: u64
+    priv rng: u64
+}
+
+/// An empty mask fits all axes; otherwise only true entries vary. Missing initial entries
+/// take their nominal values. The first candidate reproduces this start exactly.
+pub fn SepCmaEs.new(
+    specs: [sounds.ParamSpec],
+    init_vals: [f32],
+    pop_size: u64,
+    total_gens: u64,
+    init_spread: f32,
+    seed: u64,
+    active: [bool],
+) -> SepCmaEs {
+    let space = op_space(specs, init_vals, active)
+    let dim = space.axes.len()
+    let size = if pop_size < 4 { 4 } else { pop_size }
+    let mean: Vec<f64> = Vec.with_capacity(dim)
+    for axis in space.axes {
+        let lo = axis.lo.to_f64()
+        let u = (space.init[axis.index].to_f64() - lo) / (axis.hi.to_f64() - lo)
+        mean.push(op_unmirror(sounds.clamp_f64(u, 0.0, 1.0)))
+    }
+    let spread = sounds.clamp_f64(init_spread.to_f64(), 0.01, 0.6)
+    let best = space.init.clone()
+    SepCmaEs {
+        space, pop_size: size, rates: op_rates(dim, size), mean
+        diag: Vec.filled(dim, 1.0), pc: Vec.filled(dim, 0.0), ps: Vec.filled(dim, 0.0)
+        path_var: 0.0, sigma: spread, spread
+        steps: Vec.with_capacity(dim * size), pending: false
+        best, best_loss: std.f32.INFINITY, run_loss: std.f32.INFINITY
+        stale: 0, restarts: 0, gen: 0, total_gens, rng: seed
+    }
+}
+
+priv fn op_candidate(opt: SepCmaEs, i: u64) -> Vec<f32> {
+    let out = opt.space.init.clone()
+    if opt.gen == 0 && i == 0 { return out }
+    let dim = opt.mean.len()
+    for d in 0..dim {
+        let axis = opt.space.axes[d]
+        let x = opt.mean[d] + opt.sigma * opt.steps[i * dim + d]
+        let lo = axis.lo.to_f64()
+        out[axis.index] = (lo + (axis.hi.to_f64() - lo) * op_mirror(x)).to_f32()
+    }
+    out
+}
+
+/// Repeated asks before a tell return the same candidates. Use the returned batch length:
+/// the initial population (minimum four) can double up to three times after stagnation.
+pub fn SepCmaEs.ask_batch(mut opt: SepCmaEs) -> Vec<Vec<f32>> {
+    let dim = opt.mean.len()
+    if !opt.pending {
+        opt.steps.clear()
+        for i in 0..opt.pop_size {
+            for d in 0..dim {
+                let z = if opt.gen == 0 && i == 0 { 0.0 } else { op_gauss(mut opt.rng).to_f64() }
+                opt.steps.push(std.f64.sqrt(opt.diag[d]) * z)
+            }
+        }
+        opt.pending = true
+    }
+    let out: Vec<Vec<f32>> = Vec.with_capacity(opt.pop_size)
+    for i in 0..opt.pop_size { out.push(op_candidate(opt, i)) }
+    out
+}
+
+priv fn op_adapt(mut opt: SepCmaEs, ranks: [u64]) {
+    let dim = opt.mean.len()
+    let cs = opt.rates.cs
+    let cc = opt.rates.cc
+    let c1 = opt.rates.c1
+    let cmu = opt.rates.cmu
+    let gain = std.f64.sqrt(cs * (2.0 - cs) * opt.rates.mu_eff)
+    let y: Vec<f64> = Vec.filled(dim, 0.0)
+    let y2: Vec<f64> = Vec.filled(dim, 0.0)
+    for i in 0..opt.rates.weights.len() {
+        let w = opt.rates.weights[i]
+        let start = ranks[i] * dim
+        for d in 0..dim {
+            let step = opt.steps[start + d]
+            y[d] += w * step
+            y2[d] += w * step * step
+        }
+    }
+    let norm2: f64 = 0.0
+    for d in 0..dim {
+        opt.mean[d] += opt.sigma * y[d]
+        let p = (1.0 - cs) * opt.ps[d] + gain * y[d] / std.f64.sqrt(opt.diag[d])
+        opt.ps[d] = p
+        norm2 += p * p
+    }
+    // Suppress spurious rank-one learning during rapid step growth. Correct the path
+    // length for its initial zero state, including after a restart.
+    let ratio = std.f64.sqrt(norm2) / opt.rates.chi
+    opt.path_var = (1.0 - cs) * (1.0 - cs) * opt.path_var + cs * (2.0 - cs)
+    let h = ratio < (1.4 + 2.0 / (dim.to_f64() + 1.0)) * std.f64.sqrt(opt.path_var)
+    let cov_gain = if h { std.f64.sqrt(cc * (2.0 - cc) * opt.rates.mu_eff) } else { 0.0 }
+    let keep = 1.0 - c1 - cmu + (if h { 0.0 } else { c1 * cc * (2.0 - cc) })
+    for d in 0..dim {
+        let p = (1.0 - cc) * opt.pc[d] + cov_gain * y[d]
+        opt.pc[d] = p
+        let c = keep * opt.diag[d] + c1 * p * p + cmu * y2[d]
+        opt.diag[d] = sounds.clamp_f64(c, 1.0e-24, 1.0e8)
+    }
+    let factor = std.f64.exp(cs * (ratio - 1.0) / opt.rates.damp)
+    opt.sigma = sounds.clamp_f64(opt.sigma * factor, 1.0e-14, 1.0)
+}
+
+priv fn op_restart(mut opt: SepCmaEs) {
+    let dim = opt.mean.len()
+    if opt.restarts < 3 {
+        opt.pop_size *= 2
+        opt.rates = op_rates(dim, opt.pop_size)
+    }
+    opt.restarts += 1
+    for d in 0..dim {
+        opt.mean[d] = op_unmirror(sounds.rng_u01(mut opt.rng).to_f64())
+        opt.diag[d] = 1.0
+        opt.pc[d] = 0.0
+        opt.ps[d] = 0.0
+    }
+    opt.path_var = 0.0
+    opt.sigma = opt.spread
+    opt.stale = 0
+    opt.run_loss = std.f32.INFINITY
+}
+
+/// Returns true only for a new global best. Ignore missing and nonfinite losses;
+/// adapt when at least the selected half of the population has valid measurements.
+pub fn SepCmaEs.tell_batch(mut opt: SepCmaEs, losses: [f32]) -> bool {
+    if !opt.pending { return false }
+    opt.pending = false
+    let ranks: Vec<u64> = Vec.with_capacity(opt.pop_size)
+    for i in 0..std.num.min(losses.len(), opt.pop_size) {
+        if std.f32.is_finite(losses[i]) { ranks.push(i) }
+    }
+    ranks.sort_by_key { i => losses[i] }
+    let improved = false
+    opt.stale += 1
+    if ranks.len() > 0 {
+        let i = ranks[0]
+        if losses[i] < opt.best_loss {
+            opt.best = op_candidate(opt, i)
+            opt.best_loss = losses[i]
+            improved = true
+        }
+        if losses[i] < opt.run_loss {
+            opt.stale = 0
+            opt.run_loss = losses[i]
+        }
+    }
+    opt.gen += 1
+    let dim = opt.mean.len()
+    if dim > 0 {
+        if opt.stale >= 10 + 30 * dim / opt.pop_size && opt.gen < opt.total_gens {
+            op_restart(mut opt)
+        } else if ranks.len() >= opt.rates.weights.len() {
+            op_adapt(mut opt, ranks.view_of())
+        }
+    }
+    improved
+}
+
+pub fn SepCmaEs.best_loss(opt: SepCmaEs) -> f32 { opt.best_loss }
+
+pub fn SepCmaEs.best_params(opt: SepCmaEs) -> Vec<f32> { opt.best.clone() }
+
+test "verify.optimizer: DeOptimizer minimizes a 10-D shifted quadratic deterministically" {
+    let specs: Vec<sounds.ParamSpec> = []
+    let init: Vec<f32> = []
+    for i in 0..10 {
+        specs.push(sounds.ParamSpec.new("p", 0.0, -5.0, 5.0))
+        init.push(0.0)
+    }
+    let opt = DeOptimizer.new(specs.view_of(), init.view_of(), 16, 60, 0.3, 12345)
+    for _ in 0..61 {
+        let batch = opt.ask_batch()
+        let losses: Vec<f32> = Vec.with_capacity(batch.len())
+        for c in batch {
+            let s: f32 = 0.0
+            for d in 0..10 {
+                let target = (d.to_f32() - 4.5) * 0.4
+                let diff = c[d] - target
+                s = s + diff * diff
+            }
+            losses.push(s)
+        }
+        let _ = opt.tell_batch(losses.view_of())
+    }
+    assert opt.best_loss() < 0.05
+}
+
+test "verify.optimizer: SepCmaEs solves a shifted 30-D ellipsoid with condition number 1e6" {
+    let specs: Vec<sounds.ParamSpec> = []
+    let costs: Vec<f64> = []
+    let init: Vec<f32> = []
+    let active: Vec<bool> = []
+    for d in 0..30 {
+        specs.push(sounds.ParamSpec.new("axis", 0.0, -5.0, 5.0))
+        costs.push(std.f64.pow(10.0, 6.0 * d.to_f64() / 29.0))
+    }
+    let opt = SepCmaEs.new(specs.view_of(), init.view_of(), 24, 650, 0.2, 12345, active.view_of())
+    for _ in 0..650 {
+        let batch = opt.ask_batch()
+        let losses: Vec<f32> = Vec.with_capacity(batch.len())
+        for c in batch {
+            let s: f64 = 0.0
+            for d in 0..30 {
+                let err = c[d].to_f64() - 0.18 * (d.to_f64() - 14.5)
+                s += costs[d] * err * err
+            }
+            losses.push(s.to_f32())
+        }
+        let _ = opt.tell_batch(losses.view_of())
+        if opt.best_loss() < 1.0e-8 { break }
+    }
+    assert opt.best_loss() < 1.0e-7
+    let best = opt.best_params()
+    for d in 0..30 {
+        assert (best[d].to_f64() - 0.18 * (d.to_f64() - 14.5)).abs() < 0.00032
+    }
+}
+
+test "verify.optimizer: masks preserve supplied and nominal bits across DE polish and CMA updates" {
+    let specs: Vec<sounds.ParamSpec> = [
+        sounds.ParamSpec.new("given", 0.0, -1.0e8, 1.0e8),
+        sounds.ParamSpec.new("fit", 0.0, -2.0, 2.0),
+        sounds.ParamSpec.new("nominal", 0.000013, -1000.0, 1000.0),
+    ]
+    let init: Vec<f32> = [0.125, 0.00123]
+    let active: Vec<bool> = [false, true, false]
+    let de = DeOptimizer.masked(specs.view_of(), init.view_of(), 12, 36, 0.3, 42, active.view_of())
+    let cma = SepCmaEs.new(specs.view_of(), init.view_of(), 12, 36, 0.3, 42, active.view_of())
+    for g in 0..36 {
+        for kind in 0..2 {
+            let batch = if kind == 0 { de.ask_batch() } else { cma.ask_batch() }
+            if g == 0 { assert batch[0][1].to_bits() == init[1].to_bits() }
+            let losses: Vec<f32> = []
+            for c in batch {
+                assert c[0].to_bits() == init[0].to_bits()
+                assert c[2].to_bits() == specs[2].nominal.to_bits()
+                assert c[1] >= -2.0 && c[1] <= 2.0
+                losses.push((c[1] - 0.77).abs())
+            }
+            let _ = if kind == 0 { de.tell_batch(losses.view_of()) } else { cma.tell_batch(losses.view_of()) }
+            let best = if kind == 0 { de.best_params() } else { cma.best_params() }
+            assert best[0].to_bits() == init[0].to_bits()
+            assert best[2].to_bits() == specs[2].nominal.to_bits()
+        }
+    }
+    assert de.best_loss() < 0.005 && cma.best_loss() < 0.005
+}
+
+test "verify.optimizer: all-frozen batches remain exact with no free coordinate to sample" {
+    let specs: Vec<sounds.ParamSpec> = [sounds.ParamSpec.new("fixed", 0.0, -1.0, 1.0)]
+    let init: Vec<f32> = [1.25]
+    let active: Vec<bool> = [false]
+    let de = DeOptimizer.masked(specs.view_of(), init.view_of(), 8, 2, 0.3, 42, active.view_of())
+    let cma = SepCmaEs.new(specs.view_of(), init.view_of(), 8, 2, 0.3, 42, active.view_of())
+    let losses: Vec<f32> = Vec.filled(8, 1.0)
+    for _ in 0..2 {
+        for c in de.ask_batch() { assert c[0] == 1.25 }
+        for c in cma.ask_batch() { assert c[0] == 1.25 }
+        let _ = de.tell_batch(losses.view_of())
+        let _ = cma.tell_batch(losses.view_of())
+    }
+    assert de.best_params()[0] == 1.25 && cma.best_params()[0] == 1.25
+}
+
+test "verify.optimizer: IPOP grows a stalled batch and retains the exact winning start" {
+    let specs: Vec<sounds.ParamSpec> = [sounds.ParamSpec.new("p", 0.0, -1.0, 1.0)]
+    let init: Vec<f32> = [0.000123]
+    let active: Vec<bool> = []
+    let opt = SepCmaEs.new(specs.view_of(), init.view_of(), 8, 30, 0.2, 11, active.view_of())
+    let losses: Vec<f32> = Vec.filled(8, 1.0)
+    for g in 0..14 {
+        let batch = opt.ask_batch()
+        assert batch.len() == 8
+        assert opt.tell_batch(losses.view_of()) == (g == 0)
+    }
+    let grown = opt.ask_batch()
+    assert grown.len() == 16
+    let invalid: Vec<f32> = [std.f32.NAN, std.f32.INFINITY]
+    assert !opt.tell_batch(invalid.view_of())
+    assert opt.best_params()[0].to_bits() == init[0].to_bits()
+    assert opt.best_loss() == 1.0
+}
+
+test "verify.optimizer: smooth mirrors invert at both bounds and reflect across many periods" {
+    for i in 0..=100 {
+        let u = i.to_f64() * 0.01
+        let x = op_unmirror(u)
+        assert (op_mirror(x) - u).abs() < 1.0e-12
+        assert (op_mirror(-x - 2.0 * OP_EDGE) - u).abs() < 1.0e-12
+        assert (op_mirror(x + 7.0 * (2.0 + 4.0 * OP_EDGE)) - u).abs() < 1.0e-12
+    }
+}

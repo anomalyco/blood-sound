@@ -1,0 +1,615 @@
+/// Locked atomic persistence for `project.json`, `inbox.jsonl`, trash moves, and startup recovery.
+namespace sounds_studio
+
+priv const MI_LOCK_WAIT_MS: u64 = 5_000u64
+priv const MI_LOCK_SLEEP_MS: u64 = 5u64
+priv const MI_HEX: str = "0123456789abcdef"
+
+/// Owned exclusive advisory file lock (`flock`) backed by an open descriptor.
+/// The lock file is never unlinked on release so contenders always serialize on
+/// the same inode, and the kernel releases the lock automatically on process exit.
+priv linear struct MiLock {
+    path: str
+    fd: std.os.Fd
+}
+
+priv fn mi_project_dir(dirs: StudioDirs, id: str) -> str {
+    "${dirs.data}/projects/${id}"
+}
+
+priv fn mi_project_json_path(dirs: StudioDirs, id: str) -> str {
+    "${dirs.data}/projects/${id}/project.json"
+}
+
+priv fn mi_ensure_dir(dir: str) needs { std.sys.Fs } fails { StudioError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, path: p } => {
+            fail .WriteFailed { detail: "mkdir '${p}': ${kind.message()}" }
+        }
+    }
+}
+
+priv fn mi_ensure_root(dirs: StudioDirs) needs { std.sys.Fs } fails { StudioError } {
+    mi_ensure_dir(dirs.data)?
+    mi_ensure_dir("${dirs.data}/projects")?
+    mi_ensure_dir("${dirs.data}/rx-ab")?
+    mi_ensure_dir("${dirs.data}/trash")?
+}
+
+priv fn mi_write_bytes_atomic(file_path: str, bytes: [u8]) needs { std.sys.Fs } fails { StudioError } {
+    std.sys.Fs.write_atomic(file_path, bytes) catch {
+        std.sys.IoError { kind, path: p } => {
+            fail .WriteFailed { detail: "write '${p}': ${kind.message()}" }
+        }
+    }
+}
+
+priv fn mi_write_text_atomic(file_path: str, text: str) needs { std.sys.Fs } fails { StudioError } {
+    let bs = std.bytes.of_str(text)
+    mi_write_bytes_atomic(file_path, bs.view_of())?
+}
+
+/// Reads `file_path`, returning `.None` only when the file does not exist (`NotFound`).
+/// Any other I/O error (such as a directory at `file_path` or permission failure) is propagated.
+priv fn mi_read_optional_bytes(file_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StudioError } {
+    try {
+        .Some(std.sys.Fs.read(file_path)?)
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            match kind {
+                .NotFound => .None,
+                _ => fail .WriteFailed { detail: "read '${p}': ${kind.message()}" },
+            }
+        }
+    }
+}
+
+/// Returns whether `path` exists (`lstat`), returning `false` only on `NotFound`.
+/// Any other I/O error is propagated as `WriteFailed`.
+priv fn mi_path_exists_strict(path: str) -> bool needs { std.sys.Fs } fails { StudioError } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            match kind {
+                .NotFound => false,
+                _ => fail .WriteFailed { detail: "stat '${p}': ${kind.message()}" },
+            }
+        }
+    }
+}
+
+priv fn mi_is_lower_hex_range(s: str, lo: u64, hi: u64) -> bool {
+    if hi <= lo || hi > s.len() { return false }
+    for i in lo..hi {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mi_mix64(x_in: u64) -> u64 {
+    let z = x_in + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+priv fn mi_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16 {
+        let shift = (15 - i) * 4
+        let nib = (v >> shift) & 0xfu64
+        out.push_byte(MI_HEX.byte(nib))
+    }
+    out.into_str_lossy()
+}
+
+/// Generates a 16-char lowercase hex nonce from clock ticks, `Fs.temp_seed`, and `salt`.
+priv fn mi_fresh_nonce(leaf: str, salt: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (pid, fs_nonce) = std.sys.Fs.temp_seed(leaf)
+    let now_ns = std.sys.Clock.now()
+    let wall_ns = std.sys.Clock.wall().ns.to_u64()
+    let pid_u = pid.to_i64().to_u64()
+    mi_hex_u64(mi_mix64(now_ns ^ mi_mix64(wall_ns ^ fs_nonce) ^ mi_mix64(pid_u ^ salt)))
+}
+
+/// Returns `true` iff `rel` is a direct legacy (`<stem>.json`) or versioned
+/// (`<stem>-<hex>.json`) sidecar path inside `takes/<take_id>/`.
+priv fn mi_is_take_sidecar_rel(take_id: str, rel: str, stem: str) -> bool {
+    let dir_pfx = "takes/${take_id}/"
+    if !rel.starts_with(dir_pfx) { return false }
+    let leaf = rel[dir_pfx.len()..rel.len()]
+    if leaf == "${stem}.json" { return true }
+    let pfx = "${stem}-"
+    let sfx = ".json"
+    if !leaf.starts_with(pfx) || !leaf.ends_with(sfx) { return false }
+    let lo = pfx.len()
+    let hi = leaf.len() - sfx.len()
+    hi > lo && (hi - lo) <= 32 && mi_is_lower_hex_range(leaf, lo, hi)
+}
+
+/// Identifies a take's versioned JSON sidecar family (`takes/<take_id>/<stem>-<hex>.json`).
+priv struct MiSidecarSlot {
+    pdir: str
+    take_id: str
+    stem: str
+}
+
+/// Stages `text` into a fresh immutable `takes/<take_id>/<stem>-<nonce>.json` file via
+/// atomic write, never overwriting an existing sidecar. Returns the project-relative path.
+priv fn mi_stage_take_sidecar(
+    slot: MiSidecarSlot,
+    text: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    for attempt in 0..64 {
+        let nonce = mi_fresh_nonce(slot.stem, attempt)
+        let rel = "takes/${slot.take_id}/${slot.stem}-${nonce}.json"
+        let abs = "${slot.pdir}/${rel}"
+        if mi_path_exists_strict(abs)? { continue }
+        mi_write_text_atomic(abs, text)?
+        return rel
+    }
+    fail .WriteFailed { detail: "could not allocate unique ${slot.stem} sidecar for take '${slot.take_id}'" }
+}
+
+/// Best-effort removal of a superseded take sidecar after `project.json` commits.
+priv fn mi_retire_take_sidecar(slot: MiSidecarSlot, prev_rel: str, new_rel: str) needs { std.sys.Fs } {
+    if prev_rel.is_empty() || prev_rel == new_rel { return }
+    if !mi_is_take_sidecar_rel(slot.take_id, prev_rel, slot.stem) { return }
+    std.sys.Fs.remove("${slot.pdir}/${prev_rel}") ?? ()
+}
+
+/// Acquires an exclusive advisory lock (`flock`) on `lock_path`, waiting up to `timeout_ms`.
+/// Never steals a lock by `mtime`; fails closed with `StudioError.Locked` on timeout.
+priv fn mi_lock_dir_for(lock_path: str, timeout_ms: u64) -> MiLock needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    let fd = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch {
+        std.sys.IoError { kind, path: _ } => {
+            match kind {
+                .NotFound => fail .NotFound { detail: "parent directory missing for lock '${lock_path}'" },
+                .IsDir => fail .Locked { detail: "legacy lock directory at '${lock_path}'; remove only if no older writer is running" },
+                _ => fail .WriteFailed { detail: "open lock '${lock_path}': ${kind.message()}" },
+            }
+        }
+    }
+    let capped_ms = std.num.min(timeout_ms, 86_400_000u64)
+    let wait_ns = capped_ms * 1_000_000u64
+    let start = std.sys.Clock.now()
+    let tries: u64 = 0
+    loop {
+        let err_opt: Option<std.sys.IoKind> = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            .None
+        } catch {
+            std.sys.IoError { kind, path: _ } => .Some(kind),
+        }
+        match err_opt {
+            .None => return MiLock { path: lock_path.clone(), fd: move fd },
+            .Some(.WouldBlock) => (),
+            .Some(kind) => {
+                std.sys.Fs.close(move fd) ?? ()
+                fail .WriteFailed { detail: "lock '${lock_path}': ${kind.message()}" }
+            },
+        }
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= start { now - start } else { 0u64 }
+        if elapsed >= wait_ns {
+            std.sys.Fs.close(move fd) ?? ()
+            fail .Locked { detail: "timed out waiting for lock '${lock_path}'" }
+        }
+        tries = tries + 1
+        let rem_ms = ((wait_ns - elapsed) + 999_999u64) / 1_000_000u64
+        let step_ms = if tries < 20 { MI_LOCK_SLEEP_MS } else { 15u64 }
+        let sleep_ms = std.num.max(1u64, std.num.min(step_ms, rem_ms))
+        std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+    }
+}
+
+/// Acquires an exclusive advisory lock on `lock_path` with the default 5 s deadline.
+priv fn mi_lock_dir(lock_path: str) -> MiLock needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    mi_lock_dir_for(lock_path, MI_LOCK_WAIT_MS)?
+}
+
+/// Releases an owned `MiLock` by unlocking and closing its descriptor without unlinking the file.
+priv fn mi_unlock_dir(move lock: MiLock) needs { std.sys.Fs } {
+    let MiLock { path: _, fd } = move lock
+    std.sys.Fs.lock(fd, .Unlock) ?? ()
+    std.sys.Fs.close(move fd) ?? ()
+}
+
+priv fn mi_read_project_unlocked(dirs: StudioDirs, id: str) -> ProjectFile needs { std.sys.Fs } fails { StudioError } {
+    let p = mi_project_json_path(dirs, id)
+    let txt = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { kind, path: _ } => {
+            match kind {
+                .NotFound => fail .NotFound { detail: "project '${id}' not found" },
+                _ => fail .WriteFailed { detail: "read project '${id}': ${kind.message()}" },
+            }
+        }
+        std.Malformed { .. } => fail .WriteFailed { detail: "project '${id}' is not valid UTF-8" },
+    }
+    let proj = std.json.decode<ProjectFile>(txt) catch {
+        b => fail .WriteFailed { detail: "project '${id}' JSON invalid: ${b.format()}" }
+    }
+    mi_sync_counters(mut proj)
+    proj
+}
+
+priv fn mi_parse_suffix_num(id: str, prefix: str) -> u32 {
+    if !id.starts_with(prefix) { return 0u32 }
+    let rest = ""
+    for i in prefix.len()..id.len() {
+        let b = id.byte(i)
+        if b < 128u8 { rest.push_byte(b) } else { return 0u32 }
+    }
+    std.num.parse_u32(rest) ?? 0u32
+}
+
+/// Ensures monotonic counters are always strictly greater than any existing item ID.
+priv fn mi_sync_counters(mut p: ProjectFile) {
+    for i in 0..p.takes.len() {
+        let n = mi_parse_suffix_num(p.takes[i].id, "take-")
+        if n >= p.next_take { p.next_take = n + 1u32 }
+        for j in 0..p.takes[i].mods.len() {
+            let m = mi_parse_suffix_num(p.takes[i].mods[j].id, "mod-")
+            if m >= p.next_mod { p.next_mod = m + 1u32 }
+        }
+    }
+    for i in 0..p.ideas.len() {
+        let n = mi_parse_suffix_num(p.ideas[i].id, "idea-")
+        if n >= p.next_idea { p.next_idea = n + 1u32 }
+    }
+    for i in 0..p.notes.len() {
+        let n = mi_parse_suffix_num(p.notes[i].id, "note-")
+        if n >= p.next_note { p.next_note = n + 1u32 }
+    }
+}
+
+priv fn mi_write_project_unlocked(dirs: StudioDirs, proj: ProjectFile) needs { std.sys.Fs } fails { StudioError } {
+    let p = mi_project_json_path(dirs, proj.id)
+    let txt = std.json.encode(proj)
+    mi_write_text_atomic(p, txt)?
+}
+
+/// Loads `project.json` from disk without caching.
+pub fn load_project(dirs: StudioDirs, id: str) -> ProjectFile needs { std.sys.Fs } fails { StudioError } {
+    if !md_valid_project_id(id) {
+        fail .NotFound { detail: "invalid project id '${id}'" }
+    }
+    mi_read_project_unlocked(dirs, id)?
+}
+
+priv fn mi_apply_change(mut p: ProjectFile, change: ProjectChange) fails { StudioError } {
+    match change {
+        .PutTake(t) => {
+            let found = for i in 0..p.takes.len() {
+                if p.takes[i].id == t.id {
+                    p.takes[i] = t.clone()
+                    break true
+                }
+            } else { false }
+            if !found { p.takes.push(t.clone()) }
+            mi_sync_counters(mut p)
+        },
+        .PutIdea(idea) => {
+            let found = for i in 0..p.ideas.len() {
+                if p.ideas[i].id == idea.id {
+                    p.ideas[i] = idea.clone()
+                    break true
+                }
+            } else { false }
+            if !found { p.ideas.push(idea.clone()) }
+            mi_sync_counters(mut p)
+        },
+        .PutPatch(patch) => {
+            let found = for i in 0..p.patches.len() {
+                if p.patches[i].id == patch.id {
+                    p.patches[i] = patch.clone()
+                    break true
+                }
+            } else { false }
+            if !found { p.patches.push(patch.clone()) }
+        },
+        .PutNote(note) => {
+            let found = for i in 0..p.notes.len() {
+                if p.notes[i].id == note.id {
+                    p.notes[i] = note.clone()
+                    break true
+                }
+            } else { false }
+            if !found { p.notes.push(note.clone()) }
+            mi_sync_counters(mut p)
+        },
+        .DropTake(tid) => {
+            let idx: Option<u64> = .None
+            for i in 0..p.takes.len() {
+                if p.takes[i].id == tid { idx = .Some(i); break }
+            }
+            let .Some(k) = idx else {
+                fail .NotFound { detail: "take '${tid}' not found" }
+            }
+            let _ = p.takes.remove(k) catch { std.NotFound {} => fail .NotFound { detail: "take '${tid}' not found" } }
+        },
+        .DropIdea(iid) => {
+            let idx: Option<u64> = .None
+            for i in 0..p.ideas.len() {
+                if p.ideas[i].id == iid { idx = .Some(i); break }
+            }
+            let .Some(k) = idx else {
+                fail .NotFound { detail: "idea '${iid}' not found" }
+            }
+            let _ = p.ideas.remove(k) catch { std.NotFound {} => fail .NotFound { detail: "idea '${iid}' not found" } }
+        },
+        .SetMeta(m) => {
+            if m.if_rev != p.rev {
+                fail .Conflict { detail: "stale if_rev ${m.if_rev}, current is ${p.rev}" }
+            }
+            let title = m.title.trim()
+            if title.is_empty() {
+                fail .BadInput { detail: "title must not be empty" }
+            }
+            if !std.f32.is_finite(m.bpm) || m.bpm < 20.0 || m.bpm > 300.0 {
+                fail .BadInput { detail: "bpm must be between 20 and 300" }
+            }
+            if m.beats_per_bar < 1u32 || m.beats_per_bar > 16u32 {
+                fail .BadInput { detail: "beats_per_bar must be between 1 and 16" }
+            }
+            if !std.f32.is_finite(m.swing_pct) || m.swing_pct < 25.0 || m.swing_pct > 75.0 {
+                fail .BadInput { detail: "swing_pct must be between 25 and 75" }
+            }
+            if m.key_root > 11u32 {
+                fail .BadInput { detail: "key_root must be between 0 and 11" }
+            }
+            if !md_valid_scale(m.key_scale) {
+                fail .BadInput { detail: "unknown key_scale '${m.key_scale}'" }
+            }
+            p.title = title
+            if m.bpm != p.bpm { p.bpm_source = "user" }
+            p.bpm = m.bpm
+            p.beats_per_bar = m.beats_per_bar
+            p.swing_pct = m.swing_pct
+            if m.key_root != p.key_root || m.key_scale != p.key_scale {
+                p.key_source = "user"
+            }
+            p.key_root = m.key_root
+            p.key_scale = m.key_scale.clone()
+        },
+    }
+}
+
+/// Locks `.lock/`, re-reads `project.json`, applies `change`, bumps `rev` and `updated_ms`,
+/// writes atomically, and releases `.lock/`.
+pub fn change_project(
+    dirs: StudioDirs,
+    id: str,
+    change: ProjectChange,
+) -> ProjectFile needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    if !md_valid_project_id(id) {
+        fail .NotFound { detail: "invalid project id '${id}'" }
+    }
+    let pdir = mi_project_dir(dirs, id)
+    let exists = std.sys.Fs.exists(mi_project_json_path(dirs, id)) ?? false
+    if !exists {
+        fail .NotFound { detail: "project '${id}' not found" }
+    }
+    let lock_path = "${pdir}/.lock"
+    let lock = mi_lock_dir(lock_path)?
+    let res: Result<ProjectFile, StudioError> = try {
+        let proj = mi_read_project_unlocked(dirs, id)?
+        mi_apply_change(mut proj, change)?
+        proj.rev = proj.rev + 1
+        proj.updated_ms = md_now_ms()
+        mi_write_project_unlocked(dirs, proj)?
+        .Ok(proj)
+    } catch {
+        e => .Err(e),
+    }
+    mi_unlock_dir(move lock)
+    match res {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+}
+
+/// Runs a caller-supplied closure on a locked `ProjectFile`, bumping `rev` and `updated_ms` once.
+priv fn mi_mutate_project<R>(
+    dirs: StudioDirs,
+    id: str,
+    f: (mut ProjectFile) -> R fails E,
+) -> (ProjectFile, R) needs { std.sys.Fs, std.sys.Clock } fails { StudioError, E } {
+    if !md_valid_project_id(id) {
+        fail .NotFound { detail: "invalid project id '${id}'" }
+    }
+    let pdir = mi_project_dir(dirs, id)
+    let exists = std.sys.Fs.exists(mi_project_json_path(dirs, id)) ?? false
+    if !exists {
+        fail .NotFound { detail: "project '${id}' not found" }
+    }
+    let lock_path = "${pdir}/.lock"
+    let lock = mi_lock_dir(lock_path)?
+    defer { mi_unlock_dir(move lock) }
+    let proj = mi_read_project_unlocked(dirs, id)?
+    let out = f(mut proj)?
+    mi_sync_counters(mut proj)
+    proj.rev = proj.rev + 1
+    proj.updated_ms = md_now_ms()
+    mi_write_project_unlocked(dirs, proj)?
+    (proj, out)
+}
+
+/// Counts how many takes, mods, ideas, and patches are currently `"working"`.
+priv fn mi_busy_count(p: ProjectFile) -> u32 {
+    let n: u32 = 0u32
+    for i in 0..p.takes.len() {
+        if p.takes[i].status == "working" { n = n + 1u32 }
+        for j in 0..p.takes[i].mods.len() {
+            if p.takes[i].mods[j].status == "working" { n = n + 1u32 }
+        }
+    }
+    for i in 0..p.ideas.len() {
+        if p.ideas[i].status == "working" { n = n + 1u32 }
+    }
+    for i in 0..p.patches.len() {
+        if p.patches[i].status == "working" { n = n + 1u32 }
+    }
+    n
+}
+
+priv fn mi_list_project_ids(dirs: StudioDirs) -> Vec<str> needs { std.sys.Fs } {
+    let root = "${dirs.data}/projects"
+    let entries = std.sys.Fs.list(root) ?? []
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if e.kind == .Dir && md_valid_project_id(e.name) {
+            if std.sys.Fs.exists("${root}/${e.name}/project.json") ?? false {
+                out.push(e.name)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Appends one event to `inbox.jsonl` under `inbox.lock/`, assigning a strict monotonic `seq`.
+priv fn mi_append_inbox(dirs: StudioDirs, ev_in: InboxEvent) -> InboxEvent needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    mi_ensure_dir(dirs.data)?
+    let lock_path = "${dirs.data}/inbox.lock"
+    let inbox_path = "${dirs.data}/inbox.jsonl"
+    let lock = mi_lock_dir(lock_path)?
+    let res: Result<InboxEvent, StudioError> = try {
+        let existing = std.sys.Fs.read_text(inbox_path) ?? ""
+        let max_seq: u64 = 0
+        let lines = existing.lines()
+        for i in 0..lines.len() {
+            let ln = lines[i].trim()
+            if !ln.is_empty() {
+                let parsed: Option<InboxEvent> = try {
+                    .Some(md_decode_inbox(ln)?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if parsed is .Some(pe) {
+                    if pe.seq > max_seq { max_seq = pe.seq }
+                }
+            }
+        }
+        let ev = ev_in.clone()
+        ev.seq = max_seq + 1
+        if ev.ms == 0 { ev.ms = md_now_ms() }
+        let line = md_encode_inbox(ev)
+        let buf = existing.clone()
+        if !buf.is_empty() && !buf.ends_with("\n") {
+            buf.push_byte('\n')
+        }
+        buf.push(line)
+        buf.push_byte('\n')
+        mi_write_text_atomic(inbox_path, buf)?
+        .Ok(ev)
+    } catch {
+        e => .Err(e),
+    }
+    mi_unlock_dir(move lock)
+    match res {
+        .Ok(ev) => ev,
+        .Err(e) => fail e,
+    }
+}
+
+/// Reads `inbox.jsonl` events with `seq > since`, optionally filtered by `project_id` (empty = all).
+priv fn mi_read_inbox(dirs: StudioDirs, since: u64, project_id: str) -> Vec<InboxEvent> needs { std.sys.Fs } {
+    let inbox_path = "${dirs.data}/inbox.jsonl"
+    let txt = std.sys.Fs.read_text(inbox_path) ?? ""
+    let out: Vec<InboxEvent> = []
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let parsed: Option<InboxEvent> = try {
+            .Some(md_decode_inbox(ln)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(ev) {
+            if ev.seq > since && (project_id.is_empty() || ev.project_id == project_id) {
+                out.push(ev)
+            }
+        }
+    }
+    out
+}
+
+/// Moves a file or folder into `<data>/trash/<project>/<tag>-<now_ns>`.
+priv fn mi_move_to_trash(dirs: StudioDirs, project_id: str, src: str, tag: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(src) ?? false) { return }
+    let tdir = "${dirs.data}/trash/${project_id}"
+    std.sys.Fs.make_dir_all(tdir) ?? ()
+    let stamp = std.sys.Clock.now()
+    let dst = "${tdir}/${tag}-${stamp}"
+    std.sys.Fs.rename(src, dst) ?? ()
+}
+
+/// Marks any `"working"` take, mod, idea, or patch as `"failed"` with `error: "interrupted"`
+/// and bumps `rev` on each affected project. Returns the number of recovered projects.
+pub fn recover_interrupted(dirs: StudioDirs) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let ids = mi_list_project_ids(dirs)
+    let touched: u64 = 0
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let p_res: Result<ProjectFile, StudioError> = try {
+            .Ok(mi_read_project_unlocked(dirs, id)?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(cur) = p_res else { continue }
+        if mi_busy_count(cur) == 0u32 { continue }
+        let lock_path = "${mi_project_dir(dirs, id)}/.lock"
+        let lock_res: Result<MiLock, StudioError> = try { .Ok(mi_lock_dir_for(lock_path, 0u64)?) } catch { e => .Err(e) }
+        let .Ok(lock) = move lock_res else { continue }
+        let ch_res: Result<bool, StudioError> = try {
+            let p = mi_read_project_unlocked(dirs, id)?
+            let any = false
+            for ti in 0..p.takes.len() {
+                if p.takes[ti].status == "working" {
+                    p.takes[ti].status = "failed"
+                    p.takes[ti].error = "interrupted"
+                    any = true
+                }
+                for mi in 0..p.takes[ti].mods.len() {
+                    if p.takes[ti].mods[mi].status == "working" {
+                        p.takes[ti].mods[mi].status = "failed"
+                        p.takes[ti].mods[mi].error = "interrupted"
+                        any = true
+                    }
+                }
+            }
+            for ii in 0..p.ideas.len() {
+                if p.ideas[ii].status == "working" {
+                    p.ideas[ii].status = "failed"
+                    p.ideas[ii].error = "interrupted"
+                    any = true
+                }
+            }
+            for pi in 0..p.patches.len() {
+                if p.patches[pi].status == "working" {
+                    p.patches[pi].status = "failed"
+                    p.patches[pi].error = "interrupted"
+                    any = true
+                }
+            }
+            if any {
+                p.rev = p.rev + 1
+                p.updated_ms = md_now_ms()
+                mi_write_project_unlocked(dirs, p)?
+            }
+            .Ok(any)
+        } catch {
+            e => .Err(e),
+        }
+        mi_unlock_dir(move lock)
+        if ch_res is .Ok(true) { touched = touched + 1 }
+    }
+    touched
+}

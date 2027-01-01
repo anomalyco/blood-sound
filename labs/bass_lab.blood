@@ -1,0 +1,751 @@
+/// Offline train-only acoustic analysis, carved-body modal fitter, parametric table fitter,
+/// and validation/benchmark renderer for [[sounds.UprightBass]].
+/// Strictly refuses non-train splits, holdout/spent paths, and lossy rows during fitting.
+namespace sounds_labs.bass_lab
+
+priv const UBL_N_ANCHORS: u64 = 36
+/// `(string_id, midi)` anchors across C-ext (0), E1 (1), A1 (2), D2 (3), G2 (4), incl. thumb-position E/A/D.
+priv const UBL_ANCHORS: [[u8; 2]; 36] = [
+    [0u8, 24u8], [0u8, 26u8], [0u8, 27u8],
+    [1u8, 28u8], [1u8, 29u8], [1u8, 31u8], [1u8, 33u8], [1u8, 36u8], [1u8, 40u8], [1u8, 45u8], [1u8, 50u8],
+    [2u8, 33u8], [2u8, 34u8], [2u8, 36u8], [2u8, 38u8], [2u8, 41u8], [2u8, 45u8], [2u8, 49u8], [2u8, 53u8],
+    [3u8, 38u8], [3u8, 40u8], [3u8, 41u8], [3u8, 43u8], [3u8, 46u8], [3u8, 50u8], [3u8, 54u8], [3u8, 57u8],
+    [4u8, 43u8], [4u8, 45u8], [4u8, 48u8], [4u8, 52u8], [4u8, 55u8], [4u8, 57u8], [4u8, 60u8], [4u8, 64u8], [4u8, 67u8],
+]
+priv const UBL_HEX: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F']
+
+priv fn ubl_out(s: str) needs { std.sys.Stdio } { sounds.stage.io.println(s) }
+priv fn ubl_err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bass_lab: ${s}") }
+priv fn ubl_sealed(s: str) -> bool { let t = s.trim().lower(); t.contains("holdout") || t.contains("spent") || t.contains("sealed") }
+priv fn ubl_f(x: f64, d: u32) -> str { let xf = x.to_f32(); if !std.f32.is_finite(xf) { "nan" } else { sounds.fmt_fixed(xf, d) } }
+priv fn ubl_flag(av: [str], flag: str) -> bool { for a in av { if a == flag { return true } }; false }
+priv fn ubl_word(av: [str], flag: str, fb: str) -> str {
+    for i in 0..av.len() { if av[i] == flag && i + 1 < av.len() { return av[i + 1].clone() } }
+    fb.clone()
+}
+priv fn ubl_num(av: [str], flag: str, fb: f64) -> f64 {
+    for i in 0..av.len() { if av[i] == flag && i + 1 < av.len() { return std.num.parse_f64(av[i + 1].trim()) ?? fb } }
+    fb
+}
+priv fn ubl_pos(av: [str]) -> Vec<str> {
+    let out: Vec<str> = []; let i: u64 = 0
+    while i < av.len() {
+        let a = av[i]
+        if a == "--w7" || a == "--dry" || a == "--ext-highpos" || a == "--no-ch-hint" { i += 1 }
+        else if a.starts_with("--") { i += 2 }
+        else { out.push(a.clone()); i += 1 }
+    }
+    out
+}
+priv fn ubl_hex32(v: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(10); b.push_byte('0'); b.push_byte('x')
+    for i in 0..8 { b.push_byte(UBL_HEX[((v >> ((7 - i) * 4).to_u32()) & 0xFu32).to_u64()]) }
+    b.to_str() ?? "0x00000000"
+}
+
+priv struct UblRow { id: str, source: str, midi: i32, str_tag: str, vel: f64, artic: str, dur_s: f64, path: str }
+
+/// Column indices resolved by header name (21-col manifest), with 15-col legacy fallback.
+priv struct UblCols {
+    id: u64 = 0, split: u64 = 1, inst: u64 = 2, source: u64 = 3,
+    midi: u64 = 5, str_tag: u64 = 6, vel: u64 = 7, artic: u64 = 8,
+    dur: u64 = 12, lossy: u64 = 13, path: u64 = 14, min_len: u64 = 15,
+}
+
+priv fn ubl_parse_header(c: [str]) -> UblCols {
+    let h = UblCols {}; let mx: u64 = 0
+    for i in 0..c.len() {
+        let k = c[i].trim()
+        match k {
+            "id" => h.id = i, "split" => h.split = i, "instrument" => h.inst = i, "source" => h.source = i,
+            "midi" => h.midi = i, "string_or_mic" => h.str_tag = i, "vel_norm" => h.vel = i,
+            "articulation" => h.artic = i, "dur_s" => h.dur = i, "lossy" => h.lossy = i, "path" => h.path = i,
+            _ => {}
+        }
+        if (k == "id" || k == "split" || k == "instrument" || k == "source" || k == "midi"
+            || k == "string_or_mic" || k == "vel_norm" || k == "articulation"
+            || k == "lossy" || k == "path") && i + 1 > mx { mx = i + 1 }
+    }
+    h.min_len = std.num.max(15u64, mx); h
+}
+
+/// Loads rows matching `want_split` ("train" or "val") from a 21-col or legacy 15-col manifest TSV.
+priv fn ubl_read_manifest(file: str, want_split: str, want_noise: bool, src_prefix: str, lossless: bool) -> Option<Vec<UblRow>> needs { std.sys.Fs, std.sys.Stdio } {
+    if ubl_sealed(file) || ubl_sealed(want_split) { ubl_err("refusing sealed manifest/split '${file}'"); return .None }
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { .. } => { ubl_err("cannot read '${file}'"); return .None }
+        std.Malformed { .. } => { ubl_err("invalid UTF-8 '${file}'"); return .None }
+    }
+    let cols = UblCols {}; let saw_hdr = false; let out: Vec<UblRow> = []
+    for raw in text.lines() {
+        let ln = raw.trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        let c = ln.split("\t")
+        if !saw_hdr && c.len() >= 15 && c[0].trim() == "id" && c[1].trim() == "split" {
+            cols = ubl_parse_header(c.view_of()); saw_hdr = true; continue
+        }
+        if c.len() < cols.min_len { continue }
+        let inst = c[cols.inst].trim()
+        if !inst.is_empty() && !inst.starts_with("upright_bass") { continue }
+        if c[cols.split].trim() != want_split { continue }
+        if lossless && c[cols.lossy].trim() != "0" { continue }
+        let src = c[cols.source].trim()
+        if !src_prefix.is_empty() && !src.starts_with(src_prefix) { continue }
+        let id = c[cols.id].trim(); let path = c[cols.path].trim()
+        if ubl_sealed(id) || ubl_sealed(path) { ubl_err("refusing sealed row '${id}'"); return .None }
+        let ms = c[cols.midi].trim(); let is_noise = ms == "noise"
+        if is_noise != want_noise { continue }
+        let midi: i32 = if is_noise { -1i32 } else { (std.num.parse_i64(ms) ?? -1i64).to_i32() }
+        if !is_noise && (midi < 12 || midi > 96) { continue }
+        let vel = std.num.parse_f64(c[cols.vel].trim()) ?? 0.5
+        let dur_s = if cols.dur < c.len() { std.num.parse_f64(c[cols.dur].trim()) ?? 2.5 } else { 2.5 }
+        out.push(UblRow { id, source: src, midi, str_tag: c[cols.str_tag].trim(), vel, artic: c[cols.artic].trim(), dur_s, path })
+    }
+    .Some(out)
+}
+
+priv fn ubl_load_mono(path: str) -> Option<(Vec<f32>, f64)> needs { std.sys.Fs, std.sys.Stdio } {
+    let b = sounds.io.read_wav(path) catch { e => { ubl_err("read '${path}': ${e.detail}"); return .None } }
+    let sr = b.sample_rate.to_f64()
+    if b.frames() < 512 || sr < 20000.0 { .None } else { .Some((sounds.mono_from_buf(b), sr)) }
+}
+
+priv fn ubl_string_of(tag: str, midi: i32) -> u8 {
+    if tag == "sulC" { 0u8 } else if tag == "sulE" { 1u8 } else if tag == "sulA" { 2u8 }
+    else if tag == "sulD" { 3u8 } else if tag == "sulG" { 4u8 }
+    else if midi < 28 { 0u8 } else if midi < 33 { 1u8 } else if midi < 38 { 2u8 } else if midi < 43 { 3u8 } else { 4u8 }
+}
+priv fn ubl_ch_hint(tag: str) -> u8 {
+    if tag == "sulE" || tag == "sulC" { 1u8 } else if tag == "sulA" { 2u8 }
+    else if tag == "sulD" { 3u8 } else if tag == "sulG" { 4u8 } else { 0u8 }
+}
+priv fn ubl_layer_of(vel: f64) -> u8 { if vel < 0.42 { 0u8 } else if vel < 0.76 { 1u8 } else { 2u8 } }
+priv fn ubl_enc_log(v: f64, lo: f64, hi: f64) -> u32 {
+    let u = std.f64.ln(sounds.clamp_f64(v, lo, hi) / lo) / std.f64.ln(hi / lo)
+    sounds.clamp_f64(std.f64.round(u * 255.0), 0.0, 255.0).to_u32()
+}
+priv fn ubl_pack_partial(a0_db: f64, tf: f64, as_rel: f64, ts: f64) -> u32 {
+    if a0_db < -112.0 { return 0x0000_00FFu32 }
+    let c0 = sounds.clamp_f64(std.f64.round((12.0 - a0_db) * 2.0), 0.0, 254.0).to_u32()
+    let c2 = sounds.clamp_f64(std.f64.round((-as_rel) * 4.0), 0.0, 255.0).to_u32()
+    c0 | (ubl_enc_log(tf, 0.008, 10.0) << 8) | (c2 << 16) | (ubl_enc_log(ts, 0.025, 18.0) << 24)
+}
+priv fn ubl_push_u8_block(mut out: str, vals: [u8], per_line: u64) {
+    for i in 0..vals.len() { if i % per_line == 0 { out.push("    ") }; out.push("${vals[i]},"); if (i + 1) % per_line == 0 || i + 1 == vals.len() { out.push("\n") } }
+}
+
+priv fn ubl_spec_from_args(av: [str]) -> sounds.UprightBassSpec {
+    let d = sounds.UprightBassSpec {}
+    sounds.UprightBassSpec {
+        gain_db: ubl_num(av, "--gain-db", d.gain_db.to_f64()).to_f32(),
+        body_mix: ubl_num(av, "--body-mix", d.body_mix.to_f64()).to_f32(),
+        buzz: ubl_num(av, "--buzz", d.buzz.to_f64()).to_f32(),
+        sympathy: ubl_num(av, "--sympathy", d.sympathy.to_f64()).to_f32(),
+        noise_db: ubl_num(av, "--noise-db", d.noise_db.to_f64()).to_f32(),
+        transient: ubl_num(av, "--transient", d.transient.to_f64()).to_f32(),
+        release_ms: ubl_num(av, "--release-ms", d.release_ms.to_f64()).to_f32(),
+        vib_cents: ubl_num(av, "--vib-cents", d.vib_cents.to_f64()).to_f32(),
+        aim_cents: ubl_num(av, "--aim-cents", d.aim_cents.to_f64()).to_f32(),
+        room_mix: ubl_num(av, "--room-mix", d.room_mix.to_f64()).to_f32(),
+        dry: ubl_flag(av, "--dry"),
+    }
+}
+
+priv fn ubl_render_tl(tl: sounds.Timeline, dur_s: f64, rate: sounds.SampleRate, seed: u64, w7: bool, spec: sounds.UprightBassSpec) -> Option<sounds.AudioBuffer> needs { std.sys.Stdio } {
+    let sspec = sounds.StreamSpec { rate, taps: .Off, seed, trace_s: 0.0 }
+    if w7 {
+        let patch = sounds.catalog_patch("upright_bass") catch { e => { ubl_err(e.detail); return .None } }
+        if spec.dry {
+            let cs = sounds.ChainSpec.new()
+            cs.then(.Comp(sounds.CompSpec { thresh_db: -14.0, ratio: 2.0, attack_ms: 18.0, release_ms: 160.0, knee_db: 8.0, hp_hz: 30.0 }))
+            patch.chain = cs
+        }
+        let st = sounds.Stream.open(sounds.Engine.new(move patch), sspec) catch { sounds.RateError { .. } => { ubl_err("bad rate"); return .None } }
+        return .Some(st.bounce(tl, dur_s).audio)
+    }
+    let st = sounds.Stream.open(sounds.UprightBass.new(spec), sspec) catch { sounds.RateError { .. } => { ubl_err("bad rate"); return .None } }
+    .Some(st.bounce(tl, dur_s).audio)
+}
+
+priv fn ubl_fft_mag(plan: sounds.FftPlan, x: [f32], at: u64, span: u64, mut re: Vec<f32>, mut im: Vec<f32>, mut acc: Vec<f64>, scale: f64) {
+    let n = plan.n; let avail = if at < x.len() { x.len() - at } else { 0 }
+    let m = std.num.min(n, std.num.min(span, avail)); let ws: f64 = 0.0
+    if m > 8 {
+        let inv = std.f64.TAU / m.to_f64()
+        for i in 0..m {
+            let w = 0.5 - 0.5 * std.f64.cos((i.to_f64() + 0.5) * inv)
+            re[i] = (x[at + i].to_f64() * w).to_f32(); im[i] = 0.0; ws += w
+        }
+    }
+    for i in m..n { re[i] = 0.0; im[i] = 0.0 }
+    plan.exec(mut re, mut im)
+    let g = scale * 2.0 / std.num.max(1.0, ws)
+    for k in 0..(n / 2) { let rv = re[k].to_f64(); let iv = im[k].to_f64(); acc[k] += g * std.f64.sqrt(rv * rv + iv * iv) }
+}
+
+/// Fits `n_modes` (multiple of 4, default 40) carved-body modes (42 Hz..4.4 kHz) with measured
+/// per-mode Q/decay from lossless Smolken `train` body-slap, thump, and slap-response recordings.
+priv fn ubl_cmd_modes(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = ubl_pos(av)
+    if pos.is_empty() { ubl_err("usage: modes <manifest.tsv> [--n 40] [--out <file.blood>]"); return 2u8 }
+    let n_modes = std.num.clamp(((ubl_num(av, "--n", 40.0).to_u64() + 3) / 4) * 4, 16u64, 48u64)
+    let out_p = ubl_word(av, "--out", "")
+    let .Some(rows) = ubl_read_manifest(pos[0], "train", true, "dsmolken", true) else { return 1u8 }
+    let nfft: u64 = 16384; let half = nfft / 2; let plan = sounds.FftPlan.new(nfft)
+    let re: Vec<f32> = Vec.filled(nfft, 0.0); let im: Vec<f32> = Vec.filled(nfft, 0.0)
+    let m_full: Vec<f64> = Vec.filled(half, 0.0)
+    let m_e: Vec<f64> = Vec.filled(half, 0.0); let m_l: Vec<f64> = Vec.filled(half, 0.0)
+    let m_he: Vec<f64> = Vec.filled(half, 0.0); let m_hl: Vec<f64> = Vec.filled(half, 0.0)
+    let cnt: u64 = 0; let sr_use: f64 = 48000.0
+    for r in rows {
+        if !(r.artic.starts_with("noise_body_slap") || r.artic.contains("thump") || r.artic == "noise_slap_resp") { continue }
+        let .Some((x, sr)) = ubl_load_mono(r.path) else { continue }
+        if cnt == 0 { sr_use = sr }
+        else if (sr - sr_use).abs() > 0.5 {
+            ubl_err("modes: skipping '${r.id}' (rate ${ubl_f(sr,0u32)} Hz != ${ubl_f(sr_use,0u32)} Hz)")
+            continue
+        }
+        let pk: f64 = 1.0e-9; let on: u64 = 0
+        for i in 0..x.len() { let a = x[i].abs().to_f64(); if a > pk { pk = a } }
+        for i in 0..x.len() { if x[i].abs().to_f64() >= 0.08 * pk { on = if i > 96 { i - 96 } else { 0 }; break } }
+        let sc = (if r.artic.starts_with("noise_body_slap") { 1.2 } else if r.artic.contains("thump") { 1.0 } else { 0.7 }) / pk
+        ubl_fft_mag(plan, x.view_of(), on, (0.24 * sr).to_u64(), mut re, mut im, mut m_full, sc)
+        ubl_fft_mag(plan, x.view_of(), on + (0.005 * sr).to_u64(), (0.065 * sr).to_u64(), mut re, mut im, mut m_e, sc)
+        ubl_fft_mag(plan, x.view_of(), on + (0.065 * sr).to_u64(), (0.065 * sr).to_u64(), mut re, mut im, mut m_l, sc)
+        ubl_fft_mag(plan, x.view_of(), on + (0.002 * sr).to_u64(), (0.025 * sr).to_u64(), mut re, mut im, mut m_he, sc)
+        ubl_fft_mag(plan, x.view_of(), on + (0.027 * sr).to_u64(), (0.025 * sr).to_u64(), mut re, mut im, mut m_hl, sc)
+        cnt += 1
+    }
+    if cnt == 0 { ubl_err("no Smolken train body-slap/thump rows found"); return 1u8 }
+    let df = sr_use / nfft.to_f64(); let f_lo: f64 = 42.0; let f_hi: f64 = 4400.0
+    let hz_v: Vec<f64> = []; let q_v: Vec<f64> = []; let g_v: Vec<f64> = []
+    let max_g: f64 = 1.0e-9; let prev_k: u64 = 0
+    for mi in 0..n_modes {
+        let e0 = f_lo * std.f64.pow(f_hi / f_lo, mi.to_f64() / n_modes.to_f64())
+        let e1 = f_lo * std.f64.pow(f_hi / f_lo, (mi + 1).to_f64() / n_modes.to_f64())
+        let min_gap = std.num.max(2u64, std.f64.ceil(0.035 * e0 / df).to_u64())
+        let k0 = std.num.max(std.num.max(2u64, prev_k + min_gap), std.f64.floor(e0 / df).to_u64())
+        let k1 = std.num.min(half - 3, std.num.max(k0 + 1, std.f64.ceil(e1 / df).to_u64()))
+        let best = k0; let found_pk = false
+        for k in k0..=k1 {
+            if m_full[k] >= m_full[k - 1] && m_full[k] >= m_full[k + 1] && (!found_pk || m_full[k] > m_full[best]) {
+                best = k; found_pk = true
+            }
+        }
+        if !found_pk { for k in k0..=k1 { if m_full[k] > m_full[best] { best = k } } }
+        prev_k = best
+        let y0 = std.f64.ln(m_full[best - 1] + 1.0e-12); let y1 = std.f64.ln(m_full[best] + 1.0e-12); let y2 = std.f64.ln(m_full[best + 1] + 1.0e-12)
+        let den = y0 - 2.0 * y1 + y2
+        let hz = (best.to_f64() + (if den < -1.0e-9 { sounds.clamp_f64(0.5 * (y0 - y2) / den, -0.5, 0.5) } else { 0.0 })) * df
+        let thr = m_full[best] * 0.7071
+        let kl = best; while kl > 2 && best - kl < 120 && m_full[kl] > thr { kl -= 1 }
+        let kr = best; while kr + 2 < half && kr - best < 120 && m_full[kr] > thr { kr += 1 }
+        let q_bw = hz / std.num.max(df * 2.0, (kr - kl).to_f64() * df)
+        let hf = hz > 420.0
+        let ae = (if hf { m_he[best - 1] + m_he[best] + m_he[best + 1] } else { m_e[best - 1] + m_e[best] + m_e[best + 1] }) + 1.0e-12
+        let al = (if hf { m_hl[best - 1] + m_hl[best] + m_hl[best + 1] } else { m_l[best - 1] + m_l[best] + m_l[best + 1] }) + 1.0e-12
+        let drop_db = 20.0 * std.f64.log10(ae / al)
+        let t60_hi = if hz < 200.0 { 0.55 } else if hz < 800.0 { 0.22 } else if hz < 2000.0 { 0.08 } else { 0.032 }
+        let q_dec = if drop_db > 1.2 { std.f64.PI * hz * sounds.clamp_f64((if hf { 0.025 } else { 0.060 }) * 60.0 / drop_db, 0.008, t60_hi) / 6.907755 } else { std.num.min(q_bw, 24.0) }
+        let q_raw = if hf { q_dec } else { std.f64.pow(std.num.min(q_bw, 48.0), 0.35) * std.f64.pow(q_dec, 0.65) }
+        let (q_lo, q_hi): (f64, f64) = if hz < 130.0 { (6.0, 24.0) } else if hz < 600.0 { (8.0, 42.0) } else { (8.0, 52.0) }
+        let gv = std.f64.pow(m_full[best] / cnt.to_f64(), 0.56) * (if hz > 2400.0 { std.f64.pow(2400.0 / hz, 0.90) } else { 1.0 })
+        if gv > max_g { max_g = gv }
+        hz_v.push(hz); q_v.push(sounds.clamp_f64(q_raw, q_lo, q_hi)); g_v.push(gv)
+    }
+    let out = "/// Dense ${n_modes}-mode carved spruce/maple double-bass body table for [[UprightBass]] v3.\n/// Generated by `bass_lab modes` from ${cnt} lossless `train`-split D. Smolken 1958 Rubner\n/// body-slap, thump, and slap-response recordings (CC0 1.0 Universal,\n/// https://github.com/sfzinstruments/dsmolken.double-bass). Zero raw PCM; zero measured IRs.\nnamespace sounds\n\npriv const UB3_BODY_MODES_N: u64 = ${n_modes}\npriv const UB3_BODY_QUADS: u64 = ${n_modes / 4}\n\n/// Fixed-frequency carved-body modes `(hz, q, gain_l, gain_r)` spanning ${ubl_f(hz_v[0], 0u32)}–${ubl_f(hz_v[n_modes - 1], 0u32)} Hz\n/// (Helmholtz A0, B1-/B1+, corpus/rib/back plates, bridge hill, and upper spruce resonances).\n/// Q values are decay-estimated within physical carved-wood bounds (6.0–52.0); L/R gain spread is deterministic\n/// alternating synthetic panning from mono-summed clips, not independently measured stereo Q.\npriv const UB3_BODY_MODES: [[f32; 4]; ${n_modes}] = [\n"
+    for mi in 0..n_modes {
+        let gn = sounds.clamp_f64(g_v[mi] / max_g, 0.04, 1.0)
+        let sp = if hz_v[mi] < 150.0 { 0.025 } else if hz_v[mi] < 800.0 { 0.075 } else { 0.11 }
+        let sgn = if (mi % 2) == 0 { 1.0 } else { -1.0 }
+        if mi % 4 == 0 { out.push("    ") }
+        out.push("[${ubl_f(hz_v[mi], 1u32)}, ${ubl_f(q_v[mi], 1u32)}, ${ubl_f(gn * (1.0 + sgn * sp), 3u32)}, ${ubl_f(gn * (1.0 - sgn * sp), 3u32)}], ")
+        if (mi + 1) % 4 == 0 || mi + 1 == n_modes { out.push("\n") }
+    }
+    out.push("]\n")
+    ubl_out("fitted ${n_modes} body modes from ${cnt} Smolken train body-slap/thump clips")
+    if out_p.is_empty() { ubl_out(out) } else {
+        std.sys.write_text(out_p, out) catch { std.sys.IoError { .. } => { ubl_err("cannot write '${out_p}'"); return 1u8 } }
+        ubl_out("wrote ${out_p} (${out.len()} bytes)")
+    }
+    0u8
+}
+
+priv struct UblLayer {
+    np_cap: u64, a: Vec<f64>, tf: Vec<f64>, ar: Vec<f64>, ts: Vec<f64>,
+    env: Vec<f64>, rlo: f64, rhi: f64, e_db: f64,
+}
+priv fn ubl_harm_db(a: [f64], n: u64) -> f64 {
+    let e: f64 = 1.0e-20
+    for p in 0..std.num.min(n, a.len()) {
+        if a[p] >= -104.0 { e += std.f64.pow(10.0, a[p] * 0.1) }
+    }
+    10.0 * std.f64.log10(e)
+}
+priv fn ubl_lift_layer(mut layers: Vec<UblLayer>, idx: u64, delta_db: f64) {
+    if delta_db <= 0.0 { return }
+    let n = layers[idx].np_cap
+    for p in 0..n {
+        let v = layers[idx].a[p]
+        if v >= -104.0 { layers[idx].a[p] = std.num.min(12.0, v + delta_db) }
+    }
+    let edb = ubl_harm_db(layers[idx].a.view_of(), n)
+    layers[idx].e_db = edb
+}
+priv fn ubl_blend_mid_layer(mut layers: Vec<UblLayer>, b: u64) {
+    let n = layers[b + 1].np_cap
+    for p in 0..n {
+        let al = layers[b].a[p]; let ah = layers[b + 2].a[p]
+        let hl = al >= -104.0; let hh = ah >= -104.0
+        if !hl && !hh { layers[b + 1].a[p] = -130.0; continue }
+        let tfl = layers[b].tf[p]; let tfh = layers[b + 2].tf[p]
+        let arl = layers[b].ar[p]; let arh = layers[b + 2].ar[p]
+        let tsl = layers[b].ts[p]; let tsh = layers[b + 2].ts[p]
+        layers[b + 1].a[p] = if hl && hh { 0.5 * (al + ah) } else if hl { al - 12.0 } else { ah - 12.0 }
+        layers[b + 1].tf[p] = if hl && hh { std.f64.sqrt(tfl * tfh) } else if hl { tfl } else { tfh }
+        layers[b + 1].ar[p] = if hl && hh { 0.5 * (arl + arh) } else if hl { arl } else { arh }
+        layers[b + 1].ts[p] = if hl && hh { std.f64.sqrt(tsl * tsh) } else if hl { tsl } else { tsh }
+    }
+    for k in 0..288 { layers[b + 1].env[k] = 0.5 * (layers[b].env[k] + layers[b + 2].env[k]) }
+    let rlo = 0.5 * (layers[b].rlo + layers[b + 2].rlo); let rhi = 0.5 * (layers[b].rhi + layers[b + 2].rhi)
+    layers[b + 1].rlo = rlo; layers[b + 1].rhi = rhi
+    let edb = ubl_harm_db(layers[b + 1].a.view_of(), n)
+    layers[b + 1].e_db = edb
+}
+/// Regularizes only genuinely inverted or outlier anchor layers (leaving healthy anchors untouched).
+/// `su_strike` adds ~+6.5 dB/layer via `loud_db`; healthy normalized layers stay within -1.3..+4 dB.
+priv fn ubl_regularize_layers(mut layers: Vec<UblLayer>) needs { std.sys.Stdio } {
+    for pass in 0..2 {
+        for ai in 0..UBL_N_ANCHORS {
+            let sid = UBL_ANCHORS[ai][0]; let midi = UBL_ANCHORS[ai][1]
+            let b = ai * 3
+            let e0 = layers[b].e_db; let e1 = layers[b + 1].e_db; let e2 = layers[b + 2].e_db
+            if pass == 0 && e1 < std.num.min(e0, e2) - 8.0 {
+                ubl_blend_mid_layer(mut layers, b)
+                ubl_out("reg: s${sid} m${midi} mf blended from pp/ff (${ubl_f(e1,1u32)} -> ${ubl_f(layers[b+1].e_db,1u32)} dB)")
+            } else if e1 < e0 - 2.5 {
+                let tgt = std.num.min(std.num.max(e0 - 1.0, 0.5 * (e0 + e2) - 2.0), std.num.max(e0 - 1.0, e2))
+                ubl_lift_layer(mut layers, b + 1, tgt - e1)
+                ubl_out("reg: s${sid} m${midi} mf lifted (${ubl_f(e1,1u32)} -> ${ubl_f(layers[b+1].e_db,1u32)} dB)")
+            }
+            let e1n = layers[b + 1].e_db
+            if e2 < e1n - 2.5 {
+                ubl_lift_layer(mut layers, b + 2, (e1n - 1.0) - e2)
+                ubl_out("reg: s${sid} m${midi} ff lifted (${ubl_f(e2,1u32)} -> ${ubl_f(layers[b+2].e_db,1u32)} dB)")
+            }
+        }
+        if pass == 0 {
+            let snap: Vec<f64> = Vec.filled(layers.len(), 0.0)
+            for i in 0..layers.len() { snap[i] = layers[i].e_db }
+            for ai in 0..UBL_N_ANCHORS {
+                let sid = UBL_ANCHORS[ai][0]; let midi = UBL_ANCHORS[ai][1]
+                for l in 0..3 {
+                    let ns: f64 = 0.0; let nc: f64 = 0.0
+                    if ai > 0 && UBL_ANCHORS[ai - 1][0] == sid { ns += snap[(ai - 1) * 3 + l]; nc += 1.0 }
+                    if ai + 1 < UBL_N_ANCHORS && UBL_ANCHORS[ai + 1][0] == sid { ns += snap[(ai + 1) * 3 + l]; nc += 1.0 }
+                    if nc <= 0.0 { continue }
+                    let nbr = ns / nc; let cur = snap[ai * 3 + l]
+                    if cur < nbr - 6.0 {
+                        ubl_lift_layer(mut layers, ai * 3 + l, (nbr - 4.5) - cur)
+                        ubl_out("reg: s${sid} m${midi} l${l} hole lifted (${ubl_f(cur,1u32)} -> ${ubl_f(layers[ai*3+l].e_db,1u32)} dB, nbr=${ubl_f(nbr,1u32)})")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ubl_cmd_fit(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = ubl_pos(av)
+    if pos.is_empty() {
+        ubl_err("usage: fit <manifest.tsv> [uiowa.tsv vsco2.tsv] --out <file.blood> [--mode blend|smolken-ext|smolken] [--sm-weight 0.62] [--sm-src 0.66] [--ot-res-w 0.40] [--hp-sm 0.08] [--sm-decay-w 1.8] [--sigma-st 0.90] [--max-dm 4.0]")
+        return 2u8
+    }
+    let mode = ubl_word(av, "--mode", "blend")
+    if mode != "smolken" && mode != "smolken-ext" && mode != "blend" { ubl_err("unknown --mode '${mode}'"); return 2u8 }
+    let out_p = ubl_word(av, "--out", "pkg/sounds/synth/data/upright_bass.blood")
+    let sm_w = sounds.clamp_f64(ubl_num(av, "--sm-weight", if mode == "blend" { 0.62 } else { 1.0 }), 0.0, 1.0)
+    let sm_src = sounds.clamp_f64(ubl_num(av, "--sm-src", if mode == "blend" { 0.66 } else { 1.0 }), 0.0, 1.0)
+    let sm_decay_w = sounds.clamp_f64(ubl_num(av, "--sm-decay-w", if mode == "blend" { 1.8 } else { 3.0 }), 0.2, 20.0)
+    let sigma_st = sounds.clamp_f64(ubl_num(av, "--sigma-st", 0.90), 0.35, 6.0)
+    let max_dm = sounds.clamp_f64(ubl_num(av, "--max-dm", 4.0), 1.5, 12.0)
+    let ext_highpos = ubl_flag(av, "--ext-highpos")
+
+    let multi = pos.len() >= 3
+    let .Some(r_sm) = ubl_read_manifest(pos[0], "train", false, if multi { "" } else { "dsmolken" }, true) else { return 1u8 }
+    let .Some(r_ui) = ubl_read_manifest(if multi { pos[1] } else { pos[0] }, "train", false, if multi { "" } else { "uiowa" }, true) else { return 1u8 }
+    let .Some(r_vs) = ubl_read_manifest(if multi { pos[2] } else { pos[0] }, "train", false, if multi { "" } else { "vsco2" }, true) else { return 1u8 }
+    let .Some(r_nz) = ubl_read_manifest(pos[0], "train", true, if multi { "" } else { "dsmolken" }, true) else { return 1u8 }
+    ubl_out("fit mode=${mode} sigma=${ubl_f(sigma_st,2u32)} sm_w=${ubl_f(sm_w,2u32)} sm_src=${ubl_f(sm_src,2u32)} | sm=${r_sm.len()} ui=${r_ui.len()} vs=${r_vs.len()} nz=${r_nz.len()}")
+
+    let wk = sounds.verify.BassFitWork.new(); let notes: Vec<sounds.verify.BassNoteFit> = []
+    for r in r_sm {
+        let .Some((x, sr)) = ubl_load_mono(r.path) else { continue }
+        notes.push(sounds.verify.bass_fit_note(mut wk, x.view_of(), sr, r.midi, ubl_string_of(r.str_tag, r.midi), ubl_layer_of(r.vel), 0u8, r.vel))
+    }
+    if mode != "smolken" {
+        for r in r_ui {
+            let .Some((x, sr)) = ubl_load_mono(r.path) else { continue }
+            notes.push(sounds.verify.bass_fit_note(mut wk, x.view_of(), sr, r.midi, ubl_string_of(r.str_tag, r.midi), ubl_layer_of(r.vel), 1u8, r.vel))
+        }
+        for r in r_vs {
+            let .Some((x, sr)) = ubl_load_mono(r.path) else { continue }
+            notes.push(sounds.verify.bass_fit_note(mut wk, x.view_of(), sr, r.midi, ubl_string_of(r.str_tag, r.midi), ubl_layer_of(r.vel), 2u8, r.vel))
+        }
+    }
+    // Flag silent or sub-bass-rumble-only mis-sliced takes before body deconvolution so they cannot
+    // poison anchor-layer dB averages, while keeping the body-curve solve unchanged.
+    let note_ok: Vec<bool> = Vec.filled(notes.len(), true); let n_rej: u64 = 0
+    for ni in 0..notes.len() {
+        let nt = notes[ni]; let hdb = ubl_harm_db(nt.a0_db.view_of(), nt.np)
+        if nt.rms_db < -62.0 || hdb < -3.0 {
+            note_ok[ni] = false; n_rej += 1
+            ubl_out("skip dead/rumble take: src=${nt.src_id} s${nt.string_id} m${nt.midi} l${nt.layer} rms=${ubl_f(nt.rms_db,1u32)} harm=${ubl_f(hdb,1u32)} dB")
+        }
+    }
+    if n_rej > 0 { ubl_out("rejected ${n_rej}/${notes.len()} dead/rumble train takes across all fit stages") }
+    let ok_notes: Vec<sounds.verify.BassNoteFit> = []
+    for ni in 0..notes.len() { if note_ok[ni] { ok_notes.push(notes[ni].clone()) } }
+    let b_sm = sounds.verify.bass_solve_body(ok_notes.view_of(), 0u8)
+    let b_ui = if mode != "smolken" { sounds.verify.bass_solve_body(ok_notes.view_of(), 1u8) } else { b_sm.clone() }
+    let b_vs = if mode != "smolken" { sounds.verify.bass_solve_body(ok_notes.view_of(), 2u8) } else { b_sm.clone() }
+    let m_sm = sounds.verify.bass_smooth_body(b_sm.view_of(), 16.0)
+    let m_ui = sounds.verify.bass_smooth_body(b_ui.view_of(), 16.0)
+    let m_vs = sounds.verify.bass_smooth_body(b_vs.view_of(), 16.0)
+    let b_fin: Vec<f64> = Vec.filled(sounds.verify.BASS_BODY_BINS, 0.0)
+    for i in 0..sounds.verify.BASS_BODY_BINS {
+        let v = if sm_w >= 0.999 { b_sm[i] } else {
+            let m_ot = 0.80 * m_ui[i] + 0.20 * m_vs[i]
+            let f_ot = 0.80 * (b_ui[i] - m_ui[i]) + 0.20 * (b_vs[i] - m_vs[i])
+            let fw = std.num.max(sm_w, 0.55)
+            sm_w * m_sm[i] + (1.0 - sm_w) * m_ot + fw * (b_sm[i] - m_sm[i]) + (1.0 - fw) * f_ot
+        }
+        b_fin[i] = sounds.clamp_f64(v, -28.0, 28.0)
+    }
+    // Deconvolve each note by its own source instrument's body curve.
+    for ni in 0..notes.len() {
+        let src = notes[ni].src_id; let f0 = notes[ni].f0_hz; let bi = notes[ni].b_inharm; let np = notes[ni].np
+        for p in 0..np {
+            let a = notes[ni].a0_db[p]
+            if a < -112.0 { continue }
+            let kf = (p + 1).to_f64(); let fk = kf * f0 * std.f64.sqrt(1.0 + bi * kf * kf)
+            let bd = if src == 0u8 { sounds.verify.bass_sample_body(b_sm.view_of(), fk) }
+                else if src == 1u8 { sounds.verify.bass_sample_body(b_ui.view_of(), fk) }
+                else { sounds.verify.bass_sample_body(b_vs.view_of(), fk) }
+            notes[ni].a0_db[p] = sounds.clamp_f64(a - bd, -112.0, 12.0)
+        }
+    }
+
+    let open_m: [i32; 5] = [24, 28, 33, 38, 43]
+    let b_open: [f64; 5] = [0.000035, 0.000042, 0.000048, 0.000055, 0.000062]
+    let drop_open: [f64; 5] = [14.0, 13.0, 10.5, 8.5, 7.0]
+    for s in 0..5 {
+        let vals: Vec<f32> = []; let dvals: Vec<f32> = []
+        for ni in 0..notes.len() {
+            if !note_ok[ni] { continue }
+            let nt = notes[ni]
+            if (mode != "blend" && nt.src_id != 0u8) || nt.string_id.to_u64() != s || nt.layer == 0u8 { continue }
+            let fret = std.num.max(0, nt.midi - open_m[s]).to_f64()
+            if fret > 10.0 { continue }
+            let bo = nt.b_inharm * std.f64.pow(2.0, -fret / 6.0)
+            if bo > 8.0e-6 && bo < 3.0e-4 { vals.push(bo.to_f32()) }
+            if nt.layer == 2u8 && nt.drop_cents > 0.5 { dvals.push(nt.drop_cents.to_f32()) }
+        }
+        if vals.len() >= 2 { b_open[s] = sounds.percentile_f32(vals.view_of(), 50.0).to_f64() }
+        if dvals.len() >= 2 { drop_open[s] = sounds.clamp_f64(0.5 * drop_open[s] + 0.5 * sounds.percentile_f32(dvals.view_of(), 50.0).to_f64(), 3.5, 20.0) }
+    }
+
+    // 36 anchors x 3 layers (p=0.29, m=0.60, f=0.90).
+    let layer_vel: [u8; 3] = [74u8, 153u8, 230u8]
+    let layers: Vec<UblLayer> = []
+    for ai in 0..UBL_N_ANCHORS {
+        let sid = UBL_ANCHORS[ai][0]; let midi = UBL_ANCHORS[ai][1].to_i32()
+        let fret = std.num.max(0, midi - open_m[sid.to_u64()]).to_f64()
+        let f0_nom = 440.0 * std.f64.pow(2.0, (midi.to_f64() - 69.0) / 12.0)
+        let np_cap = std.num.min(sounds.verify.BASS_MAX_PARTIALS, std.f64.floor(12500.0 / f0_nom).to_u64())
+        let use_ot = if mode == "smolken" { false } else if mode == "smolken-ext" { midi > 57 || (ext_highpos && sid < 4u8 && fret >= 6.0) } else { true }
+        for l in 0..3 {
+            let lu = l.to_u8()
+            let a_sm: Vec<f64> = Vec.filled(sounds.verify.BASS_MAX_PARTIALS, 0.0); let w_sm: Vec<f64> = Vec.filled(sounds.verify.BASS_MAX_PARTIALS, 0.0)
+            let a_ot: Vec<f64> = Vec.filled(sounds.verify.BASS_MAX_PARTIALS, 0.0); let w_ot: Vec<f64> = Vec.filled(sounds.verify.BASS_MAX_PARTIALS, 0.0)
+            let tf_s: Vec<f64> = Vec.filled(sounds.verify.BASS_MAX_PARTIALS, 0.0); let ts_s: Vec<f64> = Vec.filled(sounds.verify.BASS_MAX_PARTIALS, 0.0)
+            let ar_s: Vec<f64> = Vec.filled(sounds.verify.BASS_MAX_PARTIALS, 0.0); let wt_t: Vec<f64> = Vec.filled(sounds.verify.BASS_MAX_PARTIALS, 0.0)
+            let ev_s: Vec<f64> = Vec.filled(288, 0.0); let ev_w: Vec<f64> = Vec.filled(288, 0.0)
+            let rlo_s: f64 = 0.0; let rhi_s: f64 = 0.0; let rw: f64 = 0.0
+            let min_sm_dm: f64 = 99.0; let has_ot0 = false
+            for ni in 0..notes.len() {
+                if !note_ok[ni] { continue }
+                let nt = notes[ni]; if nt.layer != lu { continue }
+                let dm = (nt.midi - midi).abs().to_f64()
+                if nt.src_id == 0u8 { if dm < min_sm_dm { min_sm_dm = dm } }
+                else if use_ot && dm <= 4.5 && (nt.string_id == sid || dm <= 1.5) { has_ot0 = true }
+            }
+            let sm_lim = if mode == "smolken" && midi > 57 { min_sm_dm + 3.0 }
+                else if min_sm_dm < 0.5 { std.num.max(2.5, max_dm) } else { std.num.max(max_dm, min_sm_dm + 2.5) }
+            let sm_sig = if min_sm_dm < 0.5 { sigma_st } else { std.num.max(sigma_st, 1.85) }
+            let has_sm0 = min_sm_dm <= sm_lim && !(mode == "smolken-ext" && midi > 57 && has_ot0)
+            for ni in 0..notes.len() {
+                if !note_ok[ni] { continue }
+                let nt = notes[ni]; let dl = (nt.layer.to_i32() - l.to_i32()).abs()
+                if dl > 1 { continue }
+                let dm = (nt.midi - midi).abs().to_f64(); let same_s = nt.string_id == sid
+                let lw = if dl == 0 { 1.0 } else { 0.12 }
+                if nt.src_id == 0u8 {
+                    if (mode == "smolken-ext" && midi > 57 && has_ot0) || (dl == 1 && has_sm0) || dm > sm_lim { continue }
+                    let d_eff = if mode == "smolken" && midi > 57 { dm - min_sm_dm } else { dm }
+                    let nt_open = nt.midi == open_m[nt.string_id.to_u64()]
+                    let ow = if nt_open == (fret < 0.5) { 1.0 } else { 0.30 }
+                    let w = lw * ow * std.f64.exp(-0.5 * d_eff * d_eff / (sm_sig * sm_sig)) * (if same_s || mode != "blend" { 1.0 } else { 0.35 })
+                    rlo_s += w * nt.rise_lo_ms; rhi_s += w * nt.rise_hi_ms; rw += w
+                    for p in 0..std.num.min(np_cap, nt.np) {
+                        let a = nt.a0_db[p]; if a < -110.0 { continue }
+                        a_sm[p] += w * a; w_sm[p] += w
+                        let tw = w * (if mode == "blend" && sid < 4u8 && fret >= 5.0 && has_ot0 { 0.08 } else { sm_decay_w })
+                        tf_s[p] += tw * std.f64.ln(nt.t_fast[p]); ts_s[p] += tw * std.f64.ln(nt.t_slow[p])
+                        ar_s[p] += tw * nt.a_slow_rel[p]; wt_t[p] += tw
+                        if p < 24 { for j in 0..12 { let er = nt.env_rel[p * 12 + j]; if er > -120.0 { ev_s[p * 12 + j] += tw * er; ev_w[p * 12 + j] += tw } } }
+                    }
+                } else if use_ot {
+                    if (dl == 1 && has_ot0) || (!same_s && (dm > 1.5 || (sid < 4u8 && fret >= 5.0))) || dm > 4.5 { continue }
+                    let nt_open = nt.midi == open_m[nt.string_id.to_u64()]
+                    let ow = if nt_open == (fret < 0.5) { 1.0 } else { 0.30 }
+                    let w = lw * ow * (if nt.src_id == 1u8 { 1.0 } else { 0.75 }) * std.f64.exp(-0.5 * dm * dm / 2.2) * (if same_s { 1.0 } else { 0.25 })
+                    let ot_tw = if mode == "smolken-ext" && has_sm0 { 0.35 } else { 1.0 }
+                    rlo_s += w * 0.7 * ot_tw * nt.rise_lo_ms; rhi_s += w * 0.7 * ot_tw * nt.rise_hi_ms; rw += w * 0.7 * ot_tw
+                    for p in 0..std.num.min(np_cap, nt.np) {
+                        let a = nt.a0_db[p]; if a < -110.0 { continue }
+                        a_ot[p] += w * a; w_ot[p] += w
+                        let tw = w * ot_tw
+                        tf_s[p] += tw * std.f64.ln(nt.t_fast[p]); ts_s[p] += tw * std.f64.ln(nt.t_slow[p])
+                        ar_s[p] += tw * nt.a_slow_rel[p]; wt_t[p] += tw
+                        if p < 24 { for j in 0..12 { let er = nt.env_rel[p * 12 + j]; if er > -120.0 { ev_s[p * 12 + j] += tw * er; ev_w[p * 12 + j] += tw } } }
+                    }
+                }
+            }
+            let av_p: Vec<f64> = Vec.filled(np_cap, -130.0); let tf_p: Vec<f64> = Vec.filled(np_cap, 0.25)
+            let ar_p: Vec<f64> = Vec.filled(np_cap, -12.0); let ts_p: Vec<f64> = Vec.filled(np_cap, 0.50)
+            let is_hp = sid < 4u8 && fret >= 5.0
+            let hp_sm = sounds.clamp_f64(ubl_num(av, "--hp-sm", 0.08), 0.0, 1.0)
+            let pos_sm = if mode == "blend" && is_hp { sm_src * hp_sm } else if mode == "smolken-ext" && is_hp && ext_highpos { 0.65 } else { sm_src }
+            let hp_dark = if mode != "blend" && is_hp { -sounds.clamp_f64(0.32 * (fret - 4.0), 0.0, 2.2) } else { 0.0 }
+            let sm_covered = w_sm[0] > 0.05; let ot_covered = w_ot[0] > 0.05
+            for p in 0..np_cap {
+                let hs = w_sm[p] > (if p >= 16 { std.num.max(0.08, 0.30 * w_sm[0]) } else { 0.05 })
+                let ho = w_ot[p] > (if p >= 16 { std.num.max(0.08, 0.25 * w_ot[0]) } else { 0.05 })
+                if (!hs && !ho) || (!hs && sm_covered && mode != "blend") || (!ho && ot_covered && mode == "blend" && is_hp && hp_sm < 0.01) { continue }
+                let a_raw = if hs && ho { pos_sm * (a_sm[p] / w_sm[p]) + (1.0 - pos_sm) * (a_ot[p] / w_ot[p]) }
+                    else if hs { let s = a_sm[p] / w_sm[p]; if ot_covered && mode == "blend" { s - 28.0 * (1.0 - pos_sm) } else { s } }
+                    else { let o = a_ot[p] / w_ot[p]; if sm_covered && mode == "blend" && !is_hp { o - 18.0 * pos_sm } else { o } }
+                let a = a_raw + hp_dark * std.num.max(0.0, std.f64.log2((p + 1).to_f64()))
+                if a < -104.0 { continue }
+                let tf = if wt_t[p] > 0.0 { std.f64.exp(tf_s[p] / wt_t[p]) } else { 0.25 }
+                let ts = if wt_t[p] > 0.0 { std.f64.exp(ts_s[p] / wt_t[p]) } else { 0.50 }
+                let ar = if wt_t[p] > 0.0 { ar_s[p] / wt_t[p] } else { -12.0 }
+                let hi_sc = if mode == "smolken" && midi > 57 { std.f64.pow(0.92, (midi - 57).to_f64()) } else { 1.0 }
+                av_p[p] = a; tf_p[p] = tf * hi_sc; ar_p[p] = ar; ts_p[p] = ts * hi_sc
+            }
+            let env_p: Vec<f64> = Vec.filled(288, -118.0)
+            for p in 0..std.num.min(24u64, np_cap) {
+                if av_p[p] < -104.0 { continue }
+                let sr_l = sounds.clamp_f64(std.f64.pow(10.0, ar_p[p] * 0.05), 0.0, 0.88)
+                let sf_l = std.f64.sqrt(std.num.max(0.08, 1.0 - sr_l * sr_l))
+                let rf = 6.9077553 / std.num.max(0.008, tf_p[p]); let rs = 6.9077553 / std.num.max(0.020, ts_p[p])
+                let w_thr = std.num.max(0.05, 0.25 * wt_t[p])
+                for j in 0..12 {
+                    let tk = sounds.verify.BASS_ENV_KNOT_S[j]
+                    let e1 = sf_l * std.f64.exp(-std.num.min(40.0, rf * tk)); let e2 = sr_l * std.f64.exp(-std.num.min(40.0, rs * tk))
+                    let fb = 10.0 * std.f64.log10(e1 * e1 + e2 * e2 + 1.0e-12)
+                    let idx = p * 12 + j
+                    env_p[idx] = if ev_w[idx] >= w_thr { sounds.clamp_f64(ev_s[idx] / ev_w[idx], -118.0, 8.0) } else { sounds.clamp_f64(fb, -118.0, 8.0) }
+                }
+            }
+            let rlo = if rw > 0.0 { rlo_s / rw } else { 24.0 }; let rhi = if rw > 0.0 { rhi_s / rw } else { 4.5 }
+            let e_db = ubl_harm_db(av_p.view_of(), np_cap)
+            layers.push(UblLayer { np_cap, a: av_p, tf: tf_p, ar: ar_p, ts: ts_p, env: env_p, rlo, rhi, e_db })
+        }
+    }
+    ubl_regularize_layers(mut layers)
+    let meta: Vec<u16> = []; let packed: Vec<u32> = []; let env_u32: Vec<u32> = []
+    for ai in 0..UBL_N_ANCHORS {
+        let sid = UBL_ANCHORS[ai][0]; let midi = UBL_ANCHORS[ai][1].to_i32()
+        for l in 0..3 {
+            let ly = layers[ai * 3 + l]; let lu = l.to_u8()
+            let row_u32: Vec<u32> = Vec.filled(ly.np_cap, 0x0000_00FFu32); let last_p: u64 = 0
+            for p in 0..ly.np_cap {
+                if ly.a[p] < -104.0 { continue }
+                row_u32[p] = ubl_pack_partial(ly.a[p], ly.tf[p], ly.ar[p], ly.ts[p]); last_p = p + 1
+            }
+            let off = packed.len()
+            for p in 0..last_p { packed.push(row_u32[p]) }
+            for p in 0..24 {
+                for g in 0..3 {
+                    let wd: u32 = 0u32
+                    for b in 0..4 {
+                        let c = sounds.clamp_f64(std.f64.round((8.0 - ly.env[p * 12 + g * 4 + b]) * 2.0), 0.0, 255.0).to_u32()
+                        wd = wd | (c << (b * 8).to_u32())
+                    }
+                    env_u32.push(wd)
+                }
+            }
+            let dc = drop_open[sid.to_u64()] * (if lu == 0u8 { 0.20 } else if lu == 1u8 { 0.55 } else { 1.0 })
+            meta.push(sid.to_u16()); meta.push(midi.to_u16()); meta.push(layer_vel[l].to_u16()); meta.push(last_p.to_u16()); meta.push(off.to_u16())
+            meta.push(sounds.clamp_f64(std.f64.round(ly.rlo * 2.0), 6.0, 200.0).to_u16()); meta.push(sounds.clamp_f64(std.f64.round(ly.rhi * 4.0), 4.0, 160.0).to_u16()); meta.push(sounds.clamp_f64(std.f64.round(dc * 4.0), 0.0, 120.0).to_u16())
+        }
+    }
+
+    // 8 groups: 4 strings (C/E, A, D, G) x 2 positions (0=low, 1=high/thumb) x 3 layers x 24x10 residual.
+    let res_u8: Vec<u8> = Vec.filled(24 * 240, 255u8); let ot_rw = sounds.clamp_f64(ubl_num(av, "--ot-res-w", 0.40), 0.0, 2.0)
+    for g in 0..8 {
+        let sg = g & 3; let hp = g >= 4
+        for l in 0..3 {
+            let sum: Vec<f64> = Vec.filled(240, 0.0); let wt: Vec<f64> = Vec.filled(240, 0.0)
+            for ni in 0..notes.len() {
+                if !note_ok[ni] { continue }
+                let nt = notes[ni]; let ng: u64 = if nt.string_id <= 1u8 { 0 } else { (nt.string_id - 1u8).to_u64() }
+                let fr = std.num.max(0, nt.midi - open_m[nt.string_id.to_u64()])
+                let nhp = if nt.string_id < 4u8 { fr >= 5 } else { fr >= 15 }
+                if ng != sg || nhp != hp || nt.layer.to_u64() != l { continue }
+                let w: f64 = if nt.src_id == 0u8 { 2.0 } else if mode == "blend" && (nt.src_id == 1u8 && l >= 1 || nt.src_id == 2u8) { if ot_rw <= 0.0 { 0.0 } else if hp { 1.0 } else { ot_rw } } else { 0.0 }
+                if w > 0.0 { for k in 0..240 { sum[k] += w * sounds.clamp_f64(nt.res_db[k], -112.0, -6.0); wt[k] += w } }
+            }
+            let base = (g * 3 + l) * 240; let fb = (sg * 3 + l) * 240
+            let hp_a = if l == 2 { 0.85 } else if l == 1 { 0.40 } else { 0.0 }
+            for k in 0..240 {
+                let lo_db = -0.5 * res_u8[fb + k].to_f64()
+                let db = if !hp { if wt[k] > 0.0 { sum[k] / wt[k] } else { -115.0 } }
+                    else if wt[k] >= 0.5 && hp_a > 0.0 { lo_db + hp_a * (std.num.max(sum[k] / wt[k], lo_db - (if l == 2 { 24.0 } else { 8.0 })) - lo_db) } else { lo_db }
+                res_u8[base + k] = sounds.clamp_f64(std.f64.round((-db) * 2.0), 0.0, 255.0).to_u8()
+            }
+        }
+    }
+
+    // 4 Smolken noise-event profiles (24 x 6): 0=click, 1=thump, 2=mute, 3=slap.
+    let ev_sum: Vec<f64> = Vec.filled(4 * 144, 0.0); let ev_cnt: [f64; 4] = [0.0; 4]
+    for r in r_nz {
+        let kind: i32 = if r.artic == "noise_click" { 0 } else if r.artic.contains("thump") { 1 }
+            else if r.artic.starts_with("noise_mute_") { 2 }
+            else if r.artic == "noise_slap" || r.artic == "noise_slap_knuckle" { 3 } else { -1 }
+        if kind < 0 { continue }
+        let .Some((x, sr)) = ubl_load_mono(r.path) else { continue }
+        let env = sounds.verify.bass_fit_noise_event(mut wk, x.view_of(), sr); let ku = kind.to_u64()
+        for k in 0..144 { ev_sum[ku * 144 + k] += std.f64.pow(10.0, env[k] * 0.05) }
+        ev_cnt[ku] += 1.0
+    }
+    let ev_u8: Vec<u8> = Vec.filled(4 * 144, 255u8)
+    for ku in 0..4 {
+        let c = std.num.max(1.0, ev_cnt[ku])
+        for k in 0..144 {
+            let db = 20.0 * std.f64.log10(ev_sum[ku * 144 + k] / c + 1.0e-6)
+            ev_u8[ku * 144 + k] = sounds.clamp_f64(std.f64.round((6.0 - db) * 2.0), 0.0, 255.0).to_u8()
+        }
+    }
+    let body_u8: Vec<u8> = Vec.filled(sounds.verify.BASS_BODY_BINS, 128u8)
+    for i in 0..sounds.verify.BASS_BODY_BINS { body_u8[i] = sounds.clamp_f64(std.f64.round(b_fin[i] * 4.0 + 128.0), 0.0, 255.0).to_u8() }
+
+    let out = "/// Generated parametric tables for [[UprightBass]] v3 (do not edit by hand; regenerate via `bass_lab fit`).\n/// Strictly fitted from lossless `train`-split recordings only (mode=${mode}); zero raw PCM and zero measured IRs.\n///\n/// Sources and licenses:\n/// - D. Smolken 1958 Rubner Double Bass (pizzicato notes & body/finger/mute/slap noises): CC0 1.0 Universal\n///   (https://github.com/sfzinstruments/dsmolken.double-bass).\n"
+    if mode != "smolken" { out.push("/// - University of Iowa Electronic Music Studios MIS Double Bass (2012 stereo pizzicato, Lawrence Fritts):\n///   unrestricted (https://theremin.music.uiowa.edu/MIS.html).\n/// - VSCO 2 Community Edition Solo Contrabass Pizzicato (Versilian Studios): CC0 1.0 Universal\n///   (https://github.com/sgossner/VSCO-2-CE).\n") }
+    out.push("namespace sounds\n\npriv const UBD_BODY_BINS: u64 = 224\npriv const UBD_BODY_LO_HZ: f32 = 28.0\npriv const UBD_BODY_BPO: f32 = 24.0\npriv const UBD_N_ANCHORS: u64 = ${UBL_N_ANCHORS}\n\n")
+    out.push("/// Open-string wound-string inharmonicity B for C-ext, E1, A1, D2, G2 (scales as 2^(fret/6)).\n")
+    out.push("priv const UBD_STRING_B: [f32; 5] = [${ubl_f(b_open[0]*1.0e5,3u32)}e-5, ${ubl_f(b_open[1]*1.0e5,3u32)}e-5, ${ubl_f(b_open[2]*1.0e5,3u32)}e-5, ${ubl_f(b_open[3]*1.0e5,3u32)}e-5, ${ubl_f(b_open[4]*1.0e5,3u32)}e-5]\n")
+    out.push("/// Forte tension-modulation initial pitch drop (cents) for C-ext, E1, A1, D2, G2.\n")
+    out.push("priv const UBD_STRING_DROP_C: [f32; 5] = [${ubl_f(drop_open[0],2u32)}, ${ubl_f(drop_open[1],2u32)}, ${ubl_f(drop_open[2],2u32)}, ${ubl_f(drop_open[3],2u32)}, ${ubl_f(drop_open[4],2u32)}]\n\n")
+    out.push("/// Fixed-frequency body curve, 24 bins/oct from 28 Hz, `db = (raw - 128) * 0.25`.\npriv const UBD_BODY_DB: [u8; 224] = [\n")
+    ubl_push_u8_block(mut out, body_u8.view_of(), 32)
+    out.push("]\n\n/// Layer metadata: 8 `u16` per layer `(string, midi, vel_u8, np, offset, rise_lo_x2, rise_hi_x4, drop_x4)`.\npriv const UBD_LAYER_META: [u16; ${meta.len()}] = [\n")
+    for i in 0..meta.len() { if i % 24 == 0 { out.push("    ") }; out.push("${meta[i]},"); if (i + 1) % 24 == 0 || i + 1 == meta.len() { out.push("\n") } }
+    out.push("]\n\n/// Packed 2-stage body-deconvolved partials: `a0 | (t_fast<<8) | (a_slow_rel<<16) | (t_slow<<24)`.\npriv const UBD_PARTIALS: [u32; ${packed.len()}] = [\n")
+    for i in 0..packed.len() { if i % 60 == 0 { out.push("    ") }; out.push(ubl_hex32(packed[i])); out.push(","); if (i + 1) % 60 == 0 || i + 1 == packed.len() { out.push("\n") } }
+    out.push("]\n\n/// 12-knot relative dB envelopes for p < 24 (3 packed u32/partial, 4 u8/word, `db = 8.0 - 0.5 * raw`).\npriv const UBD_ENV_P24: [u32; ${env_u32.len()}] = [\n")
+    for i in 0..env_u32.len() { if i % 48 == 0 { out.push("    ") }; out.push(ubl_hex32(env_u32[i])); out.push(","); if (i + 1) % 48 == 0 || i + 1 == env_u32.len() { out.push("\n") } }
+    out.push("]\n\n/// 8 groups (4 strings x low/high pos) x 3 layers x 24 bands x 10 knots residual, `db = -0.5 * raw`.\npriv const UBD_RES_DB: [u8; ${res_u8.len()}] = [\n")
+    ubl_push_u8_block(mut out, res_u8.view_of(), 80)
+    out.push("]\n\n/// 4 Smolken noise-event profiles (click, thump, mute, slap) x 24 bands x 6 knots, `db = 6.0 - 0.5 * raw`.\npriv const UBD_NOISE_EV: [u8; ${ev_u8.len()}] = [\n")
+    ubl_push_u8_block(mut out, ev_u8.view_of(), 36)
+    out.push("]\n")
+    std.sys.write_text(out_p, out) catch { std.sys.IoError { .. } => { ubl_err("cannot write '${out_p}'"); return 1u8 } }
+    ubl_out("wrote ${out_p} (${out.len()} bytes, ${packed.len()} partials)")
+    0u8
+}
+
+priv fn ubl_cmd_render_val(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = ubl_pos(av); let out_dir = ubl_word(av, "--out-dir", "")
+    if pos.is_empty() || out_dir.is_empty() {
+        ubl_err("usage: render-val <manifest.tsv> --out-dir <dir> [--w7] [--dry] [--seed 1] [--source <prefix>] [--no-ch-hint] [spec flags]")
+        return 2u8
+    }
+    let w7 = ubl_flag(av, "--w7"); let no_ch = ubl_flag(av, "--no-ch-hint")
+    let seed = ubl_num(av, "--seed", 1.0).to_u64(); let spec = ubl_spec_from_args(av)
+    let rate = sounds.SampleRate.studio()
+    let .Some(rows) = ubl_read_manifest(pos[0], "val", false, ubl_word(av, "--source", ""), false) else { return 1u8 }
+    std.sys.Fs.make_dir_all(out_dir) catch { std.sys.IoError { .. } => { ubl_err("mkdir '${out_dir}'"); return 1u8 } }
+    let p_all = ""; let p_sm = ""; let pr_sm = "path\tlabel\tgroup\n"
+    for i in 0..rows.len() {
+        let r = rows[i]; let dur = sounds.clamp_f64(r.dur_s, 0.35, 12.0); let tl = sounds.Timeline.new()
+        let ch = if no_ch || w7 { 0u8 } else { ubl_ch_hint(r.str_tag) }
+        let hold = std.num.max(0.20, dur - 0.06)
+        if ch > 0u8 { tl.note_ch(0.02, hold, r.midi.to_u8(), ch, r.vel.to_f32()) }
+        else { tl.note(0.02, hold, r.midi.to_u8(), r.vel.to_f32()) }
+        let .Some(buf) = ubl_render_tl(tl, dur, rate, seed + i * 17, w7, spec) else { return 1u8 }
+        let sp = "${out_dir}/${r.id}.wav"
+        sounds.io.write_wav(sp, buf) catch { e => { ubl_err(e.detail); return 1u8 } }
+        let line = "${r.id}\t${r.path}\t${sp}\tpitched\n"; p_all.push(line)
+        if r.source == "dsmolken_double_bass" {
+            p_sm.push(line); let grp = "${r.source}_m${r.midi}"
+            pr_sm.push("${r.path}\treal\t${grp}\n${sp}\tsynth\t${grp}\n")
+        }
+    }
+    std.sys.write_text("${out_dir}/pairs_all.tsv", p_all) catch { std.sys.IoError { .. } => { ubl_err("cannot write pairs_all.tsv"); return 1u8 } }
+    std.sys.write_text("${out_dir}/pairs_smolken.tsv", p_sm) catch { std.sys.IoError { .. } => { ubl_err("cannot write pairs_smolken.tsv"); return 1u8 } }
+    std.sys.write_text("${out_dir}/probe_smolken.tsv", pr_sm) catch { std.sys.IoError { .. } => { ubl_err("cannot write probe_smolken.tsv"); return 1u8 } }
+    ubl_out("rendered ${rows.len()} val notes -> ${out_dir}")
+    0u8
+}
+
+priv fn ubl_cmd_bench(av: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let dur_s = ubl_num(av, "--dur", 10.0); let hz = ubl_num(av, "--rate", 48000.0).to_u32()
+    let out_p = ubl_word(av, "--out", ""); let chart = ubl_word(av, "--chart", "bb")
+    let w7 = ubl_flag(av, "--w7"); let seed = ubl_num(av, "--seed", 42.0).to_u64()
+    let spec = ubl_spec_from_args(av)
+    let rate = sounds.SampleRate.from_hz(hz) catch { sounds.RateError { .. } => { ubl_err("bad rate"); return 2u8 } }
+    let tl = sounds.Timeline.new()
+    if chart == "waltz" || chart == "ballad" {
+        let c = if chart == "waltz" { sounds.stage.charts_jazz_room_waltz.vanguard_waltz() } else { sounds.stage.charts_jazz_room_ballad.amber_lamp() }
+        for pt in c.parts { if pt.id == "upright_bass" { tl = pt.play.clone(); break } }
+    } else {
+        let walk: [u8; 16] = [34u8, 38u8, 41u8, 42u8, 43u8, 41u8, 38u8, 36u8, 35u8, 33u8, 31u8, 29u8, 28u8, 33u8, 38u8, 40u8]
+        let step = 0.42; let t: f64 = 0.05; let i: u64 = 0
+        while t + 0.35 < dur_s {
+            let k = walk[i % 16]; let v: f32 = if i % 8 == 3 { 0.88 } else if i % 4 == 0 { 0.76 } else { 0.64 }
+            if i % 7 == 5 { tl.note(t, step * 0.62, k, v); tl.note(t + step * 0.66, step * 0.28, k + 1u8, 0.13) }
+            else { tl.note(t, step - 0.018, k, v) }
+            if i % 8 == 0 { tl.bend(k, t, 0.0, -0.7); tl.bend(k, t + 0.01, 0.06, 0.0) }
+            t += step; i += 1
+        }
+    }
+    let t0 = std.sys.Clock.now()
+    let .Some(buf) = ubl_render_tl(tl, dur_s, rate, seed, w7, spec) else { return 1u8 }
+    let dt_ms = (std.sys.Clock.now() - t0).to_f64() / 1.0e6
+    let qa = sounds.verify.analyze_qa(buf, -18.0, 20.0, -1.0)
+    ubl_out("bench[${chart}] ${ubl_f(dur_s,1u32)}s @ ${hz}Hz: ${ubl_f(dt_ms,1u32)} ms (${ubl_f(dur_s*1000.0/std.num.max(0.1,dt_ms),1u32)}x RT)  lufs=${ubl_f(qa.integrated_lufs.to_f64(),1u32)} tp=${ubl_f(qa.true_peak_dbtp.to_f64(),1u32)} crest=${ubl_f(qa.crest_factor_db.to_f64(),1u32)} clk=${qa.click_count} dc=${ubl_f(qa.dc_offset.to_f64(),5u32)} corr=${ubl_f(qa.stereo_correlation.to_f64(),3u32)}")
+    if !out_p.is_empty() { sounds.io.write_wav(out_p, buf) catch { e => { ubl_err(e.detail); return 1u8 } } }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() { ubl_err("usage: bass_lab <fit|modes|render-val|bench> ..."); return 2u8 }
+        let rest = args.view_of()[1..args.len()]
+        if args[0] == "fit" { return ubl_cmd_fit(rest) }
+        if args[0] == "modes" { return ubl_cmd_modes(rest) }
+        if args[0] == "render-val" { return ubl_cmd_render_val(rest) }
+        if args[0] == "bench" { return ubl_cmd_bench(rest) }
+        ubl_err("unknown subcommand '${args[0]}'"); 2u8
+    }
+}
+
+test "bass_lab: ubl_sealed rejects holdout, spent, and sealed paths and ids" {
+    assert ubl_sealed("sealed") && ubl_sealed("/corpus/SEALED_W11/a.wav")
+    assert ubl_sealed("holdout_v1") && ubl_sealed("dir/spent/x.tsv")
+    assert !ubl_sealed("train") && !ubl_sealed("val") && !ubl_sealed("fit_w10/upright_bass/smolken/pizz_d2.wav")
+}

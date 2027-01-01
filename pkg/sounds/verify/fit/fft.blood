@@ -1,0 +1,509 @@
+/// General-purpose, deterministic, zero-alloc-per-eval acoustic fitting & evaluation metrics
+/// (`namespace sounds.verify`, `caps: []`). Powers `autoresearch` for both pitched physical instruments
+/// (stiff-string pianos, cantilever-tine/reed electric pianos) and unpitched procedural foley/SFX
+/// (mechanical keyboard clicks, whooshes, UI impacts).
+///
+/// Locked official composite loss (lower is better; `0.0` for identical audio):
+/// - Multi-scale STFT (`N = 256, 512, 1024, 2048, 4096`): spectral convergence + floored log-mag L1
+/// - 48-band ERB/log-frequency spectrogram L1 (smooth timbre/EQ gradient, `-50 dB` floor)
+/// - Partial-frequency alignment (cents), partial amplitude (dB), and stiff-string `log10(B)` error
+/// - First 50 ms attack transient (1 ms log-RMS envelope + `N=256` attack log-STFT)
+/// - Two-stage decay envelope (25 ms full/low/high log-RMS + prompt vs. aftersound dB/s slopes)
+/// - Stereo side/mid energy ratio (skipped for mono references)
+/// - Dataset-level `pp` vs. `ff` spectral-centroid brightness ratio (in octaves)
+namespace sounds.verify
+pub const FIT_NUM_SCALES: u64 = 5
+pub const FIT_ERB_BANDS: u64 = 48
+pub const FIT_ATK_BINS: u64 = 50
+pub const FIT_MAX_PARTIALS: u64 = 16
+pub const FIT_PARTIAL_FFT_N: u64 = 16384
+priv const FIT_FLOOR_DB: f64 = -50.0
+priv const FIT_FLOOR_LIN: f32 = 0.0031622776
+priv const FIT_ENV_FLOOR_DB: f32 = -45.0
+priv const FIT_ENV_HOP: u64 = 1200 // 25 ms at 48 kHz
+priv const FIT_ATK_HOP: u64 = 48   // 1 ms at 48 kHz
+
+@derive(Copy, Eq, Show)
+pub enum HarmonicMode {
+    StiffString
+    Cantilever
+    Unpitched
+}
+
+/// Shared immutable 48 kHz (`SampleRate.studio()`) FFT plans and ERB bin boundaries for all 5 STFT scales + 16384-pt partial FFT.
+pub struct FitPlans {
+    pub p256: sounds.FftPlan
+    pub p512: sounds.FftPlan
+    pub p1024: sounds.FftPlan
+    pub p2048: sounds.FftPlan
+    pub p4096: sounds.FftPlan
+    pub p16k: sounds.FftPlan
+    pub erb_edges: Vec<u64> // length FIT_ERB_BANDS + 1, bin indices into N=2048 (0..=1024)
+}
+
+pub fn FitPlans.new() -> FitPlans {
+    let e_lo = et_hz_to_erb(28.0)
+    let e_hi = et_hz_to_erb(18500.0)
+    let bin_hz = sounds.SR_F64 / 2048.0
+    let edges: Vec<u64> = Vec.with_capacity(FIT_ERB_BANDS + 1)
+    let prev: u64 = 1
+    for b in 0..=FIT_ERB_BANDS {
+        let t = b.to_f64() / FIT_ERB_BANDS.to_f64()
+        let hz = et_erb_to_hz(e_lo + (e_hi - e_lo) * t)
+        let idx = (hz / bin_hz + 0.5).to_u64()
+        let clamped = if b == 0 {
+            if idx < 1 { 1 } else { idx }
+        } else if idx <= prev {
+            prev + 1
+        } else {
+            idx
+        }
+        let fin = if clamped > 1024 { 1024 } else { clamped }
+        edges.push(fin)
+        prev = fin
+    }
+    FitPlans {
+        p256: sounds.FftPlan.new(256)
+        p512: sounds.FftPlan.new(512)
+        p1024: sounds.FftPlan.new(1024)
+        p2048: sounds.FftPlan.new(2048)
+        p4096: sounds.FftPlan.new(4096)
+        p16k: sounds.FftPlan.new(FIT_PARTIAL_FFT_N)
+        erb_edges: edges
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation `score_clip`.
+pub struct FitScratch {
+    pub re: Vec<f32>
+    pub im: Vec<f32>
+    pub mono: Vec<f32>
+    pub env_full: Vec<f32>
+    pub env_lo: Vec<f32>
+    pub env_hi: Vec<f32>
+    pub atk: Vec<f32>
+    pub mag16k: Vec<f32>
+}
+
+pub fn FitScratch.new(max_frames: u64) -> FitScratch {
+    let mf = if max_frames < 16384 { 16384 } else { max_frames }
+    let n_env = mf / FIT_ENV_HOP + 4
+    FitScratch {
+        re: Vec.filled(FIT_PARTIAL_FFT_N, 0.0)
+        im: Vec.filled(FIT_PARTIAL_FFT_N, 0.0)
+        mono: Vec.filled(mf, 0.0)
+        env_full: Vec.filled(n_env, 0.0)
+        env_lo: Vec.filled(n_env, 0.0)
+        env_hi: Vec.filled(n_env, 0.0)
+        atk: Vec.filled(FIT_ATK_BINS, 0.0)
+        mag16k: Vec.filled(FIT_PARTIAL_FFT_N / 2 + 1, 0.0)
+    }
+}
+
+/// Precomputed STFT magnitude & floored log-magnitude for one scale of a reference clip.
+pub struct RefStft {
+    pub n: u64
+    pub hop: u64
+    pub n_frames: u64
+    pub bins: u64
+    pub floor_lin: f32
+    pub frob_sq: f64
+    pub mag: Vec<f32>
+    pub log_mag: Vec<f32>
+}
+
+/// Detected reference harmonic/partial peak (16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PartialPeak {
+    pub order: u32
+    pub hz: f32
+    pub rel_db: f32
+    pub weight: f32
+}
+
+/// Precomputed reference features for one target recording.
+pub struct RefClip {
+    pub tag: str
+    pub split: str
+    pub midi: u8
+    pub vel: f32
+    pub is_stereo: bool
+    pub mode: HarmonicMode
+    pub eval_frames: u64
+    pub raw_rms_db: f32
+    pub side_mid_ratio: f32
+    pub centroid_hz: f32
+    pub f0_hz: f32
+    pub b_inharm: f32
+    pub partials: Vec<PartialPeak>
+    pub s256: RefStft
+    pub s512: RefStft
+    pub s1024: RefStft
+    pub s2048: RefStft
+    pub s4096: RefStft
+    pub atk_stft_frames: u64
+    pub erb_frames: u64
+    pub erb_peak: f32
+    pub erb_db: Vec<f32>
+    pub atk_db: Vec<f32>
+    pub env_full_db: Vec<f32>
+    pub env_lo_db: Vec<f32>
+    pub env_hi_db: Vec<f32>
+    pub prompt_slope: f32
+    pub after_slope: f32
+    pub has_after: bool
+    pub split_hz: f32
+}
+
+/// Per-clip evaluation breakdown (non-`Copy`, > 64 B).
+pub struct ClipScore {
+    pub total: f32
+    pub stft_sc: f32
+    pub stft_log: f32
+    pub erb_log: f32
+    pub partial_cents: f32
+    pub partial_db: f32
+    pub inharm_log_err: f32
+    pub b_ref: f32
+    pub b_syn: f32
+    pub f0_ref_hz: f32
+    pub f0_syn_hz: f32
+    pub attack_err: f32
+    pub decay_env_db: f32
+    pub prompt_slope_err: f32
+    pub after_slope_err: f32
+    pub centroid_ref_hz: f32
+    pub centroid_syn_hz: f32
+    pub stereo_err: f32
+    pub nan_count: u64
+}
+
+/// Aggregate dataset-level evaluation score (non-`Copy`).
+pub struct DatasetScore {
+    pub count: u64
+    pub total: f32
+    pub stft_sc: f32
+    pub stft_log: f32
+    pub erb_log: f32
+    pub partial_cents: f32
+    pub partial_db: f32
+    pub inharm_log_err: f32
+    pub attack_err: f32
+    pub decay_env_db: f32
+    pub prompt_slope_err: f32
+    pub after_slope_err: f32
+    pub stereo_err: f32
+    pub dyn_centroid_oct_err: f32
+    pub dyn_ratio_ref: f32
+    pub dyn_ratio_syn: f32
+    pub dyn_pairs: u64
+    pub nan_count: u64
+}
+
+/// Finds onset frame (`|sample| >= 0.015 * peak`, i.e. `-36.5 dB`) in interleaved stereo `samples`.
+priv fn fm_find_onset(samples: [f32], frames: u64) -> (u64, f64, u64) {
+    let pk: f64 = 0.0
+    let bad: u64 = 0
+    for i in 0..(frames * 2) {
+        let x = samples[i]
+        if !std.f32.is_finite(x) {
+            bad += 1
+        } else {
+            let a = x.abs().to_f64()
+            if a > pk { pk = a }
+        }
+    }
+    if !(pk > 1.0e-7) { return (0, 0.0, bad) }
+    let thr = (pk * 0.015).to_f32()
+    for fi in 0..frames {
+        let l = samples[fi * 2]
+        let r = samples[fi * 2 + 1]
+        if (std.f32.is_finite(l) && l.abs() >= thr) || (std.f32.is_finite(r) && r.abs() >= thr) {
+            return (fi, pk, bad)
+        }
+    }
+    (0, pk, bad)
+}
+
+/// Extracts onset-aligned (48-frame = 1 ms pre-roll), 25 ms tail-faded, unit-RMS mono mid into
+/// `dst[0..out_frames]`. Returns `(raw_rms_db, side_mid_ratio, nan_count, is_silent)`.
+priv fn fm_prepare_mono(
+    samples: [f32],
+    in_frames: u64,
+    out_frames: u64,
+    mut dst: Vec<f32>,
+) -> (f32, f32, u64, bool) {
+    let (onset, pk, bad) = fm_find_onset(samples, in_frames)
+    if bad > 0 || !(pk > 1.0e-7) || out_frames == 0 {
+        for i in 0..out_frames { dst[i] = 0.0 }
+        return (-120.0, 0.0, bad, true)
+    }
+    let preroll: u64 = 48
+    let mid_sq: f64 = 0.0
+    let side_sq: f64 = 0.0
+    let fade_n: u64 = if out_frames > 2400 { 1200 } else { out_frames / 8 }
+    let fade_start = out_frames - fade_n
+    for i in 0..out_frames {
+        let src_ok = (i + onset) >= preroll && (i + onset - preroll) < in_frames
+        let m: f32 = if src_ok {
+            let si = (i + onset - preroll) * 2
+            let l = samples[si]
+            let r = samples[si + 1]
+            let mv = 0.5 * (l + r)
+            let sv = 0.5 * (l - r)
+            side_sq = side_sq + sv.to_f64() * sv.to_f64()
+            mv
+        } else {
+            0.0
+        }
+        let mf = if i >= fade_start && fade_n > 0 {
+            let k = (i - fade_start).to_f32() / fade_n.to_f32()
+            m * (0.5 + 0.5 * sounds.fast_sin01(sounds.wrap01(0.25 + 0.5 * k)))
+        } else {
+            m
+        }
+        dst[i] = mf
+        mid_sq = mid_sq + mf.to_f64() * mf.to_f64()
+    }
+    let rms = std.f64.sqrt(mid_sq / out_frames.to_f64())
+    if !(rms > 1.0e-7) {
+        return (-120.0, 0.0, bad, true)
+    }
+    let inv = (1.0 / rms).to_f32()
+    for i in 0..out_frames {
+        dst[i] = dst[i] * inv
+    }
+    let sm = sounds.clamp_f64(std.f64.sqrt(side_sq / (mid_sq + 1.0e-12)), 0.0, 2.0).to_f32()
+    (sounds.lin_to_db(rms), sm, bad, false)
+}
+
+@inline
+priv fn fm_fast_ln(x: f32) -> f32 {
+    sounds.fast_log2_pos(x) * 0.69314718
+}
+
+priv fn fm_scale_hop(n: u64, fast: bool) -> u64 {
+    if fast {
+        // Slightly coarser hop during rapid inner-loop optimization.
+        if n <= 512 { n } else { n / 2 }
+    } else {
+        n / 2
+    }
+}
+
+priv fn fm_build_stft(plan: sounds.FftPlan, mono: [f32], frames: u64, hop: u64, mut re: Vec<f32>, mut im: Vec<f32>) -> RefStft {
+    let n = plan.n
+    let bins = n / 2 + 1
+    let nf = if frames >= n { (frames - n) / hop + 1 } else { 0 }
+    let mag: Vec<f32> = Vec.filled(nf * bins, 0.0)
+    let log_mag: Vec<f32> = Vec.filled(nf * bins, 0.0)
+    let pk: f32 = 1.0e-9
+    let frob_sq: f64 = 0.0
+    for fi in 0..nf {
+        let off = fi * hop
+        for i in 0..n {
+            re[i] = mono[off + i] * plan.win[i]
+            im[i] = 0.0
+        }
+        plan.exec(mut re, mut im)
+        let base = fi * bins
+        for b in 0..bins {
+            let rv = re[b]
+            let iv = im[b]
+            let m = std.f32.sqrt(rv * rv + iv * iv)
+            mag[base + b] = m
+            if m > pk { pk = m }
+            frob_sq = frob_sq + m.to_f64() * m.to_f64()
+        }
+    }
+    let floor_lin = pk * FIT_FLOOR_LIN
+    for i in 0..(nf * bins) {
+        let m = mag[i]
+        let mc = if m > floor_lin { m } else { floor_lin }
+        log_mag[i] = fm_fast_ln(mc)
+    }
+    RefStft { n, hop, n_frames: nf, bins, floor_lin, frob_sq, mag, log_mag }
+}
+
+/// Computes `(sc, log_l1, atk_log_l1)` against a precomputed `RefStft` (zero heap allocs).
+/// `stride` = 1 for official full eval, 2 for fast inner-loop subset.
+priv fn fm_compare_stft(
+    plan: sounds.FftPlan,
+    rs: RefStft,
+    mono: [f32],
+    stride: u64,
+    atk_frames: u64,
+    mut re: Vec<f32>,
+    mut im: Vec<f32>,
+) -> (f32, f32, f32) {
+    if rs.n_frames == 0 { return (0.0, 0.0, 0.0) }
+    let n = plan.n
+    let bins = rs.bins
+    let fl = rs.floor_lin
+    let diff_sq: f64 = 0.0
+    let ref_sq: f64 = 0.0
+    let log_sum: f64 = 0.0
+    let log_cnt: u64 = 0
+    let atk_sum: f64 = 0.0
+    let atk_cnt: u64 = 0
+    let fi: u64 = 0
+    while fi < rs.n_frames {
+        let off = fi * rs.hop
+        for i in 0..n {
+            re[i] = mono[off + i] * plan.win[i]
+            im[i] = 0.0
+        }
+        plan.exec(mut re, mut im)
+        let base = fi * bins
+        let is_atk = fi < atk_frames
+        for b in 0..bins {
+            let rv = re[b]
+            let iv = im[b]
+            let sm = std.f32.sqrt(rv * rv + iv * iv)
+            let rm = rs.mag[base + b]
+            let d = (rm - sm).to_f64()
+            diff_sq = diff_sq + d * d
+            ref_sq = ref_sq + rm.to_f64() * rm.to_f64()
+            let sc = if sm > fl { sm } else { fl }
+            let ld = (fm_fast_ln(sc) - rs.log_mag[base + b]).abs().to_f64()
+            log_sum = log_sum + ld
+            if is_atk { atk_sum = atk_sum + ld }
+        }
+        log_cnt += bins
+        if is_atk { atk_cnt += bins }
+        // Always inspect every attack frame even in fast mode.
+        fi += if fi + 1 < atk_frames { 1 } else { stride }
+    }
+    let sc_val = if ref_sq > 1.0e-12 { std.f64.sqrt(diff_sq / ref_sq).to_f32() } else { 0.0 }
+    let log_val = if log_cnt > 0 { (log_sum / log_cnt.to_f64()).to_f32() } else { 0.0 }
+    let atk_val = if atk_cnt > 0 { (atk_sum / atk_cnt.to_f64()).to_f32() } else { 0.0 }
+    (sounds.clamp_f32(sc_val, 0.0, 4.0), log_val, atk_val)
+}
+
+/// Computes 48-band ERB dB spectrogram (from `s2048` magnitudes) and `0..300 ms` spectral centroid.
+priv fn fm_compute_erb_and_centroid(
+    plans: FitPlans,
+    rs: RefStft,
+    mut out_db: Vec<f32>,
+) -> (f32, f32) {
+    let nf = rs.n_frames
+    let bins = rs.bins
+    let bin_hz = sounds.SR_F64 / 2048.0
+    let pk: f32 = 1.0e-9
+    let c_num: f64 = 0.0
+    let c_den: f64 = 0.0
+    let c_frames = if nf > 14 { 14 } else { nf } // ~0..300 ms at hop=1024
+    for fi in 0..nf {
+        let base = fi * bins
+        if fi < c_frames {
+            for b in 1..bins {
+                let hz = b.to_f64() * bin_hz
+                if hz <= 16000.0 {
+                    let m = rs.mag[base + b].to_f64()
+                    c_num = c_num + hz * m
+                    c_den = c_den + m
+                }
+            }
+        }
+        for eb in 0..FIT_ERB_BANDS {
+            let b0 = plans.erb_edges[eb]
+            let b1 = plans.erb_edges[eb + 1]
+            let sq: f64 = 0.0
+            for b in b0..b1 {
+                let m = rs.mag[base + b].to_f64()
+                sq = sq + m * m
+            }
+            let cnt = if b1 > b0 { (b1 - b0).to_f64() } else { 1.0 }
+            let rms = std.f64.sqrt(sq / cnt).to_f32()
+            out_db[fi * FIT_ERB_BANDS + eb] = rms
+            if rms > pk { pk = rms }
+        }
+    }
+    let inv_pk = 1.0 / pk
+    for i in 0..(nf * FIT_ERB_BANDS) {
+        let rel = out_db[i] * inv_pk
+        let db = if rel > FIT_FLOOR_LIN { 20.0 * sounds.fast_log2_pos(rel) * 0.30103 } else { FIT_FLOOR_DB.to_f32() }
+        out_db[i] = db
+    }
+    let cent = if c_den > 1.0e-9 { (c_num / c_den).to_f32() } else { 0.0 }
+    (pk, cent)
+}
+
+/// Computes `s2048` STFT loss, ERB-band L1 (dB/10), and `0..300 ms` spectral centroid in one pass.
+priv fn fm_compare_2048_erb(
+    plans: FitPlans,
+    rc: RefClip,
+    mono: [f32],
+    stride: u64,
+    mut re: Vec<f32>,
+    mut im: Vec<f32>,
+) -> (f32, f32, f32, f32) {
+    let rs = rc.s2048
+    if rs.n_frames == 0 { return (0.0, 0.0, 0.0, 0.0) }
+    let n: u64 = 2048
+    let bins = rs.bins
+    let fl = rs.floor_lin
+    let inv_epk = 1.0 / (if rc.erb_peak > 1.0e-9 { rc.erb_peak } else { 1.0e-9 })
+    let bin_hz = sounds.SR_F64 / 2048.0
+    let c_frames = if rs.n_frames > 14 { 14 } else { rs.n_frames }
+    let diff_sq: f64 = 0.0
+    let ref_sq: f64 = 0.0
+    let log_sum: f64 = 0.0
+    let log_cnt: u64 = 0
+    let erb_sum: f64 = 0.0
+    let erb_cnt: u64 = 0
+    let c_num: f64 = 0.0
+    let c_den: f64 = 0.0
+    let fi: u64 = 0
+    while fi < rs.n_frames {
+        let off = fi * rs.hop
+        for i in 0..n {
+            re[i] = mono[off + i] * plans.p2048.win[i]
+            im[i] = 0.0
+        }
+        plans.p2048.exec(mut re, mut im)
+        let base = fi * bins
+        for b in 0..bins {
+            let rv = re[b]
+            let iv = im[b]
+            let sm = std.f32.sqrt(rv * rv + iv * iv)
+            // Reuse re[b] to hold magnitude for the ERB pass below.
+            re[b] = sm
+            let rm = rs.mag[base + b]
+            let d = (rm - sm).to_f64()
+            diff_sq = diff_sq + d * d
+            ref_sq = ref_sq + rm.to_f64() * rm.to_f64()
+            let sc = if sm > fl { sm } else { fl }
+            log_sum = log_sum + (fm_fast_ln(sc) - rs.log_mag[base + b]).abs().to_f64()
+            if fi < c_frames && b >= 1 {
+                let hz = b.to_f64() * bin_hz
+                if hz <= 16000.0 {
+                    c_num = c_num + hz * sm.to_f64()
+                    c_den = c_den + sm.to_f64()
+                }
+            }
+        }
+        log_cnt += bins
+        let ebase = fi * FIT_ERB_BANDS
+        for eb in 0..FIT_ERB_BANDS {
+            let b0 = plans.erb_edges[eb]
+            let b1 = plans.erb_edges[eb + 1]
+            let sq: f64 = 0.0
+            for b in b0..b1 {
+                let m = re[b].to_f64()
+                sq = sq + m * m
+            }
+            let cnt = if b1 > b0 { (b1 - b0).to_f64() } else { 1.0 }
+            let rel = std.f64.sqrt(sq / cnt).to_f32() * inv_epk
+            let db = if rel > FIT_FLOOR_LIN { 20.0 * sounds.fast_log2_pos(rel) * 0.30103 } else { FIT_FLOOR_DB.to_f32() }
+            erb_sum = erb_sum + (db - rc.erb_db[ebase + eb]).abs().to_f64()
+        }
+        erb_cnt += FIT_ERB_BANDS
+        fi += if fi < c_frames { 1 } else { stride }
+    }
+    let sc_v = if ref_sq > 1.0e-12 { sounds.clamp_f32(std.f64.sqrt(diff_sq / ref_sq).to_f32(), 0.0, 4.0) } else { 0.0 }
+    let lg_v = if log_cnt > 0 { (log_sum / log_cnt.to_f64()).to_f32() } else { 0.0 }
+    let er_v = if erb_cnt > 0 { (erb_sum / (erb_cnt.to_f64() * 10.0)).to_f32() } else { 0.0 }
+    let cent = if c_den > 1.0e-9 { (c_num / c_den).to_f32() } else { 0.0 }
+    (sc_v, lg_v, er_v, cent)
+}

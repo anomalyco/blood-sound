@@ -1,0 +1,744 @@
+/// Pure-Blood offline parametric fitter for Jazz Drums v2 (`CyPlateTable` shared-skeleton cymbal
+/// plates and `BrSnare` 24-band continuous wire-brush friction profiles).
+///
+/// Strictly `caps: []`; callers (`labs/drum_jazz_lab.blood`) enforce `split == "train"` and
+/// `lossy == 0` before passing decoded `AudioBuffer`s here.
+namespace sounds.verify
+priv const DJ_SKEL_N: u64 = 65536
+priv const DJ_LN1000: f64 = 6.907755278982137
+priv const DJ_FRAMES_S: [f64; 8] = [0.004, 0.045, 0.14, 0.36, 0.85, 1.85, 3.6, 6.2]
+
+/// Options for fitting a shared-skeleton [[CyPlateTable]].
+@derive(Eq, Show)
+pub struct CyFitSpec {
+    pub n_modes: u64 = 384
+    pub lo_hz: f64 = 75.0
+    pub hi_hz: f64 = 20000.0
+    pub knot_us: u16 = 2000u16
+    pub gate_db: f64 = -40.0
+    pub t60_min_s: f64 = 0.012
+    pub t60_max_s: f64 = 20.0
+    /// Blend toward spectral-valley (tonal-preserving) residual estimation (`0..1`).
+    /// Higher values put more energy into discrete modes and less into flat noise hiss.
+    pub tonal_bias: f64 = 0.65
+    /// Fraction of `n_modes` reserved for a secondary articulation (e.g. `ride_bell`).
+    pub aux_share: f64 = 0.22
+}
+
+/// One grouped velocity layer passed to [[fit_cymbal_plate]].
+pub struct CyFitTake {
+    pub vel: f64
+    pub buf: sounds.AudioBuffer
+}
+
+/// Splits a stereo `AudioBuffer` from its onset (`gate_db`) into `(l, r, loud_db)`.
+priv fn dj_slice_onset(buf: sounds.AudioBuffer, gate_db: f64) -> (Vec<f32>, Vec<f32>, f64) {
+    let nf = buf.frames()
+    if nf == 0 { return ([], [], -120.0) }
+    let pk: f32 = 0.0
+    for i in 0..buf.samples.len() { pk = std.num.max(pk, buf.samples[i].abs()) }
+    if pk < 1.0e-7 { return ([], [], -120.0) }
+    let thr = pk * sounds.db_to_lin(gate_db.to_f32())
+    let on: u64 = 0
+    while on < nf {
+        let a = buf.samples[on * 2].abs()
+        let b = buf.samples[on * 2 + 1].abs()
+        if a >= thr || b >= thr { break }
+        on += 1
+    }
+    if on > 2 { on -= 2 } else { on = 0 }
+    let rem = nf - on
+    let l: Vec<f32> = Vec.with_capacity(rem)
+    let r: Vec<f32> = Vec.with_capacity(rem)
+    for i in 0..rem {
+        l.push(buf.samples[(on + i) * 2])
+        r.push(buf.samples[(on + i) * 2 + 1])
+    }
+    let sr = buf.sample_rate.to_f64()
+    let m100 = std.num.min(rem, std.num.max(1u64, (0.10 * sr).to_u64()))
+    let e: f64 = 0.0
+    for i in 0..m100 {
+        let a = l[i].to_f64(); let b = r[i].to_f64()
+        e += 0.5 * (a * a + b * b)
+    }
+    let loud = 10.0 * std.f64.log10(std.num.max(1.0e-14, e / m100.to_f64()))
+    (l, r, loud)
+}
+
+/// Accumulates normalized stereo power spectrum of `l, r` at offset `at_s` using `plan`.
+priv fn dj_add_spec(plan: sounds.FftPlan, l: [f32], r: [f32], sr: f64, at_s: f64, wt: f64, mut acc: Vec<f64>) {
+    let n = plan.n
+    let at = (at_s * sr).to_u64()
+    if at + 256 >= l.len() { return }
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let take = std.num.min(n, l.len() - at)
+    for i in 0..take {
+        let w = plan.win[i]
+        re[i] = l[at + i] * w
+        im[i] = r[at + i] * w
+    }
+    plan.exec(mut re, mut im)
+    let half = n / 2
+    let tot: f64 = 1.0e-24
+    for k in 1..half {
+        let e = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+            + re[n - k].to_f64() * re[n - k].to_f64() + im[n - k].to_f64() * im[n - k].to_f64()
+        tot += e
+    }
+    let sc = wt / tot
+    for k in 1..half {
+        let e = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+            + re[n - k].to_f64() * re[n - k].to_f64() + im[n - k].to_f64() * im[n - k].to_f64()
+        acc[k] = acc[k] + e * sc
+    }
+}
+
+@derive(Copy)
+priv struct DjPeak { hz: f64, score: f64 }
+
+priv fn dj_cmp_peak_desc(a: DjPeak, b: DjPeak) -> Ordering {
+    if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+}
+
+priv fn dj_too_close(chosen: [f64], hz: f64) -> bool {
+    let gap = std.num.max(2.2, 0.0010 * hz)
+    for i in 0..chosen.len() {
+        if (chosen[i] - hz).abs() < gap { return true }
+    }
+    false
+}
+
+/// Picks up to `budget` prominent spectral peaks from `psd` across 24 third-octave bands,
+/// balancing band energy with perceptual/ERB coverage so 4..20 kHz gets rich discrete bronze modes.
+priv fn dj_pick_peaks(psd: [f64], n_fft: u64, sr: f64, spec: CyFitSpec, budget: u64, mut chosen: Vec<f64>) {
+    let half = n_fft / 2
+    let df = sr / n_fft.to_f64()
+    let hi_hz = std.num.min(spec.hi_hz, 0.46 * sr)
+    // Compute per-band weights and candidate peaks.
+    let bw: [f64; 24] = [0.0; 24]
+    let bw_sum: f64 = 0.0
+    for b in 0..sounds.HIT_BANDS {
+        let fc = sounds.hit_band_hz(b)
+        if fc * 1.12 < spec.lo_hz || fc * 0.89 > hi_hz { continue }
+        let k0 = std.num.max(2u64, (std.num.max(spec.lo_hz, fc * 0.8909) / df).to_u64())
+        let k1 = std.num.min(half - 2, (std.num.min(hi_hz, fc * 1.1225) / df).to_u64())
+        if k1 <= k0 + 2 { continue }
+        let e: f64 = 0.0
+        for k in k0..k1 { e += psd[k] }
+        // Perceptual weight: e^0.28 * f^0.24 keeps >10 kHz bronze shimmer populated without starving body.
+        let w = std.f64.pow(std.num.max(1.0e-12, e), 0.28) * std.f64.pow(fc / 1000.0, 0.24)
+        bw[b] = w; bw_sum += w
+    }
+    if bw_sum <= 0.0 { return }
+
+    // Exact-sum largest-remainder quotas so ascending band order never starves >10 kHz bands.
+    let quotas: [u64; 24] = [0u64; 24]; let rem_f: [f64; 24] = [0.0; 24]; let q_sum: u64 = 0
+    for b in 0..sounds.HIT_BANDS {
+        if bw[b] <= 0.0 { continue }
+        let exact = budget.to_f64() * bw[b] / bw_sum
+        let fl = std.f64.floor(exact).to_u64()
+        quotas[b] = fl; rem_f[b] = exact - fl.to_f64(); q_sum += fl
+    }
+    while q_sum < budget {
+        let best_b: u64 = 0; let best_r: f64 = -1.0
+        for b in 0..sounds.HIT_BANDS { if bw[b] > 0.0 && rem_f[b] > best_r { best_r = rem_f[b]; best_b = b } }
+        if best_r < 0.0 { break }
+        quotas[best_b] = quotas[best_b] + 1; rem_f[best_b] = -1.0; q_sum += 1
+    }
+    let pool: Vec<DjPeak> = []; let start_len = chosen.len()
+    for b in 0..sounds.HIT_BANDS {
+        if bw[b] <= 0.0 { continue }
+        let fc = sounds.hit_band_hz(b)
+        let k0 = std.num.max(2u64, (std.num.max(spec.lo_hz, fc * 0.8909) / df).to_u64())
+        let k1 = std.num.min(half - 2, (std.num.min(hi_hz, fc * 1.1225) / df).to_u64())
+        // Local band mean for prominence weighting.
+        let mean: f64 = 1.0e-20
+        for k in k0..k1 { mean += psd[k] }
+        mean = mean / (k1 - k0).to_f64()
+        let cands: Vec<DjPeak> = []
+        for k in k0..k1 {
+            let y = psd[k]
+            if y > psd[k - 1] && y >= psd[k + 1] && y > 1.0e-18 {
+                let ya = std.f64.ln(std.num.max(1.0e-30, psd[k - 1]))
+                let yb = std.f64.ln(std.num.max(1.0e-30, y))
+                let yc = std.f64.ln(std.num.max(1.0e-30, psd[k + 1]))
+                let den = ya - 2.0 * yb + yc
+                let delta = if den < -1.0e-9 { sounds.clamp_f64(0.5 * (ya - yc) / den, -0.5, 0.5) } else { 0.0 }
+                let hz = (k.to_f64() + delta) * df
+                if hz >= spec.lo_hz && hz <= hi_hz {
+                    let prom = y / mean
+                    let sc = std.f64.pow(prom, 0.65) * std.f64.pow(y, 0.35)
+                    cands.push(DjPeak { hz, score: sc })
+                }
+            }
+        }
+        cands.sort_by(dj_cmp_peak_desc)
+        let quota = quotas[b]
+        let got: u64 = 0
+        for ci in 0..cands.len() {
+            let pk = cands[ci]
+            if got < quota && chosen.len() - start_len < budget && !dj_too_close(chosen.view_of(), pk.hz) {
+                chosen.push(pk.hz)
+                got += 1
+            } else if ci < quota * 3 + 8 {
+                pool.push(pk)
+            }
+        }
+    }
+    // Fill any remaining slots from the strongest leftover peaks globally.
+    if chosen.len() - start_len < budget {
+        pool.sort_by(dj_cmp_peak_desc)
+        for ci in 0..pool.len() {
+            if chosen.len() - start_len >= budget { break }
+            if !dj_too_close(chosen.view_of(), pool[ci].hz) { chosen.push(pool[ci].hz) }
+        }
+    }
+}
+
+/// Extracts a sorted shared eigenfrequency skeleton (`Hz`) from `primary` (and optional `aux`)
+/// `train` recordings.
+pub fn fit_cymbal_skeleton(primary: [CyFitTake], aux: [CyFitTake], spec: CyFitSpec) -> Vec<f64> {
+    if primary.is_empty() { return [] }
+    let sr = primary[0].buf.sample_rate.to_f64()
+    let plan = sounds.FftPlan.new(DJ_SKEL_N)
+    let half = DJ_SKEL_N / 2
+    let psd: Vec<f64> = Vec.filled(half, 0.0)
+    for t in primary {
+        let (l, r, loud) = dj_slice_onset(t.buf, spec.gate_db)
+        if l.is_empty() || loud < -85.0 { continue }
+        dj_add_spec(plan, l.view_of(), r.view_of(), sr, 0.004, 1.0, mut psd)
+        dj_add_spec(plan, l.view_of(), r.view_of(), sr, 0.22, 0.85, mut psd)
+        dj_add_spec(plan, l.view_of(), r.view_of(), sr, 0.90, 0.55, mut psd)
+    }
+    let total = std.num.min(sounds.CY_MAX_PRIMARY, std.num.max(8u64, spec.n_modes))
+    let aux_n = if aux.is_empty() { 0u64 } else { (total.to_f64() * sounds.clamp_f64(spec.aux_share, 0.0, 0.5)).to_u64() }
+    let pri_n = total - aux_n
+    let chosen: Vec<f64> = Vec.with_capacity(total)
+    dj_pick_peaks(psd.view_of(), DJ_SKEL_N, sr, spec, pri_n, mut chosen)
+    if aux_n > 0 {
+        let apsd: Vec<f64> = Vec.filled(half, 0.0)
+        for t in aux {
+            let (l, r, loud) = dj_slice_onset(t.buf, spec.gate_db)
+            if l.is_empty() || loud < -85.0 { continue }
+            dj_add_spec(plan, l.view_of(), r.view_of(), sr, 0.004, 1.0, mut apsd)
+            dj_add_spec(plan, l.view_of(), r.view_of(), sr, 0.15, 0.65, mut apsd)
+        }
+        dj_pick_peaks(apsd.view_of(), DJ_SKEL_N, sr, spec, total - chosen.len(), mut chosen)
+    }
+    if chosen.len() < total {
+        dj_pick_peaks(psd.view_of(), DJ_SKEL_N, sr, spec, total - chosen.len(), mut chosen)
+    }
+    chosen.sort()
+    chosen
+}
+
+/// Computes complex DFT of a single stereo frame packed into `re=L, im=R`, returning
+/// `(lr, li, rr, ri)` unpacked at bin `k` (`1..n/2`).
+@inline
+priv fn dj_unpack_bin(re: [f32], im: [f32], n: u64, k: u64) -> (f64, f64, f64, f64) {
+    let rk = re[k].to_f64(); let ik = im[k].to_f64()
+    let rn = re[n - k].to_f64(); let inn = im[n - k].to_f64()
+    (0.5 * (rk + rn), 0.5 * (ik - inn), 0.5 * (ik + inn), 0.5 * (rn - rk))
+}
+
+/// Computes 24-band x `CY_KNOTS` mean band power for one channel (matching `HvBank` 2-stage SVF).
+priv fn dj_band_power_14(x: [f32], rate: sounds.SampleRate, knot_us: u16) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(sounds.HIT_BANDS * sounds.CY_KNOTS, 0.0)
+    let sum: Vec<f64> = Vec.filled(x.len() + 1, 0.0)
+    for b in 0..sounds.HIT_BANDS {
+        let fc = sounds.hit_band_hz(b)
+        if fc >= 0.47 * rate.hz() { continue }
+        let p = sounds.RateSvf.new(); let q = sounds.RateSvf.new()
+        let bq = sounds.hit_band_q(b, rate).to_f32()
+        p.set(rate, fc.to_f32(), bq); q.set(rate, fc.to_f32(), bq)
+        let k2 = 1.0 / (bq * bq)
+        for i in 0..x.len() {
+            let y = q.step_bp(p.step_bp(x[i])) * k2
+            sum[i + 1] = sum[i] + y.to_f64() * y.to_f64()
+        }
+        let lag = 4.0 * bq.to_f64() / (std.f64.TAU * fc)
+        for k in 0..sounds.CY_KNOTS {
+            let t = sounds.cy_knot_s(knot_us, k)
+            let half = std.num.max(std.num.max(0.0008, 0.6 * lag), 0.14 * t)
+            let i0 = std.num.min(x.len(), (std.num.max(0.0, t + lag - half) * rate.hz()).to_u64())
+            let i1 = std.num.min(x.len(), ((t + lag + half) * rate.hz()).to_u64())
+            if i1 > i0 + 4 { out[b * sounds.CY_KNOTS + k] = (sum[i1] - sum[i0]) / (i1 - i0).to_f64() }
+        }
+    }
+    out
+}
+
+/// Solves `HvBank` white-noise gains (in dB) for `HIT_BANDS x n_knots` target band powers.
+priv fn dj_solve_band_gains(p: [f64], n_knots: u64, rate: sounds.SampleRate) -> Vec<f32> {
+    let active: u64 = 0
+    while active < sounds.HIT_BANDS && sounds.hit_band_hz(active) < 0.47 * rate.hz() { active += 1 }
+    let out: Vec<f32> = Vec.filled(sounds.HIT_BANDS * n_knots, -140.0)
+    if active == 0 { return out }
+    let mat: Vec<f64> = Vec.filled(sounds.HIT_BANDS * sounds.HIT_BANDS, 0.0)
+    let ny = 0.5 * rate.hz()
+    let steps: u64 = 2400
+    for i in 0..steps {
+        let hz = 20.0 * std.f64.pow(ny / 20.0, (i.to_f64() + 0.5) / steps.to_f64())
+        let dw = hz * std.f64.ln(ny / 20.0) / steps.to_f64() / sounds.HIT_REF_NYQUIST_HZ
+        for b in 0..active {
+            let h = hf_band_gain(b, hz, rate)
+            if h < 1.0e-9 { continue }
+            for c in 0..active { mat[b * sounds.HIT_BANDS + c] = mat[b * sounds.HIT_BANDS + c] + h * hf_band_gain(c, hz, rate) * dw }
+        }
+    }
+    let g: Vec<f64> = Vec.filled(active, 0.0)
+    for k in 0..n_knots {
+        for b in 0..active {
+            g[b] = std.num.max(1.0e-18, p[b * n_knots + k] / std.num.max(1.0e-30, mat[b * sounds.HIT_BANDS + b]))
+        }
+        for _ in 0..12 {
+            let next: Vec<f64> = Vec.filled(active, 0.0)
+            let norm: Vec<f64> = Vec.filled(active, 0.0)
+            for b in 0..active {
+                let want = std.num.max(1.0e-18, p[b * n_knots + k])
+                let have: f64 = 1.0e-20
+                for c in 0..active { have += mat[b * sounds.HIT_BANDS + c] * g[c] }
+                for c in 0..active {
+                    let a = mat[b * sounds.HIT_BANDS + c] / have
+                    next[c] = next[c] + a * want / have
+                    norm[c] = norm[c] + a
+                }
+            }
+            for c in 0..active {
+                g[c] = std.num.max(1.0e-18, g[c] * std.f64.pow(next[c] / std.num.max(1.0e-30, norm[c]), 0.7))
+            }
+        }
+        for b in 0..active {
+            let a = std.f64.ln(g[if b > 0 { b - 1 } else { b }])
+            let c = std.f64.ln(g[std.num.min(active - 1, b + 1)])
+            out[b * n_knots + k] = (4.342944819 * (0.12 * a + 0.76 * std.f64.ln(g[b]) + 0.12 * c)).to_f32()
+        }
+    }
+    out
+}
+
+@inline
+priv fn dj_band_of_hz(hz: f64) -> u64 {
+    let x = 3.0 * std.f64.log2(std.num.max(80.0, hz) / 100.0)
+    let b = std.f64.round(x)
+    if b <= 0.0 { 0 } else if b >= 23.0 { 23 } else { b.to_u64() }
+}
+
+/// Projects `takes` (sorted by velocity; grouped into `<= 4` layers) onto `skeleton` (in Hz),
+/// estimating per-mode T60, stereo complex ratio, velocity-layer amplitudes, and an
+/// energy- and flatness-calibrated 24 x 14 residual envelope. Returns packed `[u16]` words.
+pub fn fit_cymbal_plate(skeleton: [f64], takes: [CyFitTake], spec: CyFitSpec) -> Vec<u16> {
+    let nm = std.num.min(sounds.CY_MAX_PRIMARY, skeleton.len())
+    if nm == 0 || takes.is_empty() { return [] }
+    let rate = sounds.SampleRate.from_hz(takes[0].buf.sample_rate) ?? sounds.SampleRate.studio()
+    let sr = rate.hz()
+
+    // Normalize so the loudest take peaks at -6 dBFS (preserving inter-layer dynamics).
+    let peak: f32 = 1.0e-6
+    for t in takes {
+        for i in 0..t.buf.samples.len() { peak = std.num.max(peak, t.buf.samples[i].abs()) }
+    }
+    let gain_db = -6.0 - 20.0 * std.f64.log10(peak.to_f64())
+    let gain_lin = sounds.db_to_lin(gain_db.to_f32()).to_f64()
+
+    // Group takes by distinct velocity (up to 4 layers; if > 4 distinct, bin into 4 quantiles).
+    let uniq: Vec<f64> = []
+    for t in takes {
+        let seen = false
+        for u in uniq { if (u - t.vel).abs() < 0.015 { seen = true } }
+        if !seen { uniq.push(t.vel) }
+    }
+    uniq.sort()
+    let nl = std.num.min(sounds.CY_MAX_LAYERS, uniq.len())
+    let l_vel: [f64; 4] = [0.0; 4]
+    let l_cnt: [f64; 4] = [0.0; 4]
+    let l_loud: [f64; 4] = [0.0; 4]
+
+    // Shorter window for fast cymbals; 16384-pt (341 ms) on long plates resolves dense bronze modes.
+    let max_len: u64 = 0
+    for t in takes { max_len = std.num.max(max_len, t.buf.frames()) }
+    let fn_sz: u64 = if max_len < (2.5 * sr).to_u64() { 4096u64 } else { 16384u64 }
+    let plan = sounds.FftPlan.new(fn_sz)
+    let win_sum: f64 = 0.0
+    for i in 0..fn_sz { win_sum += plan.win[i].to_f64() }
+    let df = sr / fn_sz.to_f64()
+    // Ear-matched 8192-pt (~170 ms) window for spectral-valley tonal/continuum split.
+    let vplan = sounds.FftPlan.new(8192)
+
+    // Accumulators per mode & layer.
+    let m_amp2: Vec<f64> = Vec.filled(nm * 4, 0.0)
+    let m_t60_num: Vec<f64> = Vec.filled(nm, 0.0)
+    let m_t60_den: Vec<f64> = Vec.filled(nm, 0.0)
+    let m_xr: Vec<f64> = Vec.filled(nm, 0.0); let m_xi: Vec<f64> = Vec.filled(nm, 0.0)
+    let m_xw: Vec<f64> = Vec.filled(nm, 0.0); let m_el: Vec<f64> = Vec.filled(nm, 0.0); let m_er: Vec<f64> = Vec.filled(nm, 0.0)
+    let m_ph_c: Vec<f64> = Vec.filled(nm, 0.0); let m_ph_s: Vec<f64> = Vec.filled(nm, 0.0)
+
+    let l_real_pow: Vec<f64> = Vec.filled(4 * sounds.HIT_BANDS * sounds.CY_KNOTS, 0.0)
+    let l_tonal_frac: Vec<f64> = Vec.filled(4 * sounds.HIT_BANDS, 0.0)
+    let icc_acc: [f64; 24] = [0.0; 24]
+    let bal_acc: [f64; 24] = [0.0; 24]
+    let n_used: f64 = 0.0
+
+    for t in takes {
+        let (l, r, loud_raw) = dj_slice_onset(t.buf, spec.gate_db)
+        if l.len() < 1024 || loud_raw < -85.0 { continue }
+        // Assign layer index 0..nl-1.
+        let li: u64 = if uniq.len() <= sounds.CY_MAX_LAYERS {
+            let best: u64 = 0; let bd: f64 = 1.0e9
+            for j in 0..nl { let d = (uniq[j] - t.vel).abs(); if d < bd { bd = d; best = j } }
+            best
+        } else {
+            let v0 = uniq[0]; let v1 = uniq[uniq.len() - 1]
+            let u = sounds.clamp_f64((t.vel - v0) / std.num.max(1.0e-4, v1 - v0), 0.0, 0.9999)
+            (u * nl.to_f64()).to_u64()
+        }
+        l_vel[li] = l_vel[li] + t.vel
+        l_loud[li] = l_loud[li] + (loud_raw + gain_db)
+        l_cnt[li] = l_cnt[li] + 1.0
+        n_used += 1.0
+
+        let (ic, bl) = hf_image(l.view_of(), r.view_of(), rate)
+        for b in 0..sounds.HIT_BANDS { icc_acc[b] = icc_acc[b] + ic[b].to_f64(); bal_acc[b] = bal_acc[b] + bl[b].to_f64() }
+
+        // Real 24 x 14 band power (average of L and R, scaled by gain_lin^2).
+        let pl = dj_band_power_14(l.view_of(), rate, spec.knot_us)
+        let pr = dj_band_power_14(r.view_of(), rate, spec.knot_us)
+        let g2 = gain_lin * gain_lin
+        for i in 0..(sounds.HIT_BANDS * sounds.CY_KNOTS) {
+            l_real_pow[li * sounds.HIT_BANDS * sounds.CY_KNOTS + i] = l_real_pow[li * sounds.HIT_BANDS * sounds.CY_KNOTS + i] + 0.5 * (pl[i] + pr[i]) * g2
+        }
+
+        // Measure per-band tonal fraction from spectral valleys in the sustain, capped by what a
+        // finite ~15-25 mode/band bank can represent without turning dense HF bronze into a sparse comb.
+        let (vm1, vl1) = hf_valleys(vplan, l.view_of(), r.view_of(), rate, 0.025)
+        let (vm2, vl2) = hf_valleys(vplan, l.view_of(), r.view_of(), rate, 0.22)
+        for b in 0..sounds.HIT_BANDS {
+            let fc = sounds.hit_band_hz(b)
+            let nf1 = if vm1[b] > 1.0e-20 { sounds.clamp_f64(vl1[b] / vm1[b], 0.03, 0.96) } else { 0.22 }
+            let nf2 = if vm2[b] > 1.0e-20 { sounds.clamp_f64(vl2[b] / vm2[b], 0.03, 0.96) } else { nf1 }
+            let n_frac = 0.60 * nf1 + 0.40 * nf2
+            // Above ~700 Hz real bronze has thousands of overlapping modes; cap discrete-mode share
+            // smoothly so 2-20 kHz matches real spectral flatness instead of sparse sine needles.
+            let oct_hi = std.num.max(0.0, std.f64.log2(fc / 750.0))
+            let dens_cap = sounds.clamp_f64(0.95 - (0.14 - 0.06 * spec.tonal_bias) * oct_hi, 0.28, 0.95)
+            let raw_tf = sounds.clamp_f64((1.0 - n_frac) * (0.85 + 0.42 * spec.tonal_bias), 0.10, 0.95)
+            let tf = std.num.min(raw_tf, dens_cap)
+            l_tonal_frac[li * sounds.HIT_BANDS + b] = l_tonal_frac[li * sounds.HIT_BANDS + b] + tf
+        }
+
+        // Multi-frame STFT (8 frames across 0.004..6.2 s, tighter for short hits) for amp & T60.
+        let f_re: Vec<Vec<f32>> = []; let f_im: Vec<Vec<f32>> = []
+        let f_t: Vec<f64> = []; let f_w: Vec<f64> = []
+        let t_scale: f64 = if fn_sz == 4096u64 { 0.28 } else { 1.0 }
+        for fi in 0..8 {
+            let ts = DJ_FRAMES_S[fi] * t_scale
+            let at = (ts * sr).to_u64()
+            if at + 1024 >= l.len() { break }
+            let re: Vec<f32> = Vec.filled(fn_sz, 0.0)
+            let im: Vec<f32> = Vec.filled(fn_sz, 0.0)
+            let take = std.num.min(fn_sz, l.len() - at)
+            let ws: f64 = 0.0
+            for i in 0..take {
+                let w = plan.win[i]
+                re[i] = l[at + i] * w; im[i] = r[at + i] * w; ws += w.to_f64()
+            }
+            plan.exec(mut re, mut im)
+            f_re.push(re); f_im.push(im)
+            f_t.push(ts + 0.5 * take.to_f64() / sr)
+            f_w.push(2.0 * gain_lin / std.num.max(1.0, if take == fn_sz { win_sum } else { ws }))
+        }
+        let nfr = f_t.len()
+        if nfr == 0 { continue }
+
+        for m in 0..nm {
+            let hz = skeleton[m]
+            let kc = std.f64.round(hz / df).to_u64()
+            if kc < 2 || kc + 2 >= fn_sz / 2 { continue }
+            // Pick strongest bin in [kc-1, kc+1] at frame 0 to capture sub-bin peak cleanly.
+            let best_k = kc; let best_e: f64 = -1.0
+            for dk in 0..3 {
+                let kk = kc - 1 + dk
+                let (lr, li_v, rr, ri_v) = dj_unpack_bin(f_re[0].view_of(), f_im[0].view_of(), fn_sz, kk)
+                let e = lr * lr + li_v * li_v + rr * rr + ri_v * ri_v
+                if e > best_e { best_e = e; best_k = kk }
+            }
+            let (lr0, li0, rr0, ri0) = dj_unpack_bin(f_re[0].view_of(), f_im[0].view_of(), fn_sz, best_k)
+            let al0 = std.f64.sqrt(lr0 * lr0 + li0 * li0) * f_w[0]
+            let ar0 = std.f64.sqrt(rr0 * rr0 + ri0 * ri0) * f_w[0]
+            let am0 = std.f64.sqrt(0.5 * (al0 * al0 + ar0 * ar0))
+            if am0 < 1.0e-8 { continue }
+
+            // Stereo ratio R / L (weighted by energy).
+            let l2 = lr0 * lr0 + li0 * li0
+            if l2 > 1.0e-20 {
+                let qr = (rr0 * lr0 + ri0 * li0) / l2
+                let qi = (ri0 * lr0 - rr0 * li0) / l2
+                let qm = std.f64.sqrt(qr * qr + qi * qi)
+                let cl = if qm > 12.0 { 12.0 / qm } else { 1.0 }
+                let wt = am0 * am0
+                m_xr[m] = m_xr[m] + qr * cl * wt; m_xi[m] = m_xi[m] + qi * cl * wt; m_xw[m] = m_xw[m] + wt
+                m_el[m] = m_el[m] + al0 * al0; m_er[m] = m_er[m] + ar0 * ar0
+                let inv_l = 1.0 / std.f64.sqrt(l2)
+                m_ph_c[m] = m_ph_c[m] + lr0 * inv_l * wt
+                m_ph_s[m] = m_ph_s[m] + li0 * inv_l * wt
+            }
+
+            // Weighted log-linear regression from the mode's peak frame (handles bloom & fast decay).
+            let fa: [f64; 8] = [0.0; 8]; let peak_a = am0; let pk_fi: u64 = 0
+            for fi in 0..nfr {
+                let (lr, li_v, rr, ri_v) = dj_unpack_bin(f_re[fi].view_of(), f_im[fi].view_of(), fn_sz, best_k)
+                let a = std.f64.sqrt(0.5 * (lr * lr + li_v * li_v + rr * rr + ri_v * ri_v)) * f_w[fi]
+                fa[fi] = a
+                if a > peak_a && fi <= 3 { peak_a = a; pk_fi = fi }
+            }
+            let sw: f64 = 0.0; let st: f64 = 0.0; let sy: f64 = 0.0; let stt: f64 = 0.0; let sty: f64 = 0.0
+            let floor_a = std.num.max(1.0e-6, peak_a * 0.004)
+            for fi in pk_fi..nfr {
+                let a = fa[fi]
+                if a < floor_a { break }
+                let y = std.f64.ln(a); let tf = f_t[fi]; let w = std.f64.sqrt(a / peak_a)
+                sw += w; st += w * tf; sy += w * y; stt += w * tf * tf; sty += w * tf * y
+            }
+            let det = sw * stt - st * st
+            let t60 = if det > 1.0e-6 {
+                let slope = (sw * sty - st * sy) / det
+                if slope < -0.15 { sounds.clamp_f64(-DJ_LN1000 / slope, spec.t60_min_s, spec.t60_max_s) }
+                else { sounds.clamp_f64(1.8, spec.t60_min_s, spec.t60_max_s * 0.30) }
+            } else {
+                sounds.clamp_f64(0.08 * (1000.0 / std.num.max(200.0, hz)), spec.t60_min_s, 0.35)
+            }
+            let wt = peak_a * peak_a
+            m_t60_num[m] = m_t60_num[m] + t60 * wt
+            m_t60_den[m] = m_t60_den[m] + wt
+            // Compensate frame-0 center decay slightly to estimate t=0 amplitude.
+            let a0_l = std.num.max(al0, 0.25 * am0) * std.num.min(3.5, std.f64.exp(DJ_LN1000 * f_t[0] / std.num.max(0.08, t60)))
+            m_amp2[m * 4 + li] = m_amp2[m * 4 + li] + a0_l * a0_l
+        }
+    }
+
+    if n_used <= 0.0 { return [] }
+    // Compact any empty layers (unlikely, only if quantile binning left a gap).
+    let active_l: Vec<u64> = []
+    for li in 0..nl { if l_cnt[li] > 0.0 { active_l.push(li) } }
+    let nla = active_l.len()
+    if nla == 0 { return [] }
+
+    let m_t60: Vec<f64> = Vec.filled(nm, 0.2)
+    let m_rg: Vec<f64> = Vec.filled(nm, 1.0)
+    let m_rp: Vec<f64> = Vec.filled(nm, 0.0)
+    let m_lp: Vec<f64> = Vec.filled(nm, 0.0)
+    let m_amp: Vec<f64> = Vec.filled(nm * 4, 0.0)
+    for m in 0..nm {
+        if m_t60_den[m] > 0.0 { m_t60[m] = sounds.clamp_f64(m_t60_num[m] / m_t60_den[m], spec.t60_min_s, spec.t60_max_s) }
+        if m_xw[m] > 0.0 {
+            let qr = m_xr[m] / m_xw[m]; let qi = m_xi[m] / m_xw[m]
+            // RMS R/L magnitude avoids complex-average phase cancellation across takes.
+            m_rg[m] = sounds.clamp_f64(std.f64.sqrt(m_er[m] / std.num.max(1.0e-24, m_el[m])), 0.05, 10.0)
+            m_rp[m] = std.f64.atan2(qi, qr); m_lp[m] = std.f64.atan2(m_ph_s[m], m_ph_c[m])
+        }
+        for ai in 0..nla {
+            let li = active_l[ai]
+            m_amp[m * 4 + ai] = std.f64.sqrt(m_amp2[m * 4 + li] / l_cnt[li])
+        }
+    }
+
+    // Clamp every mode's T60 against the real measured decay of its third-octave band (top layer)
+    // so noisy/blooming bins can never create runaway 10+ s tails.
+    let top_li = active_l[nla - 1]
+    let top_inv = 1.0 / l_cnt[top_li]
+    let band_t60: [f64; 24] = [spec.t60_max_s; 24]
+    for b in 0..sounds.HIT_BANDS {
+        let pk_p: f64 = 0.0; let pk_k: u64 = 4
+        for k in 3..10 {
+            let rp = l_real_pow[top_li * sounds.HIT_BANDS * sounds.CY_KNOTS + b * sounds.CY_KNOTS + k] * top_inv
+            if rp > pk_p { pk_p = rp; pk_k = k }
+        }
+        if pk_p > 1.0e-14 {
+            let sw: f64 = 0.0; let st: f64 = 0.0; let sy: f64 = 0.0; let stt: f64 = 0.0; let sty: f64 = 0.0
+            for k in pk_k..sounds.CY_KNOTS {
+                let rp = l_real_pow[top_li * sounds.HIT_BANDS * sounds.CY_KNOTS + b * sounds.CY_KNOTS + k] * top_inv
+                if rp < pk_p * 1.0e-5 || rp <= 1.0e-15 { break }
+                let tk = sounds.cy_knot_s(spec.knot_us, k)
+                let y = 0.5 * std.f64.ln(rp)
+                sw += 1.0; st += tk; sy += y; stt += tk * tk; sty += tk * y
+            }
+            let det = sw * stt - st * st
+            if det > 1.0e-5 {
+                let sl = (sw * sty - st * sy) / det
+                if sl < -0.15 { band_t60[b] = sounds.clamp_f64(-DJ_LN1000 / sl, spec.t60_min_s, spec.t60_max_s) }
+            }
+        }
+    }
+    for m in 0..nm {
+        let b = dj_band_of_hz(skeleton[m])
+        let cap_t = std.num.min(spec.t60_max_s, band_t60[b] * 1.25)
+        if m_t60[m] > cap_t { m_t60[m] = std.num.max(spec.t60_min_s, cap_t) }
+    }
+
+    // Calibrate per-band modal amplitude using time-integrated sustain energy (k = 5..12) AND a
+    // late-tail overshoot guard, then set residual power to the remaining real band energy.
+    let l_noise_db: Vec<f32> = Vec.filled(nla * sounds.HIT_BANDS * sounds.CY_KNOTS, -140.0)
+    for ai in 0..nla {
+        let li = active_l[ai]
+        let inv_c = 1.0 / l_cnt[li]
+        let real_p: Vec<f64> = Vec.filled(sounds.HIT_BANDS * sounds.CY_KNOTS, 0.0)
+        for i in 0..(sounds.HIT_BANDS * sounds.CY_KNOTS) { real_p[i] = l_real_pow[li * sounds.HIT_BANDS * sounds.CY_KNOTS + i] * inv_c }
+
+        let b_scale: [f64; 24] = [1.0; 24]
+        for b in 0..sounds.HIT_BANDS {
+            let tf = sounds.clamp_f64(l_tonal_frac[li * sounds.HIT_BANDS + b] * inv_c, 0.06, 0.94)
+            let want: f64 = 0.0; let have: f64 = 0.0
+            let max_sc2: f64 = 64.0
+            for k in 2..13 {
+                let tk = sounds.cy_knot_s(spec.knot_us, k)
+                let dt_k = tk - sounds.cy_knot_s(spec.knot_us, k - 1)
+                let rp = real_p[b * sounds.CY_KNOTS + k]
+                if rp <= 1.0e-15 { continue }
+                let mp: f64 = 0.0
+                for m in 0..nm {
+                    if dj_band_of_hz(skeleton[m]) != b { continue }
+                    let a = m_amp[m * 4 + ai]
+                    let rg = m_rg[m]
+                    let env = std.f64.exp(-DJ_LN1000 * tk / m_t60[m])
+                    let h = hf_band_gain(b, skeleton[m], rate)
+                    mp += 0.25 * a * a * (1.0 + rg * rg) * env * env * h
+                }
+                want += rp * tf * dt_k
+                have += mp * dt_k
+                if k >= 8 && mp > 1.0e-18 {
+                    max_sc2 = std.num.min(max_sc2, (rp * std.num.min(1.05, tf * 1.65)) / mp)
+                }
+            }
+            if have > 1.0e-18 && want > 1.0e-18 {
+                let sc2 = std.num.min(want / have, max_sc2)
+                b_scale[b] = sounds.clamp_f64(std.f64.sqrt(std.num.max(0.0, sc2)), 0.0, 8.0)
+            } else {
+                b_scale[b] = 0.0
+            }
+        }
+        for m in 0..nm {
+            let b = dj_band_of_hz(skeleton[m])
+            m_amp[m * 4 + ai] = m_amp[m * 4 + ai] * b_scale[b]
+        }
+
+        // Compute residual power per (band, knot), accounting for overlapping band-pass response.
+        let res_p: Vec<f64> = Vec.filled(sounds.HIT_BANDS * sounds.CY_KNOTS, 0.0)
+        for b in 0..sounds.HIT_BANDS {
+            let tf = sounds.clamp_f64(l_tonal_frac[li * sounds.HIT_BANDS + b] * inv_c, 0.06, 0.94)
+            let min_res = (1.0 - tf) * 0.45
+            for k in 0..sounds.CY_KNOTS {
+                let tk = sounds.cy_knot_s(spec.knot_us, k)
+                let rp = real_p[b * sounds.CY_KNOTS + k]
+                if rp <= 1.0e-16 { continue }
+                let mp: f64 = 0.0
+                for m in 0..nm {
+                    let h = hf_band_gain(b, skeleton[m], rate)
+                    if h < 1.0e-4 { continue }
+                    let a = m_amp[m * 4 + ai]
+                    let rg = m_rg[m]
+                    let env = std.f64.exp(-DJ_LN1000 * tk / m_t60[m])
+                    mp += 0.25 * a * a * (1.0 + rg * rg) * env * env * h
+                }
+                let rem = if k <= 2 { std.num.max(rp * 0.45, rp - mp * 0.80) }
+                    else { std.num.max(rp * min_res, rp - mp) }
+                res_p[b * sounds.CY_KNOTS + k] = rem
+            }
+        }
+        let ndb = dj_solve_band_gains(res_p.view_of(), sounds.CY_KNOTS, rate)
+        for i in 0..(sounds.HIT_BANDS * sounds.CY_KNOTS) {
+            l_noise_db[ai * sounds.HIT_BANDS * sounds.CY_KNOTS + i] = ndb[i]
+        }
+    }
+
+    // Pack into `[u16]`.
+    let out: Vec<u16> = Vec.with_capacity(sounds.CY_HEAD + nm * sounds.CY_MODE_WORDS + nla * sounds.HIT_BANDS * sounds.CY_KNOTS)
+    out.push(1u16)
+    out.push(nm.to_u16())
+    out.push(nla.to_u16())
+    out.push(spec.knot_us)
+    for ai in 0..4 {
+        let v = if ai < nla { l_vel[active_l[ai]] / l_cnt[active_l[ai]] } else { 1.0 }
+        out.push(std.f64.round(sounds.clamp_f64(v * 1000.0, 0.0, 1000.0)).to_u16())
+    }
+    for ai in 0..4 {
+        let ld = if ai < nla { l_loud[active_l[ai]] / l_cnt[active_l[ai]] } else { -24.0 }
+        out.push(std.f64.round(sounds.clamp_f64(-10.0 * ld, 0.0, 1200.0)).to_u16())
+    }
+    for b in 0..sounds.HIT_BANDS {
+        out.push(std.f64.round(sounds.clamp_f64(100.0 + 100.0 * icc_acc[b] / n_used, 0.0, 200.0)).to_u16())
+    }
+    for b in 0..sounds.HIT_BANDS {
+        out.push(std.f64.round(sounds.clamp_f64(500.0 + 10.0 * bal_acc[b] / n_used, 100.0, 900.0)).to_u16())
+    }
+    for m in 0..nm {
+        out.push(sounds.hit_hz_code(skeleton[m]))
+        out.push(std.f64.round(sounds.clamp_f64(m_t60[m] * 1000.0, 4.0, 30000.0)).to_u16())
+        for ai in 0..4 {
+            let src_l = if ai < nla { ai } else { nla - 1 }
+            let a = m_amp[m * 4 + src_l]
+            let code = if a <= 1.0e-7 { 1400.0 } else { sounds.clamp_f64(-200.0 * std.f64.log10(a), 0.0, 1400.0) }
+            out.push(std.f64.round(code).to_u16())
+        }
+        let rdb = 20.0 * std.f64.log10(std.num.max(1.0e-4, m_rg[m]))
+        out.push(std.f64.round(sounds.clamp_f64(500.0 + 10.0 * rdb, 100.0, 900.0)).to_u16())
+        let rp_u = dj_phase_u8(m_rp[m])
+        let lp_u = dj_phase_u8(m_lp[m])
+        out.push((lp_u << 8) | rp_u)
+    }
+    for i in 0..(nla * sounds.HIT_BANDS * sounds.CY_KNOTS) {
+        let code = sounds.clamp_f64(-2.0 * l_noise_db[i].to_f64(), 0.0, 280.0)
+        out.push(std.f64.round(code).to_u16())
+    }
+    out
+}
+
+@inline
+priv fn dj_phase_u8(rad: f64) -> u16 {
+    let t = rad / std.f64.TAU
+    let f = t - std.f64.floor(t)
+    (std.f64.round(f * 256.0).to_u64() & 0xFFu64).to_u16()
+}
+
+/// Measures the steady-state 24-band `HvBank`-calibrated dB profile of continuous brush recordings
+/// (e.g. Swirly `snare_stir` `dl1..dl4` or `snare_flutter`), normalized to a common `target_rms_db`.
+pub fn fit_brush_profile(bufs: [sounds.AudioBuffer], target_rms_db: f64) -> Vec<f32> {
+    if bufs.is_empty() { return Vec.filled(sounds.HIT_BANDS, -60.0) }
+    let rate = sounds.SampleRate.from_hz(bufs[0].sample_rate) ?? sounds.SampleRate.studio()
+    let pow: Vec<f64> = Vec.filled(sounds.HIT_BANDS, 0.0)
+    let cnt: f64 = 0.0
+    for buf in bufs {
+        let nf = buf.frames()
+        if nf < 4096 { continue }
+        let skip = std.num.min(nf / 6, rate.frames(0.35))
+        let end = nf - std.num.min(nf / 6, rate.frames(0.35))
+        if end <= skip + 1024 { continue }
+        let mono: Vec<f32> = Vec.with_capacity(end - skip)
+        let e: f64 = 0.0
+        for i in skip..end {
+            let m = 0.5 * (buf.samples[i * 2] + buf.samples[i * 2 + 1])
+            mono.push(m); e += m.to_f64() * m.to_f64()
+        }
+        let rms_db = 10.0 * std.f64.log10(std.num.max(1.0e-14, e / mono.len().to_f64()))
+        let g = sounds.db_to_lin((target_rms_db - rms_db).to_f32()).to_f64()
+        let g2 = g * g
+        for b in 0..sounds.HIT_BANDS {
+            let fc = sounds.hit_band_hz(b)
+            if fc >= 0.47 * rate.hz() { continue }
+            let p = sounds.RateSvf.new(); let q = sounds.RateSvf.new()
+            let bq = sounds.hit_band_q(b, rate).to_f32()
+            p.set(rate, fc.to_f32(), bq); q.set(rate, fc.to_f32(), bq)
+            let k2 = 1.0 / (bq * bq)
+            let s: f64 = 0.0
+            for i in 0..mono.len() {
+                let y = q.step_bp(p.step_bp(mono[i])) * k2
+                s += y.to_f64() * y.to_f64()
+            }
+            pow[b] = pow[b] + (s / mono.len().to_f64()) * g2
+        }
+        cnt += 1.0
+    }
+    if cnt <= 0.0 { return Vec.filled(sounds.HIT_BANDS, -60.0) }
+    for b in 0..sounds.HIT_BANDS { pow[b] = pow[b] / cnt }
+    dj_solve_band_gains(pow.view_of(), 1, rate)
+}

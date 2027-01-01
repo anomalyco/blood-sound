@@ -1,0 +1,769 @@
+/// Sample-rate-aware time-frequency analysis, residual spectrograms, partial tracks,
+/// pitch estimation, and Schroeder T60 estimation (`namespace sounds.verify`, `caps: []`).
+/// FFT lengths are derived from milliseconds so 24/44.1/48/96/192 kHz share resolution.
+namespace sounds.verify
+/// Log-frequency spectrogram grid in dBFS (row-major: `db[row * cols + col]`,
+/// row `0` = `f_min_hz`, row `rows - 1` = `f_max_hz`).
+pub struct SpecGrid {
+    pub cols: u64
+    pub rows: u64
+    pub f_min_hz: f32
+    pub f_max_hz: f32
+    pub dur_s: f32
+    pub sample_rate: u32
+    pub db: Vec<f32>
+    pub freqs_hz: Vec<f32>
+    pub floor_db: Vec<f32>
+}
+
+/// Reads a single cell `db[row * cols + col]`, returning `-120.0` if out of bounds.
+pub fn SpecGrid.at(g: SpecGrid, col: u64, row: u64) -> f32 {
+    if col >= g.cols || row >= g.rows { return -120.0 }
+    g.db[row * g.cols + col]
+}
+
+/// Maximum dBFS value across the entire grid (`-120.0` when empty).
+pub fn SpecGrid.peak_db(g: SpecGrid) -> f32 {
+    let pk: f32 = -120.0
+    for i in 0..g.db.len() {
+        if g.db[i] > pk { pk = g.db[i] }
+    }
+    pk
+}
+
+priv fn sg_sr(buf: sounds.AudioBuffer) -> u32 {
+    if buf.sample_rate == 0u32 { sounds.SampleRate.studio().hz_u32() } else { buf.sample_rate }
+}
+
+priv fn sg_next_pow2(want: u64, lo: u64, hi: u64) -> u64 {
+    let n: u64 = lo
+    while n < want && n < hi { n = n << 1 }
+    n
+}
+
+priv fn sg_fft_len_ms(sr: u32, win_ms: f32, lo: u64, hi: u64) -> u64 {
+    let ms = sounds.clamp_f32(win_ms, 1.0, 500.0)
+    let want = (ms.to_f64() * 0.001 * sr.to_f64() + 0.5).to_u64()
+    sg_next_pow2(want, lo, hi)
+}
+
+/// Picks the power-of-two FFT length in `[lo, hi]` nearest to `win_s * sr` using step `ratio`.
+priv fn sg_fft_len_nearest(sr: f64, win_s: f64, lo: u64, hi: u64, ratio: f64) -> u64 {
+    let target = win_s * sr
+    let n: u64 = lo
+    while n < hi && n.to_f64() * ratio < target { n = n << 1 }
+    n
+}
+
+priv fn sg_mid(buf: sounds.AudioBuffer, frame: u64) -> f32 {
+    let i = frame * 2
+    0.5 * (buf.samples[i] + buf.samples[i + 1])
+}
+
+priv fn sg_side(buf: sounds.AudioBuffer, frame: u64) -> f32 {
+    let i = frame * 2
+    0.5 * (buf.samples[i] - buf.samples[i + 1])
+}
+
+priv fn sg_log_freqs(rows: u64, f_min: f32, f_max: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(rows)
+    if rows == 0 { return out }
+    if rows == 1 { out.push(f_min); return out }
+    let ratio = (f_max / f_min).to_f64()
+    let denom = (rows - 1).to_f64()
+    for r in 0..rows {
+        let f = f_min.to_f64() * std.f64.pow(ratio, r.to_f64() / denom)
+        out.push(f.to_f32())
+    }
+    out
+}
+
+priv fn sg_clamp_freq_range(sr: u32, f_min_hz: f32, f_max_hz: f32) -> (f32, f32) {
+    let nyq = sr.to_f32() * 0.495
+    let lo = sounds.clamp_f32(f_min_hz, 10.0, if nyq > 40.0 { nyq * 0.5 } else { 20.0 })
+    let hi = sounds.clamp_f32(f_max_hz, lo * 1.05, if nyq > lo * 1.05 { nyq } else { lo * 1.05 })
+    (lo, hi)
+}
+
+priv fn sg_lerp_mag(mag: [f32], bin: f64, last: u64) -> f64 {
+    let bc = sounds.clamp_f64(bin, 0.0, last.to_f64())
+    let k0 = std.f64.floor(bc).to_u64()
+    let k1 = if k0 + 1 <= last { k0 + 1 } else { k0 }
+    let frac = bc - k0.to_f64()
+    mag[k0].to_f64() * (1.0 - frac) + mag[k1].to_f64() * frac
+}
+
+priv fn sg_sample_mag(mag: [f32], bin_lo: f64, bin_hi: f64, bin_c: f64) -> f64 {
+    if mag.is_empty() { return 0.0 }
+    let last = mag.len() - 1
+    // Only peak-pool rows wider than one FFT bin; a sub-bin row straddling an integer bin k
+    // must linearly interpolate rather than pooling [k-1, k, k+1] (which also grabs DC bin 0).
+    if bin_hi - bin_lo > 1.0 {
+        let lo = sounds.clamp_f64(bin_lo, 0.0, last.to_f64())
+        let hi = sounds.clamp_f64(bin_hi, lo, last.to_f64())
+        let pk = std.f64.max(sg_lerp_mag(mag, lo, last), sg_lerp_mag(mag, hi, last))
+        let k_lo = std.f64.ceil(lo).to_u64()
+        let k_hi = std.f64.floor(hi).to_u64()
+        if k_lo <= k_hi {
+            for k in k_lo..=k_hi {
+                let v = mag[k].to_f64()
+                if v > pk { pk = v }
+            }
+        }
+        return pk
+    }
+    sg_lerp_mag(mag, bin_c, last)
+}
+
+priv fn sg_sort_f32(mut v: Vec<f32>) {
+    for i in 1..v.len() {
+        let key = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > key {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = key
+    }
+}
+
+priv fn sg_fill_window(buf: sounds.AudioBuffer, center: u64, plan: sounds.FftPlan, side: bool, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let n = plan.n
+    let half = n / 2
+    let frames = buf.frames()
+    for i in 0..n {
+        let pos = center.to_i64() + i.to_i64() - half.to_i64()
+        let s = if pos >= 0 && pos.to_u64() < frames {
+            if side { sg_side(buf, pos.to_u64()) } else { sg_mid(buf, pos.to_u64()) }
+        } else {
+            0.0
+        }
+        re[i] = s * plan.win[i]
+        im[i] = 0.0
+    }
+}
+
+/// Computes a mono-mid log-frequency spectrogram in dBFS using a `win_ms` Hann window.
+pub fn compute_spec_grid(
+    buf: sounds.AudioBuffer,
+    cols: u64,
+    rows: u64,
+    f_min_hz: f32,
+    f_max_hz: f32,
+    win_ms: f32,
+) -> SpecGrid {
+    let sr = sg_sr(buf)
+    let frames = buf.frames()
+    let dur_s = (frames.to_f64() / sr.to_f64()).to_f32()
+    let (f_lo, f_hi) = sg_clamp_freq_range(sr, f_min_hz, f_max_hz)
+    let freqs = sg_log_freqs(rows, f_lo, f_hi)
+    let db: Vec<f32> = Vec.filled(cols * rows, -120.0)
+    let floor_db: Vec<f32> = Vec.filled(rows, -96.0)
+    if cols == 0 || rows == 0 || frames == 0 {
+        return SpecGrid { cols, rows, f_min_hz: f_lo, f_max_hz: f_hi, dur_s, sample_rate: sr, db, freqs_hz: freqs, floor_db }
+    }
+
+    let n = sg_fft_len_ms(sr, win_ms, 64, 16384)
+    let plan = sounds.FftPlan.new(n)
+    let half = n / 2
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let mag: Vec<f32> = Vec.filled(half + 1, 0.0)
+    let hz_to_bin = n.to_f64() / sr.to_f64()
+    // Single-sided Hann coherent-gain normalization: unit sine -> 1.0 (0 dBFS).
+    let norm = 4.0 / n.to_f64()
+    let step_ratio = if rows > 1 { std.f64.pow((f_hi / f_lo).to_f64(), 0.5 / (rows - 1).to_f64()) } else { 1.0 }
+
+    for c in 0..cols {
+        let center = if cols == 1 || frames <= 1 {
+            frames / 2
+        } else {
+            (c.to_f64() * (frames - 1).to_f64() / (cols - 1).to_f64() + 0.5).to_u64()
+        }
+        sg_fill_window(buf, center, plan, false, mut re, mut im)
+        plan.exec(mut re, mut im)
+        for k in 0..=half {
+            let rr = re[k].to_f64()
+            let ii = im[k].to_f64()
+            let sc = if k == 0 || k == half { norm * 0.5 } else { norm }
+            mag[k] = (std.f64.sqrt(rr * rr + ii * ii) * sc).to_f32()
+        }
+        let mv = mag.view_of()
+        for r in 0..rows {
+            let fc = freqs[r].to_f64()
+            let m = sg_sample_mag(mv, fc / step_ratio * hz_to_bin, fc * step_ratio * hz_to_bin, fc * hz_to_bin)
+            db[r * cols + c] = sounds.lin_to_db(m)
+        }
+    }
+
+    // Per-row noise floor from the final 25% of interior frames (skipping right-edge
+    // half-zero-padded columns so window taper cannot pull the floor down by 6 dB).
+    // Stationary Rayleigh noise (e.g. HVAC rumble) spreads p90-p10 widely, so lift it
+    // to p50 + 4 dB while capping at grid_peak - 32 dB to keep ringing partials visible.
+    let grid_peak: f32 = -120.0
+    for i in 0..db.len() { if db[i] > grid_peak { grid_peak = db[i] } }
+    let floor_cap = sounds.clamp_f32(grid_peak - 32.0, -96.0, -30.0)
+    let edge_skip = if cols > 4 && frames > n {
+        let s = (half.to_f64() * (cols - 1).to_f64() / (frames - 1).to_f64()).to_u64() + 1
+        std.num.min(s, cols / 4)
+    } else { 0 }
+    let tail_end = cols - edge_skip
+    let tail_n = if tail_end / 4 >= 1 { tail_end / 4 } else { 1 }
+    let tail_start = tail_end - tail_n
+    let tail: Vec<f32> = Vec.filled(tail_n, -96.0)
+    let p10_idx = (tail_n - 1) / 10
+    let p50_idx = (tail_n - 1) / 2
+    let p90_idx = ((tail_n - 1) * 9) / 10
+    let half_t = tail_n / 2
+    for r in 0..rows {
+        let s_first: f64 = 0.0; let s_second: f64 = 0.0
+        for j in 0..tail_n {
+            let v = db[r * cols + tail_start + j]
+            tail[j] = v
+            if j < half_t { s_first += v.to_f64() } else { s_second += v.to_f64() }
+        }
+        sg_sort_f32(mut tail)
+        let p10 = tail[p10_idx]; let p50 = tail[p50_idx]; let p90 = tail[p90_idx]
+        let raw = if tail_n >= 8 && p50 < -40.0 && p90 - p10 >= 5.0 {
+            let fm = s_first / half_t.to_f64()
+            let sm = s_second / (tail_n - half_t).to_f64()
+            if fm - sm < 3.0 { std.f32.min(p50 + 4.0, floor_cap) } else { p10 }
+        } else { p10 }
+        floor_db[r] = sounds.clamp_f32(raw, -96.0, -30.0)
+    }
+
+    SpecGrid { cols, rows, f_min_hz: f_lo, f_max_hz: f_hi, dur_s, sample_rate: sr, db, freqs_hz: freqs, floor_db }
+}
+
+/// Same as [[compute_spec_grid]], shifted so the peak cell sits at `0.0 dB`.
+pub fn compute_spec_grid_norm(
+    buf: sounds.AudioBuffer,
+    cols: u64,
+    rows: u64,
+    f_min_hz: f32,
+    f_max_hz: f32,
+    win_ms: f32,
+) -> SpecGrid {
+    let g = compute_spec_grid(buf, cols, rows, f_min_hz, f_max_hz, win_ms)
+    let pk = g.peak_db()
+    if pk > -119.0 {
+        for elem in mut g.db { elem = elem - pk }
+        for elem in mut g.floor_db { elem = sounds.clamp_f32(elem - pk, -96.0, -30.0) }
+    }
+    g
+}
+
+/// Noise-floor-masked signed difference `max(syn + syn_offset_db, floor) - max(ref, floor)`.
+pub fn compute_residual_grid_offset(
+    ref_g: SpecGrid,
+    syn_g: SpecGrid,
+    mask_margin_db: f32,
+    syn_offset_db: f32,
+) -> Vec<f32> {
+    let cols = if ref_g.cols < syn_g.cols { ref_g.cols } else { syn_g.cols }
+    let rows = if ref_g.rows < syn_g.rows { ref_g.rows } else { syn_g.rows }
+    let out: Vec<f32> = Vec.filled(cols * rows, 0.0)
+    for r in 0..rows {
+        let fl = ref_g.floor_db[r] + mask_margin_db
+        for c in 0..cols {
+            let rv = ref_g.db[r * ref_g.cols + c]
+            let sv = syn_g.db[r * syn_g.cols + c] + syn_offset_db
+            let rm = if rv > fl { rv } else { fl }
+            let sm = if sv > fl { sv } else { fl }
+            out[r * cols + c] = sm - rm
+        }
+    }
+    out
+}
+
+/// Noise-floor-masked signed difference `max(syn, floor) - max(ref, floor)` (zero offset).
+pub fn compute_residual_grid(ref_g: SpecGrid, syn_g: SpecGrid, mask_margin_db: f32) -> Vec<f32> {
+    compute_residual_grid_offset(ref_g, syn_g, mask_margin_db, 0.0)
+}
+
+/// Sample-rate-aware mono-mid RMS envelope in dBFS starting at `start_frame`.
+pub fn compute_rms_env_db(buf: sounds.AudioBuffer, start_frame: u64, hop_ms: f32, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(count, -120.0)
+    let frames = buf.frames()
+    if count == 0 || frames == 0 { return out }
+    let sr = sg_sr(buf).to_f64()
+    let hop_f = sounds.clamp_f32(hop_ms, 0.05, 10000.0).to_f64() * 0.001 * sr
+    let hop = if hop_f >= 1.0 { (hop_f + 0.5).to_u64() } else { 1 }
+    for b in 0..count {
+        let f0 = start_frame + b * hop
+        if f0 >= frames { break }
+        let f1 = if f0 + hop < frames { f0 + hop } else { frames }
+        let sq: f64 = 0.0
+        for i in f0..f1 {
+            let m = sg_mid(buf, i).to_f64()
+            sq += m * m
+        }
+        out[b] = sounds.lin_to_db(std.f64.sqrt(sq / (f1 - f0).to_f64()))
+    }
+    out
+}
+
+/// Tracks `n_partials` harmonic levels (`[p * cols + c]` dBFS) with stiff-string `b_inharm`.
+pub fn compute_partial_tracks_stiff(
+    buf: sounds.AudioBuffer,
+    f0_hz: f32,
+    n_partials: u64,
+    cols: u64,
+    win_ms: f32,
+    b_inharm: f32,
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n_partials * cols, -120.0)
+    let frames = buf.frames()
+    if frames == 0 || n_partials == 0 || cols == 0 || !(f0_hz > 10.0) { return out }
+    let sr = sg_sr(buf)
+    let n = sg_fft_len_ms(sr, win_ms, 256, 16384)
+    let plan = sounds.FftPlan.new(n)
+    let half = n / 2
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let hz_to_bin = n.to_f64() / sr.to_f64()
+    let norm = 4.0 / n.to_f64()
+    let nyq = sr.to_f64() * 0.48
+    let b_val = if b_inharm > 0.0 { b_inharm.to_f64() } else { 0.0 }
+
+    for c in 0..cols {
+        let center = if cols == 1 || frames <= 1 {
+            frames / 2
+        } else {
+            (c.to_f64() * (frames - 1).to_f64() / (cols - 1).to_f64() + 0.5).to_u64()
+        }
+        sg_fill_window(buf, center, plan, false, mut re, mut im)
+        plan.exec(mut re, mut im)
+        for p in 0..n_partials {
+            let kf = (p + 1).to_f64()
+            let fk = kf * f0_hz.to_f64() * std.f64.sqrt(1.0 + b_val * kf * kf)
+            if fk >= nyq { continue }
+            let lo_b = sounds.clamp_f64(std.f64.floor(fk * 0.97 * hz_to_bin), 1.0, (half - 1).to_f64()).to_u64()
+            let hi_b = sounds.clamp_f64(std.f64.ceil(fk * 1.03 * hz_to_bin), lo_b.to_f64(), half.to_f64()).to_u64()
+            let pk_sq: f64 = 0.0
+            for k in lo_b..=hi_b {
+                let rr = re[k].to_f64()
+                let ii = im[k].to_f64()
+                let s = rr * rr + ii * ii
+                if s > pk_sq { pk_sq = s }
+            }
+            out[p * cols + c] = sounds.lin_to_db(std.f64.sqrt(pk_sq) * norm)
+        }
+    }
+    out
+}
+
+/// Tracks `n_partials` harmonic levels (`[p * cols + c]` dBFS), searching `±3%` around `k * f0_hz`.
+pub fn compute_partial_tracks(
+    buf: sounds.AudioBuffer,
+    f0_hz: f32,
+    n_partials: u64,
+    cols: u64,
+    win_ms: f32,
+) -> Vec<f32> {
+    compute_partial_tracks_stiff(buf, f0_hz, n_partials, cols, win_ms, 0.0)
+}
+
+/// Magnitude-weighted spectral centroid in Hz over `[start_s, start_s + dur_s]`, clamped to `[20, sr/2]`.
+pub fn compute_centroid_hz(buf: sounds.AudioBuffer, start_s: f32, dur_s: f32) -> f32 {
+    let sr = sg_sr(buf)
+    let nyq = sr.to_f32() * 0.5
+    let frames = buf.frames()
+    if frames == 0 { return 20.0 }
+    let s0 = if start_s > 0.0 { (start_s.to_f64() * sr.to_f64()).to_u64() } else { 0 }
+    if s0 >= frames { return 20.0 }
+    let want = if dur_s > 0.0 { (dur_s.to_f64() * sr.to_f64()).to_u64() } else { frames - s0 }
+    let s1 = if s0 + want < frames && want > 0 { s0 + want } else { frames }
+    let n = sg_fft_len_ms(sr, 42.0, 256, 8192)
+    let plan = sounds.FftPlan.new(n)
+    let half = n / 2
+    let hop = n / 2
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let bin_hz = sr.to_f64() / n.to_f64()
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    let pos = s0
+    while pos < s1 {
+        for i in 0..n {
+            let fi = pos + i
+            re[i] = if fi < s1 { sg_mid(buf, fi) * plan.win[i] } else { 0.0 }
+            im[i] = 0.0
+        }
+        plan.exec(mut re, mut im)
+        for k in 1..=half {
+            let rr = re[k].to_f64()
+            let ii = im[k].to_f64()
+            let m = std.f64.sqrt(rr * rr + ii * ii)
+            num += m * k.to_f64() * bin_hz
+            den += m
+        }
+        pos += hop
+    }
+    if den <= 1.0e-9 { return 20.0 }
+    sounds.clamp_f32((num / den).to_f32(), 20.0, if nyq > 20.0 { nyq } else { 20.0 })
+}
+
+/// Average log-frequency `(mid_db, side_db)` spectra across `buf`.
+pub fn compute_avg_spectrum_db(
+    buf: sounds.AudioBuffer,
+    rows: u64,
+    f_min_hz: f32,
+    f_max_hz: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mid_out: Vec<f32> = Vec.filled(rows, -120.0)
+    let side_out: Vec<f32> = Vec.filled(rows, -120.0)
+    let frames = buf.frames()
+    if rows == 0 || frames == 0 { return (mid_out, side_out) }
+    let sr = sg_sr(buf)
+    let (f_lo, f_hi) = sg_clamp_freq_range(sr, f_min_hz, f_max_hz)
+    let freqs = sg_log_freqs(rows, f_lo, f_hi)
+    let n = sg_fft_len_ms(sr, 42.0, 256, 8192)
+    let plan = sounds.FftPlan.new(n)
+    let half = n / 2
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let acc_m: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let acc_s: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let n_win: u64 = if frames <= n { 1 } else { std.num.min(32u64, frames / (n / 2) + 1) }
+    let norm = 4.0 / n.to_f64()
+
+    for w in 0..n_win {
+        let center = if n_win == 1 { frames / 2 } else { w * (frames - 1) / (n_win - 1) }
+        sg_fill_window(buf, center, plan, false, mut re, mut im)
+        plan.exec(mut re, mut im)
+        for k in 0..=half {
+            let rr = re[k].to_f64(); let ii = im[k].to_f64()
+            acc_m[k] = acc_m[k] + (rr * rr + ii * ii)
+        }
+        sg_fill_window(buf, center, plan, true, mut re, mut im)
+        plan.exec(mut re, mut im)
+        for k in 0..=half {
+            let rr = re[k].to_f64(); let ii = im[k].to_f64()
+            acc_s[k] = acc_s[k] + (rr * rr + ii * ii)
+        }
+    }
+    let mag_m: Vec<f32> = Vec.filled(half + 1, 0.0)
+    let mag_s: Vec<f32> = Vec.filled(half + 1, 0.0)
+    let inv_w = 1.0 / n_win.to_f64()
+    for k in 0..=half {
+        let sc = if k == 0 || k == half { norm * 0.5 } else { norm }
+        mag_m[k] = (std.f64.sqrt(acc_m[k] * inv_w) * sc).to_f32()
+        mag_s[k] = (std.f64.sqrt(acc_s[k] * inv_w) * sc).to_f32()
+    }
+    let hz_to_bin = n.to_f64() / sr.to_f64()
+    let step = if rows > 1 { std.f64.pow((f_hi / f_lo).to_f64(), 0.5 / (rows - 1).to_f64()) } else { 1.0 }
+    let mm = mag_m.view_of(); let ms = mag_s.view_of()
+    for r in 0..rows {
+        let fc = freqs[r].to_f64()
+        mid_out[r] = sounds.lin_to_db(sg_sample_mag(mm, fc / step * hz_to_bin, fc * step * hz_to_bin, fc * hz_to_bin))
+        side_out[r] = sounds.lin_to_db(sg_sample_mag(ms, fc / step * hz_to_bin, fc * step * hz_to_bin, fc * hz_to_bin))
+    }
+    (mid_out, side_out)
+}
+
+/// First stereo frame where `|sample| >= thresh_frac * peak` (`0` for silence).
+pub fn find_onset_frame(buf: sounds.AudioBuffer, thresh_frac: f32) -> u64 {
+    let n = buf.samples.len()
+    let pk: f32 = 0.0
+    for i in 0..n {
+        let v = buf.samples[i].abs()
+        if v > pk { pk = v }
+    }
+    if pk <= 1.0e-6 { return 0 }
+    let th = pk * sounds.clamp_f32(thresh_frac, 0.001, 0.99)
+    for i in 0..n {
+        if buf.samples[i].abs() >= th { return i / 2 }
+    }
+    0
+}
+
+priv fn sg_yin_diff_f64(buf: sounds.AudioBuffer, start: u64, w: u64, tau: u64) -> f64 {
+    let s: f64 = 0.0
+    for j in 0..w {
+        let d = sg_mid(buf, start + j).to_f64() - sg_mid(buf, start + j + tau).to_f64()
+        s += d * d
+    }
+    s
+}
+
+/// Estimates fundamental frequency in Hz via FFT-accelerated YIN (CMNDF) with `f64`
+/// parabolic refinement. Returns `0.0` when silent or unpitched.
+pub fn estimate_f0_hz(buf: sounds.AudioBuffer, f_min_hz: f32, f_max_hz: f32) -> f32 {
+    let frames = buf.frames()
+    let sr = sg_sr(buf)
+    let sr_f = sr.to_f64()
+    let f_lo = sounds.clamp_f64(f_min_hz.to_f64(), 20.0, sr_f * 0.2)
+    let f_hi = sounds.clamp_f64(f_max_hz.to_f64(), f_lo * 1.05, sr_f * 0.45)
+    let min_lag = std.num.max(2u64, std.f64.floor(sr_f / f_hi).to_u64())
+    let max_lag = std.num.min(8192u64, std.f64.ceil(sr_f / f_lo).to_u64())
+    if max_lag <= min_lag + 2 || frames < max_lag + 16 { return 0.0 }
+
+    let onset = find_onset_frame(buf, 0.10)
+    let skip = (0.010 * sr_f).to_u64()
+    let start = if onset + skip + max_lag * 2 < frames { onset + skip } else if onset + max_lag + 16 < frames { onset } else { 0 }
+    let avail = frames - start - max_lag
+    let want_w = std.num.max(max_lag, (0.035 * sr_f).to_u64())
+    let w = std.num.min(avail, std.num.min(want_w, 8192u64))
+    if w < min_lag * 2 { return 0.0 }
+
+    // Prefix energy + FFT cross-correlation of x[0..w] against x[0..w+max_lag].
+    let total = w + max_lag
+    let pref: Vec<f64> = Vec.filled(total + 1, 0.0)
+    for i in 0..total {
+        let v = sg_mid(buf, start + i).to_f64()
+        pref[i + 1] = pref[i] + v * v
+    }
+    let e0 = pref[w]
+    if e0 <= 1.0e-10 * w.to_f64() { return 0.0 }
+
+    let n = sg_next_pow2(total + w, 256, 32768)
+    let plan = sounds.FftPlan.new(n)
+    let ar: Vec<f32> = Vec.filled(n, 0.0); let ai: Vec<f32> = Vec.filled(n, 0.0)
+    let br: Vec<f32> = Vec.filled(n, 0.0); let bi: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..w { ar[i] = sg_mid(buf, start + i) }
+    for i in 0..total { br[i] = sg_mid(buf, start + i) }
+    plan.exec(mut ar, mut ai)
+    plan.exec(mut br, mut bi)
+    // IFFT of conj(A) * B via forward FFT of conj(conj(A) * B) = A * conj(B).
+    for k in 0..n {
+        let rr = ar[k] * br[k] + ai[k] * bi[k]
+        let ii = ai[k] * br[k] - ar[k] * bi[k]
+        ar[k] = rr
+        ai[k] = ii
+    }
+    plan.exec(mut ar, mut ai)
+    let inv_n = 1.0 / n.to_f64()
+
+    let cmndf: Vec<f64> = Vec.filled(max_lag + 1, 1.0)
+    let run_sum: f64 = 0.0
+    for tau in 1..=max_lag {
+        let r_tau = ar[tau].to_f64() * inv_n
+        let e_tau = pref[tau + w] - pref[tau]
+        let d = std.f64.max(0.0, e0 + e_tau - 2.0 * r_tau)
+        run_sum += d
+        cmndf[tau] = if run_sum > 1.0e-15 { d * tau.to_f64() / run_sum } else { 1.0 }
+    }
+
+    // First local minimum below YIN threshold 0.15; else global minimum if < 0.30.
+    let best: u64 = 0
+    let tau = min_lag
+    while tau < max_lag {
+        if cmndf[tau] < 0.15 {
+            while tau + 1 < max_lag && cmndf[tau + 1] < cmndf[tau] { tau += 1 }
+            best = tau
+            break
+        }
+        tau += 1
+    }
+    if best == 0 {
+        let min_v: f64 = 0.30
+        for t in min_lag..max_lag {
+            if cmndf[t] < min_v { min_v = cmndf[t]; best = t }
+        }
+    }
+    if best == 0 || best <= 1 || best >= max_lag { return 0.0 }
+
+    // Exact f64 parabolic refinement on the raw difference function.
+    let y0 = sg_yin_diff_f64(buf, start, w, best - 1)
+    let y1 = sg_yin_diff_f64(buf, start, w, best)
+    let y2 = sg_yin_diff_f64(buf, start, w, best + 1)
+    let denom = y0 - 2.0 * y1 + y2
+    let shift = if denom > 1.0e-18 { sounds.clamp_f64(0.5 * (y0 - y2) / denom, -0.5, 0.5) } else { 0.0 }
+    let lag = best.to_f64() + shift
+    if lag <= 0.0 { return 0.0 }
+    (sr_f / lag).to_f32()
+}
+
+priv fn sg_fit_slope(edc_db: [f64], dt: f64, hi_db: f64, lo_db: f64) -> Option<f64> {
+    let n: f64 = 0.0
+    let sx: f64 = 0.0; let sy: f64 = 0.0
+    let sxx: f64 = 0.0; let sxy: f64 = 0.0
+    let y_max: f64 = -1.0e9; let y_min: f64 = 1.0e9
+    for i in 0..edc_db.len() {
+        let y = edc_db[i]
+        if y <= hi_db && y >= lo_db {
+            let x = i.to_f64() * dt
+            n += 1.0; sx += x; sy += y; sxx += x * x; sxy += x * y
+            if y > y_max { y_max = y }
+            if y < y_min { y_min = y }
+        }
+    }
+    if n < 4.0 || y_max - y_min < 0.6 * (hi_db - lo_db) { return .None }
+    let den = n * sxx - sx * sx
+    if den <= 1.0e-18 { return .None }
+    let slope = (n * sxy - sx * sy) / den
+    if slope >= -0.05 { .None } else { .Some(slope) }
+}
+
+/// Detects a flat stationary tail noise floor (ISO 3382 / Lundeby-style) and returns
+/// `(noise_e, t_end, peak_bin)`. Returns `noise_e = 0.0, t_end = nb` when still decaying.
+priv fn sg_lundeby_floor(ebin: [f64]) -> (f64, u64, f64) {
+    let nb = ebin.len()
+    let pref: Vec<f64> = Vec.filled(nb + 1, 0.0)
+    for i in 0..nb { pref[i + 1] = pref[i] + ebin[i] }
+    let pw = std.num.min(5u64, nb)
+    let peak_bin: f64 = 0.0; let peak_idx: u64 = 0
+    for i in 0..=(nb - pw) {
+        let avg = (pref[i + pw] - pref[i]) / pw.to_f64()
+        if avg > peak_bin { peak_bin = avg; peak_idx = i }
+    }
+    if nb < 40 || peak_bin <= 0.0 { return (0.0, nb, peak_bin) }
+    let i60 = (nb * 3) / 5; let i80 = (nb * 4) / 5
+    let mean_prev = (pref[i80] - pref[i60]) / (i80 - i60).to_f64()
+    let mean_last = (pref[nb] - pref[i80]) / (nb - i80).to_f64()
+    if !(mean_last > 0.0 && mean_last < 0.02 * peak_bin && mean_prev <= mean_last * 1.5) {
+        return (0.0, nb, peak_bin)
+    }
+    // Scan forward from peak with a ~50 ms (25-bin) moving average until it stays <= 3 * noise_e.
+    let win = std.num.min(25u64, nb)
+    let thresh = 3.0 * mean_last
+    let t_end = nb; let run: u64 = 0
+    for b in peak_idx..nb {
+        let hi = std.num.min(nb, b + win)
+        let avg = (pref[hi] - pref[b]) / (hi - b).to_f64()
+        if avg <= thresh {
+            run += 1
+            if run >= 10 { t_end = b + 1 - run; break }
+        } else {
+            run = 0
+        }
+    }
+    let min_end = std.num.min(nb, peak_idx + 10)
+    (mean_last, std.num.max(t_end, min_end), peak_bin)
+}
+
+/// Estimates T60 (seconds) via noise-floor-aware Schroeder backward integration
+/// (ISO 3382 / Lundeby-style truncation and subtraction when a flat tail floor is present).
+/// Returns `0.0` for silence or non-decaying audio.
+pub fn estimate_t60_s(buf: sounds.AudioBuffer) -> f32 {
+    let frames = buf.frames()
+    if frames < 32 { return 0.0 }
+    let sr = sg_sr(buf).to_f64()
+    let start = find_onset_frame(buf, 0.25)
+    let rem = frames - start
+    if rem < 16 { return 0.0 }
+    // Downsample energy into ~2 ms bins for fast, exact Schroeder integration.
+    let hop = std.num.max(1u64, (0.002 * sr + 0.5).to_u64())
+    let nb = (rem + hop - 1) / hop
+    if nb < 6 { return 0.0 }
+    let ebin: Vec<f64> = Vec.filled(nb, 0.0)
+    for b in 0..nb {
+        let f0 = start + b * hop
+        let f1 = if f0 + hop < frames { f0 + hop } else { frames }
+        let s: f64 = 0.0
+        for i in f0..f1 { let m = sg_mid(buf, i).to_f64(); s += m * m }
+        ebin[b] = s
+    }
+    let (noise_e, t_end, peak_bin) = sg_lundeby_floor(ebin.view_of())
+    let edc: Vec<f64> = Vec.filled(t_end, 0.0)
+    let acc: f64 = 0.0; let idx = t_end
+    while idx > 0 {
+        idx -= 1
+        acc += std.f64.max(0.0, ebin[idx] - noise_e)
+        edc[idx] = acc
+    }
+    let e_tot = edc[0]
+    if e_tot <= 1.0e-12 { return 0.0 }
+    let edc_db: Vec<f64> = Vec.filled(t_end, -120.0)
+    for b in 0..t_end {
+        let r = edc[b] / e_tot
+        edc_db[b] = if r > 1.0e-12 { 10.0 * std.f64.log10(r) } else { -120.0 }
+    }
+    let dt = hop.to_f64() / sr
+    let view = edc_db.view_of()
+    let allow_35 = noise_e <= 0.0 || 10.0 * std.f64.log10(noise_e / peak_bin) < -42.0
+    let slope = if allow_35 && sg_fit_slope(view, dt, -5.0, -35.0) is .Some(s) { s }
+        else if sg_fit_slope(view, dt, -5.0, -25.0) is .Some(s) { s }
+        else if noise_e > 0.0 && sg_fit_slope(view, dt, -5.0, -20.0) is .Some(s) { s }
+        else if sg_fit_slope(view, dt, -3.0, -15.0) is .Some(s) { s }
+        else { return 0.0 }
+    (-60.0 / slope).to_f32()
+}
+
+test "verify.spectro: 440 Hz f0 within 1 cent and T60 within 2% at 44.1/48/96 kHz" {
+    let rates: [u32; 3] = [44100u32, 48000u32, 96000u32]
+    let want_t60: f64 = 0.80
+    for ri in 0..3 {
+        let sr = rates[ri]
+        let frames = (sr.to_f64() * 1.1).to_u64()
+        let buf = sounds.AudioBuffer.silent(sr, frames)
+        let decay = std.f64.ln(1000.0) / want_t60
+        for i in 0..frames {
+            let t = i.to_f64() / sr.to_f64()
+            let s = (0.5 * std.f64.exp(-decay * t) * std.f64.sin(std.f64.TAU * 440.0 * t)).to_f32()
+            buf.samples[i * 2] = s
+            buf.samples[i * 2 + 1] = s
+        }
+        let f0 = estimate_f0_hz(buf, 80.0, 1200.0)
+        let cents = 1200.0 * std.f64.log2(f0.to_f64() / 440.0)
+        assert cents.abs() < 1.0
+
+        let t60 = estimate_t60_s(buf).to_f64()
+        let rel = ((t60 - want_t60) / want_t60).abs()
+        assert rel < 0.02
+
+        let g = compute_spec_grid(buf, 32, 48, 50.0, 8000.0, 42.0)
+        assert g.peak_db() > -12.0 && g.peak_db() < 0.0
+        let cent = compute_centroid_hz(buf, 0.0, 0.2)
+        assert (cent - 440.0).abs() < 25.0
+    }
+    assert estimate_f0_hz(sounds.AudioBuffer.silent(48000u32, 4800), 80.0, 1200.0) == 0.0
+    assert estimate_t60_s(sounds.AudioBuffer.silent(48000u32, 4800)) == 0.0
+}
+
+test "verify.spectro: residual grid is zero for identical audio and masks sub-floor rumble" {
+    let sr: u32 = 48000u32
+    let frames: u64 = 24000
+    let clean = sounds.AudioBuffer.silent(sr, frames)
+    let rumbly = sounds.AudioBuffer.silent(sr, frames)
+    for i in 0..frames {
+        let t = i.to_f64() / sr.to_f64()
+        let atk = if t < 0.01 { t / 0.01 } else { 1.0 }
+        let tone = 0.4 * atk * std.f64.exp(-6.0 * t) * std.f64.sin(std.f64.TAU * 880.0 * t)
+        let rumble = 0.0005 * std.f64.sin(std.f64.TAU * 60.0 * t) // ~ -66 dBFS constant floor
+        clean.samples[i * 2] = tone.to_f32()
+        clean.samples[i * 2 + 1] = tone.to_f32()
+        rumbly.samples[i * 2] = (tone + rumble).to_f32()
+        rumbly.samples[i * 2 + 1] = (tone + rumble).to_f32()
+    }
+    let gc = compute_spec_grid(clean, 24, 32, 40.0, 8000.0, 42.0)
+    let gr = compute_spec_grid(rumbly, 24, 32, 40.0, 8000.0, 42.0)
+    let same = compute_residual_grid(gc, gc, 3.0)
+    for i in 0..same.len() { assert same[i] == 0.0 }
+
+    let diff = compute_residual_grid(gr, gc, 3.0)
+    let max_low: f32 = 0.0
+    // Check interior columns (excluding zero-padded boundary columns where hard-cut 60 Hz leaks).
+    for r in 0..gr.rows {
+        if gr.freqs_hz[r] < 120.0 {
+            for c in 2..(gr.cols - 2) {
+                let v = diff[r * gr.cols + c].abs()
+                if v > max_low { max_low = v }
+            }
+        }
+    }
+    assert max_low < 1.0
+}
+
+test "verify.spectro: estimate_t60_s ignores stationary -48 dB noise floor" {
+    let sr = sounds.SampleRate.studio().hz_u32()
+    let frames = (sr.to_f64() * 4.5).to_u64()
+    let buf = sounds.AudioBuffer.silent(sr, frames)
+    let want_t60: f64 = 1.5
+    let decay = std.f64.ln(1000.0) / want_t60
+    // Uniform [-amp, amp] with RMS = 10^(-48/20) (-48 dBFS).
+    let n_amp = std.f64.pow(10.0, -48.0 / 20.0) * std.f64.sqrt(3.0)
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+    for i in 0..frames {
+        rng = rng ^ (rng << 13u8)
+        rng = rng ^ (rng >> 7u8)
+        rng = rng ^ (rng << 17u8)
+        let u = ((rng >> 11u8).to_f64() / 9007199254740992.0) * 2.0 - 1.0
+        let t = i.to_f64() / sr.to_f64()
+        let s = (0.5 * std.f64.exp(-decay * t) * std.f64.sin(std.f64.TAU * 1046.5 * t) + n_amp * u).to_f32()
+        buf.samples[i * 2] = s; buf.samples[i * 2 + 1] = s
+    }
+    let t60 = estimate_t60_s(buf).to_f64()
+    assert ((t60 - want_t60) / want_t60).abs() < 0.20
+}

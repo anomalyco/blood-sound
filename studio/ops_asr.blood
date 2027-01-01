@@ -1,0 +1,450 @@
+/// Generic local ASR CLI adapter producing word-level timestamps from `-ojf` token JSON.
+/// `oa_run_asr` intentionally omits `std.sys.Env` from its `needs` row so it runs inside `fork`ed
+/// `PoolTasks` workers (`std.sys.Process` is shareable and `AsrConfig` is portable).
+namespace sounds_studio
+
+/// Configuration for invoking an external local ASR binary that emits `-ojf` JSON.
+@derive(Eq, Show)
+pub struct AsrConfig {
+    pub bin: str = ""
+    pub model: str = ""
+    /// Optional DTW preset name; when non-empty, passes `-dtw <dtw> -nfa`, else `-ml 1 -sow`.
+    pub dtw: str = ""
+    pub timeout_s: u32 = 60u32
+}
+
+/// Returns `true` when both `bin` and `model` are configured.
+pub fn AsrConfig.enabled(c: AsrConfig) -> bool {
+    !c.bin.is_empty() && !c.model.is_empty()
+}
+
+/// One merged transcript word with optional trailing punctuation and DTW anchor time.
+@derive(Eq, Show)
+pub struct OaWord {
+    pub word: str
+    pub punct: str = ""
+    pub start_s: f64 = 0.0
+    pub end_s: f64 = 0.0
+    /// Mean of non-negative `t_dtw * 0.01` across non-punctuation tokens, or `-1.0` if absent.
+    pub anchor_s: f64 = -1.0
+    pub conf: f32 = 1.0
+}
+
+priv struct OaAccum {
+    active: bool = false
+    word: str = ""
+    punct: str = ""
+    start_s: f64 = 0.0
+    end_s: f64 = 0.0
+    dtw_sum: f64 = 0.0
+    dtw_count: u32 = 0u32
+    conf_sum: f64 = 0.0
+    conf_count: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct OaTokMeta {
+    from_s: f64
+    to_s: f64
+    p: f64
+    t_dtw: f64
+    leading_ws: bool
+}
+
+priv fn oa_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn oa_is_trail_punct(b: u8) -> bool {
+    b == '.' || b == ',' || b == '?' || b == '!' || b == ';' || b == ':'
+}
+
+priv fn oa_is_special_token(t: str) -> bool {
+    let n = t.len()
+    if n == 0 { return true }
+    if t.starts_with("[_") { return true }
+    let first = t.byte(0)
+    let last = t.byte(n - 1)
+    if first == '[' && last == ']' { return true }
+    if first == '(' && last == ')' { return true }
+    false
+}
+
+priv fn oa_slice_ascii_bounds(s: str, lo: u64, hi: u64) -> str {
+    if hi <= lo { return "" }
+    let buf: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        buf.push(s.byte(i))
+    }
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+priv fn oa_split_trailing_punct(t: str) -> (str, str) {
+    let n = t.len()
+    let cut = n
+    while cut > 0 && oa_is_trail_punct(t.byte(cut - 1)) {
+        cut = cut - 1
+    }
+    (oa_slice_ascii_bounds(t, 0, cut), oa_slice_ascii_bounds(t, cut, n))
+}
+
+priv fn oa_flush(mut acc: OaAccum, mut out: Vec<OaWord>) {
+    if !acc.active { return }
+    if !acc.word.is_empty() && !oa_is_special_token(acc.word) {
+        let anchor_s = if acc.dtw_count > 0u32 {
+            acc.dtw_sum / acc.dtw_count.to_f64()
+        } else {
+            -1.0
+        }
+        let conf = if acc.conf_count > 0u32 {
+            (acc.conf_sum / acc.conf_count.to_f64()).to_f32()
+        } else {
+            1.0
+        }
+        let end_s = if acc.end_s >= acc.start_s { acc.end_s } else { acc.start_s }
+        out.push(OaWord {
+            word: acc.word.clone(),
+            punct: acc.punct.clone(),
+            start_s: acc.start_s,
+            end_s,
+            anchor_s,
+            conf,
+        })
+    }
+    acc.active = false
+    acc.word = ""
+    acc.punct = ""
+    acc.start_s = 0.0
+    acc.end_s = 0.0
+    acc.dtw_sum = 0.0
+    acc.dtw_count = 0u32
+    acc.conf_sum = 0.0
+    acc.conf_count = 0u32
+}
+
+priv fn oa_push_token(mut acc: OaAccum, mut out: Vec<OaWord>, trimmed: str, meta: OaTokMeta) {
+    let (core, trail) = oa_split_trailing_punct(trimmed)
+    if core.is_empty() {
+        if acc.active && !trail.is_empty() {
+            acc.punct.push(trail)
+            if meta.to_s > acc.end_s { acc.end_s = meta.to_s }
+        }
+        return
+    }
+    let has_dtw = std.f64.is_finite(meta.t_dtw) && meta.t_dtw >= 0.0
+    let p_clamped = if !std.f64.is_finite(meta.p) {
+        1.0
+    } else if meta.p < 0.0 {
+        0.0
+    } else if meta.p > 1.0 {
+        1.0
+    } else {
+        meta.p
+    }
+    if !meta.leading_ws && acc.active && acc.punct.is_empty() {
+        acc.word.push(core)
+        acc.punct.push(trail)
+        if meta.to_s > acc.end_s { acc.end_s = meta.to_s }
+        if has_dtw {
+            acc.dtw_sum = acc.dtw_sum + meta.t_dtw * 0.01
+            acc.dtw_count = acc.dtw_count + 1u32
+        }
+        acc.conf_sum = acc.conf_sum + p_clamped
+        acc.conf_count = acc.conf_count + 1u32
+        return
+    }
+    oa_flush(mut acc, mut out)
+    acc.active = true
+    acc.word = core
+    acc.punct = trail
+    acc.start_s = meta.from_s
+    acc.end_s = if meta.to_s >= meta.from_s { meta.to_s } else { meta.from_s }
+    if has_dtw {
+        acc.dtw_sum = meta.t_dtw * 0.01
+        acc.dtw_count = 1u32
+    }
+    acc.conf_sum = p_clamped
+    acc.conf_count = 1u32
+}
+
+priv fn oa_read_offsets(c: std.json.Cursor) -> (f64, f64) fails { std.json.Bad } {
+    let off_opt = c.opt_field("offsets")?
+    if off_opt is .Some(off) {
+        let from_ms = off.f64_or("from", 0.0)?
+        let to_ms = off.f64_or("to", from_ms)?
+        return (from_ms * 0.001, to_ms * 0.001)
+    }
+    (0.0, 0.0)
+}
+
+priv fn oa_parse_tokens(mut toks: std.json.Cursor, mut out: Vec<OaWord>) fails { std.json.Bad } {
+    let acc = OaAccum {}
+    let close_bracket: u8 = 0u8
+    loop {
+        let next_opt = toks.next_elem()?
+        let .Some(tok) = next_opt else { break }
+        let raw_text = tok.str_or("text", "")?
+        if raw_text.is_empty() { continue }
+        let leading_ws = oa_is_ws(raw_text.byte(0))
+        let trimmed = raw_text.trim()
+        if trimmed.is_empty() { continue }
+        if close_bracket != 0u8 {
+            if trimmed.byte(trimmed.len() - 1) == close_bracket {
+                close_bracket = 0u8
+            }
+            continue
+        }
+        if oa_is_special_token(trimmed) { continue }
+        let first = trimmed.byte(0)
+        let last = trimmed.byte(trimmed.len() - 1)
+        if first == '[' && last != ']' {
+            close_bracket = ']'
+            continue
+        }
+        if first == '(' && last != ')' {
+            close_bracket = ')'
+            continue
+        }
+        let (from_s, to_s) = oa_read_offsets(tok)?
+        let p = tok.f64_or("p", 1.0)?
+        let t_dtw = tok.f64_or("t_dtw", -1.0)?
+        let meta = OaTokMeta { from_s, to_s, p, t_dtw, leading_ws }
+        oa_push_token(mut acc, mut out, trimmed, meta)
+    }
+    oa_flush(mut acc, mut out)
+}
+
+priv fn oa_parse_segment_text(text: str, from_s: f64, to_s: f64, mut out: Vec<OaWord>) {
+    let parts: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && oa_is_ws(text.byte(i)) { i = i + 1 }
+        let start = i
+        while i < n && !oa_is_ws(text.byte(i)) { i = i + 1 }
+        if i > start {
+            let w = oa_slice_ascii_bounds(text, start, i)
+            if !oa_is_special_token(w) {
+                let (core, _) = oa_split_trailing_punct(w)
+                if !core.is_empty() { parts.push(w) }
+            }
+        }
+    }
+    let count = parts.len()
+    if count == 0 { return }
+    let span = if to_s > from_s { to_s - from_s } else { 0.0 }
+    let step = span / count.to_f64()
+    for k in 0..count {
+        let (core, trail) = oa_split_trailing_punct(parts[k])
+        let ws = from_s + step * k.to_f64()
+        let we = from_s + step * (k + 1).to_f64()
+        out.push(OaWord { word: core, punct: trail, start_s: ws, end_s: we, anchor_s: -1.0, conf: 1.0 })
+    }
+}
+
+priv fn oa_parse_cursor(raw: str) -> Vec<OaWord> fails { std.json.Bad } {
+    let bs = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bs.view_of())
+    let segs = root.field("transcription")?
+    let out: Vec<OaWord> = []
+    loop {
+        let seg_opt = segs.next_elem()?
+        let .Some(seg) = seg_opt else { break }
+        let toks_opt = seg.opt_field("tokens")?
+        if toks_opt is .Some(toks) {
+            let kind = toks.kind()?
+            if kind is .Array {
+                let tc = toks
+                oa_parse_tokens(mut tc, mut out)?
+                continue
+            }
+        }
+        let (from_s, to_s) = oa_read_offsets(seg)?
+        let text = seg.str_or("text", "")?
+        oa_parse_segment_text(text, from_s, to_s, mut out)
+    }
+    out
+}
+
+/// Parses `-ojf` token-timestamp JSON into merged `OaWord` entries.
+/// Skips `[_...]` special tokens and bracketed non-speech, merges subword continuations without a
+/// leading space onto the preceding word, separates trailing punctuation into `punct`, and falls
+/// back to segment-level `text` + `offsets` when a segment omits `tokens`.
+pub fn oa_parse_asr_json(raw: str) -> Vec<OaWord> fails { StudioError } {
+    oa_parse_cursor(raw) catch {
+        b => fail .BadInput { detail: "invalid ASR JSON: ${b.format()}" }
+    }
+}
+
+priv fn oa_exec_and_read(
+    cmd: std.sys.Command,
+    json_path: str,
+    timeout_s: u32,
+) -> Vec<OaWord> needs { std.sys.Fs, std.sys.Process } fails { StudioError } {
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail .WriteFailed { detail: "ASR exec failed: ${kind.message()}" }
+        }
+    }
+    if out.timed_out {
+        fail .Busy { detail: "ASR timed out after ${timeout_s}s" }
+    }
+    match out.status {
+        .Code(code) => {
+            if code != 0u8 {
+                fail .WriteFailed { detail: "ASR exited with status ${code}" }
+            }
+        }
+        .Signal(number) => {
+            fail .WriteFailed { detail: "ASR terminated by signal ${number}" }
+        }
+        .Unknown => {
+            fail .WriteFailed { detail: "ASR exited with unknown status" }
+        }
+    }
+    let txt = std.sys.Fs.read_text(json_path) catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail .WriteFailed { detail: "read ASR JSON failed: ${kind.message()}" }
+        }
+        std.Malformed { .. } => {
+            fail .WriteFailed { detail: "ASR JSON is not valid UTF-8" }
+        }
+    }
+    oa_parse_asr_json(txt)?
+}
+
+/// Resamples `buf` to 16 kHz mono 16-bit PCM WAV, runs `config.bin` to emit `-ojf` JSON in `tmp_dir`,
+/// parses the resulting words, and always removes the temporary `.wav` and `.json` files.
+pub fn oa_run_asr(
+    config: AsrConfig,
+    buf: sounds.AudioBuffer,
+    tmp_dir: str,
+) -> Vec<OaWord> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { StudioError } {
+    if !config.enabled() {
+        fail .BadInput { detail: "ASR is not configured (bin and model required)" }
+    }
+    if tmp_dir.is_empty() {
+        fail .BadInput { detail: "ASR temp directory is empty" }
+    }
+    mi_ensure_dir(tmp_dir)?
+    let rate16 = sounds.SampleRate.from_hz(16000u32) catch {
+        sounds.RateError { .. } => fail .BadAudio { detail: "unsupported 16 kHz sample rate" }
+    }
+    let resampled = sounds.resample_buffer(buf, rate16)
+    let wav_bytes = sounds.encode_wav_mono_i16(resampled)
+
+    let prefix = "${tmp_dir}/asr-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let wav_path = "${prefix}.wav"
+    let json_path = "${prefix}.json"
+    mi_write_bytes_atomic(wav_path, wav_bytes.view_of())?
+
+    let args: Vec<str> = ["-m", config.model.clone(), "-f", wav_path.clone()]
+    if !config.dtw.is_empty() {
+        args.push("-dtw")
+        args.push(config.dtw.clone())
+        args.push("-nfa")
+    } else {
+        args.push("-ml")
+        args.push("1")
+        args.push("-sow")
+    }
+    args.push("-ojf")
+    args.push("-of")
+    args.push(prefix)
+    args.push("-np")
+
+    let timeout_s = if config.timeout_s == 0u32 { 60u32 } else { config.timeout_s }
+    let cmd = std.sys.Command {
+        program: config.bin.clone(),
+        args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: timeout_s.to_u64() * 1_000_000_000u64,
+    }
+
+    let res: Result<Vec<OaWord>, StudioError> = try {
+        .Ok(oa_exec_and_read(cmd, json_path, timeout_s)?)
+    } catch {
+        e => .Err(e)
+    }
+    std.sys.Fs.remove(wav_path) ?? ()
+    std.sys.Fs.remove(json_path) ?? ()
+    match res {
+        .Ok(words) => words,
+        .Err(err) => fail err,
+    }
+}
+
+test "ops_asr: parse_asr_json merges contractions, punct, DTW, skips specials, and falls back" {
+    let raw = "{\"transcription\":[{"
+    raw.push("\"offsets\":{\"from\":0,\"to\":3000},\"text\":\" what's salt, lands.\",\"tokens\":[")
+    raw.push("{\"text\":\"[_BEG_]\",\"offsets\":{\"from\":0,\"to\":0},\"p\":0.99,\"t_dtw\":-1},")
+    raw.push("{\"text\":\" [BLANK_AUDIO]\",\"offsets\":{\"from\":0,\"to\":50},\"p\":0.5,\"t_dtw\":-1},")
+    raw.push("{\"text\":\" what\",\"offsets\":{\"from\":100,\"to\":300},\"p\":0.9,\"t_dtw\":20},")
+    raw.push("{\"text\":\"'s\",\"offsets\":{\"from\":300,\"to\":420},\"p\":0.7,\"t_dtw\":36},")
+    raw.push("{\"text\":\" salt\",\"offsets\":{\"from\":500,\"to\":800},\"p\":0.95,\"t_dtw\":64},")
+    raw.push("{\"text\":\",\",\"offsets\":{\"from\":800,\"to\":850},\"p\":0.2,\"t_dtw\":999},")
+    raw.push("{\"text\":\" (music)\",\"offsets\":{\"from\":860,\"to\":900},\"p\":0.4,\"t_dtw\":-1},")
+    raw.push("{\"text\":\" lands\",\"offsets\":{\"from\":1000,\"to\":1400},\"p\":0.8,\"t_dtw\":-1},")
+    raw.push("{\"text\":\".\",\"offsets\":{\"from\":1400,\"to\":1450},\"p\":0.9,\"t_dtw\":-1},")
+    raw.push("{\"text\":\"[_TT_150]\",\"offsets\":{\"from\":1500,\"to\":1500},\"p\":0.99,\"t_dtw\":-1}")
+    raw.push("]},{")
+    raw.push("\"offsets\":{\"from\":2000,\"to\":3000},\"text\":\" hello world!\"")
+    raw.push("}]}")
+
+    let parsed: Result<Vec<OaWord>, StudioError> = try { .Ok(oa_parse_asr_json(raw)?) } catch { e => .Err(e) }
+    let .Ok(words) = parsed else { assert false; return }
+    assert words.len() == 5
+
+    assert words[0].word == "what's" && words[0].punct == ""
+    assert (words[0].start_s - 0.1).abs() < 1.0e-6 && (words[0].end_s - 0.42).abs() < 1.0e-6
+    assert (words[0].anchor_s - 0.28).abs() < 1.0e-6
+    assert (words[0].conf - 0.8).abs() < 1.0e-4
+
+    assert words[1].word == "salt" && words[1].punct == ","
+    assert (words[1].anchor_s - 0.64).abs() < 1.0e-6
+    assert (words[1].conf - 0.95).abs() < 1.0e-4
+
+    assert words[2].word == "lands" && words[2].punct == "."
+    assert words[2].anchor_s == -1.0
+
+    assert words[3].word == "hello" && words[3].punct == ""
+    assert (words[3].start_s - 2.0).abs() < 1.0e-6 && (words[3].end_s - 2.5).abs() < 1.0e-6
+    assert words[4].word == "world" && words[4].punct == "!"
+    assert (words[4].start_s - 2.5).abs() < 1.0e-6 && (words[4].end_s - 3.0).abs() < 1.0e-6
+
+    let bad: Result<Vec<OaWord>, StudioError> = try { .Ok(oa_parse_asr_json("{not json")?) } catch { e => .Err(e) }
+    assert bad is .Err(.BadInput)
+    assert !(AsrConfig {}).enabled()
+    assert (AsrConfig { bin: "/bin/false", model: "m.bin" }).enabled()
+}
+
+test "ops_asr: oa_run_asr runs inside fork and cleans up temp wav on missing binary" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = "${std.sys.temp_dir()}/sounds-studio-test-asr-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        let cfg = AsrConfig {
+            bin: "${tmp}/does-not-exist-asr-bin",
+            model: "${tmp}/missing.bin",
+            dtw: "small.en",
+            timeout_s: 5u32,
+        }
+        let worker_tmp = tmp.clone()
+        let outcome = scope {
+            let h = fork {
+                let buf = sounds.AudioBuffer.silent(sounds.SampleRate.studio().hz_u32(), 480)
+                let r: Result<Vec<OaWord>, StudioError> = try {
+                    .Ok(oa_run_asr(cfg, buf, worker_tmp)?)
+                } catch {
+                    e => .Err(e)
+                }
+                r
+            }
+            h.join_ok()
+        }
+        assert outcome is .Err(.WriteFailed)
+        let entries = std.sys.Fs.list(tmp) ?? []
+        assert entries.len() == 0
+        std.sys.Fs.remove_tree(tmp) ?? ()
+    }
+}

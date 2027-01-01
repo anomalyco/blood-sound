@@ -1,0 +1,652 @@
+/// Empirical real-vs-real calibration (`EarCalib`), fixed 62-dim descriptor extraction,
+/// and group-aware nested-CV L2-regularized logistic probe (ROC-AUC + top-5 giveaway features).
+namespace sounds.verify
+pub const EAR_FEATURE_DIM: u64 = 62
+priv const ER_LAMBDAS: [f64; 4] = [0.1, 1.0, 10.0, 100.0]
+priv const ER_PROV_MEDIAN: [f64; 17] = [
+    4.0, 2.8, 2.2, 3.0, 0.08, 3.5, 1.8, 4.0, 1.8, 0.12, 0.10, 2.5,
+    0.65, 3.5, 3.5, 0.25, 0.12,
+]
+priv const ER_PROV_SPREAD: [f64; 17] = [
+    1.5, 1.0, 0.9, 1.2, 0.04, 1.5, 0.8, 1.6, 0.9, 0.05, 0.05, 1.0,
+    0.30, 1.5, 1.5, 0.12, 0.06,
+]
+priv const ER_PROV_FLOOR: [f64; 17] = [
+    0.5, 0.4, 0.4, 0.5, 0.02, 0.5, 0.3, 0.5, 0.3, 0.02, 0.02, 0.4,
+    0.10, 0.5, 0.5, 0.05, 0.02,
+]
+
+/// One labeled item for [[ear_probe_cv]]. `group` prevents take/pitch leakage across folds.
+pub struct EarProbeSample {
+    pub features: Vec<f64>
+    pub is_synth: bool
+    pub group: str
+}
+
+/// Options for [[ear_probe_cv]].
+@derive(Copy, Eq, Show)
+pub struct EarProbeOptions {
+    pub folds: u64 = 5
+    pub include_stereo: bool = true
+    pub max_iter: u64 = 250
+}
+
+/// One ranked discriminating feature (positive weight predicts synth; negative predicts real).
+@derive(std.Json, Eq, Show)
+pub struct EarProbeFeature {
+    pub name: str = ""
+    pub weight: f64 = 0.0
+    pub abs_weight: f64 = 0.0
+}
+
+/// Out-of-fold nested-CV result of the real-vs-synth logistic probe.
+@derive(std.Json, Eq, Show)
+pub struct EarProbeReport {
+    pub valid: bool = false
+    pub reason: str = ""
+    pub n_samples: u64 = 0
+    pub n_real: u64 = 0
+    pub n_synth: u64 = 0
+    pub n_groups: u64 = 0
+    pub folds: u64 = 0
+    pub auc: f64 = -1.0
+    /// Hanley-McNeil (1982) standard error of ROC-AUC.
+    pub auc_se: f64 = 0.0
+    pub balanced_acc: f64 = 0.0
+    pub chosen_lambdas: Vec<f64> = []
+    pub top_features: Vec<EarProbeFeature> = []
+}
+
+/// Empirical or provisional real-vs-real normalization scales (`1.0` = second real take).
+@derive(std.Json, Eq, Show)
+pub struct EarCalib {
+    pub provisional: bool = true
+    pub mode: str = "default"
+    pub pair_count: u64 = 0
+    pub axes: Vec<str> = []
+    pub median: Vec<f64> = []
+    pub spread: Vec<f64> = []
+    pub floor: Vec<f64> = []
+}
+
+/// Provisional defaults before running `ear_calibrate` on real-vs-real takes of an instrument.
+pub fn EarCalib.provisional_for(mode: EarMode) -> EarCalib {
+    let median: Vec<f64> = Vec.with_capacity(EAR_AXES)
+    let spread: Vec<f64> = Vec.with_capacity(EAR_AXES)
+    let floor: Vec<f64> = Vec.with_capacity(EAR_AXES)
+    for i in 0..EAR_AXES {
+        median.push(ER_PROV_MEDIAN[i]); spread.push(ER_PROV_SPREAD[i]); floor.push(ER_PROV_FLOOR[i])
+    }
+    EarCalib { provisional: true, mode: mode.name(), pair_count: 0, axes: ear_axis_names(), median, spread, floor }
+}
+
+pub fn EarCalib.scale(c: EarCalib, axis: u64) -> f64 {
+    let fb_m = if axis < EAR_AXES { ER_PROV_MEDIAN[axis] } else { 1.0 }
+    let fb_f = if axis < EAR_AXES { ER_PROV_FLOOR[axis] } else { 0.05 }
+    let m = if axis < c.median.len() && std.f64.is_finite(c.median[axis]) { c.median[axis] } else { fb_m }
+    let fl = if axis < c.floor.len() && std.f64.is_finite(c.floor[axis]) && c.floor[axis] > 1.0e-6 { c.floor[axis] } else { fb_f }
+    std.num.max(m, fl)
+}
+
+/// Validates mode compatibility, axis count/ordering (accepts v2 12-axis or v3 17-axis JSON),
+/// and strictly positive finite scales.
+pub fn EarCalib.validate(c: EarCalib, mode: EarMode) -> Option<str> {
+    if c.mode != "any" && c.mode != mode.name() {
+        return .Some("mode mismatch: calib is '${c.mode}', expected '${mode.name()}' (or 'any')")
+    }
+    let want = ear_axis_names()
+    let na = c.axes.len()
+    if (na != EAR_AXES && na != EAR_AXES_V2) || c.median.len() != na || c.floor.len() != na {
+        return .Some("expected ${EAR_AXES} (or legacy ${EAR_AXES_V2}) axes/median/floor entries")
+    }
+    if !c.spread.is_empty() && c.spread.len() != na {
+        return .Some("expected ${na} spread entries")
+    }
+    for i in 0..na {
+        if c.axes[i] != want[i] { return .Some("axis ${i} is '${c.axes[i]}', expected '${want[i]}'") }
+        if !std.f64.is_finite(c.median[i]) || !(c.median[i] > 0.0) { return .Some("median[${i}] must be finite and > 0") }
+        if !std.f64.is_finite(c.floor[i]) || !(c.floor[i] > 0.0) { return .Some("floor[${i}] must be finite and > 0") }
+        if !c.spread.is_empty() && (!std.f64.is_finite(c.spread[i]) || c.spread[i] < 0.0) {
+            return .Some("spread[${i}] must be finite and >= 0")
+        }
+    }
+    .None
+}
+
+/// Computes empirical per-axis median and robust spread (`IQR / 1.349`) from valid real-vs-real reports.
+pub fn ear_calibrate_reports(reports: [EarReport], mode: EarMode) -> EarCalib {
+    let base = EarCalib.provisional_for(mode)
+    let cols: Vec<Vec<f64>> = Vec.with_capacity(EAR_AXES)
+    for _ in 0..EAR_AXES { cols.push([]) }
+    let valid_n: u64 = 0
+    let has_v3 = false
+    for r in reports {
+        let na = r.raw_axes.len()
+        if !r.valid || (na != EAR_AXES && na != EAR_AXES_V2) { continue }
+        let .Some(rt) = r.total else { continue }
+        if !std.f64.is_finite(rt) || rt < 0.0 { continue }
+        valid_n += 1
+        if na == EAR_AXES { has_v3 = true }
+        for a in 0..na {
+            if a == 3 && !r.has_pitch { continue }
+            if a == 4 && (!r.has_pitch || !r.ref_psync_valid) { continue }
+            if a == 7 && r.transitions == 0 { continue }
+            if a == 10 && r.space.ref_is_mono { continue }
+            if a == 12 && !r.liveness_valid { continue }
+            if a == 13 && (!r.has_pitch || !r.hf_hnr_valid) { continue }
+            let v = r.raw_axes[a]
+            if std.f64.is_finite(v) && v >= 0.0 { cols[a].push(v) }
+        }
+    }
+    if valid_n == 0 { return base }
+    let median = base.median.clone()
+    let spread = base.spread.clone()
+    for a in 0..EAR_AXES {
+        if cols[a].is_empty() { continue }
+        let col = cols[a].clone()
+        et_sort_f64(mut col)
+        let med = et_quantile_sorted(col.view_of(), 0.50)
+        let q25 = et_quantile_sorted(col.view_of(), 0.25)
+        let q75 = et_quantile_sorted(col.view_of(), 0.75)
+        median[a] = std.num.max(med, base.floor[a])
+        spread[a] = std.num.max((q75 - q25) / 1.349, 0.1 * base.floor[a])
+    }
+    let v3_ok = has_v3 && !cols[14].is_empty() && !cols[15].is_empty() && !cols[16].is_empty()
+    EarCalib {
+        provisional: !v3_ok, mode: mode.name(), pair_count: valid_n,
+        axes: ear_axis_names(), median, spread, floor: base.floor,
+    }
+}
+
+/// Scores paired real-vs-real audio buffers and returns their empirical [[EarCalib]].
+pub fn ear_calibrate(refs: [sounds.AudioBuffer], others: [sounds.AudioBuffer], options: EarOptions) -> EarCalib {
+    let n = std.num.min(refs.len(), others.len())
+    let prov = EarCalib.provisional_for(options.mode)
+    let reps: Vec<EarReport> = Vec.with_capacity(n)
+    for i in 0..n { reps.push(ear_score(refs[i], others[i], options, prov)) }
+    ear_calibrate_reports(reps.view_of(), options.mode)
+}
+
+/// Canonical names of the 62 descriptors returned by [[ear_feature_vec]] (4 stereo features stay last).
+pub fn ear_feature_names() -> Vec<str> {
+    [
+        "oct_20_60", "oct_60_125", "oct_125_250", "oct_250_500", "oct_500_1k",
+        "oct_1_2k", "oct_2_4k", "oct_4_8k", "oct_8_12k", "oct_12_18k",
+        "flat_200_1k", "flat_1_2k", "flat_2_4k", "flat_4_8k", "flat_8_16k",
+        "crest_db", "kurt_log", "rise_log_ms", "slope_db_ms", "hf_tr_db",
+        "flux_sharp_log", "lra_lu", "hnr_db", "res_rel_db", "pitch_sync", "voiced_frac",
+        "mod_0p5hz", "mod_1hz", "mod_2hz", "mod_4hz", "mod_8hz", "mod_16hz", "mod_32hz", "mod_64hz",
+        "roughness", "vib_peakiness", "vib_depth",
+        "xcorr_lag1", "xcorr_lag2", "xcorr_lag4",
+        "erb_lo_mean", "erb_lo_var", "erb_lo_skew", "erb_lo_kurt",
+        "erb_hi_mean", "erb_hi_var", "erb_hi_skew", "erb_hi_kurt",
+        "live_mod_db", "live_drift_db", "live_shim_db", "live_f0_wander_c",
+        "live_pcorr_hf_db", "live_pcorr_lf_db", "hnr_hf_db",
+        "sharpness_acum", "rough_mean", "rough_p90",
+        "stereo_iacc", "stereo_sm_db", "stereo_iacc_e", "stereo_iacc_l",
+    ]
+}
+
+priv fn er_band_avg(v: [f64], ok: [bool], a: u64, b: u64) -> f64 {
+    let s: f64 = 0.0; let c: f64 = 0.0
+    for i in a..b { if i < v.len() && i < ok.len() && ok[i] { s += v[i]; c += 1.0 } }
+    if c > 0.0 { ea_fin(s / c, 0.0) } else { 0.0 }
+}
+
+/// Extracts the 62-dim descriptor vector for `buf`, returning `.None` on invalid/silent/non-finite audio.
+pub fn ear_feature_vec_checked(buf: sounds.AudioBuffer) -> Option<Vec<f64>> {
+    if ea_check_buf(buf, "clip") is .Some(_) { return .None }
+    let rate = sounds.SampleRate.from_hz(buf.sample_rate) catch { sounds.RateError { .. } => return .None }
+    let max_f = rate.frames(20.0)
+    let raw = er_mono_cap(buf, max_f, 1.0)
+    let on = er_onset_frame(raw.view_of(), rate)
+    let rem = if raw.len() > on { raw.len() - on } else { 0 }
+    if rem < 64 { return .None }
+    let x = er_slice_pad(raw.view_of(), on.to_i64(), rem)
+    let spec_hi = 0.48 * rate.hz()
+    let sp = ea_spectrum(x.view_of(), rate.hz(), 20.0, spec_hi)
+    let (_, crest_db, kurt, flux_sharp) = ea_wave_stats(x.view_of(), rate)
+    let (rise_ms, slope_db_ms) = eo_local_rise(x.view_of(), 0, std.num.min(x.len(), rate.frames(0.150)), rate)
+    let hi_hz = std.num.min(16000.0, 0.44 * rate.hz())
+    let hf_tr_db = if hi_hz > 4500.0 && x.len() > rate.frames(0.060) { ea_hf_tr_ratio(x.view_of(), 0, std.num.min(x.len(), rate.frames(0.250)), rate, hi_hz) } else { 0.0 }
+    let lu = sounds.measure_lufs(buf.samples.view_of(), buf.sample_rate)
+    let pt = sounds.track_pitch(x.view_of(), rate, sounds.PitchSpec { min_hz: 30.0, max_hz: 1400.0, hop_ms: 10.0 })
+    let hn = ez_hnr_single(x.view_of(), rate, pt)
+    let tx = ear_texture_stats(sounds.buf_from_mono(rate.hz_u32(), x.view_of()))
+    let st = ear_space_stats(buf)
+    if !tx.valid { return .None }
+
+    let out: Vec<f64> = Vec.with_capacity(EAR_FEATURE_DIM)
+    for b in 0..EAR_OCT_BANDS { out.push(ea_fin(sp.oct_db[b], -72.0)) }
+    for b in 0..EAR_FLAT_BANDS { out.push(ea_fin(sp.flat_db[b], -60.0)) }
+    out.push(ea_fin(crest_db, 0.0))
+    out.push(ea_fin(std.f64.ln(kurt), 0.0))
+    out.push(ea_fin(std.f64.ln(1.0 + rise_ms), 0.0))
+    out.push(ea_fin(slope_db_ms, 0.0))
+    out.push(ea_fin(hf_tr_db, 0.0))
+    out.push(ea_fin(std.f64.ln(1.0 + flux_sharp), 0.0))
+    out.push(ea_fin(lu.lra_lu.to_f64(), 0.0))
+    out.push(if hn.has_pitch { ea_fin(hn.hnr_db, 0.0) } else { 0.0 })
+    out.push(if hn.has_pitch { ea_fin(hn.res_mean_db, -30.0) } else { -30.0 })
+    out.push(if hn.has_pitch { ea_fin(hn.pitch_sync, 0.0) } else { 0.0 })
+    out.push(ea_fin(hn.voiced_frac, 0.0))
+    for m in 0..EAR_MOD_BANDS { out.push(ea_fin(tx.mod_summary[m], 0.0)) }
+    out.push(ea_fin(tx.roughness, 0.0))
+    out.push(ea_fin(tx.vib_peakiness, 0.0))
+    out.push(ea_fin(tx.vib_depth, 0.0))
+    for li in 0..EAR_TEX_LAGS { out.push(ea_fin(tx.cross_mean[li], 0.0)) }
+    out.push(er_band_avg(tx.mean.view_of(), tx.band_ok.view_of(), 0, 14))
+    out.push(er_band_avg(tx.var_norm.view_of(), tx.band_ok.view_of(), 0, 14))
+    out.push(er_band_avg(tx.skew.view_of(), tx.band_ok.view_of(), 0, 14))
+    out.push(er_band_avg(tx.kurt_log.view_of(), tx.band_ok.view_of(), 0, 14))
+    out.push(er_band_avg(tx.mean.view_of(), tx.band_ok.view_of(), 14, 28))
+    out.push(er_band_avg(tx.var_norm.view_of(), tx.band_ok.view_of(), 14, 28))
+    out.push(er_band_avg(tx.skew.view_of(), tx.band_ok.view_of(), 14, 28))
+    out.push(er_band_avg(tx.kurt_log.view_of(), tx.band_ok.view_of(), 14, 28))
+    let lv = if hn.has_pitch { epy_liveness(x.view_of(), rate, pt, spec_hi) } else { EarLiveness {} }
+    let psy = epy_psycho_single(x.view_of(), rate, 20.0, spec_hi)
+    out.push(if lv.valid { ea_fin(lv.partial_mod_db, 0.0) } else { 0.0 })
+    out.push(if lv.valid { ea_fin(lv.partial_drift_db, 0.0) } else { 0.0 })
+    out.push(if lv.valid { ea_fin(lv.partial_shimmer_db, 0.0) } else { 0.0 })
+    out.push(if lv.valid { ea_fin(lv.f0_wander_cents, 0.0) } else { 0.0 })
+    out.push(if lv.hf_valid { ea_fin(lv.period_corr_hf_db, 0.0) } else { 0.0 })
+    out.push(if lv.lf_valid { ea_fin(lv.period_corr_lf_db, 0.0) } else { 0.0 })
+    out.push(if hn.has_pitch { ea_fin(hn.hf_hnr_db, 0.0) } else { 0.0 })
+    out.push(ea_fin(psy.sharpness_acum, 0.0))
+    out.push(ea_fin(psy.rough_mean, 0.0))
+    out.push(ea_fin(psy.rough_p90, 0.0))
+    if st.valid && !st.is_mono {
+        out.push(ea_fin(st.iacc, 1.0))
+        out.push(sounds.clamp_f64(ea_fin(st.side_mid_db, -60.0), -60.0, 20.0))
+        out.push(ea_fin(st.iacc_early, 1.0))
+        out.push(ea_fin(st.iacc_late, 1.0))
+    } else {
+        out.push(1.0); out.push(-60.0); out.push(1.0); out.push(1.0)
+    }
+    .Some(out)
+}
+
+/// Extracts the 62-dim descriptor vector for `buf` (empty `Vec` if invalid/silent).
+pub fn ear_feature_vec(buf: sounds.AudioBuffer) -> Vec<f64> {
+    ear_feature_vec_checked(buf) ?? []
+}
+
+priv fn er_sigmoid(z: f64) -> f64 {
+    if z >= 0.0 {
+        let e = std.f64.exp(-z)
+        1.0 / (1.0 + e)
+    } else {
+        let e = std.f64.exp(z)
+        e / (1.0 + e)
+    }
+}
+
+priv fn er_log1p_exp(z: f64) -> f64 {
+    if z > 30.0 { z } else if z < -30.0 { std.f64.exp(z) } else { std.f64.ln(1.0 + std.f64.exp(z)) }
+}
+
+priv fn er_fit_zscore(samples: [EarProbeSample], idx: [u64], d: u64) -> (Vec<f64>, Vec<f64>) {
+    let mu: Vec<f64> = Vec.filled(d, 0.0)
+    let sd: Vec<f64> = Vec.filled(d, 1.0)
+    let n = idx.len()
+    if n == 0 { return (mu, sd) }
+    let inv = 1.0 / n.to_f64()
+    for i in idx {
+        let f = samples[i].features.view_of()
+        for j in 0..d { mu[j] += ea_fin(f[j], 0.0) }
+    }
+    for j in 0..d { mu[j] *= inv }
+    let v: Vec<f64> = Vec.filled(d, 0.0)
+    for i in idx {
+        let f = samples[i].features.view_of()
+        for j in 0..d { let df = ea_fin(f[j], 0.0) - mu[j]; v[j] += df * df }
+    }
+    for j in 0..d {
+        let s = std.f64.sqrt(v[j] * inv)
+        sd[j] = if s > 1.0e-8 { s } else { 1.0 }
+    }
+    (mu, sd)
+}
+
+priv fn er_loss_grad(
+    x: [f64], y: [f64], n: u64, d: u64, w: [f64], b: f64, reg: f64, mut gw: Vec<f64>,
+) -> (f64, f64) {
+    for j in 0..d { gw[j] = reg * w[j] }
+    let gb: f64 = 0.0
+    let loss: f64 = 0.0
+    let inv = 1.0 / n.to_f64()
+    for i in 0..n {
+        let row = i * d
+        let z = b
+        for j in 0..d { z += w[j] * x[row + j] }
+        let yi = y[i] // -1 or +1
+        loss += er_log1p_exp(-yi * z)
+        let g = (-yi * er_sigmoid(-yi * z)) * inv
+        gb += g
+        for j in 0..d { gw[j] += g * x[row + j] }
+    }
+    loss *= inv
+    let w2: f64 = 0.0
+    for j in 0..d { w2 += w[j] * w[j] }
+    (loss + 0.5 * reg * w2, gb)
+}
+
+/// Deterministic L2-regularized logistic regression via Barzilai-Borwein + Armijo backtracking.
+priv fn er_fit_logreg(
+    samples: [EarProbeSample], idx: [u64], mu: [f64], sd: [f64], d: u64, lambda: f64, max_iter: u64,
+) -> (Vec<f64>, f64) {
+    let n = idx.len()
+    let w: Vec<f64> = Vec.filled(d, 0.0)
+    if n == 0 { return (w, 0.0) }
+    let x: Vec<f64> = Vec.with_capacity(n * d)
+    let y: Vec<f64> = Vec.with_capacity(n)
+    for i in idx {
+        let f = samples[i].features.view_of()
+        for j in 0..d { x.push(sounds.clamp_f64((ea_fin(f[j], 0.0) - mu[j]) / sd[j], -10.0, 10.0)) }
+        y.push(if samples[i].is_synth { 1.0 } else { -1.0 })
+    }
+    let reg = lambda / n.to_f64()
+    let b: f64 = 0.0
+    let gw: Vec<f64> = Vec.filled(d, 0.0)
+    let gw_new: Vec<f64> = Vec.filled(d, 0.0)
+    let w_try: Vec<f64> = Vec.filled(d, 0.0)
+    let (loss, gb) = er_loss_grad(x.view_of(), y.view_of(), n, d, w.view_of(), b, reg, mut gw)
+    let step: f64 = 1.0
+    for _ in 0..max_iter {
+        let g2 = gb * gb
+        for j in 0..d { g2 += gw[j] * gw[j] }
+        if g2 < 1.0e-12 { break }
+        let alpha = sounds.clamp_f64(step, 1.0e-5, 50.0)
+        let accepted = false
+        let new_loss = loss; let new_gb = gb; let b_try = b
+        for _ in 0..24 {
+            for j in 0..d { w_try[j] = w[j] - alpha * gw[j] }
+            b_try = b - alpha * gb
+            let (lt, gbt) = er_loss_grad(x.view_of(), y.view_of(), n, d, w_try.view_of(), b_try, reg, mut gw_new)
+            if std.f64.is_finite(lt) && lt <= loss - 1.0e-4 * alpha * g2 {
+                new_loss = lt; new_gb = gbt; accepted = true; break
+            }
+            alpha *= 0.5
+        }
+        if !accepted { break }
+        let sy = (b_try - b) * (new_gb - gb)
+        let ss = (b_try - b) * (b_try - b)
+        for j in 0..d {
+            let sj = w_try[j] - w[j]; let yj = gw_new[j] - gw[j]
+            sy += sj * yj; ss += sj * sj
+            w[j] = w_try[j]; gw[j] = gw_new[j]
+        }
+        b = b_try; gb = new_gb; loss = new_loss
+        step = if sy > 1.0e-14 { ss / sy } else { alpha * 1.5 }
+    }
+    (w, b)
+}
+
+priv fn er_predict_one(f: [f64], mu: [f64], sd: [f64], w: [f64], b: f64, d: u64) -> f64 {
+    let z = b
+    for j in 0..d { z += w[j] * sounds.clamp_f64((ea_fin(f[j], 0.0) - mu[j]) / sd[j], -10.0, 10.0) }
+    er_sigmoid(z)
+}
+
+/// Deterministically assigns groups in `idx` to `k` stratified folds (sorted group names, zero leakage).
+priv fn er_group_folds(samples: [EarProbeSample], idx: [u64], k: u64) -> (Vec<u64>, u64) {
+    let names: Vec<str> = []
+    let pos_c: Vec<u64> = []; let neg_c: Vec<u64> = []
+    for i in idx {
+        let g = samples[i].group
+        let found = names.len()
+        for gi in 0..names.len() { if names[gi] == g { found = gi; break } }
+        if found == names.len() { names.push(g.clone()); pos_c.push(0); neg_c.push(0) }
+        if samples[i].is_synth { pos_c[found] += 1 } else { neg_c[found] += 1 }
+    }
+    let ng = names.len()
+    let order: Vec<u64> = Vec.with_capacity(ng)
+    for gi in 0..ng { order.push(gi) }
+    // Sort by (majority_class, name) for deterministic stratification.
+    for i in 1..ng {
+        let key = order[i]; let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            let pk = if pos_c[key] > neg_c[key] { 1u8 } else { 0u8 }
+            let pp = if pos_c[prev] > neg_c[prev] { 1u8 } else { 0u8 }
+            if pp > pk || (pp == pk && names[prev] > names[key]) { order[j] = prev; j -= 1 } else { break }
+        }
+        order[j] = key
+    }
+    let kf = std.num.max(2u64, std.num.min(k, ng))
+    let g_fold: Vec<u64> = Vec.filled(ng, 0)
+    for r in 0..ng { g_fold[order[r]] = r % kf }
+    let out: Vec<u64> = Vec.with_capacity(idx.len())
+    for i in idx {
+        let g = samples[i].group
+        let fl: u64 = 0
+        for gi in 0..ng { if names[gi] == g { fl = g_fold[gi]; break } }
+        out.push(fl)
+    }
+    (out, ng)
+}
+
+/// Exact Mann-Whitney U ROC-AUC (ties = 0.5) and Hanley-McNeil (1982) standard error.
+priv fn er_roc_auc(probs: [f64], labels: [bool]) -> (f64, f64) {
+    let pos: Vec<f64> = []; let neg: Vec<f64> = []
+    for i in 0..probs.len() {
+        if labels[i] { pos.push(probs[i]) } else { neg.push(probs[i]) }
+    }
+    let np = pos.len(); let nn = neg.len()
+    if np == 0 || nn == 0 { return (-1.0, 0.0) }
+    et_sort_f64(mut pos); et_sort_f64(mut neg)
+    let u: f64 = 0.0; let j_lt: u64 = 0; let j_le: u64 = 0
+    for p in pos {
+        while j_lt < nn && neg[j_lt] < p { j_lt += 1 }
+        if j_le < j_lt { j_le = j_lt }
+        while j_le < nn && neg[j_le] <= p { j_le += 1 }
+        u += j_lt.to_f64() + 0.5 * (j_le - j_lt).to_f64()
+    }
+    let nf = np.to_f64(); let mf = nn.to_f64()
+    let a = sounds.clamp_f64(u / (nf * mf), 0.0, 1.0)
+    let q1 = a / (2.0 - a)
+    let q2 = 2.0 * a * a / (1.0 + a)
+    let var = (a * (1.0 - a) + (nf - 1.0) * (q1 - a * a) + (mf - 1.0) * (q2 - a * a)) / (nf * mf)
+    (a, std.f64.sqrt(std.num.max(0.0, var)))
+}
+
+/// Runs group-aware nested k-fold CV L2 logistic regression on `samples`.
+/// Z-score scaling and `lambda` selection (`[0.1, 1, 10, 100]`) happen strictly inside each training fold.
+pub fn ear_probe_cv(samples: [EarProbeSample], names: [str], options: EarProbeOptions) -> EarProbeReport {
+    let n = samples.len()
+    if n < 6 { return EarProbeReport { reason: "need at least 6 samples" } }
+    let raw_d = samples[0].features.len()
+    if raw_d == 0 { return EarProbeReport { reason: "empty feature vector" } }
+    let d = if !options.include_stereo && raw_d == EAR_FEATURE_DIM { EAR_FEATURE_DIM - 4 } else { raw_d }
+    let n_real: u64 = 0; let n_syn: u64 = 0
+    for s in samples {
+        if s.features.len() != raw_d { return EarProbeReport { reason: "inconsistent feature lengths" } }
+        if s.is_synth { n_syn += 1 } else { n_real += 1 }
+    }
+    if n_real < 2 || n_syn < 2 { return EarProbeReport { reason: "need at least 2 real and 2 synth samples" } }
+    let all_idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { all_idx.push(i) }
+    let (ofold, n_groups) = er_group_folds(samples, all_idx.view_of(), std.num.max(2u64, options.folds))
+    if n_groups < 2 { return EarProbeReport { reason: "need at least 2 distinct groups" } }
+    let k = std.num.min(std.num.max(2u64, options.folds), n_groups)
+
+    let oof: Vec<f64> = Vec.filled(n, 0.5)
+    let labels: Vec<bool> = Vec.with_capacity(n)
+    for s in samples { labels.push(s.is_synth) }
+    let w_avg: Vec<f64> = Vec.filled(d, 0.0)
+    let chosen: Vec<f64> = []
+    let used_folds: f64 = 0.0
+
+    for f in 0..k {
+        let tr: Vec<u64> = []; let va: Vec<u64> = []
+        for i in 0..n { if ofold[i] == f { va.push(i) } else { tr.push(i) } }
+        if tr.is_empty() || va.is_empty() { continue }
+        let tr_pos = false; let tr_neg = false
+        for ti in tr { if samples[ti].is_synth { tr_pos = true } else { tr_neg = true } }
+        if !tr_pos || !tr_neg {
+            return EarProbeReport { reason: "outer training fold ${f} contains only one class (add more groups per class or reduce --folds)" }
+        }
+        // Inner group-aware CV to choose lambda strictly inside `tr`.
+        let (ifold, in_groups) = er_group_folds(samples, tr.view_of(), 3)
+        let best_lam = 1.0
+        if in_groups >= 2 {
+            let ki = std.num.min(3u64, in_groups)
+            let best_ll = 1.0e30
+            for li in 0..4 {
+                let lam = ER_LAMBDAS[li]
+                let ll: f64 = 0.0; let lc: f64 = 0.0
+                for inf in 0..ki {
+                    let itr: Vec<u64> = []; let iva: Vec<u64> = []
+                    for ti in 0..tr.len() { if ifold[ti] == inf { iva.push(tr[ti]) } else { itr.push(tr[ti]) } }
+                    if itr.is_empty() || iva.is_empty() { continue }
+                    let ip = false; let ineg = false
+                    for ii in itr { if samples[ii].is_synth { ip = true } else { ineg = true } }
+                    if !ip || !ineg { continue }
+                    let (imu, isd) = er_fit_zscore(samples, itr.view_of(), d)
+                    let (iw, ib) = er_fit_logreg(samples, itr.view_of(), imu.view_of(), isd.view_of(), d, lam, options.max_iter)
+                    for vi in iva {
+                        let p = sounds.clamp_f64(er_predict_one(samples[vi].features.view_of(), imu.view_of(), isd.view_of(), iw.view_of(), ib, d), 1.0e-7, 1.0 - 1.0e-7)
+                        ll += if samples[vi].is_synth { -std.f64.ln(p) } else { -std.f64.ln(1.0 - p) }
+                        lc += 1.0
+                    }
+                }
+                if lc > 0.0 && ll / lc < best_ll { best_ll = ll / lc; best_lam = lam }
+            }
+        }
+        chosen.push(best_lam)
+        let (mu, sd) = er_fit_zscore(samples, tr.view_of(), d)
+        let (w, b) = er_fit_logreg(samples, tr.view_of(), mu.view_of(), sd.view_of(), d, best_lam, options.max_iter)
+        for vi in va { oof[vi] = er_predict_one(samples[vi].features.view_of(), mu.view_of(), sd.view_of(), w.view_of(), b, d) }
+        for j in 0..d { w_avg[j] += w[j] }
+        used_folds += 1.0
+    }
+    if used_folds > 0.0 { for j in 0..d { w_avg[j] /= used_folds } }
+    let (auc, auc_se) = er_roc_auc(oof.view_of(), labels.view_of())
+    let tp: f64 = 0.0; let tn: f64 = 0.0
+    for i in 0..n {
+        let pred = oof[i] >= 0.5
+        if labels[i] && pred { tp += 1.0 }
+        if !labels[i] && !pred { tn += 1.0 }
+    }
+    let bal_acc = 0.5 * (tp / n_syn.to_f64() + tn / n_real.to_f64())
+
+    let idx_f: Vec<u64> = Vec.with_capacity(d)
+    for j in 0..d { idx_f.push(j) }
+    for i in 1..d {
+        let key = idx_f[i]; let j = i
+        while j > 0 && w_avg[idx_f[j - 1]].abs() < w_avg[key].abs() { idx_f[j] = idx_f[j - 1]; j -= 1 }
+        idx_f[j] = key
+    }
+    let top_k = std.num.min(5u64, d)
+    let top: Vec<EarProbeFeature> = Vec.with_capacity(top_k)
+    for i in 0..top_k {
+        let j = idx_f[i]
+        let nm = if j < names.len() { names[j].clone() } else { "f${j}" }
+        top.push(EarProbeFeature { name: nm, weight: w_avg[j], abs_weight: w_avg[j].abs() })
+    }
+    EarProbeReport {
+        valid: true, reason: "", n_samples: n, n_real, n_synth: n_syn, n_groups, folds: k,
+        auc, auc_se, balanced_acc: bal_acc, chosen_lambdas: chosen, top_features: top,
+    }
+}
+
+priv fn er_kweight_active_db(buf: sounds.AudioBuffer, rate: sounds.SampleRate, max_frames: u64) -> f64 {
+    let n = std.num.min(buf.frames(), max_frames)
+    let hop = std.num.max(1u64, rate.frames(0.010))
+    let kw = sounds.RateKWeight.new()
+    kw.prepare(rate)
+    let ps: Vec<f64> = []
+    let pk: f64 = 0.0
+    let pos: u64 = 0
+    while pos < n {
+        let end = std.num.min(n, pos + hop)
+        let s: f64 = 0.0
+        for i in pos..end { s += kw.step_power(buf.samples[i * 2], buf.samples[i * 2 + 1]).to_f64() }
+        let p = s / (end - pos).to_f64()
+        if p > pk { pk = p }
+        ps.push(p)
+        pos = end
+    }
+    if pk < 1.0e-14 { return -120.0 }
+    let gate = pk * 1.0e-4 // -40 dB
+    let acc: f64 = 0.0; let cnt: f64 = 0.0
+    for p in ps { if p >= gate { acc += p; cnt += 1.0 } }
+    let m = if cnt > 0.0 { acc / cnt } else { pk }
+    10.0 * std.f64.log10(std.num.max(1.0e-14, m))
+}
+
+priv fn er_mono_cap(buf: sounds.AudioBuffer, max_frames: u64, gain: f64) -> Vec<f32> {
+    let n = std.num.min(buf.frames(), max_frames)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let m = 0.5 * (buf.samples[i * 2].to_f64() + buf.samples[i * 2 + 1].to_f64()) * gain
+        out.push(m.to_f32())
+    }
+    out
+}
+
+priv fn er_onset_frame(x: [f32], rate: sounds.SampleRate) -> u64 {
+    let n = x.len()
+    let step = std.num.max(1u64, rate.frames(0.0005))
+    let nb = n / step
+    if nb == 0 { return 0 }
+    let pk: f64 = 0.0
+    let env: Vec<f64> = Vec.with_capacity(nb)
+    for b in 0..nb {
+        let a = b * step; let e = a + step; let sq: f64 = 0.0
+        for i in a..e { let v = x[i].to_f64(); sq += v * v }
+        let r = std.f64.sqrt(sq / step.to_f64())
+        if r > pk { pk = r }
+        env.push(r)
+    }
+    let th = pk * 0.03162 // -30 dB
+    let pre = rate.frames(0.002)
+    for b in 0..nb {
+        if env[b] >= th {
+            let f = b * step
+            return if f > pre { f - pre } else { 0 }
+        }
+    }
+    0
+}
+
+priv fn er_phrase_lag(r: [f32], s: [f32], rate: sounds.SampleRate, max_ms: f64) -> i64 {
+    let step = std.num.max(1u64, rate.frames(0.0005))
+    let nr = r.len() / step; let ns = s.len() / step
+    let n = std.num.min(nr, ns)
+    if n < 16 { return 0 }
+    let er: Vec<f64> = Vec.with_capacity(n); let es: Vec<f64> = Vec.with_capacity(n)
+    for b in 0..n {
+        let a = b * step; let sr2: f64 = 0.0; let ss2: f64 = 0.0
+        for i in a..(a + step) {
+            let vr = r[i].to_f64(); let vs = s[i].to_f64()
+            sr2 += vr * vr; ss2 += vs * vs
+        }
+        er.push(std.f64.sqrt(sr2)); es.push(std.f64.sqrt(ss2))
+    }
+    let ni = n.to_i64()
+    if ni <= 1 { return 0 }
+    let ml = std.num.clamp(std.f64.round(max_ms / 0.5).to_i64(), 0i64, ni - 1)
+    let best_l: i64 = 0; let best_c: f64 = -1.0
+    for li in 0..(ml * 2 + 1).to_u64() {
+        let lag = li.to_i64() - ml
+        let i0 = if lag < 0 { -lag } else { 0 }
+        let i1 = if lag > 0 { ni - lag } else { ni }
+        if i1 <= i0 || i0 < 0 { continue }
+        let c: f64 = 0.0
+        for i in i0.to_u64()..i1.to_u64() { c += er[i] * es[(i.to_i64() + lag).to_u64()] }
+        if c > best_c { best_c = c; best_l = lag }
+    }
+    best_l * step.to_i64()
+}
+
+priv fn er_slice_pad(x: [f32], start: i64, len: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(len, 0.0)
+    let xn = x.len().to_i64()
+    for i in 0..len {
+        let j = start + i.to_i64()
+        if j >= 0 && j < xn { out[i] = x[j.to_u64()] }
+    }
+    out
+}
+

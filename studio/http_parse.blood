@@ -1,0 +1,586 @@
+/// Pure HTTP/1.1 request parsing, `Host`/`Origin` validation, `media_path` sanitization,
+/// byte-range parsing, and response header formatting.
+namespace sounds_studio
+
+pub const HP_MAX_HEAD: u64 = 16_384
+pub const HP_MAX_JSON: u64 = 65_536
+pub const HP_MAX_WAV: u64 = 134_217_728
+
+priv const HP_CSP: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; worker-src 'self' blob:"
+
+/// Errors raised while parsing or validating an HTTP/1.1 request.
+@derive(Copy, Eq, Show)
+pub enum HttpError {
+    BadRequest
+    Forbidden
+    NotFound
+    MethodNotAllowed
+    LengthRequired
+    TooLarge
+    HeadTooLarge
+    Unsupported
+    BadRange
+    Timeout
+    ClientGone
+}
+
+/// One key/value pair for HTTP headers or query parameters.
+@derive(Eq, Show)
+pub struct TextPair {
+    pub name: str
+    pub value: str
+}
+
+/// Parsed HTTP/1.1 request head.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub query: Vec<TextPair>
+    pub headers: Vec<TextPair>
+    pub content_length: u64
+    pub has_content_length: bool = false
+    pub expect_continue: bool = false
+}
+
+/// Resolved byte range for a file response.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub len: u64
+    pub partial: bool
+}
+
+/// Body mode for an outgoing HTTP response.
+priv enum HpBody {
+    Empty
+    Bytes(Vec<u8>)
+    File { path: str, start: u64, len: u64 }
+}
+
+/// Outgoing HTTP/1.1 response returned by the router.
+priv struct HpResponse {
+    status: u16
+    content_type: str
+    extra_headers: Vec<TextPair> = []
+    body: HpBody = .Empty
+    content_length: u64 = 0
+    drain_upload: bool = false
+}
+
+priv fn hp_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+@derive(Copy, Eq)
+priv enum HpPlusMode { KeepPlus, PlusAsSpace }
+
+/// Decodes `%XX` escapes exactly once. Rejects truncated/invalid `%` and `%00`.
+priv fn hp_percent_decode(s: str, mode: HpPlusMode) -> str fails { HttpError } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= n { fail .BadRequest }
+            let .Some(hi) = hp_hex_val(s.byte(i + 1)) else { fail .BadRequest }
+            let .Some(lo) = hp_hex_val(s.byte(i + 2)) else { fail .BadRequest }
+            let v = (hi << 4) | lo
+            if v == 0u8 { fail .Forbidden }
+            out.push_byte(v)
+            i = i + 3
+        } else if b == '+' && mode == .PlusAsSpace {
+            out.push_byte(' ')
+            i = i + 1
+        } else {
+            if b == 0u8 { fail .Forbidden }
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.into_str() catch { std.Malformed { .. } => fail .BadRequest }
+}
+
+priv fn hp_parse_query(qs: str) -> Vec<TextPair> fails { HttpError } {
+    let out: Vec<TextPair> = []
+    if qs.is_empty() { return out }
+    let parts = qs.split("&")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() { continue }
+        let kv = try {
+            part.split_once("=")?
+        } catch {
+            std.NotFound {} => std.text.Pair { before: part.clone(), after: "" },
+        }
+        let k = hp_percent_decode(kv.before, .PlusAsSpace)?
+        let v = hp_percent_decode(kv.after, .PlusAsSpace)?
+        out.push(TextPair { name: k, value: v })
+    }
+    out
+}
+
+priv fn hp_header(req: HttpRequest, name_lower: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name_lower) {
+            return .Some(req.headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn hp_query(req: HttpRequest, name: str) -> Option<str> {
+    for i in 0..req.query.len() {
+        if req.query[i].name == name {
+            return .Some(req.query[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Finds the end index (exclusive, right after `\r\n\r\n`) of the HTTP header block.
+priv fn hp_find_head_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn hp_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parses an HTTP/1.1 request head (bytes up to and optionally including `\r\n\r\n`).
+pub fn parse_request_head(raw: [u8]) -> HttpRequest fails { HttpError } {
+    if raw.len() > HP_MAX_HEAD { fail .HeadTooLarge }
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail .BadRequest
+    }
+    let lines = text.split("\r\n")
+    if lines.is_empty() { fail .BadRequest }
+    let req_line = lines[0].clone()
+    let parts = req_line.split(" ")
+    if parts.len() != 3 { fail .BadRequest }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    if method.is_empty() || !target.starts_with("/") { fail .BadRequest }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" { fail .BadRequest }
+
+    let pq = try {
+        target.split_once("?")?
+    } catch {
+        std.NotFound {} => std.text.Pair { before: target.clone(), after: "" },
+    }
+    let req_path = pq.before.clone()
+    let query = hp_parse_query(pq.after)?
+
+    let headers: Vec<TextPair> = []
+    let content_length: u64 = 0
+    let has_cl = false
+    let expect_continue = false
+    let has_host = false
+    let has_origin = false
+    let has_sfs = false
+    let has_xss = false
+
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() { break }
+        if line.byte(0) == ' ' || line.byte(0) == '\t' { fail .BadRequest }
+        let kv = line.split_once(":") catch {
+            std.NotFound {} => fail .BadRequest
+        }
+        let hname = kv.before.trim()
+        if hname.is_empty() || hname.len() != kv.before.len() { fail .BadRequest }
+        let hval = kv.after.trim()
+        if std.text.eq_ignore_ascii_case(hname, "transfer-encoding") {
+            fail .BadRequest
+        }
+        if std.text.eq_ignore_ascii_case(hname, "content-length") {
+            if has_cl { fail .BadRequest }
+            if !hp_all_digits(hval) { fail .BadRequest }
+            let n = std.num.parse_u64(hval) catch {
+                std.Malformed { .. } => fail .BadRequest
+                std.Overflow {} => fail .TooLarge
+            }
+            content_length = n
+            has_cl = true
+        }
+        if std.text.eq_ignore_ascii_case(hname, "host") {
+            if has_host { fail .BadRequest }
+            has_host = true
+        }
+        if std.text.eq_ignore_ascii_case(hname, "origin") {
+            if has_origin { fail .BadRequest }
+            has_origin = true
+        }
+        if std.text.eq_ignore_ascii_case(hname, "sec-fetch-site") {
+            if has_sfs { fail .BadRequest }
+            has_sfs = true
+        }
+        if std.text.eq_ignore_ascii_case(hname, "x-sounds-studio") {
+            if has_xss { fail .BadRequest }
+            has_xss = true
+        }
+        if std.text.eq_ignore_ascii_case(hname, "expect") {
+            if std.text.eq_ignore_ascii_case(hval, "100-continue") {
+                expect_continue = true
+            } else {
+                fail .BadRequest
+            }
+        }
+        headers.push(TextPair { name: hname.lower(), value: hval })
+    }
+
+    if version == "HTTP/1.1" && !has_host {
+        fail .BadRequest
+    }
+    HttpRequest {
+        method,
+        path: req_path,
+        query,
+        headers,
+        content_length,
+        has_content_length: has_cl,
+        expect_continue,
+    }
+}
+
+priv fn hp_extract_origin_host(origin: str) -> Option<str> {
+    let start: u64 = if origin.starts_with("https://") {
+        8
+    } else if origin.starts_with("http://") {
+        7
+    } else {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(origin.len() - start)
+    for i in start..origin.len() {
+        let b = origin.byte(i)
+        if b == '/' || b == '?' || b == '#' { break }
+        out.push_byte(b)
+    }
+    if out.is_empty() { return .None }
+    try { .Some(out.into_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn hp_in_allowed(val: str, allowed: [str]) -> bool {
+    for i in 0..allowed.len() {
+        if std.text.eq_ignore_ascii_case(val, allowed[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks `Host`, and for mutating methods (`POST`/`DELETE`/`PUT`/`PATCH`) requires positive
+/// same-origin evidence: a matching `Origin` (http or https), `Sec-Fetch-Site: same-origin`,
+/// or `X-Sounds-Studio: 1`. Any disallowed `Origin` or cross-site/same-site `Sec-Fetch-Site`
+/// is always rejected, even when `X-Sounds-Studio: 1` is present.
+pub fn host_allowed(req: HttpRequest, port: u16, allowed: [str]) -> bool {
+    let .Some(host_raw) = hp_header(req, "host") else { return false }
+    let host = host_raw.trim()
+    let ok_host = std.text.eq_ignore_ascii_case(host, "127.0.0.1:${port}")
+        || std.text.eq_ignore_ascii_case(host, "localhost:${port}")
+        || std.text.eq_ignore_ascii_case(host, "127.0.0.1")
+        || std.text.eq_ignore_ascii_case(host, "localhost")
+        || hp_in_allowed(host, allowed)
+    if !ok_host { return false }
+
+    let mutating = req.method == "POST" || req.method == "DELETE"
+        || req.method == "PUT" || req.method == "PATCH"
+    if mutating {
+        let has_proof = false
+        if hp_header(req, "origin") is .Some(orig) {
+            let .Some(ohost) = hp_extract_origin_host(orig.trim()) else { return false }
+            let ok_orig = std.text.eq_ignore_ascii_case(ohost, host) || hp_in_allowed(ohost, allowed)
+            if !ok_orig { return false }
+            has_proof = true
+        }
+        if hp_header(req, "sec-fetch-site") is .Some(sfs) {
+            let v = sfs.trim().lower()
+            if v == "same-origin" {
+                has_proof = true
+            } else if v != "none" {
+                return false
+            }
+        }
+        if hp_header(req, "x-sounds-studio") is .Some(xs) {
+            if xs.trim() == "1" {
+                has_proof = true
+            }
+        }
+        if !has_proof { return false }
+    }
+    true
+}
+
+priv fn hp_valid_seg_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn hp_valid_seg_char(b: u8) -> bool {
+    hp_valid_seg_start(b) || b == '.'
+}
+
+priv fn hp_valid_media_seg(seg: str) -> bool {
+    let n = seg.len()
+    if n == 0 || n > 64 { return false }
+    if !hp_valid_seg_start(seg.byte(0)) { return false }
+    for i in 1..n {
+        if !hp_valid_seg_char(seg.byte(i)) { return false }
+    }
+    true
+}
+
+/// Decodes `%XX` once and validates a relative media path (1..=6 segments, safe chars,
+/// allowed extension `.wav`/`.png`/`.json`/`.blood`, never `manifest.json`/`project.json`/`inbox.jsonl`).
+pub fn media_path(url_path: str) -> str fails { HttpError } {
+    if url_path.is_empty() { fail .Forbidden }
+    let decoded = hp_percent_decode(url_path, .KeepPlus) catch {
+        _ => fail .Forbidden
+    }
+    if decoded.starts_with("/") || decoded.ends_with("/") || decoded.contains("\\") {
+        fail .Forbidden
+    }
+    let segs = decoded.split("/")
+    if segs.is_empty() || segs.len() > 6 { fail .Forbidden }
+    for i in 0..segs.len() {
+        if !hp_valid_media_seg(segs[i]) { fail .Forbidden }
+    }
+    let leaf = segs[segs.len() - 1].lower()
+    if leaf == "manifest.json" || leaf == "project.json" || leaf == "inbox.jsonl" {
+        fail .Forbidden
+    }
+    let ok_ext = leaf.ends_with(".wav") || leaf.ends_with(".png")
+        || leaf.ends_with(".json") || leaf.ends_with(".blood")
+    if !ok_ext { fail .Forbidden }
+    decoded
+}
+
+/// Parses a single HTTP `Range: bytes=...` header against `total` bytes.
+/// Multiple ranges (containing `,`) return the full file (`partial: false`).
+pub fn parse_range(header: str, total: u64) -> ByteRange fails { HttpError } {
+    let h = header.trim()
+    if !h.starts_with("bytes=") { fail .BadRange }
+    let sb = std.bytes.Bytes.with_capacity(h.len() - 6)
+    for i in 6..h.len() { sb.push_byte(h.byte(i)) }
+    let spec_raw = sb.into_str() catch { std.Malformed { .. } => fail .BadRange }
+    let spec = spec_raw.trim()
+    if spec.contains(",") {
+        return ByteRange { start: 0, len: total, partial: false }
+    }
+    let pair = spec.split_once("-") catch {
+        std.NotFound {} => fail .BadRange
+    }
+    let a = pair.before.trim()
+    let b = pair.after.trim()
+    if total == 0 { fail .BadRange }
+    if a.is_empty() {
+        // Suffix range `-n`
+        if !hp_all_digits(b) { fail .BadRange }
+        let n = std.num.parse_u64(b) catch { _ => fail .BadRange }
+        if n == 0 { fail .BadRange }
+        let take = if n > total { total } else { n }
+        return ByteRange { start: total - take, len: take, partial: true }
+    }
+    if !hp_all_digits(a) { fail .BadRange }
+    let start = std.num.parse_u64(a) catch { _ => fail .BadRange }
+    if start >= total { fail .BadRange }
+    if b.is_empty() {
+        return ByteRange { start, len: total - start, partial: true }
+    }
+    if !hp_all_digits(b) { fail .BadRange }
+    let end_raw = std.num.parse_u64(b) catch { _ => fail .BadRange }
+    if end_raw < start { fail .BadRange }
+    let end = if end_raw >= total { total - 1 } else { end_raw }
+    ByteRange { start, len: end - start + 1, partial: true }
+}
+
+priv fn hp_is_upload_req(req: HttpRequest) -> bool {
+    if req.method != "POST" { return false }
+    if !req.path.starts_with("/api/projects/") { return false }
+    let segs = req.path.split("/")
+    // ["", "api", "projects", ":id", "takes"]
+    segs.len() == 5 && segs[1] == "api" && segs[2] == "projects" && segs[4] == "takes"
+}
+
+priv fn hp_is_wav_content_type(ct_raw: str) -> bool {
+    let ct = ct_raw.trim().lower()
+    let base = try { ct.split_once(";")?.before.trim() } catch { std.NotFound {} => ct }
+    base == "audio/wav" || base == "audio/x-wav" || base == "audio/wave"
+}
+
+priv fn hp_content_type(file_path: str) -> str {
+    let lo = file_path.lower()
+    if lo.ends_with(".html") { "text/html; charset=utf-8" }
+    else if lo.ends_with(".css") { "text/css; charset=utf-8" }
+    else if lo.ends_with(".js") { "text/javascript; charset=utf-8" }
+    else if lo.ends_with(".woff2") { "font/woff2" }
+    else if lo.ends_with(".wav") { "audio/wav" }
+    else if lo.ends_with(".png") { "image/png" }
+    else if lo.ends_with(".json") { "application/json; charset=utf-8" }
+    else if lo.ends_with(".blood") { "text/plain; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+priv fn hp_status_text(code: u16) -> str {
+    if code == 200u16 { "OK" }
+    else if code == 201u16 { "Created" }
+    else if code == 202u16 { "Accepted" }
+    else if code == 206u16 { "Partial Content" }
+    else if code == 304u16 { "Not Modified" }
+    else if code == 400u16 { "Bad Request" }
+    else if code == 403u16 { "Forbidden" }
+    else if code == 404u16 { "Not Found" }
+    else if code == 405u16 { "Method Not Allowed" }
+    else if code == 409u16 { "Conflict" }
+    else if code == 411u16 { "Length Required" }
+    else if code == 413u16 { "Payload Too Large" }
+    else if code == 415u16 { "Unsupported Media Type" }
+    else if code == 416u16 { "Range Not Satisfiable" }
+    else if code == 422u16 { "Unprocessable Entity" }
+    else if code == 431u16 { "Request Header Fields Too Large" }
+    else if code == 503u16 { "Service Unavailable" }
+    else { "Internal Server Error" }
+}
+
+priv fn hp_json_resp(status: u16, json_text: str) -> HpResponse {
+    let bs = std.bytes.of_str(json_text)
+    let n = bs.len()
+    HpResponse {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: .Bytes(move bs),
+        content_length: n,
+    }
+}
+
+priv fn hp_err_resp(status: u16, code: str, detail: str) -> HpResponse {
+    let r = hp_json_resp(status, std.json.encode(ApiError { error: code.clone(), detail: detail.clone() }))
+    if status == 503u16 {
+        r.extra_headers.push(TextPair { name: "Retry-After", value: "2" })
+    }
+    r
+}
+
+priv fn hp_studio_err_resp(e: StudioError) -> HpResponse {
+    hp_err_resp(e.http_status(), e.code(), e.detail())
+}
+
+priv fn hp_http_err_resp(e: HttpError) -> HpResponse {
+    match e {
+        .BadRequest => hp_err_resp(400u16, "bad_request", "malformed HTTP request"),
+        .Forbidden => hp_err_resp(403u16, "forbidden", "forbidden"),
+        .NotFound => hp_err_resp(404u16, "not_found", "not found"),
+        .MethodNotAllowed => hp_err_resp(405u16, "method_not_allowed", "method not allowed"),
+        .LengthRequired => hp_err_resp(411u16, "length_required", "Content-Length is required"),
+        .TooLarge => hp_err_resp(413u16, "too_large", "request body exceeds limit"),
+        .HeadTooLarge => hp_err_resp(431u16, "head_too_large", "request headers exceed 16 KiB"),
+        .Unsupported => hp_err_resp(415u16, "unsupported_type", "Content-Type must be audio/wav"),
+        .BadRange => hp_err_resp(416u16, "bad_range", "requested range not satisfiable"),
+        .Timeout => hp_err_resp(400u16, "bad_request", "request timed out"),
+        .ClientGone => hp_err_resp(400u16, "bad_request", "client disconnected"),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HpFileKind { Static, Media, Blind }
+
+/// Builds a file response supporting `lstat` regular-file check, `ETag`/`304`, `Range`/`206`/`416`, and `HEAD`.
+priv fn hp_serve_file(req: HttpRequest, disk_path: str, kind: HpFileKind) -> HpResponse needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(disk_path) catch {
+        std.sys.IoError { .. } => return hp_err_resp(404u16, "not_found", "file not found")
+    }
+    if st.kind != .File {
+        return hp_err_resp(403u16, "forbidden", "not a regular file")
+    }
+    let total = st.len
+    let ct = hp_content_type(disk_path)
+    let etag = "\"${total}-${st.modified.ns}\""
+    let hdrs: Vec<TextPair> = []
+    if kind == .Media || kind == .Blind {
+        hdrs.push(TextPair { name: "Accept-Ranges", value: "bytes" })
+    }
+    if kind == .Media {
+        hdrs.push(TextPair { name: "ETag", value: etag.clone() })
+    }
+    if ct.starts_with("text/html") {
+        hdrs.push(TextPair { name: "Content-Security-Policy", value: HP_CSP })
+    }
+    if kind == .Media {
+        if hp_header(req, "if-none-match") is .Some(inm) {
+            let trimmed = inm.trim()
+            if trimmed == etag || trimmed == "*" {
+                return HpResponse {
+                    status: 304u16,
+                    content_type: ct,
+                    extra_headers: hdrs,
+                    body: .Empty,
+                    content_length: 0,
+                }
+            }
+        }
+    }
+    let br = ByteRange { start: 0, len: total, partial: false }
+    if kind == .Media || kind == .Blind {
+        if hp_header(req, "range") is .Some(rh) {
+            let parsed = parse_range(rh, total) catch {
+                HttpError.BadRange => {
+                    let err = hp_err_resp(416u16, "bad_range", "requested range not satisfiable")
+                    err.extra_headers.push(TextPair { name: "Content-Range", value: "bytes */${total}" })
+                    return err
+                }
+                e => return hp_http_err_resp(e)
+            }
+            br = parsed
+        }
+    }
+    let status = if br.partial { 206u16 } else { 200u16 }
+    if br.partial {
+        let end = br.start + br.len - 1
+        hdrs.push(TextPair { name: "Content-Range", value: "bytes ${br.start}-${end}/${total}" })
+    }
+    let body: HpBody = if req.method == "HEAD" || br.len == 0 {
+        .Empty
+    } else {
+        .File { path: disk_path.clone(), start: br.start, len: br.len }
+    }
+    HpResponse {
+        status,
+        content_type: ct,
+        extra_headers: hdrs,
+        body,
+        content_length: br.len,
+    }
+}
+
+priv fn hp_format_head(resp: HpResponse, mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 ${resp.status} ${hp_status_text(resp.status)}\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Cache-Control: private, no-cache\r\n")
+    if !resp.content_type.is_empty() && resp.status != 304u16 {
+        out.push_str("Content-Type: ${resp.content_type}\r\n")
+    }
+    if resp.status != 304u16 {
+        out.push_str("Content-Length: ${resp.content_length}\r\n")
+    }
+    for i in 0..resp.extra_headers.len() {
+        out.push_str("${resp.extra_headers[i].name}: ${resp.extra_headers[i].value}\r\n")
+    }
+    out.push_str("\r\n")
+}

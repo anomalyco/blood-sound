@@ -1,0 +1,264 @@
+/// Offline zero-allocation quantum bounce + ITU-R BS.1770-4 `-16.5 LUFS` true-peak mastering:
+/// - `Score.bounce_raw`: raw un-faded, un-mastered Studio render (with pre-master `room_air` if enabled)
+/// - `Score.bounce`: one-shot bounce with pre-master `room_air`, de-click start/end fades, and `master_buffer_lufs`
+/// - `LoopSpec`, `Score.bounce_loop`, `AudioBuffer.seam_delta`: seamless cyclic
+///   loop bounce rendering `preroll + loop + tail`, folding the tail additively onto the loop head with
+///   zero destructive edge fades, and mastering cyclically via `master_loop`.
+namespace sounds
+
+/// Largest per-channel amplitude jump across the cyclic loop wrap (`last frame -> frame 0`).
+@budget(max_heap_allocs: 0)
+pub fn AudioBuffer.seam_delta(buf: AudioBuffer) -> f32 {
+    let n = buf.frames()
+    if n < 2 { return 0.0 }
+    let last = (n - 1) * 2
+    let dl = (buf.samples[0] - buf.samples[last]).abs()
+    let dr = (buf.samples[1] - buf.samples[last + 1]).abs()
+    if dl > dr { dl } else { dr }
+}
+
+/// Seamless cyclic loop bounce specification for `Score.bounce_loop`.
+@derive(Copy, Eq, Show)
+pub struct LoopSpec {
+    /// Exact loop body duration in nanoseconds (`0` defaults to `sc.dur_ns`).
+    pub loop_ns: u64 = 0
+    /// Extra ring-out tail duration rendered past the loop end and wrapped additively onto the head.
+    pub tail_ns: u64 = 0
+    /// Optional lead-in rendered before the loop body (`[0 .. preroll_ns)` discarded after warming `Studio`;
+    /// pair a silent automation lead-in with `tail_ns > 0`, or a full cyclic warm-up pass with `tail_ns = 0`).
+    pub preroll_ns: u64 = 0
+    /// Smooth C1 fade over the very end of the rendered tail so cutting a long cavern never steps.
+    pub tail_fade_ns: u64 = 200_000_000
+    /// Cyclic wrap context (`ms`) fed on each side into `master_loop` so limiter lookahead/release are warm.
+    pub preroll_ms: f32 = 500.0
+}
+
+/// Builds a bar-aligned `LoopSpec` for `loop_bars` of cyclic groove plus `tail_bars` of folded ring-out.
+pub fn LoopSpec.bars(grid: BeatGrid, loop_bars: u32, tail_bars: u32) -> LoopSpec {
+    LoopSpec {
+        loop_ns: grid.bars_ns(loop_bars)
+        tail_ns: grid.bars_ns(tail_bars)
+    }
+}
+
+/// Compiles `sc` into a pre-allocated, event-sorted `Studio` ready for zero-allocation `render_block` calls.
+pub fn Score.compile_studio(sc: Score) -> Studio {
+    let st = Studio.new(sc.pump_db, sc.groove.grid.bpm)
+    if sc.space_set {
+        st.set_space(sc.space[0], sc.space[1], sc.space[2], sc.space[3])
+    }
+    if (sc.mono_hz - 120.0).abs() > 0.01 {
+        st.set_mono_below(sc.mono_hz)
+    }
+    let evs = sc.events.clone()
+    st.set_events(move evs)
+    st
+}
+
+/// Renders `total_frames` from `sc` in fixed `1024`-frame (`16 x Q=64`) zero-allocation blocks with no edge fades.
+priv fn render_studio_frames(sc: Score, kit: KitBank, total_frames: u64) -> AudioBuffer {
+    if total_frames == 0 {
+        return AudioBuffer.silent(SR, 0)
+    }
+    let raw = AudioBuffer.silent(SR, total_frames)
+    if !sc.events.is_empty() || (sc.patches.is_empty() && sc.clips.is_empty()) {
+        let st = sc.compile_studio()
+        let chunk_buf: [f32; 2048] = [0.0; 2048]
+        let clips_v = kit.clips.view_of()
+        let onsets_v = kit.onsets.view_of()
+
+        let pos: u64 = 0
+        while pos < total_frames {
+            let rem = total_frames - pos
+            let take = if rem > 1024 { 1024 } else { rem }
+            st.render_block(clips_v, onsets_v, pos, take, mut chunk_buf)
+            for i in 0..(take * 2) {
+                raw.samples[pos * 2 + i] = chunk_buf[i]
+            }
+            pos += take
+        }
+    }
+    sp_mix_patch_tracks(sc, mut raw, total_frames)
+    sa_mix_clips(sc, mut raw, total_frames)
+    raw
+}
+
+/// Mixes optional studio `room_air` bed PRE-master so the true-peak brickwall limiter strictly bounds the sum.
+/// When `cyclic` is true, crossfades the wrap of `air` over the head so arbitrary-length room beds loop click-free.
+@budget(max_heap_allocs: 0)
+priv fn mix_room_air_pre_master(sc: Score, kit: KitBank, mut samples: Vec<f32>, cyclic: bool) {
+    if sc.room_air_slot < 0i32 || sc.room_air_slot.to_u64() >= kit.clips.len()
+        || !std.f32.is_finite(sc.room_air_db) || sc.room_air_db <= -90.0 {
+        return
+    }
+    let air = kit.clips[sc.room_air_slot.to_u64()].samples.view_of()
+    let air_frames = air.len() / 2
+    let total_frames = samples.len() / 2
+    if air_frames == 0 || total_frames == 0 { return }
+    let air_g = db_to_lin(sc.room_air_db)
+
+    if cyclic {
+        let xf = if total_frames > 4800 { 2400 } else { total_frames / 4 }
+        for fi in 0..total_frames {
+            let al: f32 = 0.0
+            let ar: f32 = 0.0
+            if xf > 0 && fi < xf {
+                let g = smx_smoothstep01(fi.to_f32() / xf.to_f32())
+                let cont = ((total_frames + fi) % air_frames) * 2
+                let head = (fi % air_frames) * 2
+                al = air[cont] * (1.0 - g) + air[head] * g
+                ar = air[cont + 1] * (1.0 - g) + air[head + 1] * g
+            } else {
+                let ai = (fi % air_frames) * 2
+                al = air[ai]
+                ar = air[ai + 1]
+            }
+            samples[fi * 2] = samples[fi * 2] + al * air_g
+            samples[fi * 2 + 1] = samples[fi * 2 + 1] + ar * air_g
+        }
+    } else {
+        for fi in 0..total_frames {
+            let ai = (fi % air_frames) * 2
+            let edge = if fi < 480 {
+                fi.to_f32() * (1.0 / 480.0)
+            } else if total_frames - fi < 4560 {
+                (total_frames - fi).to_f32() * (1.0 / 4560.0)
+            } else {
+                1.0
+            }
+            samples[fi * 2] = samples[fi * 2] + air[ai] * air_g * edge
+            samples[fi * 2 + 1] = samples[fi * 2 + 1] + air[ai + 1] * air_g * edge
+        }
+    }
+}
+
+/// Bounces `sc` raw (no edge fades, no mastering) in `1024`-frame chunks, mixing any `room_air` seamlessly.
+pub fn Score.bounce_raw(sc: Score, kit: KitBank) -> AudioBuffer {
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+    if total_frames == 0 {
+        return AudioBuffer.silent(SR, 0)
+    }
+    let raw = render_studio_frames(sc, kit, total_frames)
+    mix_room_air_pre_master(sc, kit, mut raw.samples, true)
+    raw
+}
+
+/// Bounces `sc` offline as a non-looping one-shot cue: mixes `room_air` pre-master, applies smooth start/end
+/// edge-guard fades (`144` / `4560` frames) plus optional `tail_fade_ns`, and masters to `target_lufs` / `ceiling_dbtp`.
+pub fn Score.bounce(sc: Score, kit: KitBank) -> AudioBuffer {
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+    if total_frames == 0 {
+        return AudioBuffer.silent(SR, 0)
+    }
+    let raw = render_studio_frames(sc, kit, total_frames)
+    mix_room_air_pre_master(sc, kit, mut raw.samples, false)
+
+    // De-click start (3 ms = 144 frames) and musical end tail guard (95 ms = 4560 frames) on one-shots only.
+    let end_fade = if total_frames > 12000 { 4560 } else { 240 }
+    smx_apply_edge_fade(mut raw.samples, 144, end_fade)
+    if sc.tail_fade_ns > 0 {
+        smx_apply_tail_breath(mut raw.samples, ns_to_frame(sc.tail_fade_ns, SR))
+    }
+
+    master_buffer_lufs(raw, sc.target_lufs, sc.ceiling_dbtp)
+}
+
+/// Bounces `sc` as a seamless cyclic loop: renders `preroll_ns + loop_ns + tail_ns` with zero edge-fade
+/// destruction, wraps the ring-out tail additively onto the loop head, mixes any `room_air` pre-master,
+/// and masters cyclically via `master_loop` across `[tail_preroll | loop | head_postroll]`.
+pub fn Score.bounce_loop(sc: Score, kit: KitBank, spec: LoopSpec) -> AudioBuffer {
+    let loop_ns = if spec.loop_ns > 0 { spec.loop_ns } else { sc.dur_ns }
+    let loop_frames = ns_to_frame(loop_ns, SR)
+    if loop_frames == 0 {
+        return AudioBuffer.silent(SR, 0)
+    }
+    let pre_frames = ns_to_frame(spec.preroll_ns, SR)
+    let tail_frames = ns_to_frame(spec.tail_ns, SR)
+    let total_frames = pre_frames + loop_frames + tail_frames
+
+    let raw = render_studio_frames(sc, kit, total_frames)
+    let folded = smx_fold_loop_tail(raw, pre_frames, loop_frames, tail_frames, ns_to_frame(spec.tail_fade_ns, SR))
+
+    mix_room_air_pre_master(sc, kit, mut folded.samples, true)
+    master_loop(folded, sc.target_lufs, sc.ceiling_dbtp, spec.preroll_ms)
+}
+
+test "score.bounce: 2-bar fluent Score DSL bounces exact frame count mastered to -16.5 LUFS / <= -2.0 dBTP" {
+    let g = Groove.mpc(125.0, 55.0)
+    let sc = Score.new(g, Key.d_minor(), g.grid.bars_ns(2u32))
+    let kit_r = Rack.braun_kit()
+    let sub_r = Rack.warm_analog_sub()
+    let plk_r = Rack.glass_fm_pluck()
+
+    sc.drums(kit_r, .Kick, 1u32, 2u32, "x..x..x...x.x...", "9..7..8...6.8...")
+    sc.drums(kit_r, .ClosedHat, 1u32, 2u32, "x.x.x.x.x.x.x.x.", "8463746384637463")
+    sc.drums(kit_r, .Rim, 1u32, 2u32, "....x.......x...", "....8.......9...")
+    sc.bass(sub_r, 1u32, 2u32, "1~~1..5..1~~3..1", "9..7..8..8..7..8", 1i32, 18.0)
+    sc.pluck(plk_r, 1u32, 2u32, "..5...8...5...3.", "..6...7...5...6.", 3i32)
+
+    let out = sc.bounce(KitBank.empty())
+    assert out.frames() == 184_320
+    let st = measure_lufs(out.samples.view_of(), SR)
+    assert (st.integrated_lufs + 16.5).abs() < 0.35
+    assert st.true_peak_dbtp <= -1.95 && st.clipped_samples == 0
+}
+
+test "score.bounce: bounce_raw skips edge fades, bounce_loop folds tail seamlessly, and pre-master room_air holds ceiling" {
+    let g = Groove.straight(120.0)
+    let grid = g.grid
+    let sc = Score.new(g, Key.d_minor(), grid.bars_ns(2u32))
+    sc.master_target(-16.5, -2.0)
+    sc.space(2.2, 14.0, 0.65, 1.15)
+
+    // Hot room_air clip (+0 dBFS sine at slot 0) must be limited PRE-master so true peak never exceeds -2.0 dBTP.
+    let air_clip = AudioBuffer.silent(SR, 4800)
+    for i in 0..4800 {
+        let s = fast_sin01(i.to_f32() * 440.0 / SR_F32) * 0.9
+        air_clip.samples[i * 2] = s
+        air_clip.samples[i * 2 + 1] = s
+    }
+    let bank = KitBank { clips: [air_clip], onsets: [0] }
+    sc.room_air(0i32, -6.0)
+
+    let sub_r = Rack.warm_analog_sub()
+    let plk_r = Rack.glass_fm_pluck().room(0.85)
+    sc.bass(sub_r, 1u32, 2u32, "1~~1..5..1~~3..1", "9..7..8..8..7..8", 1i32, 14.0)
+    sc.pluck(plk_r, 1u32, 2u32, "1..5..8..5..3..5", "7..6..8..6..7..8", 3i32)
+
+    let raw = sc.bounce_raw(KitBank.empty())
+    assert raw.frames() == 192_000
+    // `bounce_raw` applies zero end-fade destruction on the final frame while reverb/bass still ring.
+    let tail_e = raw.samples[(192_000 - 1) * 2].abs() + raw.samples[(192_000 - 2) * 2].abs()
+    assert tail_e > 1.0e-4
+
+    let one_shot = sc.bounce(bank)
+    let os_st = measure_lufs(one_shot.samples.view_of(), SR)
+    assert os_st.true_peak_dbtp <= -2.0 && os_st.clipped_samples == 0
+
+    // Seamless loop bounce (no hot test tone in room_air): tail wraps onto head with tiny seam_delta.
+    sc.room_air(-1i32, -120.0)
+    let lp = sc.bounce_loop(KitBank.empty(), LoopSpec.bars(grid, 2u32, 1u32))
+    assert lp.frames() == 192_000
+    let lp_st = measure_lufs(lp.samples.view_of(), SR)
+    assert (lp_st.integrated_lufs + 16.5).abs() < 0.25
+    assert lp_st.true_peak_dbtp <= -2.0 && lp_st.clipped_samples == 0
+    assert lp.seam_delta() < 0.015
+
+    // Automation lead-in `preroll_ns` (`Bar 1` ramps `AutoLanes`, `Bar 2` plays loop, `Bar 3` folds tail onto `Bar 2`).
+    let sc_pre = Score.new(g, Key.d_minor(), grid.bars_ns(2u32))
+    sc_pre.master_target(-16.5, -2.0)
+    sc_pre.space(1.6, 12.0, 0.65, 1.1)
+    sc_pre.automate_ns(.ReverbSend, 0, grid.bars_ns(1u32), 0.2, 1.1, .Linear)
+    sc_pre.bass(sub_r, 2u32, 2u32, "1~~1..5..1~~3..1", "9..7..8..8..7..8", 1i32, 14.0)
+    sc_pre.pluck(plk_r, 2u32, 2u32, "1..5..8..5..3..5", "7..6..8..6..7..8", 3i32)
+    let pre_spec = LoopSpec {
+        loop_ns: grid.bars_ns(1u32)
+        tail_ns: grid.bars_ns(1u32)
+        preroll_ns: grid.bars_ns(1u32)
+        tail_fade_ns: 150_000_000
+        preroll_ms: 400.0
+    }
+    let lp_pre = sc_pre.bounce_loop(KitBank.empty(), pre_spec)
+    assert lp_pre.frames() == 96_000
+    assert lp_pre.seam_delta() < 0.015
+}

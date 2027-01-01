@@ -1,0 +1,673 @@
+/// Offline modal-matching analysis: extracts resonant frequencies, T60 decays, relative gains,
+/// deterministic 4-zone shapes, and best-fit `Material` from a recorded `AudioBuffer` into a
+/// `ModeTable`, and emits standalone Blood patch source (`emit_patch_source`).
+namespace sounds.verify
+priv const MC_LN2: f64 = 0.6931471805599453
+priv const MC_LN10: f64 = 2.302585092994046
+priv const MC_MIN_PEAK: f32 = 1.0e-5
+priv const MC_GLOBAL_FLOOR_DB: f64 = 54.0
+priv const MC_MAX_CANDS: u64 = 96
+priv const MC_MAX_FFT: u64 = 16384
+priv const MC_MIN_FFT: u64 = 512
+
+/// Configuration for `match_modes` (compact `Copy` value, `<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct MatchSpec {
+    pub max_modes: u32 = 24u32
+    pub f_min_hz: f32 = 40.0
+    pub f_max_hz: f32 = 16000.0
+    pub min_snr_db: f32 = 10.0
+    pub min_sep_cents: f32 = 18.0
+    pub t60_min_s: f32 = 0.015
+    pub t60_max_s: f32 = 20.0
+    pub mass_kg: f32 = 0.010
+    pub material: sounds.Material = sounds.Material.ceramic()
+    pub auto_material: bool = true
+}
+
+/// Extracted `ModeTable` and per-mode summary produced by `match_modes`.
+pub struct MatchResult {
+    pub table: sounds.ModeTable
+    pub base_hz: f32
+    pub onset_s: f32
+    pub material_name: str
+    pub peak_freqs_hz: Vec<f32>
+    pub peak_t60_s: Vec<f32>
+    pub peak_gains: Vec<f32>
+}
+
+@derive(Copy)
+priv struct McCand { freq_hz: f64, peak_db: f64 }
+
+@derive(Copy)
+priv struct McTracked { freq_hz: f64, t60_s: f64, amp: f64, rank: f64, bal: f64 }
+
+@derive(Copy)
+priv struct McFit { t60_s: f64, amp0: f64, decaying: bool, kept: u64, pk_off: u64, drop_off: u64 }
+
+/// Resolves a named `Material` preset (`spruce`, `bronze`, `aluminum`, `ceramic`, `wood`,
+/// `glass`, `steel`, `skin`).
+pub fn material_by_name(name: str) -> Option<sounds.Material> {
+    if name == "spruce" { .Some(sounds.Material.spruce()) }
+    else if name == "bronze" { .Some(sounds.Material.bronze()) }
+    else if name == "aluminum" { .Some(sounds.Material.aluminum()) }
+    else if name == "ceramic" { .Some(sounds.Material.ceramic()) }
+    else if name == "wood" { .Some(sounds.Material.wood()) }
+    else if name == "glass" { .Some(sounds.Material.glass()) }
+    else if name == "steel" { .Some(sounds.Material.steel()) }
+    else if name == "skin" { .Some(sounds.Material.skin()) }
+    else { .None }
+}
+
+priv fn mc_material_name(m: sounds.Material) -> str {
+    let names: [str; 8] = ["ceramic", "glass", "aluminum", "bronze", "steel", "wood", "spruce", "skin"]
+    for i in 0..8 {
+        if material_by_name(names[i]) is .Some(pm) {
+            if pm == m { return names[i].clone() }
+        }
+    }
+    "custom"
+}
+
+priv fn mc_pick_fft_n(sr: f64) -> u64 {
+    sg_fft_len_nearest(sr, 0.170, MC_MIN_FFT, MC_MAX_FFT, 1.4142135623730951)
+}
+
+priv fn mc_median_in_place(mut vals: Vec<f64>) -> f64 {
+    let n = vals.len()
+    if n == 0 { return -160.0 }
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key { vals[j] = vals[j - 1]; j -= 1 }
+        vals[j] = key
+    }
+    let mid = n / 2
+    if (n & 1) == 1 { vals[mid] } else { 0.5 * (vals[mid - 1] + vals[mid]) }
+}
+
+priv fn mc_median_range(xs: [f64], lo: u64, hi: u64) -> f64 {
+    if hi <= lo { return -160.0 }
+    let tmp: Vec<f64> = Vec.with_capacity(hi - lo)
+    for i in lo..hi { tmp.push(xs[i]) }
+    mc_median_in_place(mut tmp)
+}
+
+priv fn mc_sort_cands_desc(mut cs: Vec<McCand>) {
+    for i in 1..cs.len() {
+        let key = cs[i]
+        let j = i
+        while j > 0 && cs[j - 1].peak_db < key.peak_db { cs[j] = cs[j - 1]; j -= 1 }
+        cs[j] = key
+    }
+}
+
+priv fn mc_sort_tracked(mut ts: Vec<McTracked>, by_freq: bool) {
+    for i in 1..ts.len() {
+        let key = ts[i]
+        let j = i
+        while j > 0 && (if by_freq { ts[j - 1].freq_hz > key.freq_hz } else { ts[j - 1].rank < key.rank }) {
+            ts[j] = ts[j - 1]
+            j -= 1
+        }
+        ts[j] = key
+    }
+}
+
+priv fn mc_cents_dist(a: f64, b: f64) -> f64 {
+    if a <= 0.0 || b <= 0.0 { return 1.0e9 }
+    std.f64.abs(1200.0 * std.f64.ln(a / b) / MC_LN2)
+}
+
+/// Hann-windowed single-bin DFT amplitude at exact `freq_hz` (`ch`: 0=L, 1=R, 2=mid).
+priv fn mc_dft_mag(buf: sounds.AudioBuffer, start: u64, win: u64, freq_hz: f64, sr: f64, ch: u8) -> f64 {
+    if win < 2 { return 0.0 }
+    let w = std.f64.TAU * freq_hz / sr
+    let cw = std.f64.cos(w)
+    let sw = std.f64.sin(w)
+    let cr: f64 = 1.0
+    let ci: f64 = 0.0
+    let hw = std.f64.TAU / win.to_f64()
+    let hcw = std.f64.cos(hw)
+    let hsw = std.f64.sin(hw)
+    let hcr: f64 = 1.0
+    let hci: f64 = 0.0
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..win {
+        let idx = (start + i) * 2
+        let x = if ch == 0u8 { buf.samples[idx].to_f64() }
+            else if ch == 1u8 { buf.samples[idx + 1].to_f64() }
+            else { 0.5 * (buf.samples[idx].to_f64() + buf.samples[idx + 1].to_f64()) }
+        let xw = x * 0.5 * (1.0 - hcr)
+        re += xw * cr
+        im -= xw * ci
+        let ncr = cr * cw - ci * sw
+        ci = cr * sw + ci * cw
+        cr = ncr
+        let nhcr = hcr * hcw - hci * hsw
+        hci = hcr * hsw + hci * hcw
+        hcr = nhcr
+    }
+    std.f64.sqrt(re * re + im * im) * (4.0 / win.to_f64())
+}
+
+priv fn mc_ols_slope(times: [f64], dbs: [f64], lo: u64, hi: u64) -> (f64, f64) {
+    let kept = hi - lo
+    let t_ref = times[lo]
+    if kept >= 2 {
+        let sum_t: f64 = 0.0
+        let sum_y: f64 = 0.0
+        for m in lo..hi { sum_t += times[m] - t_ref; sum_y += dbs[m] }
+        let inv = 1.0 / kept.to_f64()
+        let mt = sum_t * inv
+        let my = sum_y * inv
+        let s_tt: f64 = 0.0
+        let s_ty: f64 = 0.0
+        for m in lo..hi {
+            let dt = (times[m] - t_ref) - mt
+            s_tt += dt * dt
+            s_ty += dt * (dbs[m] - my)
+        }
+        if s_tt > 1.0e-12 {
+            let sl = s_ty / s_tt
+            return (sl, my - sl * mt)
+        }
+    } else if lo + 1 < times.len() {
+        let dt = times[lo + 1] - times[lo]
+        if dt > 1.0e-9 { return ((dbs[lo + 1] - dbs[lo]) / dt, dbs[lo]) }
+    }
+    (0.0, dbs[lo])
+}
+
+priv fn mc_fit_decay_span(
+    buf: sounds.AudioBuffer, start: u64, span: u64, win: u64, n_frames: u64,
+    freq_hz: f64, sr: f64, t60_min: f64, t60_max: f64,
+) -> McFit {
+    let max_off = if span > win { span - win } else { 0 }
+    let nf = if max_off == 0 { 1u64 } else { std.num.max(2u64, n_frames) }
+    let times: Vec<f64> = Vec.with_capacity(nf)
+    let dbs: Vec<f64> = Vec.with_capacity(nf)
+    let offs: Vec<u64> = Vec.with_capacity(nf)
+    let peak_idx: u64 = 0
+    let peak_db: f64 = -300.0
+    let peak_amp: f64 = 0.0
+    let half_w = 0.5 * win.to_f64()
+    for m in 0..nf {
+        let off = if nf > 1 { (max_off * m) / (nf - 1) } else { 0 }
+        let amp = mc_dft_mag(buf, start + off, win, freq_hz, sr, 2u8)
+        let db = if amp > 1.0e-12 { 20.0 * std.f64.log10(amp) } else { -240.0 }
+        offs.push(off)
+        times.push((off.to_f64() + half_w) / sr)
+        dbs.push(db)
+        if db > peak_db { peak_db = db; peak_amp = amp; peak_idx = m }
+    }
+
+    let floor_db: f64 = -200.0
+    if nf >= 8 {
+        let q = std.num.max(2u64, nf / 4)
+        let med_last = mc_median_range(dbs.view_of(), nf - q, nf)
+        let med_prev = mc_median_range(dbs.view_of(), nf - 2 * q, nf - q)
+        if std.f64.abs(med_last - med_prev) <= 3.0 && med_last <= peak_db - 12.0 { floor_db = med_last }
+    }
+    let stop_db = if peak_db - 40.0 > floor_db + 6.0 { peak_db - 40.0 } else { floor_db + 6.0 }
+    let end_idx = peak_idx
+    while end_idx < nf && dbs[end_idx] >= stop_db { end_idx += 1 }
+
+    let (slope, intercept) = mc_ols_slope(times.view_of(), dbs.view_of(), peak_idx, end_idx)
+    let decaying = slope < -0.5
+    let t60_s = if !decaying { t60_max } else { sounds.clamp_f64(-60.0 / slope, t60_min, t60_max) }
+    let back_s = if peak_idx == 0 { times[0] } else { half_w / sr }
+    let db0 = if decaying { intercept - slope * back_s } else { intercept }
+    let raw_amp0 = std.f64.exp((db0 / 20.0) * MC_LN10)
+    let amp0 = if peak_amp > 0.0 && std.f64.is_finite(raw_amp0) {
+        sounds.clamp_f64(raw_amp0, 0.5 * peak_amp, 2.0 * peak_amp)
+    } else {
+        peak_amp
+    }
+    let drop_off = if end_idx < nf { offs[end_idx] } else { max_off }
+    McFit { t60_s, amp0, decaying, kept: end_idx - peak_idx, pk_off: offs[peak_idx], drop_off }
+}
+
+priv fn mc_track_candidate(
+    buf: sounds.AudioBuffer, start: u64, avail: u64, freq_hz: f64, sr: f64, t60_min: f64, t60_max: f64,
+) -> McTracked {
+    let want_35 = (0.035 * sr + 0.5).to_u64()
+    let want_cyc = std.f64.ceil(6.0 * sr / freq_hz).to_u64()
+    let max_win = std.num.max(16u64, avail / 4)
+    let win = std.num.min(avail, std.num.min(max_win, std.num.max(want_35, want_cyc)))
+    let dur_s = avail.to_f64() / sr
+    let nf: u64 = if dur_s < 0.25 { 16 } else if dur_s < 0.8 { 22 } else { 28 }
+    let fit = mc_fit_decay_span(buf, start, avail, win, nf, freq_hz, sr, t60_min, t60_max)
+    let pk_off = fit.pk_off
+
+    // Zoom into the active tail when a fast-decaying mode drops below -40 dB in < 4 coarse hops.
+    if fit.kept < 4 && fit.drop_off > pk_off && fit.drop_off + win < avail {
+        let z_span = std.num.min(avail - pk_off, (fit.drop_off - pk_off) + win * 2)
+        let z_win = std.num.min(win, std.num.max(16u64, z_span / 4))
+        let zf = mc_fit_decay_span(buf, start + pk_off, z_span, z_win, 18, freq_hz, sr, t60_min, t60_max)
+        if zf.kept >= fit.kept { fit = zf }
+    }
+
+    let ml = mc_dft_mag(buf, start + pk_off, win, freq_hz, sr, 0u8)
+    let mr = mc_dft_mag(buf, start + pk_off, win, freq_hz, sr, 1u8)
+    let bal = sounds.clamp_f64((mr - ml) / (ml + mr + 1.0e-12), -1.0, 1.0)
+    let rank = if fit.decaying { fit.amp0 } else { fit.amp0 * 0.5 }
+    McTracked { freq_hz, t60_s: fit.t60_s, amp: fit.amp0, rank, bal }
+}
+
+priv fn mc_mode_shape(idx: u64, bal: f64) -> [f32; 4] {
+    let wl = std.f64.sqrt(0.5 * (1.0 - 0.55 * bal))
+    let wr = std.f64.sqrt(0.5 * (1.0 + 0.55 * bal))
+    let a = idx.to_f64() * 1.31 + 0.25
+    let s0 = wl * std.f64.cos(a)
+    let s1 = wr * std.f64.sin(a + 0.55)
+    let s2 = wl * std.f64.cos(a * 1.7 + 1.1)
+    let s3 = wr * std.f64.sin(a * 2.1 + 2.0)
+    let norm_sq = s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3
+    let sc = if norm_sq > 1.0e-6 { std.f64.sqrt(1.15 / norm_sq) } else { 1.0 }
+    [
+        sounds.clamp_f64(s0 * sc, -0.95, 0.95).to_f32(),
+        sounds.clamp_f64(s1 * sc, -0.95, 0.95).to_f32(),
+        sounds.clamp_f64(s2 * sc, -0.95, 0.95).to_f32(),
+        sounds.clamp_f64(s3 * sc, -0.95, 0.95).to_f32(),
+    ]
+}
+
+priv fn mc_fit_material(freqs: [f32], t60s: [f32], gains: [f32]) -> (sounds.Material, str) {
+    let mats: [sounds.Material; 7] = [
+        sounds.Material.ceramic(), sounds.Material.glass(), sounds.Material.aluminum(),
+        sounds.Material.bronze(), sounds.Material.steel(), sounds.Material.wood(), sounds.Material.spruce(),
+    ]
+    let names: [str; 7] = ["ceramic", "glass", "aluminum", "bronze", "steel", "wood", "spruce"]
+    let best_i: u64 = 0
+    let best_err: f64 = 1.0e30
+    for i in 0..7 {
+        let num: f64 = 0.0
+        let den: f64 = 0.0
+        for k in 0..freqs.len() {
+            let pred = mats[i].t60_at(freqs[k]).to_f64()
+            let obs = t60s[k].to_f64()
+            let w = gains[k].to_f64()
+            if pred > 1.0e-6 && obs > 1.0e-6 && w > 0.0 {
+                let d = std.f64.ln(obs / pred)
+                num += w * d * d
+                den += w
+            }
+        }
+        let err = if den > 0.0 { num / den } else { 1.0e30 }
+        if err < best_err { best_err = err; best_i = i }
+    }
+    (mats[best_i], names[best_i].clone())
+}
+
+priv fn mc_spectrum_db(buf: sounds.AudioBuffer, start: u64, avail: u64, n: u64) -> Vec<f64> {
+    let plan = sounds.FftPlan.new(n)
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let copy_n = std.num.min(avail, n)
+    let inv = std.f64.TAU / copy_n.to_f64()
+    for i in 0..copy_n {
+        let idx = (start + i) * 2
+        let mid = 0.5 * (buf.samples[idx] + buf.samples[idx + 1])
+        let w = if copy_n == n { plan.win[i] } else { (0.5 - 0.5 * std.f64.cos(i.to_f64() * inv)).to_f32() }
+        re[i] = mid * w
+    }
+    plan.exec(mut re, mut im)
+    let half = n / 2
+    let mag_db: Vec<f64> = Vec.filled(half + 1, -240.0)
+    for k in 0..=half {
+        let rr = re[k].to_f64()
+        let ii = im[k].to_f64()
+        let m = std.f64.sqrt(rr * rr + ii * ii)
+        mag_db[k] = if m > 1.0e-12 { 20.0 * std.f64.log10(m) } else { -240.0 }
+    }
+    mag_db
+}
+
+priv fn mc_collect_peaks(
+    mag_db: [f64], n: u64, sr: f64, ref_lo: f64, f_lo: f64, f_hi: f64, min_snr: f64,
+) -> Vec<McCand> {
+    let half = n / 2
+    let hz_to_bin = n.to_f64() / sr
+    let ref_bin = std.num.max(1u64, std.f64.ceil(ref_lo * hz_to_bin).to_u64())
+    let bin_lo = std.num.max(1u64, std.f64.ceil(f_lo * hz_to_bin).to_u64())
+    let bin_hi = std.num.min(half - 1, std.f64.floor(f_hi * hz_to_bin).to_u64())
+    if bin_hi < bin_lo { return [] }
+    let global_pk: f64 = -240.0
+    for k in ref_bin..=bin_hi {
+        if mag_db[k] > global_pk { global_pk = mag_db[k] }
+    }
+    let raw: Vec<McCand> = []
+    let neigh: Vec<f64> = Vec.with_capacity(24)
+    for k in bin_lo..=bin_hi {
+        let b = mag_db[k]
+        if b < global_pk - MC_GLOBAL_FLOOR_DB { continue }
+        let a = mag_db[k - 1]
+        let c = mag_db[k + 1]
+        if !(b > a && b >= c) { continue }
+        neigh.clear()
+        let j_lo = if k > 12 { k - 12 } else { 1 }
+        let j_hi = std.num.min(half - 1, k + 12)
+        for j in j_lo..=j_hi {
+            let dist = if j >= k { j - k } else { k - j }
+            if dist > 2 { neigh.push(mag_db[j]) }
+        }
+        if b - mc_median_in_place(mut neigh) < min_snr { continue }
+        let denom = a - 2.0 * b + c
+        let delta = if denom < -1.0e-12 { sounds.clamp_f64(0.5 * (a - c) / denom, -0.5, 0.5) } else { 0.0 }
+        let freq_hz = (k.to_f64() + delta) * sr / n.to_f64()
+        if freq_hz >= f_lo && freq_hz <= f_hi {
+            raw.push(McCand { freq_hz, peak_db: b - 0.25 * (a - c) * delta })
+        }
+    }
+    mc_sort_cands_desc(mut raw)
+    raw
+}
+
+priv fn mc_merge_cands(mut kept: Vec<McCand>, raw: [McCand], min_sep: f64, cap: u64) {
+    for i in 0..raw.len() {
+        if kept.len() >= cap { break }
+        let cand = raw[i]
+        let dup = for j in 0..kept.len() {
+            if mc_cents_dist(cand.freq_hz, kept[j].freq_hz) < min_sep { break true }
+        } else { false }
+        if !dup { kept.push(cand) }
+    }
+}
+
+priv fn mc_find_candidates(
+    buf: sounds.AudioBuffer, start: u64, avail: u64, sr: f64, spec: MatchSpec, max_keep: u64,
+) -> Vec<McCand> {
+    let n = mc_pick_fft_n(sr)
+    let nyq_cap = 0.46 * sr
+    let f_lo = sounds.clamp_f64(spec.f_min_hz.to_f64(), 10.0, nyq_cap)
+    let f_hi = sounds.clamp_f64(spec.f_max_hz.to_f64(), f_lo, nyq_cap)
+    let min_snr = spec.min_snr_db.to_f64()
+    let min_sep = sounds.clamp_f64(spec.min_sep_cents.to_f64(), 0.0, 1200.0)
+    let cap = std.num.min(max_keep * 2, MC_MAX_CANDS)
+
+    let mag_db = mc_spectrum_db(buf, start, avail, n)
+    let long_raw = mc_collect_peaks(mag_db.view_of(), n, sr, f_lo, f_lo, f_hi, min_snr)
+    let kept: Vec<McCand> = []
+    mc_merge_cands(mut kept, long_raw.view_of(), min_sep, cap)
+
+    // Early ~42 ms Hann pass catches fast-decaying upper modes attenuated by the ~170 ms window.
+    let ns = n / 4
+    if ns >= MC_MIN_FFT && avail >= ns && f_hi > 800.0 && kept.len() < cap {
+        let s_lo = if f_lo > 800.0 { f_lo } else { 800.0 }
+        let s_db = mc_spectrum_db(buf, start, avail, ns)
+        let s_raw = mc_collect_peaks(s_db.view_of(), ns, sr, f_lo, s_lo, f_hi, min_snr)
+        let s_sep = if min_sep > 30.0 { min_sep } else { 30.0 }
+        mc_merge_cands(mut kept, s_raw.view_of(), s_sep, cap)
+    }
+    kept
+}
+
+/// Extracts a `ModeTable` of resonant modes from `buf` at its native sample rate.
+pub fn match_modes(buf: sounds.AudioBuffer, spec: MatchSpec) -> MatchResult fails { sounds.ModeError } {
+    let sr_u32 = if buf.sample_rate == 0u32 { sounds.SampleRate.studio().hz_u32() } else { buf.sample_rate }
+    let sr = sr_u32.to_f64()
+    let frames = buf.frames()
+    if frames < 16 { fail sounds.ModeError { detail: "audio buffer is empty or too short to match modes" } }
+    let pk: f32 = 0.0
+    for i in 0..buf.samples.len() {
+        let v = buf.samples[i]
+        if !std.f32.is_finite(v) { fail sounds.ModeError { detail: "audio buffer contains non-finite samples" } }
+        let av = v.abs()
+        if av > pk { pk = av }
+    }
+    if pk < MC_MIN_PEAK { fail sounds.ModeError { detail: "audio buffer is silent (peak < 1e-5)" } }
+
+    let onset = find_onset_frame(buf, 0.12)
+    let rem = if frames > onset { frames - onset } else { 0 }
+    let skip = std.num.min((0.002 * sr + 0.5).to_u64(), rem / 8)
+    let start = onset + skip
+    let avail = if frames > start { frames - start } else { 0 }
+    if avail < 16 { fail sounds.ModeError { detail: "insufficient post-onset audio to match modes" } }
+
+    let max_keep = std.num.clamp(spec.max_modes.to_u64(), 1u64, sounds.MAX_MODES)
+    let cands = mc_find_candidates(buf, start, avail, sr, spec, max_keep)
+    if cands.is_empty() { fail sounds.ModeError { detail: "no resonant modal peaks found" } }
+
+    let t60_min = sounds.clamp_f64(spec.t60_min_s.to_f64(), 0.001, 120.0)
+    let t60_max = sounds.clamp_f64(spec.t60_max_s.to_f64(), t60_min, 120.0)
+    let tracked: Vec<McTracked> = Vec.with_capacity(cands.len())
+    for i in 0..cands.len() {
+        let tr = mc_track_candidate(buf, start, avail, cands[i].freq_hz, sr, t60_min, t60_max)
+        if tr.amp > 0.0 && std.f64.is_finite(tr.amp) { tracked.push(tr) }
+    }
+    if tracked.is_empty() { fail sounds.ModeError { detail: "no trackable modal peaks found" } }
+
+    mc_sort_tracked(mut tracked, false)
+    let keep_n = std.num.min(max_keep, tracked.len())
+    let chosen: Vec<McTracked> = Vec.with_capacity(keep_n)
+    let max_amp: f64 = 0.0
+    for i in 0..keep_n {
+        let tr = tracked[i]
+        if tr.amp > max_amp { max_amp = tr.amp }
+        chosen.push(tr)
+    }
+    if !(max_amp > 0.0) { fail sounds.ModeError { detail: "matched modal amplitudes are zero" } }
+    mc_sort_tracked(mut chosen, true)
+
+    let peak_freqs_hz: Vec<f32> = Vec.with_capacity(keep_n)
+    let peak_t60_s: Vec<f32> = Vec.with_capacity(keep_n)
+    let peak_gains: Vec<f32> = Vec.with_capacity(keep_n)
+    let base_hz = chosen[0].freq_hz.to_f32()
+    let found_base = false
+    for i in 0..keep_n {
+        let f = chosen[i].freq_hz.to_f32()
+        let g = (chosen[i].amp / max_amp).to_f32()
+        if !found_base && g >= 0.06 { base_hz = f; found_base = true }
+        peak_freqs_hz.push(f)
+        peak_t60_s.push(chosen[i].t60_s.to_f32())
+        peak_gains.push(g)
+    }
+
+    let modes: Vec<sounds.Mode> = Vec.with_capacity(keep_n)
+    for i in 0..keep_n {
+        modes.push(sounds.Mode {
+            ratio: peak_freqs_hz[i] / base_hz,
+            t60_s: peak_t60_s[i],
+            gain: peak_gains[i],
+            shape: mc_mode_shape(i, chosen[i].bal),
+        })
+    }
+
+    let (mat, material_name) = if spec.auto_material {
+        mc_fit_material(peak_freqs_hz.view_of(), peak_t60_s.view_of(), peak_gains.view_of())
+    } else {
+        (spec.material, mc_material_name(spec.material))
+    }
+    let table = sounds.ModeTable.from_modes(base_hz, mat, modes.view_of())?.with_mass(spec.mass_kg)
+    MatchResult {
+        table, base_hz, onset_s: (onset.to_f64() / sr).to_f32(),
+        material_name, peak_freqs_hz, peak_t60_s, peak_gains,
+    }
+}
+
+priv fn mc_slugify(name: str) -> str {
+    let raw = std.bytes.Bytes.new()
+    let prev_us = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' { raw.push_byte(b); prev_us = false }
+        else if b >= 'A' && b <= 'Z' { raw.push_byte(b + 32u8); prev_us = false }
+        else if b >= '0' && b <= '9' {
+            if raw.is_empty() { raw.push_byte('m'); raw.push_byte('_') }
+            raw.push_byte(b)
+            prev_us = false
+        } else if !prev_us { raw.push_byte('_'); prev_us = true }
+    }
+    let v = std.bytes.Bytes.into_vec(move raw)
+    while !v.is_empty() && v[v.len() - 1] == '_' { let _d = v.pop() ?? 0u8 }
+    if v.is_empty() { return "matched_object" }
+    std.text.from_utf8(v) ?? "matched_object"
+}
+
+priv fn mc_upper_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    out.to_str() ?? "MATCHED_OBJECT"
+}
+
+priv fn mc_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' { out.push_byte('\\'); out.push_byte(b) }
+        else if b == '\n' || b == '\r' || b == '\t' { out.push_byte(' ') }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? "Matched Object"
+}
+
+priv fn mc_fmt_f32_lit(x: f32) -> str {
+    if !std.f32.is_finite(x) || x == 0.0 { return "0.0" }
+    let ax = std.f64.abs(x.to_f64())
+    if ax >= 0.001 && ax < 1.0e6 { return sounds.fmt_fixed(x, 5u32) }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let exp: i32 = 0
+    let m = ax
+    while m < 1.0 && exp > -38 { m *= 10.0; exp -= 1 }
+    while m >= 10.0 && exp < 38 { m *= 0.1; exp += 1 }
+    "${sign}${sounds.fmt_fixed(m.to_f32(), 4u32)}e${exp}"
+}
+
+priv fn mc_material_expr(res: MatchResult) -> str {
+    if material_by_name(res.material_name).is_some() {
+        return "sounds.Material.${res.material_name}()"
+    }
+    let m = res.table.material()
+    "sounds.Material { loss: [${mc_fmt_f32_lit(m.loss[0])}, ${mc_fmt_f32_lit(m.loss[1])}, ${mc_fmt_f32_lit(m.loss[2])}], density: ${mc_fmt_f32_lit(m.density)}, speed: ${mc_fmt_f32_lit(m.speed)} }"
+}
+
+/// Emits self-contained Blood source defining `<NAME>_MODES`, `<slug>(exciter, plan)`,
+/// and `<slug>_struck()` for a `MatchResult`.
+pub fn emit_patch_source(name: str, res: MatchResult) -> str {
+    let slug = mc_slugify(name)
+    let const_name = "${mc_upper_ascii(slug)}_MODES"
+    let label = if name.trim().is_empty() { slug.clone() } else { mc_escape_str(name.trim()) }
+    let base_s = sounds.fmt_fixed(res.table.base_hz(), 4u32)
+    let mass_s = mc_fmt_f32_lit(res.table.mass_kg())
+    let mat_expr = mc_material_expr(res)
+
+    let out = res.table.to_source(const_name)
+    out.push("\npub fn ${slug}(exciter: sounds.ExciterSpec, plan: sounds.VoicePlan) -> sounds.Patch fails { sounds.ModeError } {\n")
+    out.push("    let table = sounds.ModeTable.from_modes(${base_s}, ${mat_expr}, ${const_name})?.with_mass(${mass_s})\n")
+    out.push("    sounds.Patch {\n")
+    out.push("        name: \"${label}\"\n")
+    out.push("        class_key: \"sounds.matched.${slug}\"\n")
+    out.push("        exciter\n")
+    out.push("        resonator: .Modes(move table)\n")
+    out.push("        pickup: .Air\n")
+    out.push("        body: sounds.BodySpec.none()\n")
+    out.push("        plan\n")
+    out.push("        chain: sounds.ChainSpec.new()\n")
+    out.push("        gain_db: -8.0\n")
+    out.push("    }\n}\n\n")
+    out.push("pub fn ${slug}_struck() -> sounds.Patch fails { sounds.ModeError } {\n")
+    out.push("    let p = ${slug}(.Mallet(sounds.MalletSpec.wood()), .OneBody(1u32))?\n")
+    out.push("    p.undamped_from = 0u8\n")
+    out.push("    p\n}\n")
+    out
+}
+
+priv fn mc_synth_five_modes(sr_u32: u32) -> sounds.AudioBuffer {
+    let freqs: [f64; 5] = [440.0, 1020.0, 1720.0, 2890.0, 4150.0]
+    let t60s: [f64; 5] = [1.2, 0.7, 0.45, 0.30, 0.20]
+    let amps: [f64; 5] = [0.40, 0.32, 0.26, 0.22, 0.18]
+    let sr = sr_u32.to_f64()
+    let frames = (1.5 * sr).to_u64()
+    let lead = (0.01 * sr).to_u64()
+    let buf = sounds.AudioBuffer.silent(sr_u32, frames)
+    let ln1000 = std.f64.ln(1000.0)
+    for i in lead..frames {
+        let t = (i - lead).to_f64() / sr
+        let l: f64 = 0.0
+        let r: f64 = 0.0
+        for k in 0..5 {
+            let s = amps[k] * std.f64.exp(-ln1000 * t / t60s[k]) * std.f64.sin(std.f64.TAU * freqs[k] * t)
+            let pan = 0.15 * (k.to_f64() - 2.0)
+            l += s * (1.0 - pan)
+            r += s * (1.0 + pan)
+        }
+        buf.samples[i * 2] = l.to_f32()
+        buf.samples[i * 2 + 1] = r.to_f32()
+    }
+    buf
+}
+
+test "verify.match: synthetic 5-mode inharmonic tone at 44.1, 48, and 96 kHz" {
+    let want_f: [f64; 5] = [440.0, 1020.0, 1720.0, 2890.0, 4150.0]
+    let want_t: [f64; 5] = [1.2, 0.7, 0.45, 0.30, 0.20]
+    let rates: [u32; 3] = [sounds.SampleRate.cd().hz_u32(), sounds.SampleRate.studio().hz_u32(), sounds.SampleRate.studio().hz_u32() * 2u32]
+    let spec = MatchSpec { max_modes: 12u32 }
+    for ri in 0..3 {
+        let buf = mc_synth_five_modes(rates[ri])
+        let res = match_modes(buf, spec) catch { sounds.ModeError { .. } => { assert false; return } }
+        assert res.peak_freqs_hz.len() >= 5
+        for k in 0..5 {
+            let best_cents: f64 = 1.0e9
+            let best_t: f64 = 0.0
+            for j in 0..res.peak_freqs_hz.len() {
+                let c = mc_cents_dist(res.peak_freqs_hz[j].to_f64(), want_f[k])
+                if c < best_cents { best_cents = c; best_t = res.peak_t60_s[j].to_f64() }
+            }
+            assert best_cents < 10.0
+            assert std.f64.abs(best_t - want_t[k]) / want_t[k] < 0.20
+        }
+        let mv = res.table.modes_view()
+        for j in 0..mv.len() {
+            let sh = mv[j].shape
+            assert sh[0] * sh[0] + sh[1] * sh[1] + sh[2] * sh[2] + sh[3] * sh[3] > 0.3
+        }
+    }
+}
+
+test "verify.match: ceramic_mug Engine bounce, emit_patch_source, material_by_name, errors" {
+    assert std.mem.size_of<MatchSpec>() <= 64
+    let names: [str; 8] = ["spruce", "bronze", "aluminum", "ceramic", "wood", "glass", "steel", "skin"]
+    for i in 0..8 { assert material_by_name(names[i]).is_some() }
+    assert material_by_name("unknown").is_none()
+
+    let rate = sounds.SampleRate.studio()
+    assert (try match_modes(sounds.AudioBuffer.silent(rate.hz_u32(), 4096), MatchSpec {})).is_err()
+    assert (try match_modes(sounds.AudioBuffer.silent(rate.hz_u32(), 0), MatchSpec {})).is_err()
+
+    let patch = sounds.Patch {
+        name: "Mug Test"
+        exciter: .Mallet(sounds.MalletSpec.stick())
+        resonator: .Modes(sounds.ModeTable.ceramic_mug())
+        pickup: .Air
+        body: sounds.BodySpec.none()
+        plan: .OneBody(1u32)
+        chain: sounds.ChainSpec.new()
+        gain_db: -6.0
+        undamped_from: 0u8
+    }
+    let sspec = sounds.StreamSpec { rate, taps: .Off, seed: 42, trace_s: 0.0 }
+    let stream = sounds.Stream.open(sounds.Engine.new(move patch), sspec) catch { sounds.RateError { .. } => { assert false; return } }
+    let tl = sounds.Timeline.new()
+    tl.note(0.01, 0.8, 48u8, 0.95)
+    let take = stream.bounce(tl, 1.0)
+
+    let res = match_modes(take.audio, MatchSpec { max_modes: 16u32 }) catch { sounds.ModeError { .. } => { assert false; return } }
+    assert res.peak_freqs_hz.len() >= 4
+    let best_1874: f64 = 1.0e9
+    for i in 0..res.peak_freqs_hz.len() {
+        let c = mc_cents_dist(res.peak_freqs_hz[i].to_f64(), 1874.0)
+        if c < best_1874 { best_1874 = c }
+    }
+    assert best_1874 < 20.0
+
+    let src = emit_patch_source("Kitchen Mug", res)
+    assert src.contains("pub const KITCHEN_MUG_MODES:")
+    assert src.contains("pub fn kitchen_mug(")
+    assert src.contains("pub fn kitchen_mug_struck()")
+    assert src.contains(".with_mass(")
+}

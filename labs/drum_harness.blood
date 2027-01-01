@@ -1,0 +1,705 @@
+/// Reusable pure-Blood evaluator, parallel `SepCmaEs` fitter, Blood-literal emitter,
+/// gain calibrator, diff-sheet renderer, and demo/QA generator for `DrumKit` v2.
+///
+///   Add --rr to eval for real takes paired by the _rr.wav suffix (no synthesis).
+///   eval <manifest.tsv> [--style studio_tight] [--split train|val|holdout] [--piece <p>]
+///        [--params <file>] [--params-dir <dir>] [--diffs <dir>] [--tsv <out.tsv>] [--per-clip] [--json]
+///   fit <manifest.tsv> --style <s> --piece <p> [--train train] [--val val] [--gens 70] [--pop 24]
+///       [--sigma 0.22] [--seed 1] [--restarts 2] [--init <params>] [--out <params>] [--emit]
+///   fit-kit <manifest.tsv> --style <s> [--out-dir <dir>] [--gens 70] [--pop 24] [--sigma 0.22]
+///           [--restarts 1] [--seed 1] [--pieces p1,p2,...] [--init-dir <dir>]
+///   emit <params_file> [--style <s>] [--piece <p>]
+///   compare <ref.wav> <style> <piece> <vel> <out.png> [--params <file>] [--title <t>]
+///   calibrate [--style all|<s>] [--params-dir <dir>] [--out-dir <dir>]
+///   demo --out <dir> [--style all|<s>] [--oneshots]
+namespace sounds_labs.drum_harness
+
+priv const DH_SEED: u64 = 101
+priv const DH_PRE_S: f64 = 0.002
+
+priv struct DhRow { tag: str, split: str, piece_name: str, vel: f32, source: str, wav_path: str }
+priv struct DhClip { row: DhRow, piece: sounds.DrumPiece, buf: sounds.AudioBuffer, rc: sounds.verify.DrumRefClip }
+
+priv fn dh_out(s: str) needs { std.sys.Stdio } { sounds.stage.io.println(s) }
+priv fn dh_err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("drum_harness: ${s}") }
+priv fn dh_fmt(v: f32, d: u32) -> str { sounds.fmt_fixed(v, d) }
+priv fn dh_u64(s: str, fb: u64) -> u64 { std.num.parse_u64(s.trim()) ?? fb }
+priv fn dh_f32(s: str, fb: f32) -> f32 { (std.num.parse_f64(s.trim()) ?? fb.to_f64()).to_f32() }
+
+priv fn dh_arg(args: [str], flag: str) -> Option<str> {
+    for i in 0..args.len() { if args[i] == flag && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
+    .None
+}
+priv fn dh_flag(args: [str], flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+priv fn dh_pad(s: str, w: u64) -> str {
+    let out = s.clone(); while out.len() < w { out.push(" ") }; out
+}
+
+priv fn dh_dirname(file: str) -> str {
+    let last: i64 = -1
+    for i in 0..file.len() { if file.byte(i) == '/' { last = i.to_i64() } }
+    if last < 0 { "." } else if last == 0 { "/" } else { file[0..last.to_u64()].clone() }
+}
+
+priv fn dh_basename(file: str) -> str {
+    let last: i64 = -1
+    for i in 0..file.len() { if file.byte(i) == '/' { last = i.to_i64() } }
+    if last < 0 { file.clone() } else { file[(last.to_u64() + 1)..file.len()].clone() }
+}
+
+priv fn dh_split_tab(line: str) -> Vec<str> {
+    let out: Vec<str> = []; let cur = ""
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '\t' { out.push(cur); cur = "" }
+        else if b != '\r' { cur.push(line[i..(i + 1)]) }
+    }
+    out.push(cur)
+    out
+}
+
+priv fn dh_read_text(file: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Some(std.sys.Fs.read_text(file)?) } catch {
+        std.sys.IoError { .. } => { dh_err("cannot read '${file}'"); .None }
+        std.Malformed { .. } => { dh_err("invalid UTF-8 in '${file}'"); .None }
+    }
+}
+
+priv fn dh_read_text_quiet(file: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(file)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn dh_metric_kind(p: str) -> sounds.verify.DrumMetricKind {
+    if p == "kick" || p == "kick_sub" || p == "kick_cine" || p == "tom_high" || p == "tom_mid" || p == "tom_low" { .Shell }
+    else if p == "snare" || p == "snare_ghost" || p == "rimshot" || p == "brush_tap" || p == "brush_sweep" { .Snare }
+    else if p == "hat_closed" || p == "hat_pedal" || p == "hat_half" || p == "hat_open" || p == "ride" || p == "ride_bell" || p == "crash" || p == "splash" { .Cymbal }
+    else { .Perc }
+}
+
+priv fn dh_parse_piece(p: str) -> Option<sounds.DrumPiece> {
+    try { .Some(sounds.drum_piece(if p == "kick_cine" { "kick" } else { p })?) } catch { sounds.SoundError { .. } => .None }
+}
+priv fn dh_parse_style(s: str) -> Option<sounds.DrumKitStyle> {
+    try { .Some(sounds.drum_kit_style(s)?) } catch { sounds.SoundError { .. } => .None }
+}
+priv fn dh_split_allowed_for_fit(sp: str) -> bool {
+    let t = sp.trim()
+    !t.is_empty() && t != "all" && t != "sanity" && !t.starts_with("holdout") && !t.starts_with("spent")
+}
+
+priv fn dh_load_clips(
+    manifest: str, split: str, piece_filter: str, plans: sounds.verify.DrumMetricPlans,
+) -> Option<Vec<DhClip>> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(txt) = dh_read_text(manifest) else { return .None }
+    let dir = dh_dirname(manifest)
+    let lines = txt.split("\n")
+    let out: Vec<DhClip> = []
+    for li in 1..lines.len() {
+        let ln = lines[li].trim()
+        if ln.is_empty() { continue }
+        let cols = dh_split_tab(ln)
+        if cols.len() < 6 { continue }
+        if split != "all" && cols[1] != split { continue }
+        if !piece_filter.is_empty() && cols[2] != piece_filter { continue }
+        let .Some(piece) = dh_parse_piece(cols[2]) else { continue }
+        let vel = dh_f32(cols[3], 0.8)
+        let wp = if cols[5].starts_with("/") { cols[5].clone() } else { "${dir}/${cols[5]}" }
+        let raw_buf = try { sounds.io.read_wav(wp)? } catch {
+            sounds.SoundError { detail } => { dh_err("skip '${wp}': ${detail}"); continue }
+        }
+        let target_sr = plans.rate
+        let buf = if raw_buf.sample_rate != target_sr.hz_u32() { sounds.resample_buffer(raw_buf, target_sr) } else { raw_buf }
+        let rc = sounds.verify.DrumRefClip.from_buffer(plans, buf, dh_metric_kind(cols[2]), vel, cols[0])
+        let row = DhRow {
+            tag: cols[0].clone(), split: cols[1].clone(), piece_name: cols[2].clone(),
+            vel, source: cols[4].clone(), wav_path: wp,
+        }
+        out.push(DhClip { row, piece, buf, rc })
+    }
+    .Some(out)
+}
+
+priv fn dh_buf_peak_rms(buf: sounds.AudioBuffer, frames: u64) -> (f32, f32, u64) {
+    let n = std.num.min(frames, buf.frames())
+    if n == 0 { return (0.0, -120.0, 0) }
+    let pk: f32 = 0.0; let sq: f64 = 0.0; let nans: u64 = 0
+    for i in 0..n {
+        let l = buf.samples[i * 2]; let r = buf.samples[i * 2 + 1]
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) { nans += 1; continue }
+        if l.abs() > pk { pk = l.abs() }
+        if r.abs() > pk { pk = r.abs() }
+        sq += 0.5 * (l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64())
+    }
+    (pk, sounds.lin_to_db(std.f64.sqrt(sq / n.to_f64())), nans)
+}
+
+priv fn dh_eval_piece_loss(
+    plans: sounds.verify.DrumMetricPlans, clips: [DhClip],
+    mut kit: sounds.DrumKit, mut scr: sounds.verify.DrumScratch,
+    mut bufs: Vec<sounds.AudioBuffer>, use_vel_rms: bool,
+) -> f32 {
+    if clips.is_empty() { return 1.0e6 }
+    let sum: f64 = 0.0; let pen: f64 = 0.0
+    let soft_i: u64 = 0; let hard_i: u64 = 0
+    for i in 0..clips.len() {
+        let c = clips[i]
+        if c.row.vel < clips[soft_i].row.vel { soft_i = i }
+        if c.row.vel > clips[hard_i].row.vel { hard_i = i }
+        // Reuse deterministic render when an earlier clip shares the exact same velocity.
+        let reuse = for p in 0..i {
+            if clips[p].row.vel == c.row.vel && bufs[p].frames() >= c.rc.eval_frames { break p.to_i64() }
+        } else { -1 }
+        let bi = if reuse >= 0 { reuse.to_u64() } else {
+            kit.render_one_shot(sounds.DrumHit { at_s: DH_PRE_S, piece: c.piece, vel: c.row.vel }, DH_SEED, mut bufs[i])
+            i
+        }
+        let (pk, rms_db, nans) = dh_buf_peak_rms(bufs[bi], c.rc.eval_frames)
+        if nans > 0 { pen += 100.0 }
+        if pk > 1.2 { pen += (pk - 1.2).to_f64() * 25.0 }
+        if rms_db < -60.0 { pen += (-60.0 - rms_db).to_f64() * 0.8 }
+        let sc = sounds.verify.score_drum_clip(plans, c.rc, bufs[bi], mut scr)
+        if sc.nan_count > 0 { pen += 100.0 }
+        sum += sc.total.to_f64()
+    }
+    let mean = sum / clips.len().to_f64()
+    if clips[hard_i].row.vel - clips[soft_i].row.vel >= 0.25 {
+        let (c_err, r_err) = sounds.verify.score_drum_pair_vel(
+            clips[soft_i].rc, clips[hard_i].rc, bufs[soft_i], bufs[hard_i],
+        )
+        mean += 0.15 * c_err.to_f64()
+        if use_vel_rms { mean += 0.05 * r_err.to_f64() }
+    }
+    (mean + pen).to_f32()
+}
+
+priv fn dh_alloc_bufs(clips: [DhClip], rate: sounds.SampleRate) -> Vec<sounds.AudioBuffer> {
+    let out: Vec<sounds.AudioBuffer> = Vec.with_capacity(clips.len())
+    let pad = rate.frames_ms(10.0)
+    for i in 0..clips.len() {
+        let mx = clips[i].rc.eval_frames
+        for j in 0..clips.len() {
+            if clips[j].row.vel == clips[i].row.vel && clips[j].rc.eval_frames > mx { mx = clips[j].rc.eval_frames }
+        }
+        out.push(sounds.AudioBuffer.silent(rate.hz_u32(), mx + pad))
+    }
+    out
+}
+
+priv fn dh_make_active(mode: sounds.DrumVoiceMode, use_vel_rms: bool) -> Vec<bool> {
+    let n = sounds.drum_param_count()
+    let act: Vec<bool> = Vec.filled(n, true)
+    act[40] = false // out_gain is calibrated post-fit for musical mix balance
+    if !use_vel_rms { act[39] = false } // vel_dyn_db frozen on peak-normalized datasets
+    if mode is .Cymbal || mode is .Perc { act[13] = false; act[14] = false }
+    if mode is .Shell { act[26] = false; act[27] = false }
+    act
+}
+
+priv fn dh_fit_one(
+    plans: sounds.verify.DrumMetricPlans, style: sounds.DrumKitStyle, piece: sounds.DrumPiece,
+    pname: str, init_p: sounds.DrumPieceParams,
+    tr: [DhClip], va: [DhClip],
+    gens: u64, pop: u64, sigma: f32, seed: u64, restarts: u64, verbose: bool,
+) -> (sounds.DrumPieceParams, f32, f32, f32, f32) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let rate = plans.rate
+    let spec = sounds.DrumKitSpec { style, seed: DH_SEED }
+    let use_vel_rms = !tr.is_empty() && tr[0].row.source == "virtuosity"
+    let n_p = sounds.drum_param_count()
+    let active = dh_make_active(init_p.mode, use_vel_rms)
+    let init_n = sounds.drum_params_to_norm(init_p)
+    let specs: Vec<sounds.ParamSpec> = Vec.with_capacity(n_p)
+    for i in 0..n_p {
+        specs.push(sounds.ParamSpec.new(sounds.drum_param_name(i), init_n[i], 0.0, 1.0))
+    }
+
+    let kit0 = sounds.DrumKit.new(spec)
+    kit0.load_piece(piece, init_p.clone())
+    let scr0 = sounds.verify.DrumScratch.for_rate(rate)
+    let tr_bufs0 = dh_alloc_bufs(tr, rate)
+    let va_bufs0 = dh_alloc_bufs(va, rate)
+    let init_tr = dh_eval_piece_loss(plans, tr, mut kit0, mut scr0, mut tr_bufs0, use_vel_rms)
+    let init_va = dh_eval_piece_loss(plans, va, mut kit0, mut scr0, mut va_bufs0, false)
+    let best_va = init_va
+    let best_tr_at_va = init_tr
+    let best_norm = init_n.clone()
+    let width = std.num.max(1u64, std.tasks.Tasks.width())
+    let mode = init_p.mode
+    let init_hit = init_p.hit
+    let n_runs = std.num.max(1u64, restarts)
+    if verbose {
+        dh_out("FIT ${style.name()}/${pname} tr=${tr.len()} va=${va.len()} gens=${gens} pop=${pop} runs=${n_runs} workers=${width} vel_rms=${use_vel_rms} init=${dh_fmt(init_tr, 3u32)}/${dh_fmt(init_va, 3u32)}")
+    }
+
+    for run in 0..n_runs {
+        let start_v = if run == 0 { init_n.view_of() } else { best_norm.view_of() }
+        let run_sig = if run == 0 { sigma } else { sounds.clamp_f32(sigma * 0.65, 0.04, 0.35) }
+        let cma = sounds.verify.SepCmaEs.new(specs.view_of(), start_v, pop, gens, run_sig, seed + run * 7919, active.view_of())
+        for g in 0..=gens {
+            let batch = cma.ask_batch()
+            let n = batch.len()
+            let nw = std.num.min(width, n)
+            let ranks: Vec<u64> = []
+            for r in 0..nw { ranks.push(r) }
+            let chunks = std.tasks.par_map(ranks.view_of()) { rank =>
+                let lo = (rank * n) / nw; let hi = ((rank + 1) * n) / nw
+                let wk = sounds.DrumKit.new(spec)
+                if wk.piece_params(piece).hit != init_hit { wk.load_piece(piece, sounds.DrumPieceParams.measured(init_hit)) }
+                let wscr = sounds.verify.DrumScratch.for_rate(rate)
+                let wbufs = dh_alloc_bufs(tr, rate)
+                let out: Vec<f32> = Vec.with_capacity(hi - lo)
+                for j in lo..hi {
+                    let cp = sounds.drum_params_from_norm(mode, batch[j].view_of())
+                    wk.set_piece_params(piece, cp)
+                    out.push(dh_eval_piece_loss(plans, tr, mut wk, mut wscr, mut wbufs, use_vel_rms))
+                }
+                out
+            }
+            let losses: Vec<f32> = Vec.with_capacity(n)
+            for ch in chunks { for x in ch { losses.push(x) } }
+            let imp = cma.tell_batch(losses.view_of())
+            if imp || g % 10 == 0 || g == gens {
+                let cand = cma.best_params()
+                kit0.set_piece_params(piece, sounds.drum_params_from_norm(mode, cand.view_of()))
+                let vl = dh_eval_piece_loss(plans, va, mut kit0, mut scr0, mut va_bufs0, false)
+                let mark = if vl < best_va {
+                    best_va = vl; best_tr_at_va = cma.best_loss(); best_norm = cand.clone(); " *val"
+                } else { "" }
+                if verbose && (g % 10 == 0 || g == gens || !mark.is_empty()) {
+                    dh_out("  r${run} g=${g}\ttr=${dh_fmt(cma.best_loss(), 3u32)}\tva=${dh_fmt(vl, 3u32)}${mark}")
+                }
+            }
+        }
+    }
+    let win = sounds.drum_params_from_norm(mode, best_norm.view_of())
+    win.hit = init_hit
+    (win, init_tr, init_va, best_tr_at_va, best_va)
+}
+
+priv fn dh_write_diff(
+    ref_buf: sounds.AudioBuffer, syn_buf: sounds.AudioBuffer,
+    title: str, subtitle: str, f0_hz: f32, out_png: str,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let spec = sounds.verify.DiffSheetSpec { title: title.clone(), subtitle: subtitle.clone(), f0_hz }
+    let cv = sounds.verify.render_diff_sheet(ref_buf, syn_buf, spec)
+    sounds.stage.io.write_png_ok(out_png, cv)
+}
+
+priv fn dh_cmd_eval(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if av.len() < 2 { dh_err("usage: eval <manifest.tsv> [flags]"); return 1u8 }
+    let mf = av[1]
+    let st_name = dh_arg(av, "--style") ?? "studio_tight"
+    let .Some(style) = dh_parse_style(st_name) else { dh_err("unknown style '${st_name}'"); return 1u8 }
+    let split = dh_arg(av, "--split") ?? "val"; let pf = dh_arg(av, "--piece") ?? ""
+    let pfile = dh_arg(av, "--params"); let pdir = dh_arg(av, "--params-dir")
+    let diffs = dh_arg(av, "--diffs"); let tsv_out = dh_arg(av, "--tsv")
+    let per_clip = dh_flag(av, "--per-clip"); let as_json = dh_flag(av, "--json")
+
+    let rate = sounds.SampleRate.studio()
+    let plans = sounds.verify.DrumMetricPlans.new(rate)
+    let .Some(clips) = dh_load_clips(mf, split, pf, plans) else { return 1u8 }
+    if clips.is_empty() { dh_err("no clips matched split='${split}' piece='${pf}'"); return 1u8 }
+
+    let kit = sounds.DrumKit.new(sounds.DrumKitSpec { style, seed: DH_SEED })
+    if pdir is .Some(d) {
+        let pcs = sounds.drum_pieces_all()
+        for i in 0..pcs.len() {
+            let pc = pcs[i]
+            if dh_read_text_quiet("${d}/${pc.name()}.params") is .Some(t) {
+                kit.load_piece(pc, sounds.drum_params_from_text(t, kit.piece_params(pc)))
+            }
+        }
+        if dh_read_text_quiet("${d}/kick_cine.params") is .Some(t) {
+            kit.load_piece(.Kick, sounds.drum_params_from_text(t, kit.piece_params(.Kick)))
+        }
+    }
+    if pfile is .Some(fp) {
+        let .Some(t) = dh_read_text(fp) else { return 1u8 }
+        let target_p = if !pf.is_empty() { dh_parse_piece(pf) ?? clips[0].piece } else { clips[0].piece }
+        kit.load_piece(target_p, sounds.drum_params_from_text(t, kit.piece_params(target_p)))
+    }
+
+    let scr = sounds.verify.DrumScratch.for_rate(rate)
+    let pad = rate.frames_ms(10.0)
+    if dh_flag(av, "--rr") {
+        for c in clips {
+            if !c.row.wav_path.ends_with(".wav") { continue }
+            let file = "${c.row.wav_path[0..(c.row.wav_path.len() - 4)]}_rr.wav"
+            if !(std.sys.Fs.exists(file) ?? false) { continue }
+            let .Ok(rr) = try sounds.io.read_wav(file) else { dh_err("cannot read '${file}'"); return 1u8 }
+            if rr.sample_rate != rate.hz_u32() { dh_err("rate mismatch in '${file}': ${rr.sample_rate} != ${rate.hz_u32()}"); return 1u8 }
+            let sc = sounds.verify.score_drum_clip(plans, c.rc, rr, mut scr)
+            dh_out("RR ${c.row.piece_name} ${c.row.source} ${dh_fmt(sc.total, 5u32)}")
+        }
+        return 0u8
+    }
+    let mf_base = dh_basename(mf)
+    let tsv = "manifest\tstyle\tsplit\tpiece\ttag\tvel\ttotal\terb_db\tatk_db\tbenv_db\tt20_oct\tflat_hi_err\tprom_hi_err\tf0_st\tf0_ref\tf0_syn\tt20_ref_ms\tt20_syn_ms\n"
+    let pnames: Vec<str> = []; let psums: Vec<f64> = []; let pcnts: Vec<u64> = []
+    let pdiag: Vec<str> = []; let pworst: Vec<f32> = []
+    let all_sum: f64 = 0.0
+
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let syn = sounds.AudioBuffer.silent(rate.hz_u32(), c.rc.eval_frames + pad)
+        kit.render_one_shot(sounds.DrumHit { at_s: DH_PRE_S, piece: c.piece, vel: c.row.vel }, DH_SEED, mut syn)
+        let sc = sounds.verify.score_drum_clip(plans, c.rc, syn, mut scr)
+        all_sum += sc.total.to_f64()
+        if per_clip {
+            if as_json { dh_out("{\"tag\":\"${c.row.tag}\",\"piece\":\"${c.row.piece_name}\",\"score\":${sc.to_json()}}") }
+            else { dh_out("  ${dh_pad(c.row.tag, 26)} v=${dh_fmt(c.row.vel, 2u32)} ${sc.to_line()} | ${sounds.verify.drum_ref_diagnosis(sc)}") }
+        }
+        if tsv_out is .Some(_) {
+            tsv.push("${mf_base}\t${style.name()}\t${c.row.split}\t${c.row.piece_name}\t${c.row.tag}\t${dh_fmt(c.row.vel, 2u32)}\t")
+            tsv.push("${dh_fmt(sc.total, 4u32)}\t${dh_fmt(sc.erb_win_db, 2u32)}\t${dh_fmt(sc.atk_db, 2u32)}\t${dh_fmt(sc.band_env_db, 2u32)}\t")
+            tsv.push("${dh_fmt(sc.t20_oct, 3u32)}\t${dh_fmt(sc.flat_hi_err, 2u32)}\t${dh_fmt(sc.prom_hi_err, 2u32)}\t${dh_fmt(sc.f0_st, 2u32)}\t")
+            tsv.push("${dh_fmt(sc.f0_ref_hz, 1u32)}\t${dh_fmt(sc.f0_syn_hz, 1u32)}\t${dh_fmt(sc.t20_ref_ms, 1u32)}\t${dh_fmt(sc.t20_syn_ms, 1u32)}\n")
+        }
+        if diffs is .Some(dd) {
+            let sub = "${style.name()} v=${dh_fmt(c.row.vel, 2u32)} ${sc.to_line()}"
+            let _ = dh_write_diff(c.buf, syn, "${c.row.tag} vs ${style.name()}", sub, sc.f0_ref_hz, "${dd}/${c.row.tag}.png")
+        }
+        let found: i64 = -1
+        for k in 0..pnames.len() { if pnames[k] == c.row.piece_name { found = k.to_i64(); break } }
+        if found < 0 {
+            pnames.push(c.row.piece_name.clone()); psums.push(sc.total.to_f64()); pcnts.push(1)
+            pdiag.push(sounds.verify.drum_ref_diagnosis(sc)); pworst.push(sc.total)
+        } else {
+            let k = found.to_u64()
+            psums[k] += sc.total.to_f64(); pcnts[k] += 1
+            if sc.total > pworst[k] { pworst[k] = sc.total; pdiag[k] = sounds.verify.drum_ref_diagnosis(sc) }
+        }
+    }
+    let pm_sum: f64 = 0.0
+    for k in 0..pnames.len() {
+        let m = (psums[k] / pcnts[k].to_f64()).to_f32()
+        pm_sum += m.to_f64()
+        if !as_json {
+            dh_out("${dh_pad(pnames[k], 13)} n=${pcnts[k]}  mean=${dh_fmt(m, 3u32)}  | ${pdiag[k]}")
+        }
+    }
+    let piece_mean = (pm_sum / pnames.len().to_f64()).to_f32()
+    let clip_mean = (all_sum / clips.len().to_f64()).to_f32()
+    dh_out("SUMMARY ${mf_base} style=${style.name()} split=${split} pieces=${pnames.len()} clips=${clips.len()} piece_mean=${dh_fmt(piece_mean, 3u32)} clip_mean=${dh_fmt(clip_mean, 3u32)}")
+    if tsv_out is .Some(tp) {
+        if !sounds.stage.io.write_text_ok(tp, tsv) { return 1u8 }
+    }
+    0u8
+}
+
+priv fn dh_cmd_fit(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if av.len() < 2 { dh_err("usage: fit <manifest.tsv> --style <s> --piece <p> [flags]"); return 1u8 }
+    let mf = av[1]
+    let st_name = dh_arg(av, "--style") ?? "studio_tight"
+    let .Some(style) = dh_parse_style(st_name) else { dh_err("unknown style '${st_name}'"); return 1u8 }
+    let .Some(pname) = dh_arg(av, "--piece") else { dh_err("missing --piece"); return 1u8 }
+    let .Some(piece) = dh_parse_piece(pname) else { dh_err("unknown piece '${pname}'"); return 1u8 }
+    let tr_sp = dh_arg(av, "--train") ?? "train"
+    let va_sp = dh_arg(av, "--val") ?? "val"
+    if !dh_split_allowed_for_fit(tr_sp) || !dh_split_allowed_for_fit(va_sp) || tr_sp == va_sp {
+        dh_err("fit refuses holdout/spent/all and requires distinct --train and --val splits")
+        return 1u8
+    }
+    let gens = dh_u64(dh_arg(av, "--gens") ?? "70", 70)
+    let pop = dh_u64(dh_arg(av, "--pop") ?? "24", 24)
+    let sigma = sounds.clamp_f32(dh_f32(dh_arg(av, "--sigma") ?? "0.22", 0.22), 0.02, 0.5)
+    let seed = dh_u64(dh_arg(av, "--seed") ?? "1", 1)
+    let restarts = dh_u64(dh_arg(av, "--restarts") ?? "2", 2)
+
+    let init_p = sounds.drum_piece_params(style, piece)
+    if dh_arg(av, "--init") is .Some(ip) {
+        let .Some(t) = dh_read_text(ip) else { return 1u8 }
+        init_p = sounds.drum_params_from_text(t, init_p)
+    }
+    let rate = sounds.SampleRate.studio()
+    let plans = sounds.verify.DrumMetricPlans.new(rate)
+    let .Some(tr) = dh_load_clips(mf, tr_sp, pname, plans) else { return 1u8 }
+    let .Some(va) = dh_load_clips(mf, va_sp, pname, plans) else { return 1u8 }
+    if tr.is_empty() || va.is_empty() { dh_err("empty train or val for '${pname}'"); return 1u8 }
+
+    let (win, i_tr, i_va, b_tr, b_va) = dh_fit_one(
+        plans, style, piece, pname, init_p, tr.view_of(), va.view_of(),
+        gens, pop, sigma, seed, restarts, true,
+    )
+    dh_out("DONE ${style.name()}/${pname}: tr ${dh_fmt(i_tr, 3u32)} -> ${dh_fmt(b_tr, 3u32)} | va ${dh_fmt(i_va, 3u32)} -> ${dh_fmt(b_va, 3u32)}")
+    if dh_arg(av, "--out") is .Some(of) {
+        if !sounds.stage.io.write_text_ok(of, sounds.drum_params_to_text(win)) { return 1u8 }
+    }
+    if dh_flag(av, "--emit") { dh_out(sounds.drum_params_to_blood_literal(win)) }
+    0u8
+}
+
+priv fn dh_cmd_fit_kit(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if av.len() < 2 { dh_err("usage: fit-kit <manifest.tsv> --style <s> [flags]"); return 1u8 }
+    let mf = av[1]
+    let st_name = dh_arg(av, "--style") ?? "studio_tight"
+    let .Some(style) = dh_parse_style(st_name) else { dh_err("unknown style '${st_name}'"); return 1u8 }
+    let out_dir = dh_arg(av, "--out-dir") ?? "target/drum_fits/${st_name}"
+    let init_dir = dh_arg(av, "--init-dir")
+    let gens = dh_u64(dh_arg(av, "--gens") ?? "70", 70)
+    let pop = dh_u64(dh_arg(av, "--pop") ?? "24", 24)
+    let sigma = sounds.clamp_f32(dh_f32(dh_arg(av, "--sigma") ?? "0.22", 0.22), 0.02, 0.5)
+    let restarts = dh_u64(dh_arg(av, "--restarts") ?? "1", 1)
+    let seed = dh_u64(dh_arg(av, "--seed") ?? "1", 1)
+    let want: Vec<str> = if dh_arg(av, "--pieces") is .Some(s) { s.split(",") } else { [] }
+
+    let rate = sounds.SampleRate.studio()
+    let plans = sounds.verify.DrumMetricPlans.new(rate)
+    let .Some(all_tr) = dh_load_clips(mf, "train", "", plans) else { return 1u8 }
+    let pnames: Vec<str> = []
+    for i in 0..all_tr.len() {
+        let pn = all_tr[i].row.piece_name
+        if !want.is_empty() {
+            let ok = for w in want { if w.trim() == pn { break true } } else { false }
+            if !ok { continue }
+        }
+        let dup = for e in pnames { if e == pn { break true } } else { false }
+        if !dup { pnames.push(pn.clone()) }
+    }
+    let bank = "// Fitted ${st_name} from ${dh_basename(mf)}\n"
+    let s_iv: f64 = 0.0; let s_bv: f64 = 0.0; let cnt: u64 = 0
+    for i in 0..pnames.len() {
+        let pn = pnames[i]
+        let .Some(piece) = dh_parse_piece(pn) else { continue }
+        let .Some(tr) = dh_load_clips(mf, "train", pn, plans) else { continue }
+        let .Some(va) = dh_load_clips(mf, "val", pn, plans) else { continue }
+        if tr.is_empty() || va.is_empty() { continue }
+        let init_p = sounds.drum_piece_params(style, piece)
+        if init_dir is .Some(id) {
+            if dh_read_text_quiet("${id}/${pn}.params") is .Some(t) {
+                init_p = sounds.drum_params_from_text(t, init_p)
+            }
+        }
+        let (win, i_tr, i_va, b_tr, b_va) = dh_fit_one(
+            plans, style, piece, pn, init_p, tr.view_of(), va.view_of(),
+            gens, pop, sigma, seed + i * 97, restarts, false,
+        )
+        let _ = sounds.stage.io.write_text_ok("${out_dir}/${pn}.params", sounds.drum_params_to_text(win))
+        bank.push("// ${pn}: va ${dh_fmt(i_va, 3u32)} -> ${dh_fmt(b_va, 3u32)}\n")
+        bank.push("${sounds.drum_params_to_blood_literal(win)}\n\n")
+        dh_out("${dh_pad(pn, 13)} tr ${dh_fmt(i_tr, 3u32)} -> ${dh_fmt(b_tr, 3u32)} | va ${dh_fmt(i_va, 3u32)} -> ${dh_fmt(b_va, 3u32)}")
+        s_iv += i_va.to_f64(); s_bv += b_va.to_f64(); cnt += 1
+    }
+    let _ = sounds.stage.io.write_text_ok("${out_dir}/bank.blood", bank)
+    if cnt > 0 {
+        dh_out("KIT_MEAN ${st_name} (${cnt} pieces): va ${dh_fmt((s_iv / cnt.to_f64()).to_f32(), 3u32)} -> ${dh_fmt((s_bv / cnt.to_f64()).to_f32(), 3u32)}")
+    }
+    0u8
+}
+
+priv fn dh_target_peak_db(p: sounds.DrumPiece) -> f32 {
+    match p {
+        .Kick | .KickSub | .Snare | .Rimshot => -4.0
+        .TomHigh | .TomMid | .TomLow => -6.0
+        .Crash | .Clap => -7.5
+        .RideBell => -10.5
+        .CrossStick | .HatOpen | .HatHalf | .Splash | .Cowbell | .BrushTap => -11.5
+        .HatClosed | .Ride => -14.5
+        .HatPedal | .Shaker | .BrushSweep => -17.5
+        .SnareGhost => -20.0
+        .ConcertBass | .RopeSnare | .Gong | .Anvil => -6.0
+        .FrameDrum | .Darbuka | .Conga | .Bongo => -7.5
+        .Tambourine | .Woodblock | .Claves | .TriangleOpen | .TriangleMuted | .FingerCymbal | .Ratchet => -11.5
+        .TambourineShake | .SleighBells | .MarkTree | .BellTree => -14.5
+    }
+}
+
+priv fn dh_cmd_calibrate(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let st_arg = dh_arg(av, "--style") ?? "all"
+    let pdir = dh_arg(av, "--params-dir")
+    let odir = dh_arg(av, "--out-dir")
+    let styles: Vec<sounds.DrumKitStyle> = if st_arg == "all" { sounds.drum_kit_styles_all() } else {
+        let .Some(s) = dh_parse_style(st_arg) else { dh_err("unknown style '${st_arg}'"); return 1u8 }; [s]
+    }
+    let rate = sounds.SampleRate.studio()
+    let buf = sounds.AudioBuffer.silent(rate.hz_u32(), rate.frames(0.6))
+    let pieces = sounds.drum_pieces_all()
+    for si in 0..styles.len() {
+        let st = styles[si]
+        let kit = sounds.DrumKit.new(sounds.DrumKitSpec { style: st, seed: DH_SEED })
+        dh_out("=== CALIBRATE ${st.name()} ===")
+        for pi in 0..pieces.len() {
+            let pc = pieces[pi]
+            let p = kit.piece_params(pc)
+            if pdir is .Some(d) {
+                if dh_read_text_quiet("${d}/${pc.name()}.params") is .Some(t) {
+                    p = sounds.drum_params_from_text(t, p)
+                    kit.load_piece(pc, p.clone())
+                }
+            }
+            let tgt = dh_target_peak_db(pc)
+            // 3-step secant/dB adjustment through the real bus (accounts for gentle glue comp).
+            for _ in 0..3 {
+                kit.set_piece_params(pc, p.clone())
+                kit.render_one_shot(sounds.DrumHit { at_s: DH_PRE_S, piece: pc, vel: 0.88 }, DH_SEED, mut buf)
+                let (pk, _, _) = dh_buf_peak_rms(buf, buf.frames())
+                if pk > 1.0e-5 {
+                    let cur_db = sounds.lin_to_db(pk.to_f64())
+                    let diff = tgt - cur_db
+                    if diff.abs() < 0.25 { break }
+                    p.out_gain = sounds.clamp_f32(p.out_gain * sounds.db_to_lin(diff), 0.01, 4.0)
+                }
+            }
+            kit.set_piece_params(pc, p.clone())
+            kit.render_one_shot(sounds.DrumHit { at_s: DH_PRE_S, piece: pc, vel: 0.88 }, DH_SEED, mut buf)
+            let (pk_f, _, _) = dh_buf_peak_rms(buf, buf.frames())
+            kit.render_one_shot(sounds.DrumHit { at_s: DH_PRE_S, piece: pc, vel: 0.25 }, DH_SEED, mut buf)
+            let (_, rms_pp, _) = dh_buf_peak_rms(buf, buf.frames())
+            kit.render_one_shot(sounds.DrumHit { at_s: DH_PRE_S, piece: pc, vel: 0.92 }, DH_SEED, mut buf)
+            let (_, rms_ff, _) = dh_buf_peak_rms(buf, buf.frames())
+            dh_out("  ${dh_pad(pc.name(), 13)} out_gain=${dh_fmt(p.out_gain, 4u32)}  pk@0.88=${dh_fmt(sounds.lin_to_db(pk_f.to_f64()), 1u32)} dBFS (tgt ${dh_fmt(tgt, 1u32)})  span=${dh_fmt(rms_ff - rms_pp, 1u32)} dB")
+            if odir is .Some(od) {
+                let _ = sounds.stage.io.write_text_ok("${od}/${pc.name()}.params", sounds.drum_params_to_text(p))
+            }
+        }
+    }
+    0u8
+}
+
+priv fn dh_groove_hits(style: sounds.DrumKitStyle, bars: u64) -> Vec<sounds.DrumHit> {
+    let out: Vec<sounds.DrumHit> = []
+    let step: f64 = 0.125 // 120 BPM 16th note
+    let tp: sounds.DrumPiece = if style is .JazzBrush { .Ride } else { .HatClosed }
+    let total_s = bars * 16
+    for s in 0..total_s {
+        let at = 0.02 + s.to_f64() * step
+        let bs = s % 16; let s2 = s % 32
+        if s2 == 14 { out.push(sounds.DrumHit { at_s: at, piece: .HatOpen, vel: 0.72 }) }
+        else if s2 == 15 { out.push(sounds.DrumHit { at_s: at, piece: .HatClosed, vel: 0.62 }) }
+        else if bs % 2 == 0 {
+            let hv: f32 = if bs % 4 == 0 { 0.72 } else { 0.46 }
+            out.push(sounds.DrumHit { at_s: at, piece: tp, vel: hv })
+        }
+        if s2 == 0 || s2 == 7 || s2 == 10 || s2 == 16 || s2 == 19 || s2 == 23 {
+            let kv: f32 = if bs == 0 { 0.94 } else { 0.78 }
+            let kp: sounds.DrumPiece = if (style is .Electronic || style is .Cinematic) && bs == 0 { .KickSub } else { .Kick }
+            out.push(sounds.DrumHit { at_s: at, piece: kp, vel: kv })
+        }
+        if bs == 4 || (bs == 12 && s2 != 28) {
+            out.push(sounds.DrumHit { at_s: at, piece: .Snare, vel: 0.88 })
+        } else if s2 == 28 {
+            out.push(sounds.DrumHit { at_s: at, piece: .Rimshot, vel: 0.90 })
+        } else if s2 == 2 || s2 == 6 || s2 == 9 || s2 == 18 || s2 == 22 {
+            out.push(sounds.DrumHit { at_s: at, piece: .SnareGhost, vel: 0.30 })
+        }
+        if s == 0 { out.push(sounds.DrumHit { at_s: at, piece: .Crash, vel: 0.78 }) }
+        if bars >= 4 && s == 60 { out.push(sounds.DrumHit { at_s: at, piece: .TomHigh, vel: 0.84 }) }
+        if bars >= 4 && s == 61 { out.push(sounds.DrumHit { at_s: at, piece: .TomMid, vel: 0.86 }) }
+        if bars >= 4 && s == 62 { out.push(sounds.DrumHit { at_s: at, piece: .TomLow, vel: 0.90 }) }
+    }
+    out
+}
+
+priv fn dh_cmd_demo(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(out_dir) = dh_arg(av, "--out") else { dh_err("usage: demo --out <dir> [--style all|<s>] [--oneshots]"); return 1u8 }
+    let st_arg = dh_arg(av, "--style") ?? "all"
+    let do_os = dh_flag(av, "--oneshots")
+    let styles: Vec<sounds.DrumKitStyle> = if st_arg == "all" { sounds.drum_kit_styles_all() } else {
+        let .Some(s) = dh_parse_style(st_arg) else { dh_err("unknown style '${st_arg}'"); return 1u8 }; [s]
+    }
+    let rate = sounds.SampleRate.studio()
+    let pieces = sounds.drum_pieces_all()
+    dh_out("STYLE         FILE               LUFS    TP      CREST   SUB     LOW     MID     HI      CORR   CLICKS  RTx")
+    for si in 0..styles.len() {
+        let st = styles[si]
+        let spec = sounds.DrumKitSpec { style: st, seed: DH_SEED }
+        let g2_hits = dh_groove_hits(st, 2)
+        let t0 = std.perf.now_ns()
+        let g2 = sounds.render_drum_kit(g2_hits.view_of(), 4.2, rate, spec)
+        let dt_ns = std.perf.now_ns() - t0
+        let rtx = (4.2 / std.num.max(dt_ns.to_f64() * 1.0e-9, 1.0e-6)).to_f32()
+        let _ = sounds.stage.io.write_wav_ok("${out_dir}/${st.name()}_groove_2bar.wav", g2)
+        if st is .StudioTight {
+            let _ = sounds.stage.io.write_wav_ok("${out_dir}/v2_groove.wav", g2)
+        }
+        let q2 = sounds.verify.analyze_qa(g2, -16.0, 12.0, 0.0)
+        dh_out("${dh_pad(st.name(), 13)} ${dh_pad("groove_2bar", 18)} ${dh_pad(dh_fmt(q2.integrated_lufs, 1u32), 7)} ${dh_pad(dh_fmt(q2.true_peak_dbtp, 1u32), 7)} ${dh_pad(dh_fmt(q2.crest_factor_db, 1u32), 7)} ${dh_pad(dh_fmt(q2.sub_db, 1u32), 7)} ${dh_pad(dh_fmt(q2.low_db, 1u32), 7)} ${dh_pad(dh_fmt(q2.mid_db, 1u32), 7)} ${dh_pad(dh_fmt(q2.high_db, 1u32), 7)} ${dh_pad(dh_fmt(q2.stereo_correlation, 2u32), 6)} ${dh_pad("${q2.click_count}", 7)} ${dh_fmt(rtx, 1u32)}x")
+
+        let g4 = sounds.render_drum_kit(dh_groove_hits(st, 4).view_of(), 8.5, rate, spec)
+        let _ = sounds.stage.io.write_wav_ok("${out_dir}/${st.name()}_groove_4bar.wav", g4)
+        let show = sounds.drum_demo_hits(st)
+        let dm = sounds.render_drum_kit(show.view_of(), sounds.drum_hits_len(show.view_of()), rate, spec)
+        let _ = sounds.stage.io.write_wav_ok("${out_dir}/${st.name()}_demo.wav", dm)
+
+        if do_os && (st is .StudioTight || st is .JazzBrush || st is .Electronic || st_arg != "all") {
+            let kit = sounds.DrumKit.new(spec)
+            for pi in 0..pieces.len() {
+                let pc = pieces[pi]
+                let dur: f64 = match pc {
+                    .HatOpen | .Ride | .RideBell | .Crash | .Splash | .TriangleOpen | .Gong | .ConcertBass | .FingerCymbal => 2.5
+                    _ => 1.2
+                }
+                let b = sounds.AudioBuffer.silent(rate.hz_u32(), rate.frames(dur))
+                kit.render_one_shot(sounds.DrumHit { at_s: DH_PRE_S, piece: pc, vel: 0.35 }, DH_SEED, mut b)
+                let _ = sounds.stage.io.write_wav_ok("${out_dir}/oneshots/${st.name()}/${pc.name()}_v35.wav", b)
+                kit.render_one_shot(sounds.DrumHit { at_s: DH_PRE_S, piece: pc, vel: 0.88 }, DH_SEED, mut b)
+                let _ = sounds.stage.io.write_wav_ok("${out_dir}/oneshots/${st.name()}/${pc.name()}_v88.wav", b)
+            }
+        }
+    }
+    0u8
+}
+
+priv fn dh_cmd_emit(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if av.len() < 2 { dh_err("usage: emit <params_file> [--style <s>] [--piece <p>]"); return 1u8 }
+    let st = dh_parse_style(dh_arg(av, "--style") ?? "studio_tight") ?? .StudioTight
+    let pc = dh_parse_piece(dh_arg(av, "--piece") ?? "kick") ?? .Kick
+    let .Some(t) = dh_read_text(av[1]) else { return 1u8 }
+    let p = sounds.drum_params_from_text(t, sounds.drum_piece_params(st, pc))
+    dh_out(sounds.drum_params_to_blood_literal(p))
+    0u8
+}
+
+priv fn dh_cmd_compare(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if av.len() < 6 { dh_err("usage: compare <ref.wav> <style> <piece> <vel> <out.png> [--params <f>] [--title <t>]"); return 1u8 }
+    let ref_buf = try { sounds.io.read_wav(av[1])? } catch {
+        sounds.SoundError { detail } => { dh_err("read '${av[1]}': ${detail}"); return 1u8 }
+    }
+    let .Some(style) = dh_parse_style(av[2]) else { dh_err("unknown style"); return 1u8 }
+    let .Some(piece) = dh_parse_piece(av[3]) else { dh_err("unknown piece"); return 1u8 }
+    let vel = dh_f32(av[4], 0.88)
+    let rate = sounds.SampleRate.studio()
+    let plans = sounds.verify.DrumMetricPlans.new(rate)
+    let rc = sounds.verify.DrumRefClip.from_buffer(plans, ref_buf, dh_metric_kind(av[3]), vel, dh_basename(av[1]))
+    let p = sounds.drum_piece_params(style, piece)
+    if dh_arg(av, "--params") is .Some(fp) {
+        let .Some(t) = dh_read_text(fp) else { return 1u8 }
+        p = sounds.drum_params_from_text(t, p)
+    }
+    let dur_s = rc.eval_frames.to_f64() / rate.hz() + 0.01
+    let syn = sounds.render_drum_piece(piece, vel, dur_s, rate, sounds.DrumKitSpec { style, seed: DH_SEED }, p)
+    let scr = sounds.verify.DrumScratch.for_rate(rate)
+    let sc = sounds.verify.score_drum_clip(plans, rc, syn, mut scr)
+    let title = dh_arg(av, "--title") ?? "${dh_basename(av[1])} vs ${style.name()} ${piece.name()}"
+    let sub = "v=${dh_fmt(vel, 2u32)} ${sc.to_line()} | ${sounds.verify.drum_ref_diagnosis(sc)}"
+    if !dh_write_diff(ref_buf, syn, title, sub, sc.f0_ref_hz, av[5]) { return 1u8 }
+    dh_out("WROTE ${av[5]} | ${sc.to_line()} | ${sounds.verify.drum_ref_diagnosis(sc)}")
+    0u8
+}
+
+/// CLI entry point for `labs/drum_harness.blood`.
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let av = args.view_of()
+        if av.is_empty() {
+            dh_out("usage: drum_harness <eval|fit|fit-kit|emit|compare|calibrate|demo> [args...]")
+            return 0u8
+        }
+        match av[0] {
+            "eval" => dh_cmd_eval(av)
+            "fit" => dh_cmd_fit(av)
+            "fit-kit" => dh_cmd_fit_kit(av)
+            "emit" => dh_cmd_emit(av)
+            "compare" => dh_cmd_compare(av)
+            "calibrate" => dh_cmd_calibrate(av)
+            "demo" => dh_cmd_demo(av)
+            _ => { dh_err("unknown command '${av[0]}'"); 1u8 }
+        }
+    }
+}

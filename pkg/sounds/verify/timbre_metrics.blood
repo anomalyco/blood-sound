@@ -1,0 +1,403 @@
+/// Perceptual timbre judge for sustained and decaying notes. Every term is expressed in natural
+/// units and divided by how much two real takes of the same key differ, so `1.0` means "as close as
+/// a second take by the same player" and a noisy or honking imitation scores many times that.
+///
+/// It exists because a band-energy loss accepts hiss in place of harmonics. Here partials, residual
+/// noise, attack and motion are judged separately, and noise above the reference costs four times
+/// as much as noise below it. A term inside the spread of real takes counts linearly; beyond that
+/// spread it counts quadratically, because a second take never sounds like that.
+namespace sounds.verify
+/// Typical difference between two real takes for each term (see `tone_lab gap`).
+priv const TB_REF: [f64; 8] = [3.2, 8.5, 5.0, 2.0, 3.6, 0.35, 2.5, 3.4]
+priv const TB_WEIGHT: [f64; 8] = [0.24, 0.10, 0.16, 0.10, 0.20, 0.06, 0.06, 0.08]
+priv const TB_NOISE_FLOOR: f64 = -74.0
+priv const TB_STFT_N: u64 = 2048
+priv const TB_STFT_BANDS: u64 = 36
+priv const TB_LINE_N: u64 = 8192
+priv const TB_LINES: u64 = 54
+
+/// Terms of [[timbre_score]]. `total` is the weighted mean after normalization.
+@derive(Copy, Eq, Show)
+pub struct TimbreScore {
+    /// Mean audible error of the settled partials, dB.
+    pub partials_db: f32 = 0.0
+    /// 90th percentile of the audible partial errors, dB.
+    pub peak_db: f32 = 0.0
+    /// Time-resolved partial error over the first 190 ms, dB.
+    pub attack_db: f32 = 0.0
+    /// Loudness contour error, dB.
+    pub envelope_db: f32 = 0.0
+    /// Residual noise error, excess counted four times, dB.
+    pub noise_db: f32 = 0.0
+    /// Mismatch of shimmer, pitch jitter and vibrato, in just-audible steps.
+    pub motion: f32 = 0.0
+    /// Tones or hum that no partial explains, dB above the reference residual.
+    pub ghost_db: f32 = 0.0
+    /// Log-band spectrogram distance, dB.
+    pub stft_db: f32 = 0.0
+    pub total: f32 = 0.0
+}
+
+/// Short row labels matching [[TimbreScore.terms]].
+pub fn timbre_labels() -> [str; 8] { ["part", "p90", "atk", "env", "noise", "move", "ghost", "stft"] }
+
+/// The eight terms in the order of [[timbre_labels]], in natural units.
+pub fn TimbreScore.terms(s: TimbreScore) -> [f64; 8] {
+    [
+        s.partials_db.to_f64(), s.peak_db.to_f64(), s.attack_db.to_f64(), s.envelope_db.to_f64(),
+        s.noise_db.to_f64(), s.motion.to_f64(), s.ghost_db.to_f64(), s.stft_db.to_f64(),
+    ]
+}
+
+/// One analyzed clip, reusable across many comparisons.
+pub struct TimbreClip {
+    pub stats: ToneStats
+    /// Hiss between the partials in the half-octave bands of [[tone_band_edge]], dB below the tone.
+    pub hiss_db: Vec<f32>
+    priv bands: Vec<f32>
+    priv frames: u64
+    priv lines_db: Vec<f32>
+}
+
+/// How much partial `k` matters: audible level, shared among partials inside one critical band.
+@inline
+priv fn tb_weight(level: f64, k: u64, f0: f64) -> f64 {
+    let a = sounds.clamp_f64((level + 62.0) / 46.0, 0.0, 1.0)
+    let f = k.to_f64() * f0
+    a * sounds.clamp_f64(f0 / et_erb_bw(f), 0.0, 1.0) * (if f > 14000.0 { 0.25 } else { 1.0 })
+}
+
+@inline
+priv fn tb_edge(b: u64, bin: f64, per_oct: f64) -> u64 { (60.0 * std.f64.pow(2.0, b.to_f64() / per_oct) / bin).to_u64() }
+
+/// Log-band energies in dB from 5 ms before the onset, hop 10 ms.
+priv fn tb_bands(t: ToneTrack, max_s: f64) -> (Vec<f32>, u64) {
+    let plan = sounds.FftPlan.new(TB_STFT_N)
+    let sr = t.rate.hz()
+    let hop = t.rate.frames(0.010)
+    let n = t.mono.len()
+    let start = if t.onset > hop / 2 { t.onset - hop / 2 } else { 0 }
+    let count = std.num.min((max_s / 0.010).to_u64(), (n - std.num.min(n, start)) / hop + 1)
+    let out: Vec<f32> = Vec.filled(count * TB_STFT_BANDS, -120.0)
+    let re: Vec<f32> = Vec.filled(TB_STFT_N, 0.0)
+    let im: Vec<f32> = Vec.filled(TB_STFT_N, 0.0)
+    let bin = sr / TB_STFT_N.to_f64()
+    for i in 0..count {
+        tb_load(t.mono.view_of(), start + i * hop, TB_STFT_N, mut re, mut im)
+        plan.exec(mut re, mut im)
+        for b in 0..TB_STFT_BANDS {
+            let lo = std.num.max(1u64, tb_edge(b, bin, 4.5))
+            let hi = std.num.min(TB_STFT_N / 2, std.num.max(lo + 1, tb_edge(b + 1, bin, 4.5)))
+            let s: f64 = 0.0
+            for j in lo..hi { s += re[j].to_f64() * re[j].to_f64() + im[j].to_f64() * im[j].to_f64() }
+            out[i * TB_STFT_BANDS + b] = (10.0 * std.f64.log10(std.num.max(1.0e-14, s))).to_f32()
+        }
+    }
+    (out, count)
+}
+
+/// Loads one Hann-windowed frame centered on sample `c`.
+priv fn tb_load(x: [f32], c: u64, n: u64, mut re: Vec<f32>, mut im: Vec<f32>) {
+    for m in 0..n {
+        let idx = c + m
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * m.to_f64() / n.to_f64())
+        re[m] = if idx >= n / 2 && idx - n / 2 < x.len() { x[idx - n / 2] * w.to_f32() } else { 0.0 }
+        im[m] = 0.0
+    }
+}
+
+/// Averaged power spectrum of the residual over the held part, and the number of averaged frames.
+priv fn tb_psd(t: ToneTrack, s: ToneStats) -> (Vec<f64>, f64) {
+    let plan = sounds.FftPlan.new(TB_LINE_N)
+    let re: Vec<f32> = Vec.filled(TB_LINE_N, 0.0)
+    let im: Vec<f32> = Vec.filled(TB_LINE_N, 0.0)
+    let acc: Vec<f64> = Vec.filled(TB_LINE_N / 2, 0.0)
+    let a = t.onset + t.rate.frames(0.12) + TB_LINE_N / 2
+    let b = std.num.min(t.residual.len(), t.onset + t.rate.frames(std.num.max(0.3, s.hold_s - 0.04)))
+    let c = std.num.min(a, if b > TB_LINE_N / 2 { b - TB_LINE_N / 2 } else { b })
+    let count: f64 = 0.0
+    while count < 1.0 || c + TB_LINE_N / 2 <= b {
+        tb_load(t.residual.view_of(), c, TB_LINE_N, mut re, mut im)
+        plan.exec(mut re, mut im)
+        for j in 0..(TB_LINE_N / 2) { acc[j] = acc[j] + re[j].to_f64() * re[j].to_f64() + im[j].to_f64() * im[j].to_f64() }
+        count += 1.0
+        c += TB_LINE_N / 2
+    }
+    (acc, count)
+}
+
+/// Hiss between the partials per half-octave band, dB relative to all partials together. A low
+/// percentile of the residual spectrum ignores the sidebands that natural motion leaves around
+/// every partial, which nobody hears as noise.
+priv fn tb_valley(acc: [f64], count: f64, rate: sounds.SampleRate, total_db: f64) -> Vec<f32> {
+    let bin = rate.hz() / TB_LINE_N.to_f64()
+    let k = 16.0 / (3.0 * TB_LINE_N.to_f64() * TB_LINE_N.to_f64() * count)
+    let out: Vec<f32> = Vec.filled(TONE_BANDS, -120.0)
+    for b in 0..TONE_BANDS {
+        let lo = std.num.max(1u64, (tone_band_edge(b) / bin).to_u64())
+        let hi = std.num.min(TB_LINE_N / 2, std.num.max(lo + 1, (tone_band_edge(b + 1) / bin).to_u64()))
+        if hi <= lo { continue }
+        let xs: Vec<f64> = []
+        for j in lo..hi { xs.push(acc[j]) }
+        xs.sort()
+        let m = xs[(xs.len() - 1) * 3 / 10] * k * (hi - lo).to_f64()
+        out[b] = (10.0 * std.f64.log10(std.num.max(1.0e-14, m)) - total_db).to_f32()
+    }
+    out
+}
+
+/// Strongest residual line per sixth octave from 25 Hz, dB relative to all partials together.
+priv fn tb_lines(acc: [f64], count: f64, rate: sounds.SampleRate, total_db: f64) -> Vec<f32> {
+    // A sine of amplitude A peaks at (A N / 4)^2 under a Hann window.
+    let k = 8.0 / (TB_LINE_N.to_f64() * TB_LINE_N.to_f64() * count)
+    let bin = rate.hz() / TB_LINE_N.to_f64()
+    let out: Vec<f32> = Vec.filled(TB_LINES, -120.0)
+    for b6 in 0..TB_LINES {
+        let lo = std.num.max(1u64, (25.0 * std.f64.pow(2.0, b6.to_f64() / 6.0) / bin).to_u64())
+        let hi = std.num.min(TB_LINE_N / 2, std.num.max(lo + 1, (25.0 * std.f64.pow(2.0, (b6 + 1).to_f64() / 6.0) / bin).to_u64()))
+        let m: f64 = 0.0
+        for j in lo..hi { m = std.num.max(m, acc[j]) }
+        out[b6] = (10.0 * std.f64.log10(std.num.max(1.0e-14, m * k)) - total_db).to_f32()
+    }
+    out
+}
+
+/// Analyzes `buf` once. `f0_hz` should be the sounding pitch, `stiff` the string inharmonicity.
+pub fn TimbreClip.analyze(buf: sounds.AudioBuffer, f0_hz: f32, stiff: f32, max_s: f64) -> TimbreClip {
+    let want = sounds.clamp_f64(12000.0 / std.num.max(20.0, f0_hz.to_f64()), 12.0, TONE_MAX_PARTIALS.to_f64())
+    let t = ToneTrack.analyze(buf, ToneSpec { f0_hz, partials: want.to_u32(), stiff })
+    let stats = ToneStats.measure(t, max_s)
+    let (bands, frames) = tb_bands(t, max_s)
+    let (acc, count) = tb_psd(t, stats)
+    let lines_db = tb_lines(acc.view_of(), count, t.rate, stats.total_db)
+    let hiss_db = tb_valley(acc.view_of(), count, t.rate, stats.total_db)
+    TimbreClip { stats, hiss_db, bands, frames, lines_db }
+}
+
+/// Weighted mean and 90th percentile of partial errors over the reference slots `a..b`.
+priv fn tb_partials(r: ToneStats, s: ToneStats, a: u64, b: u64) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let wsum: f64 = 0.0
+    let errs: Vec<f64> = []
+    let np = std.num.min(r.n_part, s.n_part)
+    for i in a..std.num.min(b, r.slots) {
+        for k in 0..np {
+            let x = std.num.max(-70.0, r.evo_db[i * r.n_part + k].to_f64())
+            let y = if i < s.slots { std.num.max(-70.0, s.evo_db[i * s.n_part + k].to_f64()) } else { -70.0 }
+            let w = tb_weight(std.num.max(x, y), k + 1, r.f0_hz)
+            let d = std.num.min(30.0, (x - y).abs())
+            sum += w * d
+            wsum += w
+            if w > 0.12 { errs.push(d) }
+        }
+    }
+    if !(wsum > 0.0) { return (0.0, 0.0) }
+    errs.sort()
+    let p90 = if errs.is_empty() { 0.0 } else { errs[(errs.len() - 1) * 9 / 10] }
+    (sum / wsum, p90)
+}
+
+/// Fallback partial comparison when the reference ends before [[TONE_SUSTAIN_SLOT]].
+priv fn tb_levels(r: ToneStats, s: ToneStats) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let wsum: f64 = 0.0
+    let errs: Vec<f64> = []
+    let np = std.num.min(std.num.min(r.n_part, s.n_part), std.num.min(r.level_db.len(), s.level_db.len()))
+    for k in 0..np {
+        let x = std.num.max(-70.0, r.level_db[k].to_f64())
+        let y = if s.slots > 0 { std.num.max(-70.0, s.level_db[k].to_f64()) } else { -70.0 }
+        let w = tb_weight(std.num.max(x, y), k + 1, r.f0_hz)
+        let d = std.num.min(30.0, (x - y).abs())
+        sum += w * d
+        wsum += w
+        if w > 0.12 { errs.push(d) }
+    }
+    if !(wsum > 0.0) { return (0.0, 0.0) }
+    errs.sort()
+    let p90 = if errs.is_empty() { 0.0 } else { errs[(errs.len() - 1) * 9 / 10] }
+    (sum / wsum, p90)
+}
+
+priv fn tb_noise(r: ToneStats, s: ToneStats) -> f64 {
+    let sum: f64 = 0.0
+    let wsum: f64 = 0.0
+    for i in 0..r.slots {
+        // The attack holds fewer frames, and its residual includes tongue and pick noise.
+        let sw = if i < TONE_SUSTAIN_SLOT { 0.4 } else { 1.0 }
+        for b in 0..TONE_BANDS {
+            if tone_band_edge(b) > 12000.0 { continue }
+            let x = std.num.max(TB_NOISE_FLOOR, r.noise_evo_db[i * TONE_BANDS + b].to_f64())
+            let y = if i < s.slots { std.num.max(TB_NOISE_FLOOR, s.noise_evo_db[i * TONE_BANDS + b].to_f64()) } else { TB_NOISE_FLOOR }
+            let w = sw * sounds.clamp_f64((std.num.max(x, y) + 76.0) / 26.0, 0.0, 1.0)
+            let d = y - x
+            sum += w * (if d > 0.0 { std.num.min(40.0, 2.0 * d) } else { std.num.min(12.0, -0.5 * d) })
+            wsum += w
+        }
+    }
+    if wsum > 0.0 { sum / wsum } else { 0.0 }
+}
+
+priv fn tb_envelope(r: ToneStats, s: ToneStats) -> f64 {
+    let n = r.contour_db.len()
+    if n < 2 { return 0.0 }
+    let sum: f64 = 0.0
+    let wsum: f64 = 0.0
+    for i in 0..n {
+        let w = if i < 6 { 2.0 } else { 1.0 }
+        let x = std.num.max(-40.0, r.contour_db[i].to_f64())
+        let y = if i < s.contour_db.len() { std.num.max(-40.0, s.contour_db[i].to_f64()) } else { -40.0 }
+        sum += w * std.num.min(24.0, (x - y).abs())
+        wsum += w
+    }
+    let atk = std.f64.log2(std.num.max(2.0, s.attack_ms) / std.num.max(2.0, r.attack_ms)).abs()
+    sum / wsum + 0.8 * std.num.min(3.0, atk)
+}
+
+priv fn tb_motion(r: ToneStats, s: ToneStats) -> f64 {
+    let sum: f64 = 0.0
+    let wsum: f64 = 0.0
+    for k in 0..std.num.min(r.n_part, s.n_part) {
+        let w = tb_weight(std.num.min(r.level_db[k], s.level_db[k]).to_f64(), k + 1, r.f0_hz)
+        // Ratio of fluctuation in octaves, with a 0.25 dB floor nobody can hear.
+        let q = std.f64.log2((s.shimmer_db[k].to_f64() + 0.25) / (r.shimmer_db[k].to_f64() + 0.25))
+        sum += w * (if q > 0.0 { q } else { -0.6 * q })
+        wsum += w
+    }
+    let shim = if wsum > 0.0 { sum / wsum } else { 0.0 }
+    let jit = std.f64.log2((s.jitter_cents + 0.6) / (r.jitter_cents + 0.6)).abs()
+    let vib = (s.vib_cents - r.vib_cents).abs() / 12.0
+    0.6 * shim + 0.3 * std.num.min(3.0, jit) + 0.4 * std.num.min(3.0, vib)
+}
+
+priv fn tb_ghost(r: TimbreClip, s: TimbreClip) -> f64 {
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    for i in 0..TB_LINES {
+        // Allow the smoothed reference residual around the line, never less than -64 dB.
+        let near: f64 = -64.0
+        for j in (if i > 1 { i - 2 } else { 0 })..std.num.min(TB_LINES, i + 3) { near = std.num.max(near, r.lines_db[j].to_f64()) }
+        let d = s.lines_db[i].to_f64() - near
+        if d > a { b = a; a = d } else if d > b { b = d }
+    }
+    std.num.min(40.0, 0.6 * a + 0.4 * b)
+}
+
+priv fn tb_stft(r: TimbreClip, s: TimbreClip) -> f64 {
+    let n = r.frames
+    if n < 4 { return 0.0 }
+    let pr: f64 = -200.0
+    let ps: f64 = -200.0
+    for i in 0..(n * TB_STFT_BANDS) { pr = std.num.max(pr, r.bands[i].to_f64()) }
+    let ns = std.num.min(n, s.frames)
+    for i in 0..(ns * TB_STFT_BANDS) { ps = std.num.max(ps, s.bands[i].to_f64()) }
+    let sum: f64 = 0.0
+    let wsum: f64 = 0.0
+    for i in 0..n {
+        let w = if i < 20 { 2.0 } else { 1.0 }
+        for b in 0..TB_STFT_BANDS {
+            let x = std.num.max(-62.0, r.bands[i * TB_STFT_BANDS + b].to_f64() - pr)
+            let y = if i < ns { std.num.max(-62.0, s.bands[i * TB_STFT_BANDS + b].to_f64() - ps) } else { -62.0 }
+            let d = y - x
+            let a = w * sounds.clamp_f64((std.num.max(x, y) + 66.0) / 40.0, 0.05, 1.0)
+            sum += a * std.num.min(30.0, if d > 0.0 { d } else { -d })
+            wsum += a
+        }
+    }
+    sum / wsum
+}
+
+/// Compares the imitation `s` against the reference `r`. Lower is better, `0.0` is identical.
+pub fn timbre_score(r: TimbreClip, s: TimbreClip) -> TimbreScore {
+    let (sus, p90) = if r.stats.slots > TONE_SUSTAIN_SLOT {
+        tb_partials(r.stats, s.stats, TONE_SUSTAIN_SLOT, TONE_SLOTS)
+    } else {
+        tb_levels(r.stats, s.stats)
+    }
+    let (atk, _q) = tb_partials(r.stats, s.stats, 0, TONE_SUSTAIN_SLOT)
+    let out = TimbreScore {
+        partials_db: sus.to_f32(), peak_db: p90.to_f32(), attack_db: atk.to_f32(),
+        envelope_db: tb_envelope(r.stats, s.stats).to_f32(), noise_db: tb_noise(r.stats, s.stats).to_f32(),
+        motion: tb_motion(r.stats, s.stats).to_f32(), ghost_db: tb_ghost(r, s).to_f32(), stft_db: tb_stft(r, s).to_f32(),
+    }
+    let t = out.terms()
+    let total: f64 = 0.0
+    for i in 0..8 {
+        let x = t[i] / TB_REF[i]
+        total += TB_WEIGHT[i] * (if x > 1.0 { x * x } else { x })
+    }
+    out.total = total.to_f32()
+    out
+}
+
+/// Component-wise mean of several scores.
+pub fn timbre_mean(xs: [TimbreScore]) -> TimbreScore {
+    let n = std.num.max(1u64, xs.len()).to_f32()
+    let m = TimbreScore {}
+    for x in xs {
+        m.partials_db += x.partials_db / n
+        m.peak_db += x.peak_db / n
+        m.attack_db += x.attack_db / n
+        m.envelope_db += x.envelope_db / n
+        m.noise_db += x.noise_db / n
+        m.motion += x.motion / n
+        m.ghost_db += x.ghost_db / n
+        m.stft_db += x.stft_db / n
+        m.total += x.total / n
+    }
+    m
+}
+
+test "verify.timbre_metrics: hiss in place of harmonics scores far worse than a small tilt" {
+    let make = sounds.AudioBuffer.silent(sounds.SR, 60000)
+    let tilt = sounds.AudioBuffer.silent(sounds.SR, 60000)
+    let hiss = sounds.AudioBuffer.silent(sounds.SR, 60000)
+    let seed: u64 = 5
+    for i in 2400..60000 {
+        let t = (i - 2400).to_f64() / sounds.SR_F64
+        let env = std.num.min(1.0, t / 0.03)
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        let c: f64 = 0.0
+        for k in 1..=30 {
+            let kf = k.to_f64()
+            let s = std.f64.cos(std.f64.TAU * 196.0 * kf * t) / kf
+            a += s
+            b += s * std.f64.pow(kf, -0.12)
+            if k <= 8 { c += s }
+        }
+        let x = [0.2 * env * a, 0.2 * env * b, 0.2 * env * (c + 0.10 * sounds.rng_bipolar(mut seed).to_f64())]
+        make.samples[i * 2] = x[0].to_f32(); make.samples[i * 2 + 1] = x[0].to_f32()
+        tilt.samples[i * 2] = x[1].to_f32(); tilt.samples[i * 2 + 1] = x[1].to_f32()
+        hiss.samples[i * 2] = x[2].to_f32(); hiss.samples[i * 2 + 1] = x[2].to_f32()
+    }
+    let r = TimbreClip.analyze(make, 196.0, 0.0, 1.0)
+    let same = timbre_score(r, r)
+    let near = timbre_score(r, TimbreClip.analyze(tilt, 196.0, 0.0, 1.0))
+    let bad = timbre_score(r, TimbreClip.analyze(hiss, 196.0, 0.0, 1.0))
+    assert same.total < 0.01
+    assert near.total < 1.0
+    assert bad.total > 6.0 * near.total && bad.total > 5.0
+}
+
+test "verify.timbre_metrics: penalizes a candidate truncated before sustain" {
+    let full = sounds.AudioBuffer.silent(sounds.SR, 48000)
+    let cut = sounds.AudioBuffer.silent(sounds.SR, 48000)
+    for i in 0..48000u64 {
+        let t = i.to_f64() / sounds.SR_F64
+        let env = std.num.min(1.0, t / 0.02)
+        let y: f64 = 0.0
+        for k in 1..=10u64 { y += std.f64.cos(std.f64.TAU * 220.0 * k.to_f64() * t) / k.to_f64() }
+        let v = (0.2 * env * y).to_f32()
+        full.samples[i * 2] = v
+        full.samples[i * 2 + 1] = v
+        if i < 12000 {
+            cut.samples[i * 2] = v
+            cut.samples[i * 2 + 1] = v
+        }
+    }
+    let r = TimbreClip.analyze(full, 220.0, 0.0, 1.0)
+    let s = TimbreClip.analyze(cut, 220.0, 0.0, 1.0)
+    assert r.stats.slots > TONE_SUSTAIN_SLOT && s.stats.slots <= TONE_SUSTAIN_SLOT
+    let sc = timbre_score(r, s)
+    assert sc.partials_db > 10.0 && sc.peak_db > 10.0 && sc.envelope_db > 5.0 && sc.total > 5.0
+}

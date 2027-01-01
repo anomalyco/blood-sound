@@ -1,0 +1,545 @@
+/// Offline calibrator: turns the train notes of a manifest into compact measured piano tables
+/// (partial modes, velocity law, board knock) for `pkg/sounds/phys`. Never reads sealed splits.
+namespace sounds_labs.piano_calibrate
+
+priv const CA_NO_LAYER: u64 = 1_000_000 // more than any recording has, so a misspelt number is refused too
+priv const CA_USAGE: str = "usage: piano_calibrate modes <manifest.tsv> <split> [midi|0] [layer]\n       piano_calibrate pitch|ramps|strikes <manifest.tsv> <split>\n       piano_calibrate trim <manifest.tsv> <split> <out dir>\n       piano_calibrate resynth <manifest.tsv> <split> <layer> <knock modes> [midi|0] [out dir|bands]\n       piano_calibrate export ..."
+
+pub struct AnchorPartial {
+    pub n: u64 = 0
+    pub cents: f64 = 0.0                 // offset of `hz` from the stiff-string law
+    pub modes: sounds_labs.piano_modefit.ModeSet = sounds_labs.piano_modefit.ModeSet {}
+    pub hz: f64 = 0.0
+    pub snr_db: f64 = 0.0
+    pub amps: Vec<f64> = []              // [layer][mid, side][mode][re, im]
+}
+
+pub struct Anchor {
+    pub midi: u8
+    pub f0: f64
+    pub b: f64
+    pub vels: Vec<f32>
+    pub on: Vec<u64>
+    pub parts: Vec<AnchorPartial>
+}
+
+priv fn ca_println(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("piano_calibrate: cannot write to stdout") }
+}
+
+priv fn ca_fix(v: f64, d: u32) -> str { sounds.fmt_fixed(v.to_f32(), d) }
+
+/// Fits every resolvable partial of one key jointly over its velocity layers.
+pub fn analyze_anchor(
+    plans: sounds_labs.piano_metrics.PartialPlans, layers: [sounds.AudioBuffer], midi: u8, vels: [f32],
+    stiff: bool, max_partials: u64, max_hz: f64,
+) -> Anchor {
+    let on: Vec<u64> = []
+    for l in layers { on.push(sounds_labs.piano_metrics.strike_onset(l.samples.view_of(), l.frames(), midi)) }
+    // Tuning from the two loudest layers; quiet ones only inherit it.
+    let top = layers.len() - 1
+    let (f0, b) = sounds_labs.piano_metrics.note_tuning(plans, layers[top].samples.view_of(), layers[top].frames(), midi, stiff)
+    if layers.len() > 1 {
+        let (f2, b2) = sounds_labs.piano_metrics.note_tuning(plans, layers[top - 1].samples.view_of(), layers[top - 1].frames(), midi, stiff)
+        let c = 1200.0 * std.f64.log2(f2 * std.f64.sqrt(1.0 + b2) / (f0 * std.f64.sqrt(1.0 + b)))
+        if c.abs() < 8.0 { f0 = 0.5 * (f0 + f2); b = std.f64.sqrt(b * b2) }
+    }
+    let a = Anchor { midi, f0, b, vels: vels.to_vec(), on, parts: [] }
+    let scr = sounds_labs.piano_modefit.ModeScratch.new()
+    let win_s = sounds.clamp_f64(4.1 / f0, 0.009, 0.150)
+    // High up, real strings leave the stiff-string law by a good part of a partial spacing. `off` and
+    // `lean` follow the actual series as it climbs.
+    let off: f64 = 0.0
+    let lean: f64 = 0.0
+    for n in 1..=max_partials {
+        let law = sounds.inharmonic_hz(f0, n, b)
+        let pred = law + (off + lean) * f0
+        if pred > max_hz { break }
+        let reach = std.num.min(law * 0.0022 / f0, 0.2)
+        let (hz, snr) = sounds_labs.piano_metrics.partial_peak(plans, layers[top].samples.view_of(), layers[top].frames(), a.on[top], midi, f0, pred, reach)
+        if snr < 12.0 && n > 8 {
+            let (h2, s2) = sounds_labs.piano_metrics.partial_peak(plans, layers[top].samples.view_of(), layers[top].frames(), a.on[top], midi, f0, pred, 0.30)
+            if s2 > snr + 4.0 { hz = h2; snr = s2 }
+        }
+        if snr > 14.0 && n > 3 {
+            let step = (hz - law) / f0 - off
+            lean = 0.75 * lean + 0.25 * step
+            off += 0.6 * (step - lean) + lean
+        } else {
+            off += lean
+        }
+        let p = AnchorPartial { n, hz, snr_db: snr, cents: 1200.0 * std.f64.log2(hz / law) }
+        if snr > 7.0 {
+            let max_s = if midi < 60 { 7.0 } else if midi < 84 { 5.0 } else { 3.0 }
+            let bb = sounds_labs.piano_modefit.demodulate(layers, a.on.view_of(), hz, win_s, 0.003, max_s)
+            if bb.t.len() >= 8 {
+                p.modes = sounds_labs.piano_modefit.fit_modes(bb, 3, mut scr)
+                for sig in 0..(layers.len() * 2) {
+                    let v = sounds_labs.piano_modefit.mode_amps(bb, p.modes, sig, mut scr)
+                    for z in 0..6 { p.amps.push(v[z]) }
+                }
+            }
+        }
+        a.parts.push(p)
+    }
+    a
+}
+
+/// Train clips of one manifest grouped by key, softest layer first.
+pub struct KeyGroup {
+    pub midi: u8
+    pub vels: Vec<f32> = []
+    pub wavs: Vec<str> = []
+    pub noise: Vec<f32> = []
+}
+
+priv fn ca_refused(split: str) -> bool needs { std.sys.Stdio } {
+    let no = sounds_labs.piano_metrics.is_sealed(split)
+    if no { std.sys.Stdio.eprintln("refusing sealed or spent split '${split}'") }
+    no
+}
+
+/// `None`, with the reason on stderr, for a sealed or an empty split.
+pub fn load_groups(manifest: str, split: str) -> Option<Vec<KeyGroup>> needs { std.sys.Fs, std.sys.Stdio } {
+    if ca_refused(split) { return .None }
+    let out: Vec<KeyGroup> = []
+    for c in sounds_labs.piano_metrics.metric_clips(manifest, split, true) {
+        let at = out.len()
+        for i in 0..out.len() { if out[i].midi == c.midi { at = i } }
+        if at == out.len() { out.push(KeyGroup { midi: c.midi }) }
+        out[at].vels.push(c.vel)
+        out[at].wavs.push(c.wav.clone())
+        out[at].noise.push(c.noise_db)
+        let k = out[at].vels.len() - 1
+        while k > 0 && out[at].vels[k - 1] > out[at].vels[k] {
+            out[at].vels.swap(k - 1, k)
+            out[at].wavs.swap(k - 1, k)
+            out[at].noise.swap(k - 1, k)
+            k -= 1
+        }
+    }
+    if out.is_empty() { std.sys.Stdio.eprintln("no '${split}' takes in ${manifest}"); return .None }
+    .Some(out)
+}
+
+/// Every take of one key, in step with `vels`, or nothing: one missing file would pair all later takes with
+/// another take's touch.
+pub fn load_layers(g: KeyGroup) -> Option<Vec<sounds.AudioBuffer>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<sounds.AudioBuffer> = []
+    for w in g.wavs {
+        let .Some(b) = sounds_labs.piano_metrics.read_take(w) else { return .None }
+        out.push(b)
+    }
+    .Some(out)
+}
+
+/// The takes of every key, or nothing.
+pub fn load_sets(groups: Vec<KeyGroup>) -> Option<Vec<Vec<sounds.AudioBuffer>>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<Vec<sounds.AudioBuffer>> = []
+    for g in groups {
+        let .Some(s) = load_layers(g) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn ca_modes_text(a: Anchor) -> str {
+    let out = "# ${a.midi} f0=${ca_fix(a.f0, 3u32)} logB=${ca_fix(std.f64.log10(a.b + 1.0e-9), 3u32)}\n"
+    let nl = a.vels.len()
+    for p in a.parts {
+        out.push("${a.midi}\t${p.n}\t${ca_fix(p.hz, 1u32)}\t${ca_fix(p.cents, 2u32)}\t${ca_fix(p.snr_db, 0u32)}\tK${p.modes.count}\terr=${ca_fix(10.0 * std.f64.log10(p.modes.err + 1.0e-9), 1u32)}")
+        if p.amps.len() == 0 { out.push("\n"); continue }
+        let mid_l = if nl > 2 { nl - 2 } else { nl - 1 }
+        for k in 0..p.modes.count {
+            let i = (mid_l * 2) * 6 + 2 * k
+            let mr = p.amps[i]; let mi = p.amps[i + 1]
+            let sr = p.amps[i + 6]; let si = p.amps[i + 7]
+            let db = 10.0 * std.f64.log10(mr * mr + mi * mi + 1.0e-18)
+            let sdb = 10.0 * std.f64.log10((sr * sr + si * si + 1.0e-18) / (mr * mr + mi * mi + 1.0e-18))
+            let cents = p.modes.lam[2 * k + 1] / (std.f64.TAU * p.hz) * 1731.2340
+            out.push("\t[${ca_fix(8.685889 * std.f64.exp(p.modes.lam[2 * k]), 1u32)}dB/s ${ca_fix(cents, 2u32)}c ${ca_fix(db, 1u32)}dB s${ca_fix(sdb, 0u32)}]")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Adds decaying complex modes to interleaved stereo `out`, faded in over `ramp` frames.
+pub fn add_mode(mut out: Vec<f32>, start: u64, hz: f64, sigma: f64, mr: f64, mi: f64, sr: f64, si: f64, ramp: u64) {
+    let frames = out.len() / 2
+    let r = std.f64.exp(-sigma / sounds.SR_F64)
+    let w = std.f64.TAU * hz / sounds.SR_F64
+    let cr = r * std.f64.cos(w)
+    let ci = r * std.f64.sin(w)
+    let a: f64 = 1.0
+    let b: f64 = 0.0
+    let lr = mr + sr; let li = mi + si
+    let rr = mr - sr; let ri = mi - si
+    let floor = 1.0e-7 / (std.num.max(std.f64.sqrt(lr * lr + li * li + rr * rr + ri * ri), 1.0e-9))
+    for i in start..frames {
+        let g = if i - start < ramp { 0.5 - 0.5 * std.f64.cos(std.f64.PI * (i - start).to_f64() / ramp.to_f64()) } else { 1.0 }
+        out[2 * i] += ((lr * a - li * b) * g).to_f32()
+        out[2 * i + 1] += ((rr * a - ri * b) * g).to_f32()
+        let t = a * cr - b * ci
+        b = a * ci + b * cr
+        a = t
+        if (i & 1023) == 1023 && a * a + b * b < floor * floor { break }
+    }
+}
+
+/// Knock budget: under high notes half of the modes describe the thump and wood below the pitch.
+pub fn knock_of(fft: sounds.FftPlan, res: [f32], f0: f64, count: u64) -> Vec<sounds_labs.piano_knock.KnockMode> {
+    let high = f0 > 400.0
+    let low_hz = sounds.clamp_f64(f0 * 0.62, 90.0, 900.0)
+    let thump = if high { count / 5 } else { 0 }
+    let low = if high { count * 3 / 10 } else { count / 5 }
+    let tiers: [sounds_labs.piano_knock.KnockTier; 3] = [
+        sounds_labs.piano_knock.KnockTier { count: thump, lo: 60.0, hi: 300.0, t60: 0.40, t60_min: 0.03 }
+        sounds_labs.piano_knock.KnockTier { count: low, lo: if high { 240.0 } else { 30.0 }, hi: low_hz, t60_min: 0.012 }
+        sounds_labs.piano_knock.KnockTier { count: count - thump - low, lo: low_hz * 0.8, hi: 9000.0 }
+    ]
+    sounds_labs.piano_knock.extract_knock(fft, res, tiers)
+}
+
+/// Onset ramp class of a partial: board-loaded lows build up more slowly than the bright edge.
+pub fn ramp_class(hz: f64) -> u64 { if hz < 600.0 { 0 } else if hz < 2400.0 { 1 } else { 2 } }
+
+/// String part of one analyzed layer, `pre` silent frames before the onset.
+pub fn render_partials(a: Anchor, layer: u64, frames: u64, pre: u64, ramp: [u64; 3]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    for p in a.parts {
+        if p.amps.len() == 0 { continue }
+        for k in 0..p.modes.count {
+            let i = layer * 12 + 2 * k
+            add_mode(mut out, pre, p.hz + p.modes.lam[2 * k + 1] / std.f64.TAU, std.f64.exp(p.modes.lam[2 * k])
+                p.amps[i], p.amps[i + 1], p.amps[i + 6], p.amps[i + 7], ramp[ramp_class(p.hz)])
+        }
+    }
+    out
+}
+
+priv fn ca_slice(buf: sounds.AudioBuffer, from: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    for i in 0..std.num.min(frames, buf.frames() - from) {
+        out[2 * i] = buf.samples[2 * (from + i)]
+        out[2 * i + 1] = buf.samples[2 * (from + i) + 1]
+    }
+    out
+}
+
+priv fn ca_early_power(res: [f32], frames: u64) -> f64 {
+    let e: f64 = 0.0
+    let l1: f64 = 0.0
+    let r1: f64 = 0.0
+    for i in 0..frames {
+        // First difference: weights the audible part of the attack.
+        let l = res[2 * i].to_f64(); let r = res[2 * i + 1].to_f64()
+        e += (l - 0.9 * l1) * (l - 0.9 * l1) + (r - 0.9 * r1) * (r - 0.9 * r1)
+        l1 = l; r1 = r
+    }
+    e
+}
+
+/// Onset ramps (frames) that leave the least unexplained energy in the first 50 ms.
+pub fn find_ramps(a: Anchor, layer: u64, target: [f32], pre: u64) -> [u64; 3] {
+    let tries: [u64; 13] = [16, 32, 64, 112, 176, 256, 352, 480, 640, 860, 1200, 1600, 2200]
+    let best: [u64; 3] = [256, 176, 112]
+    for _ in 0..2 {
+        for c in 0..3 {
+            let e0: f64 = 1.0e300
+            let keep = best[c]
+            for t in tries {
+                let r = best
+                r[c] = t
+                let syn = render_partials(a, layer, 2400, pre, r)
+                for i in 0..syn.len() { syn[i] = target[i] - syn[i] }
+                let e = ca_early_power(syn.view_of(), 2400)
+                if e < e0 { e0 = e; keep = t }
+            }
+            best[c] = keep
+        }
+    }
+    best
+}
+
+priv fn ca_score(plans: sounds.verify.R2Plans, ref_buf: sounds.AudioBuffer, syn: [f32], midi: u8, noise: f32) -> str {
+    let src = sounds.verify.R2Source { stereo: true, noise_db: noise }
+    let r = sounds.verify.R2RefClip.from_buffer(plans, "c", midi, 0.6, .StiffString, ref_buf, src)
+    let w = sounds.verify.R2Scratch.new()
+    let s = sounds.verify.score_r2_clip(plans, r, syn, syn.len() / 2, mut w)
+    let rc = sounds.verify.RefClip.from_buffer(plans.fft, "c", "train", midi, 0.6, true, .StiffString, ref_buf)
+    let scr = sounds.verify.FitScratch.new(rc.eval_frames + 256)
+    let c = sounds.verify.score_clip(plans.fft, rc, syn, syn.len() / 2, false, mut scr)
+    "W1=${sounds.fmt_fixed(c.total, 3u32)} R2=${sounds.fmt_fixed(s.total, 3u32)} erb=${sounds.fmt_fixed(s.erb_db, 2u32)} cep=${sounds.fmt_fixed(s.cep_db, 2u32)} atk=${sounds.fmt_fixed(s.attack_db, 2u32)} hnr=${sounds.fmt_fixed(s.hnr_db, 2u32)} pdb=${sounds.fmt_fixed(s.partial_db, 2u32)} pr=${sounds.fmt_fixed(s.prompt, 1u32)} af=${sounds.fmt_fixed(s.after, 1u32)} mod=${sounds.fmt_fixed(s.modulation_db, 2u32)} sp=${sounds.fmt_fixed(s.spatial, 2u32)}"
+}
+
+priv fn ca_resynth(
+    plans: sounds_labs.piano_metrics.PartialPlans, score: sounds.verify.R2Plans, fft: sounds.FftPlan,
+    buf: sounds.AudioBuffer, midi: u8, vel: f32, noise: f32, count: u64, out_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let a = analyze_anchor(plans, [buf.clone()], midi, [vel], true, 90, 13000.0)
+    let on = a.on[0]
+    let pre = std.num.min(96u64, on)
+    let frames = std.num.min(144000u64, buf.frames() - (on - pre))
+    let target = ca_slice(buf, on - pre, frames)
+    let ref_buf = sounds.AudioBuffer { sample_rate: sounds.SR, samples: target.clone() }
+    let best_t = find_ramps(a, 0, target.view_of(), pre)
+    let tonal = render_partials(a, 0, frames, pre, best_t)
+    let modes_n: u64 = 0
+    for p in a.parts { modes_n += p.modes.count }
+    let res: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..(frames * 2) { res.push(target[i] - tonal[i]) }
+    let knock = knock_of(fft, res[(2 * pre)..res.len()], a.f0, count)
+    let both = tonal.clone()
+    for k in knock { add_mode(mut both, pre, k.hz, k.sigma, k.mid_re, k.mid_im, k.side_re, k.side_im, 12) }
+    let left: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..(frames * 2) { left.push(target[i] - both[i]) }
+    let bp = sounds_labs.piano_bands.BandPlans.new()
+    let truth = sounds_labs.piano_bands.band_profile(bp, target.view_of(), frames)
+    let bias = sounds_labs.piano_bands.BandBias.new()
+    bias.add(truth, sounds_labs.piano_bands.band_profile(bp, both.view_of(), frames), noise - truth.rms_db)
+    let out = "${midi} ramp=${best_t[0]}/${best_t[1]}/${best_t[2]} modes=${modes_n}\n   tonal ${ca_score(score, ref_buf, tonal.view_of(), midi, noise)}\n   +knock ${ca_score(score, ref_buf, both.view_of(), midi, noise)}\n"
+    if out_dir == "bands" { out.push(bias.rows()); return out }
+    if out_dir != "" {
+        for item in [("ref", target), ("tonal", tonal), ("both", both), ("left", left)] {
+            let b = sounds.AudioBuffer { sample_rate: sounds.SR, samples: item.1.clone() }
+            try { sounds.io.write_wav("${out_dir}/${midi}_${item.0}.wav", b)? } catch { sounds.SoundError { detail } => std.sys.Stdio.eprintln(detail) }
+        }
+        for k in knock { out.push("     ${ca_fix(k.hz, 1u32)}Hz t60=${ca_fix(6907.755 / k.sigma, 0u32)}ms mid=${ca_fix(10.0 * std.f64.log10(k.mid_re * k.mid_re + k.mid_im * k.mid_im + 1.0e-18), 1u32)} side=${ca_fix(10.0 * std.f64.log10(k.side_re * k.side_re + k.side_im * k.side_im + 1.0e-18), 1u32)}\n") }
+    }
+    out
+}
+
+// Cents between the label and the partial comb that collects the most evidence.
+priv fn ca_sounding_cents(plans: sounds_labs.piano_metrics.PartialPlans, buf: sounds.AudioBuffer, midi: u8) -> f64 {
+    let on = sounds_labs.piano_metrics.note_onset(buf.samples.view_of(), buf.frames())
+    let et = 440.0 * std.f64.pow(2.0, (midi.to_f64() - 69.0) / 12.0)
+    let n: u64 = 32768
+    let fft = sounds.FftPlan.new(n)
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let from = on + 1200
+    for i in 0..n { if from + i < buf.frames() { re[i] = (buf.samples[2 * (from + i)] + buf.samples[2 * (from + i) + 1]) * fft.win[i] } }
+    fft.exec(mut re, mut im)
+    let db: Vec<f64> = Vec.with_capacity(n / 2)
+    for i in 0..(n / 2) { db.push(10.0 * std.f64.log10((re[i] * re[i] + im[i] * im[i]).to_f64() + 1.0e-12)) }
+    let logb = -3.9 + 0.032 * std.num.max(0.0, midi.to_f64() - 45.0)
+    if midi < 36 { logb = -3.6 }
+    let b = std.f64.pow(10.0, logb)
+    let best: f64 = -1.0e9
+    let at: f64 = 0.0
+    for c in 0..=500 {
+        let cents = c.to_f64() - 250.0
+        let f0 = et * std.f64.pow(2.0, cents / 1200.0) / std.f64.sqrt(1.0 + b)
+        let sum: f64 = 0.0
+        let count: f64 = 0.0
+        for p in 1..=16 {
+            let hz = sounds.inharmonic_hz(f0, p, b)
+            if hz < 60.0 || hz > 9000.0 { continue }
+            let bin = hz / 48000.0 * n.to_f64()
+            let near: f64 = -200.0
+            let half: f64 = 0.0
+            let k0 = (bin - 1.5).to_u64()
+            for k in k0..(k0 + 4) { near = std.num.max(near, db[k]) }
+            let hb = (hz + 0.5 * f0) / 48000.0 * n.to_f64()
+            for k in (hb - 1.5).to_u64()..((hb - 1.5).to_u64() + 4) { half += db[k] * 0.25 }
+            sum += sounds.clamp_f64(near - half, -6.0, 40.0) / std.f64.sqrt(p.to_f64())
+            count += 1.0 / std.f64.sqrt(p.to_f64())
+        }
+        let s = sum / std.num.max(count, 1.0) - 0.004 * cents.abs()
+        if s > best { best = s; at = cents }
+    }
+    at
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } { ca_cli() }
+}
+
+priv fn ca_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "export" { return sounds_labs.piano_record.export_table(args) }
+    if args.len() < 3 || (args[0] == "trim" && args.len() < 4) || (args[0] == "resynth" && args.len() < 5) {
+        std.sys.Stdio.eprintln(CA_USAGE)
+        return 1
+    }
+    if args[0] == "strikes" || args[0] == "trim" {
+        // strikes: how far each take's strike lies behind its first sound. trim: the same takes cut 2 ms
+        // before the strike.
+        if ca_refused(args[2]) { return 1 }
+        let clips = sounds_labs.piano_metrics.metric_clips(args[1], args[2], true)
+        if clips.is_empty() { std.sys.Stdio.eprintln("no '${args[2]}' takes in ${args[1]}"); return 1 }
+        for c in clips {
+            let .Some(b) = sounds_labs.piano_metrics.read_take(c.wav) else { return 1 }
+            let a = sounds_labs.piano_metrics.note_onset(b.samples.view_of(), b.frames())
+            let s = sounds_labs.piano_metrics.strike_onset(b.samples.view_of(), b.frames(), c.midi)
+            if s > a + 48 { ca_println("${c.midi}\t${ca_fix(c.vel.to_f64(), 2u32)}\t${ca_fix((s - a).to_f64() / 48.0, 1u32)} ms") }
+            if args[0] == "trim" {
+                let from = if s > 96 { s - 96 } else { 0 }
+                let out: Vec<f32> = Vec.with_capacity((b.frames() - from) * 2)
+                for i in from..b.frames() {
+                    let g = std.num.min(1.0, (i - from).to_f32() / 48.0)
+                    out.push(b.samples[2 * i] * g)
+                    out.push(b.samples[2 * i + 1] * g)
+                }
+                let name = c.wav.split("/")[c.wav.split("/").len() - 1]
+                try { sounds.io.write_wav("${args[3]}/${name}", sounds.AudioBuffer { sample_rate: sounds.SR, samples: out })? } catch { sounds.SoundError { detail } => std.sys.Stdio.eprintln(detail) }
+            }
+        }
+        return 0
+    }
+    if args[0] == "pitch" {
+        // Sounding pitch of every take against its label, by the best comb over +-250 cents.
+        let .Some(groups) = load_groups(args[1], args[2]) else { return 1 }
+        let plans = sounds_labs.piano_metrics.PartialPlans.new()
+        for g in groups {
+            let .Some(bufs) = load_layers(g) else { return 1 }
+            let line = "${g.midi}"
+            for l in 0..bufs.len() {
+                line.push("  ${ca_fix(g.vels[l].to_f64(), 2u32)}:${ca_fix(ca_sounding_cents(plans, bufs[l], g.midi), 0u32)}")
+            }
+            ca_println(line)
+        }
+        return 0
+    }
+    if args[0] == "ramps" {
+        // Onset ramps of every layer: how the attack slows down under a soft touch.
+        let .Some(groups) = load_groups(args[1], args[2]) else { return 1 }
+        let .Some(sets) = load_sets(groups) else { return 1 }
+        let plans = sounds_labs.piano_metrics.PartialPlans.new()
+        let idx: Vec<u64> = []
+        for i in 0..groups.len() { idx.push(i) }
+        let rows = std.tasks.par_map(idx.view_of()) { i =>
+            let g = groups[i]
+            let out = "${g.midi}"
+            for l in 0..sets[i].len() {
+                let a = analyze_anchor(plans, sets[i][l..(l + 1)], g.midi, g.vels[l..(l + 1)], true, 90, 13000.0)
+                let t = ca_slice(sets[i][l], a.on[0], 4800)
+                let r = find_ramps(a, 0, t.view_of(), 0)
+                out.push("  ${ca_fix(g.vels[l].to_f64(), 2u32)}:${r[0]}/${r[1]}/${r[2]} f1=${ca_fix(1200.0 * std.f64.log2(a.f0 * std.f64.sqrt(1.0 + a.b) / (440.0 * std.f64.pow(2.0, (g.midi.to_f64() - 69.0) / 12.0))), 1u32)}")
+            }
+            out
+        }
+        for r in rows { ca_println(r) }
+        return 0
+    }
+    if args[0] == "resynth" {
+        let .Some(groups) = load_groups(args[1], args[2]) else { return 1 }
+        let layer = std.num.parse_u64(args[3]) ?? CA_NO_LAYER
+        let count = std.num.parse_u64(args[4]) ?? 32
+        let only = if args.len() > 5 { std.num.parse_u64(args[5]) ?? 0 } else { 0 }
+        let dir = if args.len() > 6 { args[6].clone() } else { "" }
+        let plans = sounds_labs.piano_metrics.PartialPlans.new()
+        let score = sounds.verify.R2Plans.new()
+        let fft = sounds.FftPlan.new(sounds_labs.piano_knock.KNOCK_FRAMES)
+        for g in groups {
+            if only != 0 && g.midi.to_u64() != only { continue }
+            if layer >= g.vels.len() { std.sys.Stdio.eprintln("key ${g.midi} has layers 0 to ${g.vels.len() - 1}"); return 1 }
+            let .Some(bufs) = load_layers(g) else { return 1 }
+            ca_println(ca_resynth(plans, score, fft, bufs[layer], g.midi, g.vels[layer], g.noise[layer], count, dir))
+        }
+        return 0
+    }
+    if args[0] != "modes" { std.sys.Stdio.eprintln(CA_USAGE); return 1 }
+    let .Some(groups) = load_groups(args[1], args[2]) else { return 1 }
+    let only: u64 = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
+    let picked: Vec<KeyGroup> = []
+    for g in groups { if only == 0 || g.midi.to_u64() == only { picked.push(g.clone()) } }
+    if args.len() > 4 {
+        let k = std.num.parse_u64(args[4]) ?? CA_NO_LAYER
+        for g in mut picked {
+            if k >= g.vels.len() { std.sys.Stdio.eprintln("key ${g.midi} has layers 0 to ${g.vels.len() - 1}"); return 1 }
+            g.vels = [g.vels[k]]
+            g.wavs = [g.wavs[k].clone()]
+        }
+    }
+    let .Some(sets) = load_sets(picked) else { return 1 }
+    let plans = sounds_labs.piano_metrics.PartialPlans.new()
+    let idx: Vec<u64> = []
+    for i in 0..picked.len() { idx.push(i) }
+    let rows = std.tasks.par_map(idx.view_of()) { i =>
+        ca_modes_text(analyze_anchor(plans, sets[i].view_of(), picked[i].midi, picked[i].vels.view_of(), true, 48, 11000.0))
+    }
+    for r in rows { ca_println(r) }
+    0
+}
+
+// A made-up set of recordings: one key in every split, struck at three touches.
+priv fn ca_test_set() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = sounds.AudioBuffer.silent(sounds.SR, 9600)
+    for i in 0..b.samples.len() { b.samples[i] = 0.2 * std.f64.sin(0.0342 * (i / 2).to_f64()).to_f32() }
+    std.sys.Fs.make_dir_all("/long")?
+    let rows: str = ""
+    let key: u64 = 60
+    for split in ["train", "holdout", "spent", "sanity"] {
+        for take in ["0.20\tpp", "0.60\tmf", "0.90\tff"] {
+            let name = "${key}_${take.split("\t")[1]}.wav"
+            rows.push("${split}\t${key}\tK\t${take}\t0\tnone\twav/${name}\n")
+            std.sys.Fs.write("/long/${name}", sounds.encode_wav_i24(b))?
+        }
+        key += 1
+    }
+    std.sys.Fs.write("/m.tsv", std.bytes.of_str(rows))?
+}
+
+// Runs one command line and tells how it ended.
+priv fn ca_try(line: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide { std.sys.Env.Test } {
+        for w in line.split(" ") { if w.len() > 0 { std.sys.Env.Test.push_arg(w) } }
+        ca_cli()
+    }
+}
+
+priv const CA_TRIES: [str; 7] = [
+    "modes /m.tsv SPLIT", "pitch /m.tsv SPLIT", "ramps /m.tsv SPLIT", "strikes /m.tsv SPLIT", "trim /m.tsv SPLIT /out",
+    "resynth /m.tsv SPLIT 1 8", "export /m.tsv SPLIT x 0.6 8 0.2,0.6,0.9 T S /out/t",
+]
+
+test "piano calibrate: missing words and wrong numbers end in a message" {
+    let lines = [
+        "", "modes", "modes /m.tsv", "other /m.tsv train", "trim /m.tsv train", "resynth /m.tsv train", "resynth /m.tsv train 1", "export"
+        "export /m.tsv train x 0.6 8", "export /m.tsv train x 0.6 8 0.2,0.6 T S /out/t", "export /m.tsv train x 0.6 8 0.2,0.6,0.9 T S /out/t 99"
+        "modes /m.tsv train 60 3", "modes /m.tsv train 60 x", "resynth /m.tsv train 3 8", "modes /no.tsv train", "strikes /no.tsv train"
+    ]
+    for line in lines {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+            ca_test_set()?
+            assert ca_try(line) != 0
+            assert std.sys.Stdio.Capture.stderr_text()?.len() > 0 && std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
+
+test "piano calibrate: no command opens a sealed split" {
+    for line in CA_TRIES {
+        for split in ["holdout", "spent", "sanity", "none"] {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+                ca_test_set()?
+                assert ca_try(line.replace("SPLIT", split)) != 0
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("'${split}'") && std.sys.Stdio.Capture.stdout_text()? == ""
+                assert !std.sys.Fs.exists("/out")?
+            }
+        }
+    }
+}
+
+test "piano calibrate: one damaged or missing take stops every command" {
+    for line in CA_TRIES {
+        for gone in [false, true] {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+                ca_test_set()?
+                std.sys.Fs.make_dir_all("/out")?
+                if gone {
+                    std.sys.Fs.remove("/long/60_mf.wav")?
+                } else {
+                    let cut = std.sys.Fs.read("/long/60_mf.wav")?
+                    cut.truncate(20000)
+                    std.sys.Fs.write("/long/60_mf.wav", cut)?
+                }
+                assert ca_try(line.replace("SPLIT", "train")) != 0
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("60_mf.wav")
+                assert !std.sys.Fs.exists("/out/t.blood")?
+            }
+        }
+    }
+}

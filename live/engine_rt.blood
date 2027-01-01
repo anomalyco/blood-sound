@@ -1,0 +1,582 @@
+/// Real-time event translation, sostenuto state machine, and sample-accurate finishing
+/// for `PianoEngine` (`namespace sounds.live`, strictly zero heap allocations).
+namespace sounds.live
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lv_push_ev(mut e: PianoEngine, frame: u64, what: sounds.Gesture) -> bool {
+    if e.ev_buf.len() >= LV_MAX_OUT_EVENTS {
+        e.dropped_events += 1
+        return false
+    }
+    e.ev_buf.push(sounds.Event { frame, what })
+    true
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lv_push_ctrl(mut e: PianoEngine, offset: u32, kind: u8, value: f32) {
+    if e.ctrl_buf.len() < LV_MAX_IN_EVENTS {
+        e.ctrl_buf.push(LvControl { offset, kind, value })
+    }
+}
+
+@inline
+priv fn lv_ev_norm(ev: Event) -> f32 {
+    if (ev.flags & EV_FLAG_FLOAT) != 0u8 {
+        lv_clamp(ev.value, 0.0, 1.0)
+    } else {
+        let d = if ev.data2 > 127u8 { 127u8 } else { ev.data2 }
+        d.to_f32() * LV_INV_127
+    }
+}
+
+@inline
+priv fn lv_map_vel(raw: f32, gamma: f32) -> f32 {
+    let v = lv_clamp(raw, 0.001, 1.0)
+    if (gamma - 1.0).abs() < 1.0e-4 { return v }
+    lv_clamp(std.f64.pow(v.to_f64(), gamma.to_f64()).to_f32(), 0.001, 1.0)
+}
+
+@inline
+priv fn lv_is_electric(model: u32) -> bool {
+    model == MODEL_RHODES_MK1 || model == MODEL_WURLITZER_200
+}
+
+@inline
+priv fn lv_is_aso(ev: Event) -> bool {
+    ev.kind == EV_ALL_SOUND_OFF || (ev.kind == EV_CC && ev.data1 == 120u8)
+}
+
+@inline
+priv fn lv_is_pedal_cc(ev: Event) -> bool {
+    ev.kind == EV_CC && (ev.data1 == 64u8 || ev.data1 == 66u8 || ev.data1 == 67u8)
+}
+
+@inline
+priv fn lv_is_priority(ev: Event) -> bool {
+    if ev.kind == EV_NOTE_OFF || ev.kind == EV_ALL_NOTES_OFF || ev.kind == EV_ALL_SOUND_OFF { return true }
+    if ev.kind == EV_NOTE_ON {
+        return ((ev.flags & EV_FLAG_FLOAT) == 0u8 && ev.data2 == 0u8) ||
+               ((ev.flags & EV_FLAG_FLOAT) != 0u8 && !(ev.value > 0.0))
+    }
+    lv_is_pedal_cc(ev) || (ev.kind == EV_CC && (ev.data1 == 120u8 || ev.data1 == 123u8))
+}
+
+@inline
+priv fn lv_is_note_or_pedal(ev: Event) -> bool {
+    if ev.kind == EV_NOTE_ON || ev.kind == EV_NOTE_OFF || ev.kind == EV_ALL_NOTES_OFF { return true }
+    lv_is_pedal_cc(ev) || (ev.kind == EV_CC && ev.data1 == 123u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_queue_knob(mut e: PianoEngine, frame: u64, off: u32, idx: u64, phys: f32, snap: bool) {
+    if idx >= 16 || idx >= e.descs.len() || !std.f32.is_finite(phys) { return }
+    if idx == LV_KNOB_ROOM_MIX && e.room >= ROOM_MAIDA_VALE {
+        let m = lv_clamp(phys, 0.0, 1.0)
+        if snap { e.room_mix_goal = m; e.room_mix_cur = m }
+        else { lv_push_ctrl(mut e, off, LV_CTRL_ROOM_MIX, m) }
+        return
+    }
+    if idx == LV_KNOB_ROOM_MIX && e.room == ROOM_DRY { return }
+    let clamped = e.descs[idx].clamp_physical(phys)
+    let nm = e.descs[idx].to_norm(clamped)
+    let id = e.param_ids[idx]
+    let g: sounds.Gesture = if snap { .RampParam { id, to: nm, over_ms: 0.0 } } else { .SetParam { id, to: nm } }
+    if lv_push_ev(mut e, frame, g) {
+        e.knob_vals[idx] = clamped
+        e.knob_touched[idx] = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_clear_keys(mut e: PianoEngine) {
+    for k in 0..LV_MIDI_KEYS {
+        e.held_count[k] = 0u8
+        e.deferred_count[k] = 0u8
+        e.sost_latched[k] = false
+    }
+    e.sost_down = false
+    e.active_strikes = 0u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lv_shift_deferred_front(mut e: PianoEngine, ki: u64) {
+    let cnt = e.deferred_count[ki].to_u64()
+    if cnt == 0 { return }
+    let base = ki * LV_KEY_STRIKE_SLOTS
+    for i in 1..cnt { e.deferred_rel_vel[base + i - 1] = e.deferred_rel_vel[base + i] }
+    e.deferred_count[ki] -= 1u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_emit_note_off(mut e: PianoEngine, frame: u64, key: u8, rel: f32) -> bool {
+    let r = lv_clamp(rel, 0.0, 1.0)
+    if !lv_push_ev(mut e, frame, .NoteOff { note: sounds.NoteRef { key, channel: 0u8 }, vel: sounds.Norm.of(r) }) {
+        return false
+    }
+    e.note_offs += 1
+    e.last_rel = r
+    e.queued_sound = true
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_drain_deferred(mut e: PianoEngine, frame: u64, ki: u64) {
+    let k = ki.to_u8()
+    let base = ki * LV_KEY_STRIKE_SLOTS
+    // Electric models consume only the first NoteOff, so drain most-recent-first for them;
+    // counted acoustic models drain in FIFO strike order.
+    let lifo = lv_is_electric(e.model)
+    while e.deferred_count[ki] > 0u8 {
+        let cnt = e.deferred_count[ki].to_u64()
+        let rv = if lifo { e.deferred_rel_vel[base + cnt - 1] } else { e.deferred_rel_vel[base] }
+        if !lv_emit_note_off(mut e, frame, k, rv) { return }
+        if lifo { e.deferred_count[ki] -= 1u8 } else { lv_shift_deferred_front(mut e, ki) }
+        if e.active_strikes > 0u32 { e.active_strikes -= 1u32 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_all_notes_off(mut e: PianoEngine, frame: u64) {
+    if e.active_strikes == 0u32 && e.sustain_val <= 0.0 && e.soft_val <= 0.0 && !e.sost_down {
+        return
+    }
+    if e.sustain_val > 0.0 {
+        if lv_push_ev(mut e, frame, .Pedal { kind: .Sustain, to: sounds.Norm.zero() }) {
+            e.sustain_val = 0.0
+            e.queued_sound = true
+        }
+    }
+    if e.soft_val > 0.0 {
+        if lv_push_ev(mut e, frame, .Pedal { kind: .Soft, to: sounds.Norm.zero() }) {
+            e.soft_val = 0.0
+            e.queued_sound = true
+        }
+    }
+    if e.active_strikes > 0u32 {
+        if lv_push_ev(mut e, frame, .AllNotesOff) {
+            e.note_offs += e.active_strikes.to_u64()
+            e.ano_count += 1
+            e.queued_sound = true
+            lv_clear_keys(mut e)
+        }
+    } else if e.sost_down {
+        for k in 0..LV_MIDI_KEYS { e.sost_latched[k] = false }
+        e.sost_down = false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_all_sound_off(mut e: PianoEngine) {
+    let need_reset = e.stream_dirty
+    e.note_offs += e.active_strikes.to_u64()
+    lv_clear_keys(mut e)
+    e.sustain_val = 0.0
+    e.soft_val = 0.0
+    e.queued_sound = false
+    e.ev_buf.clear()
+    if need_reset {
+        lv_stream_reset(mut e)
+        if e.has_ir { e.conv.clear() }
+        e.stream_dirty = false
+        e.resets += 1
+    }
+    let base = lv_stream_frame(e)
+    for i in 0..16 {
+        if e.knob_touched[i] {
+            let v = e.knob_vals[i]
+            lv_queue_knob(mut e, base, 0u32, i, v, true)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_handle_note_on(mut e: PianoEngine, frame: u64, key: u8, raw: f32) {
+    let k = key & 127u8
+    let ki = k.to_u64()
+    let total = e.held_count[ki] + e.deferred_count[ki]
+    let need: u64 = if total >= LV_MAX_KEY_STRIKES { 2 } else { 1 }
+    if e.ev_buf.len() + need > LV_MAX_OUT_EVENTS - LV_NOTE_ON_RESERVE {
+        e.dropped_events += 1
+        return
+    }
+    if total >= LV_MAX_KEY_STRIKES {
+        let rv = if e.deferred_count[ki] > 0u8 { e.deferred_rel_vel[ki * LV_KEY_STRIKE_SLOTS] } else { 0.5 }
+        if !lv_emit_note_off(mut e, frame, k, rv) { return }
+        if e.deferred_count[ki] > 0u8 { lv_shift_deferred_front(mut e, ki) }
+        else if e.held_count[ki] > 0u8 { e.held_count[ki] -= 1u8 }
+        if e.active_strikes > 0u32 { e.active_strikes -= 1u32 }
+    }
+    let v = lv_map_vel(raw, e.vel_gamma)
+    if lv_push_ev(mut e, frame, .NoteOn { note: sounds.NoteRef { key: k, channel: 0u8 }, vel: sounds.Norm.of(v) }) {
+        e.held_count[ki] += 1u8
+        e.active_strikes += 1u32
+        e.note_ons += 1
+        e.queued_sound = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_handle_note_off(mut e: PianoEngine, frame: u64, key: u8, rel: f32) {
+    let k = key & 127u8
+    let ki = k.to_u64()
+    if e.held_count[ki] == 0u8 { return }
+    if e.sost_latched[ki] {
+        let slot = e.deferred_count[ki].to_u64()
+        if slot < LV_KEY_STRIKE_SLOTS {
+            e.deferred_rel_vel[ki * LV_KEY_STRIKE_SLOTS + slot] = lv_clamp(rel, 0.0, 1.0)
+        }
+        e.held_count[ki] -= 1u8
+        e.deferred_count[ki] += 1u8
+        return
+    }
+    // Keep deferred releases until the last physical strike lifts so both
+    // counted acoustic and boolean electric models stay held during re-strikes.
+    if e.held_count[ki] == 1u8 && e.deferred_count[ki] > 0u8 {
+        if lv_is_electric(e.model) {
+            // Emit the final physical strike's release first so boolean electric models
+            // consume its velocity rather than an earlier deferred strike's velocity.
+            let need = 1u64 + e.deferred_count[ki].to_u64()
+            if e.ev_buf.len() + need > LV_MAX_OUT_EVENTS {
+                e.dropped_events += 1
+                return
+            }
+            if !lv_emit_note_off(mut e, frame, k, rel) { return }
+            e.held_count[ki] -= 1u8
+            if e.active_strikes > 0u32 { e.active_strikes -= 1u32 }
+            lv_drain_deferred(mut e, frame, ki)
+            return
+        }
+        lv_drain_deferred(mut e, frame, ki)
+        if e.deferred_count[ki] > 0u8 { return }
+    }
+    if lv_emit_note_off(mut e, frame, k, rel) {
+        e.held_count[ki] -= 1u8
+        if e.active_strikes > 0u32 { e.active_strikes -= 1u32 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_handle_sostenuto(mut e: PianoEngine, frame: u64, down: bool) {
+    if down == e.sost_down { return }
+    e.sost_down = down
+    if down {
+        for k in 0..LV_MIDI_KEYS {
+            if e.held_count[k] > 0u8 { e.sost_latched[k] = true }
+        }
+        return
+    }
+    for k in 0..LV_MIDI_KEYS {
+        if e.sost_latched[k] {
+            e.sost_latched[k] = false
+            if e.held_count[k] == 0u8 { lv_drain_deferred(mut e, frame, k) }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_handle_cc(mut e: PianoEngine, frame: u64, off: u32, cc: u8, val: f32) {
+    match cc {
+        1u8 => {
+            let idx = if e.model == MODEL_RHODES_MK1 || e.model == MODEL_WURLITZER_200 { LV_KNOB_TREM_DEPTH } else { LV_KNOB_FELT }
+            lv_queue_knob(mut e, frame, off, idx, val, false)
+        }
+        7u8 => lv_push_ctrl(mut e, off, LV_CTRL_CC_VOL, val * val)
+        64u8 => {
+            if lv_push_ev(mut e, frame, .Pedal { kind: .Sustain, to: sounds.Norm.of(val) }) {
+                e.sustain_val = val
+                e.queued_sound = true
+            }
+        }
+        66u8 => lv_handle_sostenuto(mut e, frame, val >= 0.5)
+        67u8 => {
+            if lv_push_ev(mut e, frame, .Pedal { kind: .Soft, to: sounds.Norm.of(val) }) {
+                e.soft_val = val
+                e.queued_sound = true
+            }
+        }
+        74u8 => lv_queue_knob(mut e, frame, off, LV_KNOB_HARDNESS, val, false)
+        123u8 => lv_all_notes_off(mut e, frame)
+        _ => {}
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_translate_event(mut e: PianoEngine, frame: u64, ev: Event) {
+    match ev.kind {
+        0u8 => lv_handle_note_off(mut e, frame, ev.data1, lv_ev_norm(ev))
+        1u8 => {
+            let raw = lv_ev_norm(ev)
+            if raw <= 0.0 || ((ev.flags & EV_FLAG_FLOAT) == 0u8 && ev.data2 == 0u8) {
+                lv_handle_note_off(mut e, frame, ev.data1, 0.5)
+            } else {
+                lv_handle_note_on(mut e, frame, ev.data1, raw)
+            }
+        }
+        2u8 => lv_handle_cc(mut e, frame, ev.offset, ev.data1, lv_ev_norm(ev))
+        3u8 => lv_queue_knob(mut e, frame, ev.offset, ev.data1.to_u64(), ev.value, false)
+        4u8 => {
+            if std.f32.is_finite(ev.value) {
+                lv_push_ctrl(mut e, ev.offset, LV_CTRL_GAIN_LIN, lv_db_to_lin(ev.value))
+            }
+        }
+        5u8 => {
+            if std.f32.is_finite(ev.value) && ev.value > 0.0 {
+                e.vel_gamma = lv_clamp(ev.value, 0.25, 4.0)
+            }
+        }
+        6u8 => lv_all_notes_off(mut e, frame)
+        8u8 => {
+            if std.f32.is_finite(ev.value) {
+                let m = lv_clamp(ev.value, 0.0, 1.0)
+                if e.room >= ROOM_MAIDA_VALE { lv_push_ctrl(mut e, ev.offset, LV_CTRL_ROOM_MIX, m) }
+                else if e.room == ROOM_BUILTIN { lv_queue_knob(mut e, frame, ev.offset, LV_KNOB_ROOM_MIX, m, false) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Zero-lookahead, stereo-linked C2-smooth soft limiter: exact unity up to -3 dBFS,
+/// asymptotically approaching -0.5 dBFS (~0.944061) on sample peaks (finite `f32`
+/// precision can reach the ceiling; does not bound inter-sample true peaks).
+@inline
+priv fn lv_soft_limit(l: f32, r: f32) -> (f32, f32) {
+    let al = l.abs()
+    let ar = r.abs()
+    let m = if al > ar { al } else { ar }
+    if m <= LV_KNEE { return (l, r) }
+    let y = LV_KNEE + LV_SPAN * std.f64.tanh(((m - LV_KNEE) / LV_SPAN).to_f64()).to_f32()
+    let sc = y / m
+    (l * sc, r * sc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_finish_range(mut e: PianoEngine, mut out_l: [f32], mut out_r: [f32], lo: u64, hi: u64, mut peak: f32) {
+    if lo >= hi { return }
+    let alpha = e.smooth_alpha
+    let goal = e.model_trim * e.gain_lin * e.cc_vol
+    let g = e.out_gain_cur
+    let rm = e.room_mix_cur
+    let rm_goal = e.room_mix_goal
+    let ir_g = e.ir_gain
+    let has_ir = e.has_ir
+    let pk = peak
+    for i in lo..hi {
+        let l = out_l[i]
+        let r = out_r[i]
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) {
+            e.non_finite += 1
+            l = 0.0
+            r = 0.0
+        }
+        if has_ir {
+            rm += alpha * (rm_goal - rm)
+            if (rm - rm_goal).abs() < LV_SMOOTH_EPS { rm = rm_goal }
+            let (wl, wr) = e.conv.step(l, r)
+            let wet = rm * ir_g
+            l = l + wl * wet
+            r = r + wr * wet
+        }
+        g += alpha * (goal - g)
+        if (g - goal).abs() < LV_SMOOTH_EPS { g = goal }
+        l *= g
+        r *= g
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) {
+            e.non_finite += 1
+            l = 0.0
+            r = 0.0
+        }
+        let (sl, sr) = lv_soft_limit(l, r)
+        out_l[i] = sl
+        out_r[i] = sr
+        let al = sl.abs()
+        let ar = sr.abs()
+        if al > pk { pk = al }
+        if ar > pk { pk = ar }
+    }
+    e.out_gain_cur = g
+    e.room_mix_cur = rm
+    peak = pk
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_finish_segment(mut e: PianoEngine, mut out_l: [f32], mut out_r: [f32], lo: u64, hi: u64, mut peak: f32) {
+    let cur = lo
+    let cn = e.ctrl_buf.len()
+    for i in 0..cn {
+        let c = e.ctrl_buf[i]
+        let off = c.offset.to_u64()
+        let split = if off < cur { cur } else if off > hi { hi } else { off }
+        if split > cur {
+            lv_finish_range(mut e, mut out_l, mut out_r, cur, split, mut peak)
+            cur = split
+        }
+        match c.kind {
+            0u8 => e.cc_vol = c.value
+            1u8 => e.gain_lin = c.value
+            _ => e.room_mix_goal = c.value
+        }
+    }
+    e.ctrl_buf.clear()
+    if hi > cur {
+        lv_finish_range(mut e, mut out_l, mut out_r, cur, hi, mut peak)
+    } else if lo == hi && e.frames_rendered == 0 && cn > 0 {
+        // Snap smoothers when priming controller state via a 0-frame pre-swap call.
+        e.out_gain_cur = e.model_trim * e.gain_lin * e.cc_vol
+        e.room_mix_cur = e.room_mix_goal
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lv_insert_sorted(mut e: PianoEngine, ev: Event, max_off: u32) {
+    let item = ev
+    if item.offset > max_off { item.offset = max_off }
+    e.in_buf.push(item)
+    let j = e.in_buf.len() - 1
+    while j > 0 && e.in_buf[j].offset < e.in_buf[j - 1].offset {
+        let prev = e.in_buf[j - 1]
+        e.in_buf[j - 1] = e.in_buf[j]
+        e.in_buf[j] = prev
+        j -= 1
+    }
+}
+
+/// Selects up to `LV_MAX_IN_EVENTS` events from an oversized batch while preserving
+/// original relative order (so same-offset `NoteOn -> NoteOff` is never inverted) and
+/// guaranteeing emergency `AllSoundOff` / `AllNotesOff` recovery even when `n_prio > 256`.
+@budget(max_heap_allocs: 0)
+priv fn lv_select_oversized(mut e: PianoEngine, events: [Event], max_off: u32) {
+    let total = events.len()
+    let n_prio: u64 = 0
+    let has_aso = false
+    let last_aso_idx: u64 = 0
+    let last_aso_off: u32 = 0u32
+    for i in 0..total {
+        let ev = events[i]
+        if lv_is_priority(ev) {
+            n_prio += 1
+            if lv_is_aso(ev) {
+                let off = if ev.offset > max_off { max_off } else { ev.offset }
+                if !has_aso || off >= last_aso_off {
+                    has_aso = true
+                    last_aso_idx = i
+                    last_aso_off = off
+                }
+            }
+        }
+    }
+    if n_prio <= LV_MAX_IN_EVENTS {
+        let ord_budget = LV_MAX_IN_EVENTS - n_prio
+        let ord_kept: u64 = 0
+        for i in 0..total {
+            if lv_is_priority(events[i]) {
+                lv_insert_sorted(mut e, events[i], max_off)
+            } else if ord_kept < ord_budget {
+                lv_insert_sorted(mut e, events[i], max_off)
+                ord_kept += 1
+            }
+        }
+        e.dropped_events += total - e.in_buf.len()
+        return
+    }
+    // Priority set itself exceeds capacity: drop all ordinary events, always retain the
+    // latest AllSoundOff (in sorted `(offset, index)` order), and append a guaranteed
+    // trailing AllNotesOff whenever any release/pedal is not covered by that AllSoundOff.
+    let prio_after_aso = false
+    if has_aso {
+        for i in 0..total {
+            if i == last_aso_idx || !lv_is_priority(events[i]) { continue }
+            let off = if events[i].offset > max_off { max_off } else { events[i].offset }
+            if off > last_aso_off || (off == last_aso_off && i > last_aso_idx) {
+                prio_after_aso = true
+                break
+            }
+        }
+    }
+    let need_tail_ano = !has_aso || prio_after_aso
+    let reserved: u64 = (if has_aso { 1 } else { 0 }) + (if need_tail_ano { 1 } else { 0 })
+    let other_budget = LV_MAX_IN_EVENTS - reserved
+    let other_kept: u64 = 0
+    let kept_real: u64 = 0
+    for i in 0..total {
+        if has_aso && i == last_aso_idx {
+            lv_insert_sorted(mut e, events[i], max_off)
+            kept_real += 1
+        } else if lv_is_priority(events[i]) && other_kept < other_budget {
+            lv_insert_sorted(mut e, events[i], max_off)
+            other_kept += 1
+            kept_real += 1
+        }
+    }
+    if need_tail_ano {
+        let ano = Event { offset: max_off, kind: EV_ALL_NOTES_OFF, data1: 0u8, data2: 0u8, flags: 0u8, value: 0.0 }
+        lv_insert_sorted(mut e, ano, max_off)
+    }
+    e.dropped_events += total - kept_real
+}
+
+/// Renders `min(out_l.len(), out_r.len())` planar stereo frames with sample-accurate `events`.
+/// Returns the block's post-limiter linear sample peak. Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PianoEngine.process(
+    mut e: PianoEngine,
+    events: [Event],
+    mut out_l: [f32],
+    mut out_r: [f32],
+) -> f32 {
+    let n = std.num.min(out_l.len(), out_r.len())
+    let max_off: u32 = if n > 0 { (n - 1).to_u32() } else { 0u32 }
+    e.in_buf.clear()
+    if events.len() <= LV_MAX_IN_EVENTS {
+        for i in 0..events.len() { lv_insert_sorted(mut e, events[i], max_off) }
+    } else {
+        lv_select_oversized(mut e, events, max_off)
+    }
+
+    // Coalesce multiple All Sound Off events in one block to at most one reset.
+    let in_n = e.in_buf.len()
+    let first_aso: u64 = in_n
+    let last_aso: u64 = 0
+    for i in 0..in_n {
+        if lv_is_aso(e.in_buf[i]) {
+            if first_aso == in_n { first_aso = i }
+            last_aso = i
+        }
+    }
+
+    e.ev_buf.clear()
+    e.ctrl_buf.clear()
+    let seg_start: u64 = 0
+    let base = lv_stream_frame(e)
+    let peak: f32 = 0.0
+    for i in 0..in_n {
+        let ev = e.in_buf[i]
+        let off = ev.offset.to_u64()
+        if i == first_aso {
+            if off > seg_start {
+                lv_render_range(mut e, mut out_l, mut out_r, seg_start, off)
+                lv_finish_segment(mut e, mut out_l, mut out_r, seg_start, off, mut peak)
+                seg_start = off
+            }
+            lv_all_sound_off(mut e)
+            base = lv_stream_frame(e)
+            continue
+        }
+        if first_aso < in_n && i > first_aso && i <= last_aso {
+            if lv_is_aso(ev) || lv_is_note_or_pedal(ev) { continue }
+        }
+        lv_translate_event(mut e, base + (off - seg_start), ev)
+    }
+
+    if n > seg_start || !e.ev_buf.is_empty() {
+        lv_render_range(mut e, mut out_l, mut out_r, seg_start, n)
+    }
+    if n > seg_start || !e.ctrl_buf.is_empty() {
+        lv_finish_segment(mut e, mut out_l, mut out_r, seg_start, n, mut peak)
+    }
+    e.frames_rendered += n
+    peak
+}

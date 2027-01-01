@@ -1,0 +1,501 @@
+/// Canonical shared stem-mix, timing, gain/pan, fade, and buffer-fitting spine for `pkg/sounds/score/`
+/// (`Piece`, `Score`, `bounce`, `score_audio`, `score_play`, `sketch`, `synth_render`, `rigs`, `rack`).
+/// Keeps every composition path on one overflow-safe, finite-safe, deterministic contract while
+/// preserving each caller's exact floating-point rounding (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SMX_NS_PER_S: f64 = 1_000_000_000.0
+priv const SMX_S_PER_NS: f64 = 1.0e-9
+priv const SMX_U64_CAP_F64: f64 = 1.8e19
+
+/// Stereo panning law used by `score/` mix paths.
+/// - `Balance`: unity `(1, 1)` at center; attenuates the opposite channel linearly without boosting
+///   either side (`Score.audio`, `Score.play`, `sketch` vocal placement).
+/// - `EqualPower`: unity `(1, 1)` at center via [[equal_power_pan]]; preserves constant summed power
+///   across `[-1, 1]` (`MixRig` / `Piece`).
+@derive(Copy, Eq, Show)
+priv enum SmxPanLaw {
+    Balance
+    EqualPower
+}
+
+/// Placement, trim, pan, and raised-cosine edge fades for summing a stereo stem into a mix buffer.
+@derive(Copy, Eq, Show)
+priv struct SmxPlacement {
+    at_s: f64 = 0.0
+    offset_s: f64 = 0.0
+    dur_s: f64 = 0.0
+    gain_db: f32 = 0.0
+    pan: f32 = 0.0
+    fade_in_ms: f32 = 0.0
+    fade_out_ms: f32 = 0.0
+    pan_law: SmxPanLaw = .Balance
+}
+
+/// Resolved, overflow-free frame window produced by `smx_clip_window`.
+@derive(Copy, Eq, Show)
+priv struct SmxWindow {
+    src_off: u64
+    play_len: u64
+    skip: u64
+    dst_start: u64
+    count: u64
+    fade_in: u64
+    fade_out: u64
+}
+
+// -- Finite & timing helpers --------------------------------------------------
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_finite_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_finite_or(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+/// Returns `sec` when finite and positive, otherwise `0.0`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_nonneg_s(sec: f64) -> f64 {
+    if std.f64.is_finite(sec) && sec > 0.0 { sec } else { 0.0 }
+}
+
+/// Converts finite positive seconds to rounded nanoseconds, saturating at `std.u64.MAX`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_sec_to_ns(sec: f64) -> u64 {
+    if !(sec > 0.0) || !std.f64.is_finite(sec) { return 0 }
+    let x = sec * SMX_NS_PER_S + 0.5
+    if x >= SMX_U64_CAP_F64 { std.u64.MAX } else { x.to_u64() }
+}
+
+/// Converts nanoseconds to seconds (`f64`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_ns_to_sec(ns: u64) -> f64 {
+    ns.to_f64() * SMX_S_PER_NS
+}
+
+/// Converts finite positive seconds to the nearest frame count at `rate`; non-finite or `<= 0` gives `0`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_frames_s(rate: SampleRate, sec: f64) -> u64 {
+    if !std.f64.is_finite(sec) || !(sec > 0.0) { return 0 }
+    rate.frames(sec)
+}
+
+/// Converts finite positive milliseconds to the nearest frame count at `rate`; non-finite or `<= 0` gives `0`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_frames_ms(rate: SampleRate, ms: f32) -> u64 {
+    if !std.f32.is_finite(ms) || !(ms > 0.0) { return 0 }
+    rate.frames_ms(ms)
+}
+
+/// Resolves a signed-offset clip placement into a strictly in-bounds `SmxWindow` without `i64` negation overflow.
+@budget(max_heap_allocs: 0)
+priv fn smx_clip_window(src_frames: u64, dst_frames: u64, rate: SampleRate, place: SmxPlacement) -> Option<SmxWindow> {
+    if src_frames == 0 || dst_frames == 0 { return .None }
+    let src_off = smx_frames_s(rate, place.offset_s)
+    if src_off >= src_frames { return .None }
+    let avail = src_frames - src_off
+
+    let play_len = if std.f64.is_finite(place.dur_s) && place.dur_s > 0.0 {
+        std.num.min(smx_frames_s(rate, place.dur_s), avail)
+    } else {
+        avail
+    }
+    if play_len == 0 { return .None }
+
+    let at_s = if std.f64.is_finite(place.at_s) { place.at_s } else { 0.0 }
+    let (skip, dst_start): (u64, u64) = if at_s < 0.0 {
+        (smx_frames_s(rate, -at_s), 0)
+    } else {
+        (0, smx_frames_s(rate, at_s))
+    }
+    if skip >= play_len || dst_start >= dst_frames { return .None }
+    let count = std.num.min(play_len - skip, dst_frames - dst_start)
+    if count == 0 { return .None }
+
+    let fade_in = std.num.min(smx_frames_ms(rate, place.fade_in_ms), play_len)
+    let fade_out = std.num.min(smx_frames_ms(rate, place.fade_out_ms), play_len)
+    .Some(SmxWindow { src_off, play_len, skip, dst_start, count, fade_in, fade_out })
+}
+
+// -- Gain, pan, and stereo-width laws -----------------------------------------
+
+/// Converts `gain_db` to linear amplitude; non-finite yields `0.0` (mute), `0.0` yields exact `1.0`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_gain_db_lin(gain_db: f32) -> f32 {
+    if !std.f32.is_finite(gain_db) {
+        0.0
+    } else if gain_db == 0.0 {
+        1.0
+    } else {
+        db_to_lin(gain_db)
+    }
+}
+
+/// Converts `gain_db` (falling back to `fallback_db` when non-finite) clamped to `[lo_db, hi_db]` into linear gain.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_clamped_db_lin(gain_db: f32, fallback_db: f32, lo_db: f32, hi_db: f32) -> f32 {
+    db_to_lin(clamp_f32(smx_finite_or(gain_db, fallback_db), lo_db, hi_db))
+}
+
+/// Exact `f64` decibels-to-linear gain for static stem-level matching (`0.0` when non-finite).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_db_to_lin_f64(gain_db: f32) -> f64 {
+    if !std.f32.is_finite(gain_db) { return 0.0 }
+    std.f64.pow(10.0, gain_db.to_f64() / 20.0)
+}
+
+/// Computes `(gain_l, gain_r)` under `law` for linear `gain` and `pan` in `[-1, 1]` (non-finite `pan` -> `0.0`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_pan_gains(law: SmxPanLaw, gain: f32, pan: f32) -> (f32, f32) {
+    if !std.f32.is_finite(gain) || gain == 0.0 { return (0.0, 0.0) }
+    let p = clamp_f32(smx_finite_or(pan, 0.0), -1.0, 1.0)
+    match law {
+        .Balance => {
+            let gl = gain * (if p > 0.0 { 1.0 - p } else { 1.0 })
+            let gr = gain * (if p < 0.0 { 1.0 + p } else { 1.0 })
+            (gl, gr)
+        }
+        .EqualPower => {
+            if p == 0.0 { return (gain, gain) }
+            // equal_power_pan is already normalized to (1.0, 1.0) at center (p = 0).
+            let (pl, pr) = equal_power_pan(p)
+            (gain * pl, gain * pr)
+        }
+    }
+}
+
+/// Applies mid/side stereo `width` (`0.0` mono, `1.0` unchanged, `> 1.0` wider) to one stereo pair.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_mid_side_width(l: f32, r: f32, width: f32) -> (f32, f32) {
+    let mid = 0.5 * (l + r)
+    let side = 0.5 * (l - r) * width
+    (mid + side, mid - side)
+}
+
+// -- Fade curves & in-place envelopes -----------------------------------------
+
+/// Cubic Hermite C1 smoothstep `u^2 * (3 - 2u)` for `u` in `[0, 1]`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_smoothstep01(u: f32) -> f32 {
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Raised-cosine fade-in weight in `[0, 1]` for frame `pos` of `len` (`1.0` when `len == 0` or `pos >= len`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_raised_cos_in(pos: u64, len: u64) -> f32 {
+    if len == 0 || pos >= len { return 1.0 }
+    let u = pos.to_f64() / len.to_f64()
+    (0.5 - 0.5 * std.f64.cos(std.f64.PI * u)).to_f32()
+}
+
+/// Raised-cosine fade-out weight in `[0, 1]` for frame `pos` of `len` (`0.0` when `pos >= len > 0`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_raised_cos_out(pos: u64, len: u64) -> f32 {
+    if len == 0 { return 1.0 }
+    if pos >= len { return 0.0 }
+    let u = pos.to_f64() / len.to_f64()
+    (0.5 * (1.0 + std.f64.cos(std.f64.PI * u))).to_f32()
+}
+
+/// Applies smoothstep de-click start/end fades in place on interleaved stereo `samples`.
+@budget(max_heap_allocs: 0)
+priv fn smx_apply_edge_fade(mut samples: Vec<f32>, fade_in_frames: u64, fade_out_frames: u64) {
+    let frames = samples.len() / 2
+    if frames == 0 { return }
+    let fi_n = std.num.min(fade_in_frames, frames)
+    for i in 0..fi_n {
+        let g = smx_smoothstep01(i.to_f32() / fi_n.to_f32())
+        samples[i * 2] = samples[i * 2] * g
+        samples[i * 2 + 1] = samples[i * 2 + 1] * g
+    }
+    let fo_n = std.num.min(fade_out_frames, frames)
+    for i in 0..fo_n {
+        let idx = frames - 1 - i
+        let g = smx_smoothstep01(i.to_f32() / fo_n.to_f32())
+        samples[idx * 2] = samples[idx * 2] * g
+        samples[idx * 2 + 1] = samples[idx * 2 + 1] * g
+    }
+}
+
+/// Breath-out fade from `start_frame` to the end: `(1 - smoothstep(u))^1.5`, landing in true silence.
+@budget(max_heap_allocs: 0)
+priv fn smx_apply_tail_breath(mut samples: Vec<f32>, start_frame: u64) {
+    let frames = samples.len() / 2
+    if start_frame >= frames { return }
+    let n = frames - start_frame
+    for i in 0..n {
+        let u = (i + 1).to_f32() / n.to_f32()
+        let s = 1.0 - smx_smoothstep01(u)
+        let g = s * std.f32.sqrt(s)
+        let idx = (start_frame + i) * 2
+        samples[idx] = samples[idx] * g
+        samples[idx + 1] = samples[idx + 1] * g
+    }
+}
+
+/// Applies static linear `gain` and a raised-cosine tail fade of `fade_frames` in place on `buf`.
+@budget(max_heap_allocs: 0)
+priv fn smx_apply_gain_and_cos_tail(mut buf: AudioBuffer, gain: f32, fade_frames: u64) {
+    let frames = buf.frames()
+    if frames == 0 { return }
+    let mg = smx_finite_f32(gain)
+    let fade_f = std.num.min(frames, fade_frames)
+    let fade_start = frames - fade_f
+    for i in 0..frames {
+        let env = if fade_f > 0 && i >= fade_start {
+            smx_raised_cos_out(i - fade_start, fade_f)
+        } else {
+            1.0
+        }
+        let g = mg * env
+        buf.samples[i * 2] *= g
+        buf.samples[i * 2 + 1] *= g
+    }
+}
+
+// -- Buffer sizing, cloning, scaling, and peak inspection ---------------------
+
+/// Deep-clones an `AudioBuffer` preserving its `sample_rate` and exact sample bits.
+priv fn smx_clone_buf(buf: AudioBuffer) -> AudioBuffer {
+    AudioBuffer { sample_rate: buf.sample_rate, samples: buf.samples.clone() }
+}
+
+/// Ensures `buf` is at `rate` with exact `total_frames` stereo frames (resampling on rate mismatch,
+/// then zero-padding or truncating). Returns `buf` unchanged with zero copy when already fitted.
+priv fn smx_fit_frames(move buf: AudioBuffer, rate: SampleRate, total_frames: u64) -> AudioBuffer {
+    let sr = rate.hz_u32()
+    if buf.sample_rate == sr && buf.frames() == total_frames { return buf }
+    let src = if buf.sample_rate != sr && buf.frames() > 0 { resample_buffer(buf, rate) } else { buf }
+    if src.frames() == total_frames && src.sample_rate == sr { return src }
+    let out = AudioBuffer.silent(sr, total_frames)
+    let copy_f = std.num.min(src.frames(), total_frames)
+    for i in 0..(copy_f * 2) { out.samples[i] = src.samples[i] }
+    out
+}
+
+/// Creates a straight-groove, zero-sidechain-pump `Score` sized to `frames` at `SampleRate.studio()`.
+priv fn smx_raw_score(bpm: f64, key: Key, seed: u64, frames: u64) -> Score {
+    let g = Groove.straight(bpm).with_seed(seed)
+    let sc = Score.new(g, key, frame_to_ns(frames, SampleRate.studio().hz_u32()))
+    sc.sidechain_pump_db(0.0)
+    sc
+}
+
+/// Multiplies every sample of `buf` by `gain` in `f32` (non-finite `gain` zeroes the buffer).
+@budget(max_heap_allocs: 0)
+priv fn smx_scale_f32(mut buf: AudioBuffer, gain: f32) {
+    let g = smx_finite_f32(gain)
+    for i in 0..buf.samples.len() {
+        buf.samples[i] = buf.samples[i] * g
+    }
+}
+
+/// Multiplies every sample of `buf` by `gain` in `f64` before rounding back to `f32` (non-finite `gain` zeroes).
+@budget(max_heap_allocs: 0)
+priv fn smx_scale_f64(mut buf: AudioBuffer, gain: f64) {
+    let g = if std.f64.is_finite(gain) { gain } else { 0.0 }
+    for i in 0..buf.samples.len() {
+        buf.samples[i] = (buf.samples[i].to_f64() * g).to_f32()
+    }
+}
+
+/// Returns `(max_finite_abs, all_finite)` across all samples in `buf`.
+@budget(max_heap_allocs: 0)
+priv fn smx_peak_and_finite(buf: AudioBuffer) -> (f32, bool) {
+    let pk: f32 = 0.0
+    let ok = true
+    for i in 0..buf.samples.len() {
+        let s = buf.samples[i]
+        if !std.f32.is_finite(s) {
+            ok = false
+            continue
+        }
+        let a = s.abs()
+        if a > pk { pk = a }
+    }
+    (pk, ok)
+}
+
+/// Returns the largest finite absolute sample value in `buf` (`0.0` if empty or all non-finite).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn smx_peak_lin(buf: AudioBuffer) -> f32 {
+    smx_peak_and_finite(buf).0
+}
+
+// -- Stem summation & cyclic tail folding -------------------------------------
+
+/// Sums `src * gain` into interleaved stereo `dst` over their shared sample length.
+/// Ignores non-finite or zero `gain` and skips non-finite source samples or products.
+@budget(max_heap_allocs: 0)
+priv fn smx_sum_into(mut dst: AudioBuffer, src: AudioBuffer, gain: f32) {
+    if !std.f32.is_finite(gain) || gain == 0.0 { return }
+    let n = std.num.min(dst.samples.len(), src.samples.len())
+    for i in 0..n {
+        let s = src.samples[i]
+        if std.f32.is_finite(s) {
+            let v = s * gain
+            if std.f32.is_finite(v) { dst.samples[i] = dst.samples[i] + v }
+        }
+    }
+}
+
+/// Sums `count` planar stereo frames `(l, r)` scaled by `(gl, gr)` into interleaved `dst` at `dst_frame`.
+/// Bounds-checked and finite-safe; skips non-finite or zero channel gains without allocating.
+@budget(max_heap_allocs: 0)
+priv fn smx_sum_planar_into(
+    mut dst: Vec<f32>,
+    dst_frame: u64,
+    l: [f32],
+    r: [f32],
+    count: u64,
+    gl: f32,
+    gr: f32,
+) {
+    let dst_frames = dst.len() / 2
+    if dst_frame >= dst_frames || count == 0 { return }
+    let cl_g = smx_finite_f32(gl)
+    let cr_g = smx_finite_f32(gr)
+    if cl_g == 0.0 && cr_g == 0.0 { return }
+    let n = std.num.min(count, std.num.min(dst_frames - dst_frame, std.num.min(l.len(), r.len())))
+    for k in 0..n {
+        let di = (dst_frame + k) * 2
+        let sl = l[k]
+        let sr_s = r[k]
+        if std.f32.is_finite(sl) {
+            let vl = sl * cl_g
+            if std.f32.is_finite(vl) { dst[di] = dst[di] + vl }
+        }
+        if std.f32.is_finite(sr_s) {
+            let vr = sr_s * cr_g
+            if std.f32.is_finite(vr) { dst[di + 1] = dst[di + 1] + vr }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smx_sum_placed_at_rate(
+    src: AudioBuffer,
+    rate: SampleRate,
+    place: SmxPlacement,
+    mut dst: AudioBuffer,
+    total_frames: u64,
+) {
+    let dst_frames = std.num.min(total_frames, dst.frames())
+    let .Some(w) = smx_clip_window(src.frames(), dst_frames, rate, place) else { return }
+    let g = smx_gain_db_lin(place.gain_db)
+    if g == 0.0 { return }
+    let (gl, gr) = smx_pan_gains(place.pan_law, g, place.pan)
+    if gl == 0.0 && gr == 0.0 { return }
+
+    for i in 0..w.count {
+        let k = w.skip + i
+        let env_in = if w.fade_in > 0 && k < w.fade_in { smx_raised_cos_in(k, w.fade_in) } else { 1.0 }
+        let from_end = w.play_len - 1 - k
+        let env_out = if w.fade_out > 0 && from_end < w.fade_out { smx_raised_cos_in(from_end, w.fade_out) } else { 1.0 }
+        let env = env_in * env_out
+        let si = (w.src_off + k) * 2
+        let di = (w.dst_start + i) * 2
+        let cl = smx_finite_f32(src.samples[si])
+        let cr = smx_finite_f32(src.samples[si + 1])
+        dst.samples[di] = dst.samples[di] + cl * (gl * env)
+        dst.samples[di + 1] = dst.samples[di + 1] + cr * (gr * env)
+    }
+}
+
+/// Sums `src` into `dst` (up to `min(total_frames, dst.frames())`) according to `place`, resampling
+/// `src` to `rate` when its sample rate differs. Skips empty or zero-gain clips without resampling.
+priv fn smx_sum_placed(
+    src: AudioBuffer,
+    rate: SampleRate,
+    place: SmxPlacement,
+    mut dst: AudioBuffer,
+    total_frames: u64,
+) {
+    if src.frames() == 0 || total_frames == 0 || dst.frames() == 0 { return }
+    if smx_gain_db_lin(place.gain_db) == 0.0 { return }
+    if src.sample_rate != rate.hz_u32() {
+        let rs = resample_buffer(src, rate)
+        smx_sum_placed_at_rate(rs, rate, place, mut dst, total_frames)
+    } else {
+        smx_sum_placed_at_rate(src, rate, place, mut dst, total_frames)
+    }
+}
+
+/// Accumulates finite samples of `src` into an `f64` mix accumulator (preserving stem-order addition).
+@budget(max_heap_allocs: 0)
+priv fn smx_accum_f64(mut acc: Vec<f64>, src: AudioBuffer) {
+    let n = std.num.min(acc.len(), src.samples.len())
+    for s in 0..n {
+        let v = src.samples[s]
+        if std.f32.is_finite(v) { acc[s] += v.to_f64() }
+    }
+}
+
+/// Rounds an `f64` stereo sample accumulator back into a finite `f32` `AudioBuffer` at `sample_rate`.
+priv fn smx_finish_f64(sample_rate: u32, acc: [f64]) -> AudioBuffer {
+    let out: Vec<f32> = Vec.filled(acc.len(), 0.0)
+    for s in 0..acc.len() {
+        let v = acc[s].to_f32()
+        out[s] = smx_finite_f32(v)
+    }
+    AudioBuffer { sample_rate, samples: out }
+}
+
+/// Extracts `[pre_frames .. pre_frames + loop_frames)` from `raw` and additively wraps the trailing
+/// `tail_frames` onto the loop head with a smoothstep fade over the final `req_fade_frames`.
+priv fn smx_fold_loop_tail(
+    raw: AudioBuffer,
+    pre_frames: u64,
+    loop_frames: u64,
+    tail_frames: u64,
+    req_fade_frames: u64,
+) -> AudioBuffer {
+    let folded = AudioBuffer.silent(raw.sample_rate, loop_frames)
+    let raw_frames = raw.frames()
+    if loop_frames == 0 || pre_frames >= raw_frames { return folded }
+    let rem_after_pre = raw_frames - pre_frames
+    let body_n = std.num.min(loop_frames, rem_after_pre)
+    for i in 0..body_n {
+        let src = (pre_frames + i) * 2
+        folded.samples[i * 2] = smx_finite_f32(raw.samples[src])
+        folded.samples[i * 2 + 1] = smx_finite_f32(raw.samples[src + 1])
+    }
+    if loop_frames >= rem_after_pre || tail_frames == 0 { return folded }
+    let tail_start = pre_frames + loop_frames
+    let tail_n = std.num.min(tail_frames, rem_after_pre - loop_frames)
+    let fade_frames = std.num.min(req_fade_frames, tail_n)
+    for ti in 0..tail_n {
+        let left = tail_n - ti
+        let g: f32 = if fade_frames > 0 && left <= fade_frames {
+            smx_smoothstep01((left - 1).to_f32() / fade_frames.to_f32())
+        } else {
+            1.0
+        }
+        let src = (tail_start + ti) * 2
+        let dst = (ti % loop_frames) * 2
+        let sl = raw.samples[src]
+        let sr_s = raw.samples[src + 1]
+        if std.f32.is_finite(sl) { folded.samples[dst] = folded.samples[dst] + sl * g }
+        if std.f32.is_finite(sr_s) { folded.samples[dst + 1] = folded.samples[dst + 1] + sr_s * g }
+    }
+    folded
+}

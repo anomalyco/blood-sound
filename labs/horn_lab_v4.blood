@@ -1,0 +1,646 @@
+/// Horn v4 fitting, SNR-gated harmonic-only FIR IR deconvolution, and self-test subcommands
+/// for `horn_lab` (split from `labs/horn_lab.blood` to keep both files well under 750 lines).
+namespace sounds_labs.horn_lab
+
+priv fn hx_load_wav_or_list(arg: str) -> Vec<sounds.AudioBuffer> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<sounds.AudioBuffer> = []
+    if hx_sealed(arg) { hx_err("refusing holdout/spent '${arg}'"); return out }
+    if arg.ends_with(".wav") || arg.ends_with(".WAV") {
+        if hx_load_48(arg) is .Some(b) { out.push(b) }
+        return out
+    }
+    let txt = std.sys.Fs.read_text(arg) catch {
+        std.sys.IoError { .. } => { hx_err("cannot read '${arg}'"); return out }
+        std.Malformed { .. } => { hx_err("bad utf8 '${arg}'"); return out }
+    }
+    for raw in txt.lines() {
+        let p = raw.trim()
+        if p.is_empty() || p.starts_with("#") { continue }
+        let c = p.split("\t")
+        let wp = c[0].trim()
+        if hx_load_48(wp) is .Some(b) { out.push(b) }
+    }
+    out
+}
+
+priv fn hx_finite_f64(av: [str], flag: str, def: str) -> Option<f64> needs { std.sys.Stdio } {
+    let raw = hx_word(av, flag, def)
+    let v = std.num.parse_f64(raw) catch { std.Malformed { .. } => { hx_err("bad ${flag} '${raw}' (expected finite number)"); return .None } }
+    if !std.f64.is_finite(v) { hx_err("non-finite ${flag} '${raw}'"); return .None }
+    .Some(v)
+}
+
+priv fn hx_read_manifests_csv(csv: str) -> Option<Vec<HxRow>> needs { std.sys.Fs, std.sys.Stdio } {
+    let all: Vec<HxRow> = []
+    for part in csv.split(",") {
+        let mp = part.trim()
+        if mp.is_empty() { continue }
+        let .Some(rows) = hx_read_manifest(mp) else { return .None }
+        for r in move rows { all.push(move r) }
+    }
+    .Some(all)
+}
+
+/// True when `id` is a safe single-component filename stem (no `/`, `\`, `..`, or `.`).
+priv fn hx_safe_id(id: str) -> bool {
+    !id.is_empty() && id != "." && !id.contains("/") && !id.contains("\\") && !id.contains("..")
+}
+
+/// True when `s` is a valid ASCII Blood identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+priv fn hx_valid_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+        let digit = b >= '0' && b <= '9'
+        if i == 0 { if !alpha { return false } } else if !alpha && !digit { return false }
+    }
+    true
+}
+
+/// Builds a constant-velocity isolated-note `PhraseCurve` using the exact (possibly censored)
+/// `end_s <= dur_s` and a covering frame count so fractional `--max-dur` values always validate.
+priv fn hx_make_note_curve(
+    midi: u8, vel: f32, raw_act_s: f64, max_dur: f64, match_win: bool, hop_s: f64,
+) -> sounds_labs.phrase_drive.PhraseCurve {
+    let censored = match_win && raw_act_s > max_dur
+    let act_s = sounds.clamp_f64(raw_act_s, 0.08, max_dur)
+    let start_s = 0.02
+    let end_s = start_s + act_s
+    let dur_s = if censored { end_s } else { end_s + 0.10 }
+    let nf0 = std.num.max(1u64, std.f64.ceil(dur_s / hop_s - 1.0e-12).to_u64())
+    let nf = if nf0.to_f64() * hop_s + 1.0e-9 < dur_s { nf0 + 1 } else { nf0 }
+    let sf = std.f64.round(start_s / hop_s).to_u64()
+    let ef_raw = std.f64.ceil(end_s / hop_s - 1.0e-12).to_u64()
+    let ef = std.num.min(nf, std.num.max(sf + 1, ef_raw))
+    let hz = sounds.midi_to_hz(midi.to_f32())
+    let f0_hz: Vec<f32> = Vec.filled(nf, 0.0)
+    let voiced: Vec<bool> = Vec.filled(nf, false)
+    let rms_db: Vec<f32> = Vec.filled(nf, -60.0)
+    let bright_norm: Vec<f32> = Vec.filled(nf, 0.5)
+    let air_norm: Vec<f32> = Vec.filled(nf, 0.0)
+    let pressure: Vec<f32> = Vec.filled(nf, 0.0)
+    let bend_st: Vec<f32> = Vec.filled(nf, 0.0)
+    for k in sf..ef {
+        f0_hz[k] = hz; voiced[k] = true; rms_db[k] = -18.0; pressure[k] = vel
+    }
+    let nt = sounds_labs.phrase_drive.PhraseNote {
+        start_s, end_s,
+        key: midi, vel, slurred: false, start_frame: sf, end_frame: ef,
+    }
+    sounds_labs.phrase_drive.PhraseCurve {
+        kind: "horn", sample_rate: 48000u32, dur_s, hop_s,
+        f0_hz, voiced, rms_db, bright_norm, air_norm, pressure, bend_st, notes: [nt],
+        censored,
+    }
+}
+
+/// Slices a reference buffer aligned so `on` lands at exact 20 ms (`round(0.020 * sr)`),
+/// zero-padding any missing leading frames when `on < pre` while preserving the requested span.
+priv fn hx_slice_ref(buf: sounds.AudioBuffer, on: u64, dur_s: f64, censored: bool) -> sounds.AudioBuffer {
+    let sr = buf.sample_rate.to_f64()
+    let pre = std.f64.round(0.020 * sr).to_u64()
+    let pad = if on < pre { pre - on } else { 0u64 }
+    let r_start = if on > pre { on - pre } else { 0u64 }
+    let want_s = if censored { dur_s } else { dur_s + 0.35 }
+    let want_n = std.f64.round(want_s * sr).to_u64()
+    let avail = if buf.frames() > r_start { buf.frames() - r_start } else { 0u64 }
+    let copy_n = if want_n > pad { std.num.min(avail, want_n - pad) } else { 0u64 }
+    let r_len = std.num.min(want_n, pad + copy_n)
+    let rbuf = sounds.AudioBuffer.silent(buf.sample_rate, r_len)
+    for i in 0..copy_n {
+        rbuf.samples[(pad + i) * 2] = buf.samples[(r_start + i) * 2]
+        rbuf.samples[(pad + i) * 2 + 1] = buf.samples[(r_start + i) * 2 + 1]
+    }
+    if censored && r_len > 0 {
+        let fd = std.num.min(r_len, std.f64.round(0.005 * sr).to_u64())
+        let f0 = r_len - fd
+        for i in 0..fd {
+            let w = (0.5 * (1.0 + std.f64.cos(std.f64.PI * (i + 1).to_f64() / fd.to_f64()))).to_f32()
+            rbuf.samples[(f0 + i) * 2] *= w
+            rbuf.samples[(f0 + i) * 2 + 1] *= w
+        }
+    }
+    rbuf
+}
+
+/// Strict allowlist for training-eligible open licenses (CC0, CC-BY without NC/SA/ND, Public
+/// Domain, MIT, Unlicense, and UIowa unrestricted). Rejects NC/SA/ND, GPL/LGPL, Sampling+, empty.
+priv fn hx_license_allowed(lic: str) -> bool {
+    let t = lic.trim().lower()
+    if t.is_empty() { return false }
+    if t.contains("nc") || t.contains("nd") || t.contains("-sa") || t.contains("_sa")
+        || t.contains("gpl") || t.contains("sampling") {
+        return false
+    }
+    t == "cc0" || t == "cc0-1.0" || t == "cc-0" || t == "cc0 1.0"
+        || t == "cc-by" || t == "cc-by-1.0" || t == "cc-by-2.0" || t == "cc-by-2.5"
+        || t == "cc-by-3.0" || t == "cc-by-4.0" || t == "cc by" || t == "cc by 3.0" || t == "cc by 4.0"
+        || t == "pd" || t == "public domain" || t == "public-domain" || t == "public_domain" || t == "cc-pdm-1.0"
+        || t == "mit" || t == "unlicense"
+        || t == "uiowa-unrestricted" || t == "uiowa_unrestricted" || t == "uiowa unrestricted"
+        || t == "uiowa-mis-unrestricted" || t == "uiowa_mis_unrestricted" || t == "uiowa mis unrestricted"
+}
+
+priv fn hx_push_sorted_unique(mut xs: Vec<str>, val: str) {
+    for s in xs { if s == val { return } }
+    xs.push(val.clone())
+    let j = xs.len() - 1
+    while j > 0 && xs[j - 1] > xs[j] {
+        let tmp = xs[j - 1].clone()
+        xs[j - 1] = xs[j].clone()
+        xs[j] = tmp
+        j -= 1
+    }
+}
+
+priv fn hx_join_plus(xs: [str]) -> str {
+    let out = ""
+    for i in 0..xs.len() { if i > 0 { out.push("+") }; out.push(xs[i]) }
+    out
+}
+
+priv fn hx_str_sets_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn hx_vel_bucket(v: f32) -> str {
+    if v < 0.45 { "soft" } else if v < 0.75 { "mid" } else { "loud" }
+}
+
+priv struct HxIrList {
+    paths: Vec<str> = []
+    midis: Vec<u8> = []
+    sm: Vec<str> = []
+    lic: Vec<str> = []
+    dyn: Vec<str> = []
+    v_lo: f32 = 9.0
+    v_hi: f32 = -1.0
+    receipt: str = ""
+    err: str = ""
+}
+
+/// Validates a `path<TAB>midi` list against ALL matching rows in `mrows` (never first-match-wins)
+/// before any audio is loaded. Returns `HxIrList` with non-empty `err` on any violation.
+priv fn hx_validate_ir_list(
+    txt: str, mrows: [HxRow], allow_lossy: bool, expect_muted: bool, label: str,
+) -> HxIrList {
+    let out = HxIrList {}
+    let m_str = ""
+    for raw in txt.lines() {
+        let p = raw.trim()
+        if p.is_empty() || p.starts_with("#") { continue }
+        let c = p.split("\t")
+        if c.len() < 2 { return HxIrList { err: "harmonic list expects 'path<TAB>midi': '${p}'" } }
+        let wp = c[0].trim()
+        if hx_sealed(wp) { return HxIrList { err: "fit-ir ${label}: refusing holdout/spent/sealed path '${wp}'" } }
+        for prev in out.paths {
+            if prev == wp { return HxIrList { err: "fit-ir ${label}: duplicate path '${wp}'" } }
+        }
+        let mv = std.num.parse_u64(c[1].trim()) ?? 0u64
+        if mv < 12 || mv > 120 { return HxIrList { err: "bad midi '${c[1]}'" } }
+        let mu = mv.to_u8()
+        let first_idx: u64 = mrows.len()
+        for ri in 0..mrows.len() {
+            let r = mrows[ri]
+            if r.path != wp { continue }
+            if hx_sealed(r.id) || hx_sealed(r.split) || hx_sealed(r.path)
+                || hx_sealed(r.source) || hx_sealed(r.mute) || hx_sealed(r.license) {
+                return HxIrList { err: "fit-ir ${label}: refusing holdout/spent/sealed row '${r.id}'" }
+            }
+            if r.split != "train" {
+                return HxIrList { err: "fit-ir ${label}: refusing non-train row '${r.id}' (split='${r.split}')" }
+            }
+            if r.is_noise { return HxIrList { err: "fit-ir ${label}: refusing noise row '${r.id}'" } }
+            if r.lossy && !allow_lossy {
+                return HxIrList { err: "fit-ir ${label}: refusing lossy row '${r.id}' (pass --allow-lossy)" }
+            }
+            if r.midi != mu {
+                return HxIrList { err: "fit-ir ${label}: midi mismatch for '${r.id}' (list=${mu}, manifest=${r.midi})" }
+            }
+            if !hx_license_allowed(r.license) {
+                return HxIrList { err: "fit-ir ${label}: ineligible license '${r.license}' on row '${r.id}'" }
+            }
+            if !std.f32.is_finite(r.vel) || r.vel < 0.0 || r.vel > 1.0 {
+                return HxIrList { err: "fit-ir ${label}: invalid vel '${r.vel}' on row '${r.id}'" }
+            }
+            let ml = r.mute.trim().lower()
+            let is_open_mute = ml == "none" || ml == "open" || ml == "unmuted"
+            if expect_muted && (ml.is_empty() || is_open_mute) {
+                return HxIrList { err: "fit-ir ${label}: expected muted row, got mute='${r.mute}' on '${r.id}'" }
+            }
+            if !expect_muted && !is_open_mute {
+                return HxIrList { err: "fit-ir ${label}: expected open/unmuted row, got mute='${r.mute}' on '${r.id}'" }
+            }
+            if first_idx == mrows.len() {
+                first_idx = ri
+            } else {
+                let f = mrows[first_idx]
+                if r.split != f.split || r.lossy != f.lossy || r.midi != f.midi
+                    || r.source != f.source || r.mic != f.mic
+                    || r.mute.trim().lower() != f.mute.trim().lower()
+                    || r.license.trim().lower() != f.license.trim().lower()
+                    || (r.vel - f.vel).abs() > 0.01 {
+                    return HxIrList { err: "fit-ir ${label}: conflicting manifest rows '${f.id}' and '${r.id}' for '${wp}'" }
+                }
+            }
+        }
+        if first_idx == mrows.len() {
+            return HxIrList { err: "fit-ir ${label}: path not found in --manifest: '${wp}'" }
+        }
+        let f = mrows[first_idx]
+        hx_push_sorted_unique(mut out.sm, "${f.source}|${f.mic}")
+        hx_push_sorted_unique(mut out.lic, f.license)
+        hx_push_sorted_unique(mut out.dyn, hx_vel_bucket(f.vel))
+        if f.vel < out.v_lo { out.v_lo = f.vel }
+        if f.vel > out.v_hi { out.v_hi = f.vel }
+        out.paths.push(wp.clone())
+        out.midis.push(mu)
+        if !m_str.is_empty() { m_str.push(",") }
+        m_str.push("${mu}")
+    }
+    if !out.paths.is_empty() {
+        let sm_join = hx_join_plus(out.sm.view_of())
+        let lic_join = hx_join_plus(out.lic.view_of())
+        out.receipt = "${label}: n=${out.paths.len()} split=train src=${sm_join} lic=${lic_join} vel=[${hx_f(out.v_lo.to_f64(),2u32)}..${hx_f(out.v_hi.to_f64(),2u32)}] midi=[${m_str}]"
+    }
+    out
+}
+
+/// Checks cross-side provenance between validated open and muted lists before loading audio.
+/// Returns `""` when valid, or a descriptive error message.
+priv fn hx_validate_ir_pair(
+    open: HxIrList, muted: HxIrList, allow_mixed_src: bool, allow_mixed_dyn: bool,
+) -> str {
+    if !open.err.is_empty() { return open.err.clone() }
+    if !muted.err.is_empty() { return muted.err.clone() }
+    if open.paths.is_empty() || muted.paths.is_empty() {
+        return "need >= 1 open and >= 1 muted 'path<TAB>midi' row"
+    }
+    for op in open.paths {
+        for mp in muted.paths {
+            if op == mp { return "fit-ir --harmonic: overlapping open/muted path '${op}'" }
+        }
+    }
+    if !allow_mixed_src {
+        if open.sm.len() > 1 {
+            return "fit-ir --harmonic: open list mixes multiple source|mic groups '${hx_join_plus(open.sm.view_of())}' (pass --allow-mixed-source to override)"
+        }
+        if muted.sm.len() > 1 {
+            return "fit-ir --harmonic: muted list mixes multiple source|mic groups '${hx_join_plus(muted.sm.view_of())}' (pass --allow-mixed-source to override)"
+        }
+        if !hx_str_sets_eq(open.sm.view_of(), muted.sm.view_of()) {
+            return "fit-ir --harmonic: open source|mic '${hx_join_plus(open.sm.view_of())}' != muted '${hx_join_plus(muted.sm.view_of())}' (pass --allow-mixed-source to override)"
+        }
+    }
+    if !allow_mixed_dyn {
+        let dyn_eq = hx_str_sets_eq(open.dyn.view_of(), muted.dyn.view_of())
+        let lo_ok = (open.v_lo - muted.v_lo).abs() <= 0.10
+        let hi_ok = (open.v_hi - muted.v_hi).abs() <= 0.10
+        if !dyn_eq || !lo_ok || !hi_ok {
+            return "fit-ir --harmonic: mismatched dynamic coverage open=[${hx_f(open.v_lo.to_f64(),2u32)}..${hx_f(open.v_hi.to_f64(),2u32)}] (${hx_join_plus(open.dyn.view_of())}) vs muted=[${hx_f(muted.v_lo.to_f64(),2u32)}..${hx_f(muted.v_hi.to_f64(),2u32)}] (${hx_join_plus(muted.dyn.view_of())}) (pass --allow-mixed-dyn to override)"
+        }
+    }
+    ""
+}
+
+priv fn hx_read_ir_list_text(arg: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if hx_sealed(arg) { hx_err("refusing holdout/spent/sealed '${arg}'"); return .None }
+    let txt = std.sys.Fs.read_text(arg) catch {
+        std.sys.IoError { .. } => { hx_err("cannot read '${arg}'"); return .None }
+        std.Malformed { .. } => { hx_err("bad utf8 '${arg}'"); return .None }
+    }
+    .Some(txt)
+}
+
+priv fn hx_load_ir_bufs(paths: [str]) -> Option<Vec<sounds.AudioBuffer>> needs { std.sys.Fs, std.sys.Stdio } {
+    let bufs: Vec<sounds.AudioBuffer> = Vec.with_capacity(paths.len())
+    for wp in paths {
+        let .Some(b) = hx_load_48(wp) else { return .None }
+        bufs.push(b)
+    }
+    .Some(bufs)
+}
+
+/// Fits a 604-byte/row H+N+T v4 table using instantaneous-f0 LS harmonic subtraction + QA report.
+priv fn hx_cmd_fit_v4(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if av.is_empty() { hx_err("usage: fit-v4 <manifest.tsv> --prefix HT4_TPT --out file.blood [--inst a,b] [--mute none|val|any] [--sources a,b] [--artics a,b] [--mic m] [--layers 25,60,92] [--fmax 20000] [--single-source] [--exclude-vib|--allow-vib] [--max-vib 22] [--dedicated-mute] [--ir-b64 s] [--ir-kind bell|mute] [--click-b64 s] [--breath-b64 s] [--credit s]"); return 2u8 }
+    let prefix = hx_word(av, "--prefix", "HT4_HORN"); let out_p = hx_word(av, "--out", "")
+    let insts = hx_word(av, "--inst", ""); let mute_f = hx_word(av, "--mute", "none")
+    let sources = hx_word(av, "--sources", ""); let artics = hx_word(av, "--artics", ""); let mic = hx_word(av, "--mic", "")
+    let .Some(fmax_arg) = hx_finite_f64(av, "--fmax", "20000") else { return 2u8 }
+    let .Some(max_vib) = hx_finite_f64(av, "--max-vib", "22") else { return 2u8 }
+    if fmax_arg < 500.0 || max_vib < 0.0 { hx_err("bad --fmax/--max-vib range"); return 2u8 }
+    let single_src = hx_flag(av, "--single-source"); let ded = hx_flag(av, "--dedicated-mute")
+    let allow_lossy = hx_flag(av, "--allow-lossy")
+    let irk_s = hx_word(av, "--ir-kind", "bell")
+    let ir_kind = if irk_s == "bell" { sounds.HornIrKind.Bell } else if irk_s == "mute" { sounds.HornIrKind.Mute } else { hx_err("bad --ir-kind '${irk_s}' (expected bell|mute)"); return 2u8 }
+    if ded && ir_kind is .Mute { hx_err("refusing --ir-kind mute with --dedicated-mute"); return 2u8 }
+    let allow_vib = !hx_flag(av, "--exclude-vib") || hx_flag(av, "--allow-vib")
+    let credit = hx_word(av, "--credit", "Fitted from openly licensed train-split recordings.")
+    if out_p.is_empty() { hx_err("missing --out"); return 2u8 }
+    if hx_sealed(out_p) { hx_err("refusing holdout/spent output '${out_p}'"); return 1u8 }
+    let lvels: Vec<u8> = []
+    for p in hx_word(av, "--layers", "25,60,92").split(",") {
+        let v = std.num.parse_u64(p.trim()) ?? 0u64
+        if v >= 1 && v <= 100 { lvels.push(v.to_u8()) }
+    }
+    if lvels.is_empty() || lvels.len() > sounds.H2_MAX_LAYERS { hx_err("bad --layers: expected 1..${sounds.H2_MAX_LAYERS} values in 1..100 (got ${lvels.len()})"); return 2u8 }
+    // Sort layers ascending and enforce >= 5% (0.05) spacing so layers never duplicate or collapse.
+    for i in 1..lvels.len() {
+        let key = lvels[i]; let j = i
+        while j > 0 && lvels[j - 1] > key { lvels[j] = lvels[j - 1]; j -= 1 }
+        lvels[j] = key
+    }
+    for i in 1..lvels.len() {
+        if lvels[i] - lvels[i - 1] < 5u8 {
+            hx_err("bad --layers: adjacent layers ${lvels[i - 1]} and ${lvels[i]} must be spaced by >= 5 (0.05)")
+            return 2u8
+        }
+    }
+    let .Some(rows) = hx_read_manifest(av[0]) else { return 1u8 }
+    let seen_sm: Vec<str> = []; let all_fits: Vec<sounds.verify.HornNoteFitV4> = []; let all_lay: Vec<u64> = []
+    let rej_vib: u64 = 0
+    for r in rows {
+        if r.split != "train" || r.is_noise { continue }
+        if r.lossy && !allow_lossy { continue }
+        if !hx_in_csv(insts, r.inst) || (mute_f != "any" && !hx_in_csv(mute_f, r.mute)) { continue }
+        if !hx_in_csv(sources, r.source) || !hx_in_csv(artics, r.artic) || !hx_in_csv(mic, r.mic) { continue }
+        let sm_key = "${r.source}|${r.mic}"
+        let known = for s in seen_sm { if s == sm_key { break true } } else { false }
+        if !known {
+            if single_src && !seen_sm.is_empty() { hx_err("--single-source refused mixed source|mic '${sm_key}' (already saw '${seen_sm[0]}')"); return 1u8 }
+            seen_sm.push(sm_key)
+        }
+        let .Some(buf) = hx_load_48(r.path) else { continue }
+        let fmax = std.num.min(fmax_arg, std.num.min(r.fmax_hz, if r.lossy { 12000.0 } else { 20000.0 }))
+        let ft = sounds.verify.horn_analyze_note_v4(buf, r.midi, r.vel, sounds.verify.HornV4FitOptions { fmax_hz: fmax, allow_vib, max_vib_cents: max_vib })
+        if ft.rejected_vib { rej_vib += 1; continue }
+        if !ft.valid { continue }
+        let vp = r.vel * 100.0; let bi: u64 = 0; let bd: f32 = 999.0
+        for li in 0..lvels.len() { let d = (lvels[li].to_f32() - vp).abs(); if d < bd { bd = d; bi = li } }
+        all_fits.push(ft); all_lay.push(bi)
+    }
+    if seen_sm.len() > 1 { hx_err("WARNING: mixing ${seen_sm.len()} distinct source|mic groups across layers (pass --single-source to forbid)") }
+    if all_fits.is_empty() { hx_err("no matching train rows (rejected_vib=${rej_vib})"); return 1u8 }
+    let merged: Vec<sounds.verify.HornNoteFitV4> = []; let vps: Vec<u8> = []
+    for li in 0..lvels.len() {
+        for m in 0..=127u64 {
+            let mu = m.to_u8(); let bk: Vec<u64> = []
+            for i in 0..all_fits.len() { if all_lay[i] == li && all_fits[i].midi == mu { bk.push(i) } }
+            if !bk.is_empty() { merged.push(sounds.verify.horn_avg_fits_v4(all_fits.view_of(), bk.view_of(), mu, lvels[li].to_f32() * 0.01)); vps.push(lvels[li]) }
+        }
+    }
+    let wrs: f64 = -999.0; let wrt: f64 = -999.0; let rmin: f64 = 999.0; let rmax: f64 = 0.0
+    let snr_s: f64 = 0.0; let coh_s: f64 = 0.0; let bmin: f64 = 1.0; let bmax: f64 = 0.0
+    let t0_s: f64 = 0.0; let t1_s: f64 = 0.0; let t2_s: f64 = 0.0; let t3_s: f64 = 0.0
+    for i in 0..merged.len() {
+        let ft = merged[i]
+        if ft.worst_rel_sus_db > wrs { wrs = ft.worst_rel_sus_db }
+        if ft.worst_res_tone_db > wrt { wrt = ft.worst_res_tone_db }
+        if ft.rise_ms < rmin { rmin = ft.rise_ms }; if ft.rise_ms > rmax { rmax = ft.rise_ms }
+        if ft.beta_min < bmin { bmin = ft.beta_min }; if ft.beta_max > bmax { bmax = ft.beta_max }
+        snr_s += ft.sub_snr_db; coh_s += ft.ph_coh_mean
+        t0_s += ft.traj_db[0].to_f64(); t1_s += ft.traj_db[20].to_f64()
+        t2_s += ft.traj_db[40].to_f64(); t3_s += ft.traj_db[60].to_f64()
+    }
+    let body = sounds.verify.horn_fit_body_v4(merged.view_of())
+    let txt = sounds.verify.horn_format_v4_table(prefix, credit, all_fits.len(), merged.view_of(), vps.view_of(), body.view_of(),
+        hx_word(av, "--click-b64", ""), hx_word(av, "--breath-b64", ""), hx_word(av, "--ir-b64", ""), ir_kind, ded)
+    std.sys.write_text(out_p, txt) catch { std.sys.IoError { .. } => { hx_err("write failed '${out_p}'"); return 1u8 } }
+    let mc = merged.len().to_f64()
+    hx_out("QA v4: takes=${all_fits.len()} rows=${merged.len()} rej_vib=${rej_vib} src_groups=${seen_sm.len()} mean_snr=${hx_f(snr_s/mc,1u32)}dB worst_rel_sus=${hx_f(wrs,1u32)}dB worst_res=${hx_f(wrt,1u32)}dB rise=[${hx_f(rmin,1u32)}..${hx_f(rmax,1u32)}]ms mean_coh=${hx_f(coh_s/mc,2u32)} beta=[${hx_f(bmin,3u32)}..${hx_f(bmax,3u32)}] h1_atk=[${hx_f(t0_s/mc,1u32)},${hx_f(t1_s/mc,1u32)},${hx_f(t2_s/mc,1u32)},${hx_f(t3_s/mc,1u32)}]dB bytes=${txt.len()}")
+    0u8
+}
+
+/// Deconvolves open vs muted recordings into a short minimum-phase (+ optional excess-phase) FIR IR.
+/// With `--harmonic`, expects `path<TAB>midi` list files, enforces strict `--manifest` provenance,
+/// and uses SNR-gated LS-separated harmonics only. Without `--harmonic`, the legacy broadband Welch
+/// path accepts unmanifested WAVs and is **diagnostic-only** (never use for committed tables).
+priv fn hx_cmd_fit_ir(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if av.len() < 2 { hx_err("usage: fit-ir <open.wav|list.txt> <muted.wav|list.txt> [--harmonic --manifest a.tsv[,b.tsv]] [--allow-mixed-source] [--allow-mixed-dyn] [--allow-lossy] [--taps 256] [--reg-db -30] [--cap-hi 16] [--excess 0.0] [--fmax 18000] [--name H4_MUTE_IR] [--out file.blood] [--json]  (without --harmonic: diagnostic-only, no manifest receipt)"); return 2u8 }
+    let taps_s = hx_word(av, "--taps", "256")
+    let taps_raw = std.num.parse_u64(taps_s) catch {
+        std.Overflow { .. } => sounds.H4_FIR_MAX
+        std.Malformed { .. } => { hx_err("bad --taps '${taps_s}'"); return 2u8 }
+    }
+    let taps = std.num.clamp(taps_raw, 16u64, sounds.H4_FIR_MAX)
+    let .Some(reg) = hx_finite_f64(av, "--reg-db", "-30") else { return 2u8 }
+    let .Some(cap_hi) = hx_finite_f64(av, "--cap-hi", "16") else { return 2u8 }
+    let .Some(ex) = hx_finite_f64(av, "--excess", "0.0") else { return 2u8 }
+    let .Some(fmax) = hx_finite_f64(av, "--fmax", "18000") else { return 2u8 }
+    if fmax < 2000.0 { hx_err("bad --fmax '${fmax}' (expected >= 2000)"); return 2u8 }
+    let name = hx_word(av, "--name", "H4_MUTE_IR"); let out_p = hx_word(av, "--out", "")
+    if !hx_valid_ident(name) { hx_err("bad --name '${name}' (expected ASCII identifier [A-Za-z_][A-Za-z0-9_]*)"); return 2u8 }
+    if !out_p.is_empty() && hx_sealed(out_p) { hx_err("refusing holdout/spent/sealed output '${out_p}'"); return 1u8 }
+    let man_csv = hx_word(av, "--manifest", "")
+    let allow_lossy = hx_flag(av, "--allow-lossy")
+    let allow_mixed = hx_flag(av, "--allow-mixed-source")
+    let allow_mixed_dyn = hx_flag(av, "--allow-mixed-dyn")
+    let receipt_hdr = ""
+    let ir = if hx_flag(av, "--harmonic") {
+        if man_csv.is_empty() {
+            hx_err("fit-ir --harmonic requires --manifest <a.tsv[,b.tsv]> to enforce split == train")
+            return 2u8
+        }
+        let .Some(mrows) = hx_read_manifests_csv(man_csv) else { return 1u8 }
+        let .Some(otxt) = hx_read_ir_list_text(av[0]) else { return 1u8 }
+        let .Some(mtxt) = hx_read_ir_list_text(av[1]) else { return 1u8 }
+        let ol = hx_validate_ir_list(otxt, mrows.view_of(), allow_lossy, false, "open")
+        let ml = hx_validate_ir_list(mtxt, mrows.view_of(), allow_lossy, true, "muted")
+        let perr = hx_validate_ir_pair(ol, ml, allow_mixed, allow_mixed_dyn)
+        if !perr.is_empty() { hx_err(perr); return 1u8 }
+        let .Some(ob) = hx_load_ir_bufs(ol.paths.view_of()) else { return 1u8 }
+        let .Some(mb) = hx_load_ir_bufs(ml.paths.view_of()) else { return 1u8 }
+        receipt_hdr = "/// Receipt: ${ol.receipt}; ${ml.receipt}\n"
+        hx_err("receipt: ${ol.receipt}; ${ml.receipt}")
+        sounds.verify.horn_fit_ir_harmonic(ob.view_of(), ol.midis.view_of(), mb.view_of(), ml.midis.view_of(), taps, reg, ex, fmax, cap_hi)
+    } else {
+        hx_err("note: non-harmonic fit-ir is diagnostic-only (no manifest provenance check)")
+        let ob = hx_load_wav_or_list(av[0]); let mb = hx_load_wav_or_list(av[1])
+        if ob.is_empty() || mb.is_empty() { hx_err("need >= 1 open and >= 1 muted WAV"); return 1u8 }
+        sounds.verify.horn_fit_ir(ob.view_of(), mb.view_of(), taps, reg, ex, fmax)
+    }
+    if !ir.valid { hx_err("IR fit failed"); return 1u8 }
+    let line = "priv const ${name}: str = \"${ir.b64}\""
+    if !out_p.is_empty() {
+        let src = "/// Generated short FIR horn mute/bell IR (${ir.taps.len()} taps @ ${ir.sample_rate} Hz).\n${receipt_hdr}namespace sounds\n\n${line}\n"
+        std.sys.write_text(out_p, src) catch { std.sys.IoError { .. } => { hx_err("write failed '${out_p}'"); return 1u8 } }
+    }
+    if hx_flag(av, "--json") {
+        let pts = ""
+        for i in 0..ir.resp_hz.len() {
+            if i > 0 { pts.push(",") }
+            pts.push("[${hx_f(ir.resp_hz[i],0u32)},${hx_f(ir.resp_db[i],2u32)}]")
+        }
+        hx_out("{\"taps\":${ir.taps.len()},\"sr\":${ir.sample_rate},\"b64_len\":${ir.b64.len()},\"resp\":[${pts}],\"b64\":\"${ir.b64}\"}")
+    } else {
+        hx_out(line)
+        let s = "resp_db:"
+        for i in 0..ir.resp_hz.len() { s.push(" ${hx_f(ir.resp_hz[i],0u32)}:${hx_f(ir.resp_db[i],1u32)}") }
+        hx_out(s)
+    }
+    0u8
+}
+
+/// Runs LS-subtraction + v4 encode/decode round-trip self-test (plus optional real WAV smoke check).
+priv fn hx_cmd_selftest_v4(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let r48 = sounds.SampleRate.studio()
+    let clean = sounds.verify.horn_v4_synth_probe(r48, 329.63, 1.2, 28.0, -22.0, -140.0)
+    let mc = sounds.mono_from_buf(clean)
+    let ls = sounds.verify.horn_ls_subtract(mc.view_of()[r48.frames(0.08)..r48.frames(1.00)], r48.hz(), 329.63, 18000.0, 6.0, 2)
+    let ft_c = sounds.verify.horn_analyze_note_v4(clean, 64u8, 0.75, sounds.verify.HornV4FitOptions {})
+    let noisy = sounds.verify.horn_v4_synth_probe(r48, 329.63, 1.2, 28.0, -22.0, -32.0)
+    let ft_n = sounds.verify.horn_analyze_note_v4(noisy, 64u8, 0.75, sounds.verify.HornV4FitOptions {})
+    let enc = sounds.verify.horn_pack_row_v4(ft_n, 75u8, 0.0, [])
+    let enc_len = enc.len()
+    let dec = sounds.HornV2Table.decode([enc], sounds.HornV2Meta {})
+    hx_out("synth_clean_vib28c: ls_snr=${hx_f(ls.sub_snr_db,2u32)}dB note_snr=${hx_f(ft_c.sub_snr_db,2u32)}dB scoop=${hx_f(ft_c.scoop_cents,1u32)}c vib=${hx_f(ft_c.vib_rms_cents,1u32)}c coh=${hx_f(ft_c.ph_coh_mean,3u32)} rel-sus=${hx_f(ft_c.worst_rel_sus_db,1u32)}dB h1_atk=[${hx_f(ft_c.traj_db[0].to_f64(),1u32)},${hx_f(ft_c.traj_db[20].to_f64(),1u32)},${hx_f(ft_c.traj_db[40].to_f64(),1u32)},${hx_f(ft_c.traj_db[60].to_f64(),1u32)}]")
+    hx_out("synth_breath_m32:   note_snr=${hx_f(ft_n.sub_snr_db,2u32)}dB rel-sus=${hx_f(ft_n.worst_rel_sus_db,1u32)}dB beta=[${hx_f(ft_n.beta_min,3u32)}..${hx_f(ft_n.beta_max,3u32)}] b64_len=${enc_len} is_v4=${dec.is_v4}")
+    if av.len() >= 2 {
+        let .Some(b) = hx_load_48(av[0]) else { return 1u8 }
+        let m = (std.num.parse_u64(av[1]) ?? 60u64).to_u8()
+        let ft = sounds.verify.horn_analyze_note_v4(b, m, 0.75, sounds.verify.HornV4FitOptions {})
+        hx_out("wav ${av[0]} m=${m}: valid=${ft.valid} f0=${hx_f(ft.f0_hz,1u32)} rise=${hx_f(ft.rise_ms,1u32)}ms scoop=${hx_f(ft.scoop_cents,1u32)}c sag=${hx_f(ft.rel_sag_cents,1u32)}c snr=${hx_f(ft.sub_snr_db,1u32)}dB rel-sus=${hx_f(ft.worst_rel_sus_db,1u32)}dB res=${hx_f(ft.worst_res_tone_db,1u32)}dB coh=${hx_f(ft.ph_coh_mean,2u32)} beta=[${hx_f(ft.beta_min,3u32)}..${hx_f(ft.beta_max,3u32)}] life=(d=${hx_f(ft.life_drift_db,2u32)} s=${hx_f(ft.life_shim_db,2u32)} w=${hx_f(ft.life_wander_c,2u32)}c sw=${hx_f(ft.life_swell_db,2u32)})")
+    }
+    if ls.sub_snr_db < 25.0 || !dec.is_v4 || ft_n.worst_rel_sus_db > 3.01 { return 1u8 }
+    0u8
+}
+
+test "horn_lab: --match-window fractional --max-dur round-trips and short preroll pads to 20 ms" {
+    // Both sides of a 10 ms half-hop (0.564 -> 0.584 s, 0.566 -> 0.586 s) plus exact 2.5 s.
+    for md in [0.564f64, 0.566, 0.565, 2.5] {
+        let c = hx_make_note_curve(60u8, 0.72, 3.0, md, true, 0.010)
+        assert c.censored
+        assert c.notes.len() == 1
+        let nt = c.notes[0]
+        assert nt.end_s <= c.dur_s
+        assert (nt.end_s - (0.02 + md)).abs() < 1.0e-12
+        assert (c.dur_s - nt.end_s).abs() < 1.0e-12
+        assert nt.end_frame.to_f64() * c.hop_s + 1.0e-9 >= nt.end_s
+        let js = sounds_labs.phrase_drive.curve_to_json(c)
+        let dec = sounds_labs.phrase_drive.curve_from_json(js) catch { _ => { assert false; return } }
+        assert dec.censored && dec.notes.len() == 1 && dec.notes[0].end_s <= dec.dur_s
+    }
+    // Uncensored short take keeps exact end_s and +0.10 s tail.
+    let cu = hx_make_note_curve(64u8, 0.55, 0.30, 0.566, true, 0.010)
+    assert !cu.censored
+    let _ = sounds_labs.phrase_drive.curve_from_json(sounds_labs.phrase_drive.curve_to_json(cu)) catch { _ => { assert false; return } }
+
+    // Short preroll (on = 200 < 960 at 48 kHz) zero-pads 760 leading frames so onset lands at 960.
+    let src = sounds.AudioBuffer.silent(48000u32, 48000)
+    for i in 0..48000 {
+        let v = if i == 200 { 0.75f32 } else if i > 200 { 0.25f32 } else { 0.1f32 }
+        src.samples[i * 2] = v; src.samples[i * 2 + 1] = v
+    }
+    let sl = hx_slice_ref(src, 200, 0.586, true)
+    let want_n = std.f64.round(0.586 * 48000.0).to_u64()
+    assert sl.frames() == want_n
+    for i in 0..760 { assert sl.samples[i * 2] == 0.0 && sl.samples[i * 2 + 1] == 0.0 }
+    assert (sl.samples[760 * 2] - 0.1).abs() < 1.0e-6
+    assert (sl.samples[960 * 2] - 0.75).abs() < 1.0e-6
+    assert sl.samples[(want_n - 1) * 2].abs() < 1.0e-5
+
+    // Rate-aware preroll at 44.1 kHz (pre = 882).
+    let src44 = sounds.AudioBuffer.silent(44100u32, 20000)
+    src44.samples[100 * 2] = 0.9
+    let sl44 = hx_slice_ref(src44, 100, 0.20, true)
+    assert sl44.frames() == std.f64.round(0.20 * 44100.0).to_u64()
+    assert sl44.samples[781 * 2] == 0.0 && (sl44.samples[882 * 2] - 0.9).abs() < 1.0e-6
+
+    // Unsafe row IDs rejected as filename stems.
+    assert hx_safe_id("tpt_60_mf")
+    for bad in ["", ".", "..", "../x", "a/b", "a\\b", "x..y"] { assert !hx_safe_id(bad) }
+}
+
+priv fn hx_test_row(id: str, split: str, src: str, midi: u8, mic: str, lic: str, vel: f32, mute: str, lossy: bool, path: str) -> HxRow {
+    HxRow {
+        id: id.clone(), split: split.clone(), inst: "trumpet", source: src.clone(), license: lic.clone(), midi_s: "${midi}", midi,
+        is_noise: false, mic: mic.clone(), vel, artic: "sus", mute: mute.clone(), rr: 1, dur_s: 1.0, lossy, fmax_hz: 20000.0, path: path.clone(),
+    }
+}
+
+test "horn_lab: fit-ir --harmonic enforces strict provenance, licenses, roles, dynamics, and --name" {
+    // Valid ASCII Blood identifiers.
+    assert hx_valid_ident("H4_MUTE_IR") && hx_valid_ident("_x0")
+    for bad in ["", "9BAD", "A-B", "A B", "A;B", "A\"B", "a.b"] { assert !hx_valid_ident(bad) }
+
+    // License allowlist.
+    for ok in ["CC0-1.0", "CC0", "CC-BY-4.0", "CC-BY-3.0", "Public Domain", "PD", "MIT", "Unlicense", "UIowa-unrestricted", "UIowa-MIS-Unrestricted"] {
+        assert hx_license_allowed(ok)
+    }
+    for bad in ["", "CC-BY-NC-4.0", "CC-BY-SA-4.0", "CC-BY-ND-4.0", "GPL-3.0", "LGPL-2.1", "Sampling+", "unknown", "proprietary"] {
+        assert !hx_license_allowed(bad)
+    }
+
+    // Legitimate VSCO2-style loud pair (0.90 vs 0.88, both loud, none vs harmon) passes.
+    let ro = hx_test_row("o1", "train", "vsco2_ce", 60u8, "stereo_sum", "CC0-1.0", 0.90, "none", false, "/o1.wav")
+    let rm = hx_test_row("m1", "train", "vsco2_ce", 60u8, "stereo_sum", "CC0-1.0", 0.88, "harmon", false, "/m1.wav")
+    let ok_rows: Vec<HxRow> = [ro.clone(), rm.clone()]
+    let ol = hx_validate_ir_list("/o1.wav\t60\n", ok_rows.view_of(), false, false, "open")
+    let ml = hx_validate_ir_list("/m1.wav\t60\n", ok_rows.view_of(), false, true, "muted")
+    assert hx_validate_ir_pair(ol, ml, false, false).is_empty()
+
+    // Reversed manifest order: train+val and val+train for the same path BOTH fail.
+    let ro_val = hx_test_row("o1v", "val", "vsco2_ce", 60u8, "stereo_sum", "CC0-1.0", 0.90, "none", false, "/o1.wav")
+    assert !hx_validate_ir_list("/o1.wav\t60\n", [ro.clone(), ro_val.clone()], false, false, "open").err.is_empty()
+    assert !hx_validate_ir_list("/o1.wav\t60\n", [ro_val, ro.clone()], false, false, "open").err.is_empty()
+
+    // Conflicting metadata on duplicate manifest rows (lossy even with --allow-lossy, midi, source, mic, mute, license).
+    let ro_lossy = hx_test_row("o1l", "train", "vsco2_ce", 60u8, "stereo_sum", "CC0-1.0", 0.90, "none", true, "/o1.wav")
+    assert !hx_validate_ir_list("/o1.wav\t60\n", [ro.clone(), ro_lossy], true, false, "open").err.is_empty()
+    let ro_midi = hx_test_row("o1m", "train", "vsco2_ce", 62u8, "stereo_sum", "CC0-1.0", 0.90, "none", false, "/o1.wav")
+    assert !hx_validate_ir_list("/o1.wav\t60\n", [ro.clone(), ro_midi], false, false, "open").err.is_empty()
+    let ro_src = hx_test_row("o1s", "train", "other", 60u8, "stereo_sum", "CC0-1.0", 0.90, "none", false, "/o1.wav")
+    assert !hx_validate_ir_list("/o1.wav\t60\n", [ro.clone(), ro_src], false, false, "open").err.is_empty()
+    let ro_mic = hx_test_row("o1c", "train", "vsco2_ce", 60u8, "close", "CC0-1.0", 0.90, "none", false, "/o1.wav")
+    assert !hx_validate_ir_list("/o1.wav\t60\n", [ro.clone(), ro_mic], false, false, "open").err.is_empty()
+    let ro_lic = hx_test_row("o1k", "train", "vsco2_ce", 60u8, "stereo_sum", "CC-BY-4.0", 0.90, "none", false, "/o1.wav")
+    assert !hx_validate_ir_list("/o1.wav\t60\n", [ro.clone(), ro_lic], false, false, "open").err.is_empty()
+    let rm_mute = hx_test_row("m1u", "train", "vsco2_ce", 60u8, "stereo_sum", "CC0-1.0", 0.88, "cup", false, "/m1.wav")
+    assert !hx_validate_ir_list("/m1.wav\t60\n", [rm.clone(), rm_mute], false, true, "muted").err.is_empty()
+    // Exact duplicate manifest row (agreeing metadata) is allowed; duplicate path inside one list is rejected.
+    assert hx_validate_ir_list("/o1.wav\t60\n", [ro.clone(), ro.clone()], false, false, "open").err.is_empty()
+    assert !hx_validate_ir_list("/o1.wav\t60\n/o1.wav\t60\n", [ro.clone()], false, false, "open").err.is_empty()
+
+    // Invalid licenses rejected during list validation.
+    for bad in ["CC-BY-NC-4.0", "GPL-3.0", ""] {
+        let rb = hx_test_row("ob", "train", "vsco2_ce", 60u8, "stereo_sum", bad, 0.90, "none", false, "/o1.wav")
+        assert !hx_validate_ir_list("/o1.wav\t60\n", [rb], false, false, "open").err.is_empty()
+    }
+
+    // Identical/overlapping lists and swapped/wrong mute roles rejected.
+    let ol_as_m = hx_validate_ir_list("/o1.wav\t60\n", ok_rows.view_of(), false, true, "muted")
+    assert !ol_as_m.err.is_empty()
+    let ml_as_o = hx_validate_ir_list("/m1.wav\t60\n", ok_rows.view_of(), false, false, "open")
+    assert !ml_as_o.err.is_empty()
+    let dup_a = HxIrList { paths: ["/same.wav"], midis: [60u8], sm: ["s|m"], dyn: ["loud"], v_lo: 0.9, v_hi: 0.9 }
+    let dup_b = HxIrList { paths: ["/same.wav", "/other.wav"], midis: [60u8, 62u8], sm: ["s|m"], dyn: ["loud"], v_lo: 0.9, v_hi: 0.9 }
+    assert !hx_validate_ir_pair(dup_a, dup_b, true, true).is_empty()
+
+    // Mismatched dynamics rejected without --allow-mixed-dyn, allowed with it.
+    let rm_soft = hx_test_row("ms", "train", "vsco2_ce", 60u8, "stereo_sum", "CC0-1.0", 0.28, "harmon", false, "/ms.wav")
+    let ml_soft = hx_validate_ir_list("/ms.wav\t60\n", [rm_soft], false, true, "muted")
+    assert !hx_validate_ir_pair(ol, ml_soft, false, false).is_empty()
+    assert hx_validate_ir_pair(ol, ml_soft, false, true).is_empty()
+
+    // Mixed (source, mic) inside either side is rejected without --allow-mixed-source even when both
+    // sides share the same two groups in reversed order; sorted sets match order-independently.
+    let ro2 = hx_test_row("o2", "train", "src_a", 62u8, "close", "CC0-1.0", 0.90, "none", false, "/o2.wav")
+    let rm2 = hx_test_row("m2", "train", "src_a", 62u8, "close", "CC0-1.0", 0.88, "harmon", false, "/m2.wav")
+    let mix_rows: Vec<HxRow> = [ro, ro2, rm, rm2]
+    let om = hx_validate_ir_list("/o1.wav\t60\n/o2.wav\t62\n", mix_rows.view_of(), false, false, "open")
+    let mm = hx_validate_ir_list("/m2.wav\t62\n/m1.wav\t60\n", mix_rows.view_of(), false, true, "muted")
+    assert om.err.is_empty() && mm.err.is_empty()
+    assert hx_str_sets_eq(om.sm.view_of(), mm.sm.view_of())
+    assert !hx_validate_ir_pair(om, mm, false, false).is_empty()
+    assert hx_validate_ir_pair(om, mm, true, false).is_empty()
+
+    // CLI rejects invalid --name with exit code 2 before touching audio.
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        assert hx_cmd_fit_ir(["/o.txt", "/m.txt", "--name", "123_BAD"]) == 2u8
+        assert hx_cmd_fit_ir(["/o.txt", "/m.txt", "--name", "BAD-NAME"]) == 2u8
+    }
+}

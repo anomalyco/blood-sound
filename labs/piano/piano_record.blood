@@ -1,0 +1,482 @@
+/// Builds one table record per measured key: strings and knock from a reference layer, dynamics from
+/// every layer (offline, no playback).
+namespace sounds_labs.piano_record
+
+priv fn rc_db(v: f64) -> f64 { 10.0 * std.f64.log10(v + 1.0e-30) }
+
+// Level of every partial in each layer relative to its own reference layer, from its whole early track. Partials
+// drowned by a quiet recording's noise borrow the trend of their audible neighbors.
+priv fn rc_layer_offsets(a: sounds_labs.piano_calibrate.Anchor, layers: [sounds.AudioBuffer], on: [u64], refs: [u64]) -> Vec<f64> {
+    let nl = layers.len()
+    let np = a.parts.len()
+    let out: Vec<f64> = Vec.filled(np * nl, 0.0)
+    let ok: Vec<bool> = Vec.filled(np * nl, false)
+    let win_s = sounds.clamp_f64(4.1 / a.f0, 0.009, 0.150)
+    for p in 0..np {
+        if a.parts[p].amps.len() == 0 { continue }
+        let r = refs[p]
+        let hz = a.parts[p].hz
+        let s = sounds_labs.piano_modefit.demodulate(layers, on, hz, win_s, 0.003, 1.6)
+        let g = sounds_labs.piano_modefit.demodulate(layers, on, hz + 0.5 * a.f0, win_s, 0.003, 1.6)
+        for l in 0..nl {
+            if l == r { ok[p * nl + l] = true; continue }
+            let sum: f64 = 0.0; let sw: f64 = 0.0; let all: f64 = 0.0
+            for j in 0..s.t.len() {
+                let pl: f64 = 0.0; let pr: f64 = 0.0; let gl: f64 = 0.0; let gr: f64 = 0.0
+                for z in 0..4 {
+                    let x = s.y[(j * s.signals + 2 * l) * 2 + z]
+                    let y = s.y[(j * s.signals + 2 * r) * 2 + z]
+                    let q = g.y[(j * s.signals + 2 * l) * 2 + z]
+                    let h = g.y[(j * s.signals + 2 * r) * 2 + z]
+                    pl += x * x
+                    pr += y * y
+                    gl += q * q
+                    gr += h * h
+                }
+                let w = (if j == 0 { 0.004 } else { s.t[j] - s.t[j - 1] }) / (s.t[j] + 0.05)
+                all += w
+                // Both takes must stand clear of their own noise, or the step between them reads small.
+                if pl > 5.0 * gl && pr > 5.0 * gr { sum += w * rc_db(pl / pr); sw += w }
+            }
+            if sw > 0.12 * all { out[p * nl + l] = sum / sw; ok[p * nl + l] = true }
+        }
+    }
+    for l in 0..nl {
+        for p in 0..np {
+            if ok[p * nl + l] { continue }
+            let sum: f64 = 0.0; let sw: f64 = 1.0e-9; let last: f64 = -20.0
+            for q in 0..np {
+                if !ok[q * nl + l] || a.parts[q].amps.len() == 0 || refs[q] != refs[p] { continue }
+                let d = std.f64.log2(a.parts[q].hz / a.parts[p].hz)
+                let w = std.f64.exp(-8.0 * d * d)
+                sum += w * out[q * nl + l]; sw += w
+                if q < p { last = out[q * nl + l] }
+            }
+            // Unmeasurable in a quieter layer means at least as weak as the trend, usually more.
+            out[p * nl + l] = (if sw > 0.05 { sum / sw } else { last }) - (if l < refs[p] { 3.0 } else { 0.0 })
+        }
+    }
+    out
+}
+
+priv fn rc_blend_knock(off: [f64], hz: [f64], en: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..off.len() {
+        let sum: f64 = 0.0; let sw: f64 = 1.0e-12
+        for j in 0..off.len() {
+            let d = std.f64.log2(hz[j] / hz[i])
+            let w = std.f64.exp(-1.2 * d * d) * std.f64.sqrt(en[j])
+            sum += w * off[j]; sw += w
+        }
+        let mean = sum / sw
+        out.push(mean + 0.5 * sounds.clamp_f64(off[i] - mean, -9.0, 9.0))
+    }
+    out
+}
+
+priv fn rc_slice(buf: sounds.AudioBuffer, from: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    for i in 0..std.num.min(frames, buf.frames() - from) {
+        out[2 * i] = buf.samples[2 * (from + i)]
+        out[2 * i + 1] = buf.samples[2 * (from + i) + 1]
+    }
+    out
+}
+
+priv fn rc_power(k: sounds_labs.piano_knock.KnockMode) -> f64 {
+    k.mid_re * k.mid_re + k.mid_im * k.mid_im + k.side_re * k.side_re + k.side_im * k.side_im + 1.0e-16
+}
+
+priv const RC_EDGES: [f64; 14] = [45.0, 90.0, 150.0, 230.0, 330.0, 480.0, 700.0, 1000.0, 1450.0, 2100.0, 3000.0, 4300.0, 6200.0, 9000.0]
+
+// Stereo energy of `x[from..from + len]` in 13 bands, faded out at the end.
+priv fn rc_bands(fft: sounds.FftPlan, x: [f32], from: u64, len: u64) -> [f64; 13] {
+    let n = fft.n
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let edge = len * 3 / 4
+    for i in 0..std.num.min(len, x.len() / 2 - from) {
+        let g = if i > edge { 0.5 + 0.5 * std.f64.cos(std.f64.PI * (i - edge).to_f64() / (len - edge).to_f64()) } else { 1.0 }
+        re[i] = x[2 * (from + i)] * g.to_f32()
+        im[i] = x[2 * (from + i) + 1] * g.to_f32()
+    }
+    fft.exec(mut re, mut im)
+    let out: [f64; 13] = [1.0e-12; 13]
+    let bin = 48000.0 / n.to_f64()
+    for b in 0..13 {
+        for k in (RC_EDGES[b] / bin).to_u64()..(RC_EDGES[b + 1] / bin).to_u64() {
+            out[b] += (re[k] * re[k] + im[k] * im[k] + re[n - k] * re[n - k] + im[n - k] * im[n - k]).to_f64()
+        }
+    }
+    out
+}
+
+priv const RC_FAST: f64 = 80.0 // 1/s; modes that die within about 90 ms belong to the first instant
+
+priv fn rc_knock_sound(knock: [sounds_labs.piano_knock.KnockMode], off: [f64], nl: u64, l: u64, frames: u64, fast: bool) -> Vec<f32> {
+    let syn: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    for i in 0..knock.len() {
+        let k = knock[i]
+        if (k.sigma > RC_FAST) != fast { continue }
+        let g = std.f64.pow(10.0, off[i * nl + l] / 20.0)
+        sounds_labs.piano_calibrate.add_mode(mut syn, 0, k.hz, k.sigma, k.mid_re * g, k.mid_im * g, k.side_re * g, k.side_im * g, 6)
+    }
+    syn
+}
+
+// Noise-like knock never projects fully onto a few modes. Per band, lifts the modes so the modeled
+// knock carries the energy of the recorded one: slow modes answer for what follows the first 30 ms,
+// fast ones for the instant itself. Near the strong partials the leftovers are not knock, so there
+// the lift stays small.
+priv fn rc_energy_match(
+    fft: sounds.FftPlan, knock: [sounds_labs.piano_knock.KnockMode], res: [f32], f0: f64, mut off: Vec<f64>, nl: u64, l: u64,
+) {
+    let frames = res.len() / 2
+    let hiss = rc_bands(fft, res, frames - 12000, 12000)
+    for pass in 0..2 {
+        let fast = pass == 1
+        let (from, len) = if fast { (0u64, 1440u64) } else { (1440u64, 9600u64) }
+        let want = rc_bands(fft, res, from, len)
+        let have = rc_bands(fft, rc_knock_sound(knock, off.view_of(), nl, l, frames, fast).view_of(), from, len)
+        let other = rc_bands(fft, rc_knock_sound(knock, off.view_of(), nl, l, frames, !fast).view_of(), from, len)
+        let lift: [f64; 13] = [0.0; 13]
+        for b in 0..13 {
+            let hz = std.f64.sqrt(RC_EDGES[b] * RC_EDGES[b + 1])
+            let free = hz > 1400.0 || hz < 0.62 * f0
+            let noise = hiss[b] * len.to_f64() / 12000.0
+            let clean = want[b] - noise - other[b]
+            if want[b] < 2.5 * noise || have[b] < 1.0e-11 { continue }
+            lift[b] = if clean <= 0.0 { -2.0 } else { sounds.clamp_f64(rc_db(clean / have[b]), -2.0, if free { 7.0 } else { 1.5 }) }
+        }
+        for i in 0..knock.len() {
+            if (knock[i].sigma > RC_FAST) != fast { continue }
+            // Straight interpolation between band centers.
+            let b: u64 = 0
+            while b < 11 && std.f64.sqrt(RC_EDGES[b + 1] * RC_EDGES[b + 2]) < knock[i].hz { b += 1 }
+            let a0 = std.f64.log2(std.f64.sqrt(RC_EDGES[b] * RC_EDGES[b + 1]))
+            let a1 = std.f64.log2(std.f64.sqrt(RC_EDGES[b + 1] * RC_EDGES[b + 2]))
+            let t = sounds.clamp_f64((std.f64.log2(knock[i].hz) - a0) / (a1 - a0), 0.0, 1.0)
+            off[i * nl + l] += lift[b] * (1.0 - t) + lift[b + 1] * t
+        }
+    }
+}
+
+// Straight line of log ramp against touch, read at the three knots.
+priv fn rc_ramp_law(vels: [f32], rise: [f64], knots: [f64; 3], c: u64, mut out: [f64; 9]) {
+    let n = vels.len().to_f64()
+    let mv: f64 = 0.0; let mr: f64 = 0.0
+    for i in 0..vels.len() { mv += vels[i].to_f64() / n; mr += rise[i] / n }
+    let num: f64 = 0.0; let den: f64 = 0.02
+    for i in 0..vels.len() { let d = vels[i].to_f64() - mv; num += d * (rise[i] - mr); den += d * d }
+    for z in 0..3 { out[c * 3 + z] = sounds.clamp_f64(mr + num / den * (knots[z] - mv), 3.6, 11.2) }
+}
+
+/// Full record of one key.
+pub fn build_record(
+    plans: sounds_labs.piano_metrics.PartialPlans, fft: sounds.FftPlan, layers: [sounds.AudioBuffer], midi: u8, vels: [f32],
+    ref_vel: f32, count: u64, bright: u64, knots: [f64; 3],
+) -> sounds_labs.piano_export.KeyRecord {
+    let nl = layers.len()
+    let r: u64 = 0
+    for l in 0..nl { if (vels[l] - ref_vel).abs() < (vels[r] - ref_vel).abs() { r = l } }
+    let a = sounds_labs.piano_calibrate.analyze_anchor(plans, layers[r..(r + 1)], midi, vels[r..(r + 1)], true, 90, 13000.0)
+    let refs: Vec<u64> = Vec.filled(a.parts.len(), r)
+    if r + 1 < nl {
+        // Partials that sink into the noise of the reference take come from the loudest one.
+        let top = nl - 1
+        let h = sounds_labs.piano_calibrate.analyze_anchor(plans, layers[top..nl], midi, vels[top..nl], true, 90, 13000.0)
+        for p in 0..std.num.min(a.parts.len(), h.parts.len()) {
+            if (a.parts[p].amps.len() == 0 || a.parts[p].snr_db < 24.0) && h.parts[p].amps.len() > 0 && h.parts[p].snr_db > a.parts[p].snr_db + 5.0 {
+                a.parts[p] = h.parts[p].clone()
+                refs[p] = top
+            }
+        }
+        for p in a.parts.len()..h.parts.len() { a.parts.push(h.parts[p].clone()); refs.push(top) }
+    }
+    let on: Vec<u64> = []
+    for l in layers { on.push(sounds_labs.piano_metrics.strike_onset(l.samples.view_of(), l.frames(), midi)) }
+    let frames: u64 = 48000
+    let own = a.clone()
+    for p in 0..own.parts.len() { if refs[p] != r { own.parts[p].amps.clear() } }
+    // What is left of every layer once its own strings are gone, and its onset ramps.
+    let rise: Vec<f64> = Vec.filled(3 * nl, 0.0)
+    let rest: Vec<Vec<f32>> = []
+    let first = sounds_labs.piano_calibrate.find_ramps(own, 0, rc_slice(layers[r], on[r], frames).view_of(), 0)
+    for l in 0..nl {
+        let t = rc_slice(layers[l], on[l], frames)
+        let s: Vec<f32> = []
+        let ramps = first
+        if l == r {
+            s = sounds_labs.piano_calibrate.render_partials(own, 0, frames, 0, first)
+        } else {
+            let al = sounds_labs.piano_calibrate.analyze_anchor(plans, layers[l..(l + 1)], midi, vels[l..(l + 1)], true, 90, 13000.0)
+            ramps = sounds_labs.piano_calibrate.find_ramps(al, 0, t.view_of(), 0)
+            s = sounds_labs.piano_calibrate.render_partials(al, 0, frames, 0, first)
+        }
+        for c in 0..3 { rise[c * nl + l] = std.f64.log2(ramps[c].to_f64()) }
+        for i in 0..t.len() { t[i] = t[i] - s[i] }
+        rest.push(t)
+    }
+    // Wood and thump come from the reference take; the clatter that only a hard blow excites comes
+    // from what the loudest take still holds once those are taken out.
+    let top = nl - 1
+    let modes = sounds_labs.piano_calibrate.knock_of(fft, rest[r].view_of(), a.f0, count)
+    let wood = modes.len()
+    if bright > 0 {
+        let hard = modes.clone()
+        sounds_labs.piano_knock.refit_knock(rest[top].view_of(), mut hard)
+        let left = rest[top].clone()
+        let s: Vec<f32> = Vec.filled(left.len(), 0.0)
+        for k in hard { sounds_labs.piano_calibrate.add_mode(mut s, 0, k.hz, k.sigma, k.mid_re, k.mid_im, k.side_re, k.side_im, 6) }
+        for i in 0..left.len() { left[i] = left[i] - s[i] }
+        // An equal share for each third of the range keeps the gaps between high partials alive.
+        let lo = sounds.clamp_f64(1.5 * a.f0, 800.0, 1600.0)
+        let step = std.f64.pow(9500.0 / lo, 1.0 / 3.0)
+        let tiers: [sounds_labs.piano_knock.KnockTier; 3] = [
+            sounds_labs.piano_knock.KnockTier { count: bright - 2 * (bright / 3), lo, hi: lo * step }
+            sounds_labs.piano_knock.KnockTier { count: bright / 3, lo: lo * step, hi: lo * step * step }
+            sounds_labs.piano_knock.KnockTier { count: bright / 3, lo: lo * step * step, hi: 9500.0 }
+        ]
+        for k in sounds_labs.piano_knock.extract_knock(fft, left.view_of(), tiers) { modes.push(k) }
+    }
+    let fits: Vec<Vec<sounds_labs.piano_knock.KnockMode>> = []
+    for l in 0..nl {
+        let same = modes.clone()
+        sounds_labs.piano_knock.refit_knock(rest[l].view_of(), mut same)
+        fits.push(same)
+    }
+    let knock: Vec<sounds_labs.piano_knock.KnockMode> = []
+    for i in 0..modes.len() { knock.push(if i < wood { fits[r][i] } else { fits[top][i] }) }
+    let en: Vec<f64> = []
+    let khz: Vec<f64> = []
+    for k in knock { en.push(rc_power(k)); khz.push(k.hz) }
+
+    let off = rc_layer_offsets(a, layers, on.view_of(), refs.view_of())
+    let koff: Vec<f64> = Vec.filled(knock.len() * nl, 0.0)
+    for l in 0..nl {
+        for part in 0..2 {
+            let (from, to, home) = if part == 0 { (0u64, wood, r) } else { (wood, knock.len(), top) }
+            if home != l && to > from {
+                let o: Vec<f64> = []
+                for i in from..to { o.push(rc_db(rc_power(fits[l][i]) / en[i])) }
+                let smooth = rc_blend_knock(o.view_of(), khz[from..to], en[from..to])
+                for i in from..to { koff[i * nl + l] = smooth[i - from] }
+            }
+        }
+        rc_energy_match(fft, knock.view_of(), rest[l].view_of(), a.f0, mut koff, nl, l)
+    }
+
+    let ones: Vec<f64> = Vec.filled(nl, 1.0)
+    let rec = sounds_labs.piano_export.KeyRecord { midi, f0: a.f0, b: a.b, ramps: [0.0; 9], strings: [], knocks: [], loud: [0.0; 3], touch: "" }
+    for c in 0..3 { rc_ramp_law(vels, rise[(c * nl)..((c + 1) * nl)], knots, c, mut rec.ramps) }
+    let power: [f64; 3] = [1.0e-18; 3]
+    for p in 0..a.parts.len() {
+        let part = a.parts[p]
+        if part.amps.len() == 0 { continue }
+        let k3 = sounds_labs.piano_export.knots_of(vels, off[(p * nl)..((p + 1) * nl)], ones.view_of(), knots)
+        let g = std.f64.pow(10.0, k3[1] / 20.0)
+        for k in 0..part.modes.count {
+            let mr = part.amps[2 * k] * g
+            let mi = part.amps[2 * k + 1] * g
+            let sr = part.amps[6 + 2 * k] * g
+            let si = part.amps[6 + 2 * k + 1] * g
+            let decay = 8.685889 * std.f64.exp(part.modes.lam[2 * k])
+            let hz = part.hz + part.modes.lam[2 * k + 1] / std.f64.TAU
+            let m = sounds_labs.piano_export.ModeRecord {
+                n: part.n, hz, decay, cents: 1200.0 * std.f64.log2(hz / sounds.inharmonic_hz(a.f0, part.n, a.b))
+                l_re: mr + sr, l_im: mi + si, r_re: mr - sr, r_im: mi - si, soft: k3[0] - k3[1], hard: k3[2] - k3[1]
+            }
+            // Energy of the first second, lightly high-passed, is the key's loudness.
+            let e = (m.l_re * m.l_re + m.l_im * m.l_im + m.r_re * m.r_re + m.r_im * m.r_im)
+                * (1.0 - std.f64.exp(-0.2302585 * decay)) / decay * hz * hz / (hz * hz + 22500.0)
+            power[0] += e * std.f64.pow(10.0, m.soft / 10.0)
+            power[1] += e
+            power[2] += e * std.f64.pow(10.0, m.hard / 10.0)
+            rec.strings.push(m)
+        }
+    }
+    for i in 0..knock.len() {
+        let k = knock[i]
+        let k3 = sounds_labs.piano_export.knots_of(vels, koff[(i * nl)..((i + 1) * nl)], ones.view_of(), knots)
+        let g = std.f64.pow(10.0, k3[1] / 20.0)
+        rec.knocks.push(sounds_labs.piano_export.ModeRecord {
+            n: 0, hz: k.hz, cents: 0.0, decay: 8.685889 * k.sigma
+            l_re: (k.mid_re + k.side_re) * g, l_im: (k.mid_im + k.side_im) * g
+            r_re: (k.mid_re - k.side_re) * g, r_im: (k.mid_im - k.side_im) * g
+            soft: k3[0] - k3[1], hard: k3[2] - k3[1]
+        })
+    }
+    for z in 0..3 { rec.loud[z] = rc_db(power[z]) }
+    for v in vels { rec.touch.push("${sounds.fmt_fixed(v, 2u32)} ") }
+    rc_prune(mut rec)
+    rec
+}
+
+// A key recorded at one dynamic only cannot tell how it answers to touch. Every mode takes the law of
+// similar modes on nearby keys that were recorded at several, and is moved back to the middle knot.
+priv fn rc_borrow_touch(mut recs: Vec<sounds_labs.piano_export.KeyRecord>, vels: [Vec<f32>], knots: [f64; 3]) {
+    for i in 0..recs.len() {
+        if vels[i].len() > 1 { continue }
+        let v = vels[i][0].to_f64()
+        for part in 0..2 {
+            let count = if part == 0 { recs[i].strings.len() } else { recs[i].knocks.len() }
+            for m in 0..count {
+                let own = if part == 0 { recs[i].strings[m].clone() } else { recs[i].knocks[m].clone() }
+                let sw: f64 = 1.0e-12; let soft: f64 = 0.0; let hard: f64 = 0.0
+                for j in 0..recs.len() {
+                    if vels[j].len() < 2 { continue }
+                    let x = (recs[j].midi.to_f64() - recs[i].midi.to_f64()) / 8.0
+                    let near = std.f64.exp(-0.5 * x * x)
+                    if near < 1.0e-3 { continue }
+                    let n = if part == 0 { recs[j].strings.len() } else { recs[j].knocks.len() }
+                    for q in 0..n {
+                        let o = if part == 0 { recs[j].strings[q].clone() } else { recs[j].knocks[q].clone() }
+                        let d = std.f64.log2(o.hz / own.hz)
+                        if d.abs() > 1.5 { continue }
+                        let w = near * std.f64.exp(-4.0 * d * d)
+                        sw += w; soft += w * o.soft; hard += w * o.hard
+                    }
+                }
+                own.soft = soft / sw
+                own.hard = hard / sw
+                let t = if v <= knots[1] { own.soft * (knots[1] - v) / (knots[1] - knots[0]) } else { own.hard * (v - knots[1]) / (knots[2] - knots[1]) }
+                let g = std.f64.pow(10.0, -t / 20.0)
+                own.l_re *= g; own.l_im *= g; own.r_re *= g; own.r_im *= g
+                if part == 0 { recs[i].strings[m] = own } else { recs[i].knocks[m] = own }
+            }
+        }
+    }
+}
+
+// Drops modes nobody can hear at any dynamic.
+priv fn rc_prune(mut rec: sounds_labs.piano_export.KeyRecord) {
+    let top: f64 = -200.0
+    let top_h: f64 = -200.0
+    for m in rec.strings { top = std.num.max(top, m.peak_db()); top_h = std.num.max(top_h, m.peak_db() + m.hard) }
+    let keep: Vec<sounds_labs.piano_export.ModeRecord> = []
+    for m in rec.strings { if m.peak_db() > top - 70.0 || m.peak_db() + m.hard > top_h - 64.0 { keep.push(m.clone()) } }
+    rec.strings = keep
+}
+
+priv fn rc_rms_db(b: sounds.AudioBuffer) -> f64 {
+    let on = sounds_labs.piano_metrics.note_onset(b.samples.view_of(), b.frames())
+    let take = std.num.min(96000u64, b.frames() - on)
+    let sq: f64 = 0.0
+    for i in (2 * on)..(2 * (on + take)) { sq += b.samples[i].to_f64() * b.samples[i].to_f64() }
+    rc_db(sq / (2 * take).to_f64())
+}
+
+// Hand-played takes never land on exactly the asked-for dynamic. Each take's loudness, compared with
+// its neighbors at the same marking and freed from the key's own sensitivity, tells how hard it was
+// really played.
+priv fn rc_effective_touch(mut groups: Vec<sounds_labs.piano_calibrate.KeyGroup>, sets: [Vec<sounds.AudioBuffer>]) {
+    let marks: Vec<f32> = []
+    for g in groups { for v in g.vels { if !marks.contains(v) { marks.push(v) } } }
+    if marks.len() < 2 { return } // a single marking has no neighbors to be compared with
+    marks.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let db: Vec<Vec<f64>> = []
+    for s in sets { let row: Vec<f64> = []; for b in s { row.push(rc_rms_db(b)) }; db.push(row) }
+    let fresh: Vec<Vec<f32>> = []
+    for i in 0..groups.len() {
+        // Smooth loudness of every marking around this key.
+        let law: Vec<f64> = []
+        for v in marks {
+            let sw: f64 = 0.0; let sx: f64 = 0.0; let sy: f64 = 0.0; let sxx: f64 = 0.0; let sxy: f64 = 0.0
+            for j in 0..groups.len() {
+                for l in 0..groups[j].vels.len() {
+                    if groups[j].vels[l] != v { continue }
+                    let x = groups[j].midi.to_f64() - groups[i].midi.to_f64()
+                    let w = std.f64.exp(-0.5 * (x / 7.0) * (x / 7.0))
+                    sw += w; sx += w * x; sy += w * db[j][l]; sxx += w * x * x; sxy += w * x * db[j][l]
+                }
+            }
+            let det = sw * sxx - sx * sx
+            law.push(if det > 1.0e-6 { (sxx * sy - sx * sxy) / det } else { sy / std.num.max(sw, 1.0e-9) })
+        }
+        let n = groups[i].vels.len()
+        let own: f64 = 0.0
+        for l in 0..n { for m in 0..marks.len() { if marks[m] == groups[i].vels[l] { own += (db[i][l] - law[m]) / n.to_f64() } } }
+        let row: Vec<f32> = []
+        for l in 0..n {
+            let target = db[i][l] - own
+            let m: u64 = 0
+            while m + 2 < marks.len() && target > law[m + 1] { m += 1 }
+            let slope = (law[m + 1] - law[m]) / (marks[m + 1] - marks[m]).to_f64()
+            let v = marks[m].to_f64() + (target - law[m]) / std.num.max(slope, 8.0)
+            row.push(sounds.clamp_f64(v, 0.05, 1.05).to_f32())
+        }
+        fresh.push(row)
+    }
+    for i in 0..groups.len() { groups[i].vels = fresh[i].clone() }
+}
+
+// The three touches a table is anchored to: rising, above 0, at most 1.
+priv fn rc_knots(text: str) -> Option<[f64; 3]> {
+    let parts = text.split(",")
+    if parts.len() != 3 { return .None }
+    let out: [f64; 3] = [0.0; 3]
+    let last: f64 = 0.0
+    for i in 0..3 {
+        let v = std.num.parse_f64(parts[i]) ?? 0.0
+        if !(v > last && v <= 1.0) { return .None }
+        out[i] = v
+        last = v
+    }
+    .Some(out)
+}
+
+/// `export <manifest> <split,split> <stem> <ref vel> <knock modes[+bright modes]> <k0,k1,k2> <title> <source> <out stem> [keys|-] [hand]`
+pub fn export_table(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() < 10 {
+        std.sys.Stdio.eprintln("usage: piano_calibrate export <manifest.tsv> <split,split> <stem> <ref vel> <knock modes[+bright modes]> <k0,k1,k2> <title> <source> <out stem> [keys|-] [hand]")
+        return 1
+    }
+    let .Some(knots) = rc_knots(args[6]) else { std.sys.Stdio.eprintln("need three rising touches up to 1, like 0.2,0.56,0.92, not '${args[6]}'"); return 1 }
+    let keep: Vec<str> = if args.len() > 10 && args[10] != "-" { args[10].split(",") } else { [] }
+    let picked: Vec<sounds_labs.piano_calibrate.KeyGroup> = []
+    for sp in args[2].split(",") {
+        let .Some(groups) = sounds_labs.piano_calibrate.load_groups(args[1], sp) else { return 1 }
+        for g in groups { picked.push(g.clone()) }
+    }
+    picked.sort_by { a, b => if a.midi < b.midi { .Less } else if a.midi > b.midi { .Greater } else { .Equal } }
+    let ref_vel = (std.num.parse_f64(args[4]) ?? 0.6).to_f32()
+    let share = args[5].split("+")
+    let count = std.num.parse_u64(share[0]) ?? 36
+    let bright = if share.len() > 1 { std.num.parse_u64(share[1]) ?? 0 } else { 0 }
+    let .Some(sets) = sounds_labs.piano_calibrate.load_sets(picked) else { return 1 }
+    if args.len() > 11 && args[11] == "hand" { rc_effective_touch(mut picked, sets.view_of()) }
+    let plans = sounds_labs.piano_metrics.PartialPlans.new()
+    let fft = sounds.FftPlan.new(sounds_labs.piano_knock.KNOCK_FRAMES)
+    let idx: Vec<u64> = []
+    for i in 0..picked.len() { if keep.len() == 0 || keep.contains("${picked[i].midi}") { idx.push(i) } }
+    if idx.is_empty() { std.sys.Stdio.eprintln("none of the keys '${args[10]}' was recorded"); return 1 }
+    let recs = std.tasks.par_map(idx.view_of()) { i =>
+        build_record(plans, fft, sets[i].view_of(), picked[i].midi, picked[i].vels.view_of(), ref_vel, count, bright, knots)
+    }
+    let touched: Vec<Vec<f32>> = []
+    for i in idx { touched.push(picked[i].vels.clone()) }
+    rc_borrow_touch(mut recs, touched.view_of(), knots)
+    let strings: u64 = 0
+    let knocks: u64 = 0
+    for r in recs {
+        strings += r.strings.len()
+        knocks += r.knocks.len()
+        std.sys.Stdio.eprintln("${r.midi} touch=${r.touch} strings=${r.strings.len()} loud=${r.loud[0].to_i64()}/${r.loud[1].to_i64()}/${r.loud[2].to_i64()} ramps=${std.f64.pow(2.0, r.ramps[1]).to_i64()}/${std.f64.pow(2.0, r.ramps[4]).to_i64()}/${std.f64.pow(2.0, r.ramps[7]).to_i64()}")
+    }
+    std.sys.Stdio.eprintln("keys=${recs.len()} strings=${strings} knocks=${knocks}")
+    let texts = sounds_labs.piano_export.table_sources(recs.view_of(), args[3], args[7], args[8], knots)
+    for i in 0..texts.len() {
+        // `out` is a stem: one file, or a low and a high half.
+        let path = if texts.len() == 1 { "${args[9]}.blood" } else if i == 0 { "${args[9]}_low.blood" } else { "${args[9]}_high.blood" }
+        try { std.sys.write_text(path, texts[i])? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot write ${path}"); return 1 } }
+    }
+    0
+}
+
+test "piano record: only three rising touches make a knot list" {
+    let .Some(k) = rc_knots("0.2,0.56,0.92") else { assert false; return }
+    assert k[0] == 0.2 && k[1] == 0.56 && k[2] == 0.92
+    for bad in ["", "0.2", "0.2,0.56", "0.2,0.56,0.92,1.0", "0.2,x,0.92", "0.9,0.5,0.2", "0.2,0.2,0.9", "0,0.5,0.9", "0.2,0.5,nan", "0.2,0.5,90"] {
+        assert rc_knots(bad).is_none()
+    }
+}

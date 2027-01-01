@@ -1,0 +1,619 @@
+/// Offline take and mix diagnostics: onset-aligned gain reduction, per-stage
+/// gain staging with dry-attack delta, two-condition ERB masking advisories,
+/// and single-clip 1440x900 inspection sheets.
+namespace sounds.verify
+priv const IN_ERB_BANDS: u64 = 48
+priv const IN_MAX_GR_BARS: u64 = 12
+priv const IN_SILENCE_DB: f32 = -119.0
+priv const IN_MASK_GAP_DB: f32 = 6.0
+priv const IN_MASK_PEAK_DB: f32 = 6.0
+priv const IN_MASK_MIX_FLOOR_DB: f32 = -55.0
+priv const IN_MASK_MIX_REL_DB: f32 = 40.0
+priv const IN_MASK_ONSET_S: f64 = 0.080
+priv const IN_MASK_HOP_S: f64 = 0.020
+
+/// Onset-aligned gain-reduction report for one `(stage, hit)` pair (positive dB = pulled down).
+pub struct HitGrReport {
+    pub stage: str, pub stage_idx: u64, pub hit_idx: u64,
+    pub stem: u16, pub key: u8, pub vel: f32, pub contact_s: f32,
+    pub gr_5ms_db: f32, pub gr_20ms_db: f32, pub gr_100ms_db: f32,
+    pub gr_peak_db: f32, pub crest_loss_db: f32,
+}
+
+/// Per-stage loudness, peak, dry-attack, and gain-reduction staging summary.
+pub struct StageStaging {
+    pub name: str, pub delta_lufs: f32, pub before_lufs: f32, pub after_lufs: f32,
+    pub before_peak_db: f32, pub after_peak_db: f32, pub delta_crest_db: f32,
+    pub dry_attack_delta_db: f32, pub has_attack_delta: bool,
+    pub peak_gr_db: f32, pub mean_hit_gr_5ms_db: f32, pub max_hit_gr_20ms_db: f32,
+    pub bypassed: bool, pub level_matched: bool, pub match_ready: bool,
+    pub warning: str,
+}
+
+/// One two-condition ERB-band masking conflict between two stems entering the mix bus.
+pub struct MaskingAdvisory {
+    pub stem_a: str, pub stem_b: str,
+    pub start_s: f32, pub dur_s: f32, pub band_hz: f32,
+    /// Mean level gap `|A - B|` in dB across the overlapping span (`<= 6.0` dB).
+    pub overlap_db: f32, pub onset_coincident: bool, pub suggested_edit: str,
+}
+
+/// Masking scan output: listed two-condition conflicts plus suppressed count.
+pub struct MaskingReport {
+    pub advisories: Vec<MaskingAdvisory> = [],
+    pub suppressed_count: u64 = 0,
+}
+
+/// Combined offline QA, stage-by-stage gain staging, hit-aligned GR, and masking report.
+pub struct InspectReport {
+    pub qa: QaReport,
+    pub staging: Vec<StageStaging> = [],
+    pub hit_gr: Vec<HitGrReport> = [],
+    pub masking: MaskingReport = MaskingReport {},
+}
+
+priv fn in_fmt(x: f32, dec: u32) -> str {
+    if !std.f32.is_finite(x) { return "0.0" }
+    sounds.fmt_fixed(sounds.clamp_f32(x, -99999.0, 99999.0), dec)
+}
+
+priv fn in_fmt_signed(x: f32, dec: u32) -> str {
+    let s = in_fmt(x, dec)
+    if x > 0.0 && std.f32.is_finite(x) { "+$s" } else { s }
+}
+
+priv fn in_bool_str(b: bool) -> str { if b { "true" } else { "false" } }
+priv fn in_rate_hz(sr: u32) -> u32 { if sr > 0u32 { sr } else { sounds.SampleRate.studio().hz_u32() } }
+
+priv fn in_json_str(s: str) -> str {
+    let out = "\""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 { out.push("\\\""); i += 1 }
+        else if b == 92u8 { out.push("\\\\"); i += 1 }
+        else if b == 10u8 { out.push("\\n"); i += 1 }
+        else if b == 13u8 { out.push("\\r"); i += 1 }
+        else if b == 9u8 { out.push("\\t"); i += 1 }
+        else if b < 32u8 { out.push(" "); i += 1 }
+        else {
+            let j = i + 1
+            while j < n {
+                let nb = s.byte(j)
+                if nb == 34u8 || nb == 92u8 || nb < 32u8 { break }
+                j += 1
+            }
+            out.push(s[i..j])
+            i = j
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Returns `(peak_db, rms_db, valid)` over interleaved stereo `[f0, f1)`.
+priv fn in_cap_window(cap: [f32], f0: u64, f1: u64) -> (f32, f32, bool) {
+    let frames = cap.len() / 2
+    if frames == 0 || f0 >= frames || f1 <= f0 { return (-120.0, -120.0, false) }
+    let end = if f1 > frames { frames } else { f1 }
+    let pk: f64 = 0.0; let sq: f64 = 0.0
+    for f in f0..end {
+        let l = cap[f * 2].to_f64(); let r = cap[f * 2 + 1].to_f64()
+        if l.abs() > pk { pk = l.abs() }
+        if r.abs() > pk { pk = r.abs() }
+        sq += l * l + r * r
+    }
+    let cnt = ((end - f0) * 2).to_f64()
+    (sounds.lin_to_db(pk), sounds.lin_to_db(if cnt > 0.0 { std.f64.sqrt(sq / cnt) } else { 0.0 }), true)
+}
+
+priv fn in_stage_warning(
+    before_lufs: f32, after_lufs: f32, delta_lufs: f32,
+    has_atk: bool, atk_delta_db: f32, max_gr_20: f32,
+    level_matched: bool, match_ready: bool,
+) -> str {
+    let parts: Vec<str> = []
+    if before_lufs > IN_SILENCE_DB && after_lufs > IN_SILENCE_DB && delta_lufs >= 3.0 {
+        parts.push("adds +${in_fmt(delta_lufs, 1u32)} LU (check downstream drive)")
+    }
+    if has_atk && atk_delta_db <= -4.0 {
+        parts.push("loses ${in_fmt(-atk_delta_db, 1u32)} dB dry attack (try DryUnity mix)")
+    }
+    if max_gr_20 >= 6.0 {
+        parts.push("heavy onset GR (${in_fmt(max_gr_20, 1u32)} dB on hit)")
+    }
+    if level_matched && !match_ready {
+        parts.push("level match not ready (<400 ms signal)")
+    }
+    if parts.is_empty() { "" } else { std.text.join(parts, "; ") }
+}
+
+/// Analyzes a rendered `Take` against explicit target loudness (LUFS) and true-peak ceiling (dBTP).
+/// `StageReport.cap_before` and `cap_after` are read as interleaved stereo (`2` floats per frame).
+pub fn analyze_take_target(take: sounds.Take, target_lufs: f32, max_dbtp: f32) -> InspectReport {
+    let qa = analyze_qa(take.audio, target_lufs, 2.0, max_dbtp)
+    let sr = take.rate.hz()
+    let atk_frames = std.num.max(1u64, take.rate.frames_ms(10.0))
+    let crest_frames = std.num.max(1u64, take.rate.frames_ms(100.0))
+    let staging: Vec<StageStaging> = Vec.with_capacity(take.stages.len())
+    let hit_gr: Vec<HitGrReport> = Vec.with_capacity(take.stages.len() * take.hits.len())
+    let cum_lat: u64 = 0
+
+    for si in 0..take.stages.len() {
+        let st = take.stages[si]
+        let lat = st.latency.to_u64()
+        let has_cap = !st.cap_before.is_empty() && !st.cap_after.is_empty()
+        let cb = st.cap_before.view_of(); let ca = st.cap_after.view_of()
+        let tap_crest_loss = if st.before.rms_db > IN_SILENCE_DB && st.after.rms_db > IN_SILENCE_DB {
+            st.before.crest_db - st.after.crest_db
+        } else { 0.0 }
+        let sum_gr5: f64 = 0.0; let max_gr20: f32 = 0.0
+        let atk_sum: f64 = 0.0; let atk_cnt: u64 = 0
+
+        for hi in 0..take.hits.len() {
+            let hit = take.hits[hi]
+            let g5 = st.gr.over(hit, 0.0, 5.0)
+            let g20 = st.gr.over(hit, 0.0, 20.0)
+            let g100 = st.gr.over(hit, 20.0, 100.0)
+            let gpk = st.gr.over(hit, 0.0, 250.0)
+            sum_gr5 += g5.to_f64()
+            if g20 > max_gr20 { max_gr20 = g20 }
+            let crest_loss = tap_crest_loss
+            if has_cap {
+                let b0 = hit.contact + cum_lat
+                let a0 = b0 + lat
+                let (bp, _br, bok) = in_cap_window(cb, b0, b0 + atk_frames)
+                let (ap, _ar, aok) = in_cap_window(ca, a0, a0 + atk_frames)
+                if bok && aok && bp > IN_SILENCE_DB { atk_sum += (ap - bp).to_f64(); atk_cnt += 1 }
+                let (cbp, cbr, cbok) = in_cap_window(cb, b0, b0 + crest_frames)
+                let (cap_p, car, caok) = in_cap_window(ca, a0, a0 + crest_frames)
+                if cbok && caok && cbr > IN_SILENCE_DB && car > IN_SILENCE_DB {
+                    crest_loss = (cbp - cbr) - (cap_p - car)
+                }
+            }
+            hit_gr.push(HitGrReport {
+                stage: st.name.clone(), stage_idx: si, hit_idx: hi,
+                stem: hit.stem, key: hit.key, vel: hit.vel,
+                contact_s: (hit.contact.to_f64() / sr).to_f32(),
+                gr_5ms_db: g5, gr_20ms_db: g20, gr_100ms_db: g100,
+                gr_peak_db: gpk, crest_loss_db: crest_loss,
+            })
+        }
+
+        let mean_gr5 = if take.hits.is_empty() { 0.0 } else { (sum_gr5 / take.hits.len().to_f64()).to_f32() }
+        let has_atk = atk_cnt > 0
+        let atk_delta = if has_atk { (atk_sum / atk_cnt.to_f64()).to_f32() } else { 0.0 }
+        let delta_lufs = st.after.lufs - st.before.lufs
+        let warn = in_stage_warning(
+            st.before.lufs, st.after.lufs, delta_lufs,
+            has_atk, atk_delta, max_gr20, st.level_matched, st.match_ready,
+        )
+        staging.push(StageStaging {
+            name: st.name.clone(), delta_lufs,
+            before_lufs: st.before.lufs, after_lufs: st.after.lufs,
+            before_peak_db: st.before.peak_db, after_peak_db: st.after.peak_db,
+            delta_crest_db: st.after.crest_db - st.before.crest_db,
+            dry_attack_delta_db: atk_delta, has_attack_delta: has_atk,
+            peak_gr_db: st.gr.peak(), mean_hit_gr_5ms_db: mean_gr5, max_hit_gr_20ms_db: max_gr20,
+            bypassed: st.bypassed, level_matched: st.level_matched, match_ready: st.match_ready,
+            warning: warn,
+        })
+        cum_lat += lat
+    }
+    InspectReport { qa, staging, hit_gr }
+}
+
+/// Analyzes a rendered `Take` with default `-18.0 LUFS` target (`±2.0 LU`) and `-1.0 dBTP` ceiling.
+pub fn analyze_take(take: sounds.Take) -> InspectReport {
+    analyze_take_target(take, -18.0, -1.0)
+}
+
+/// Formats `r` as a human-readable multi-section diagnostic table.
+pub fn InspectReport.to_table(r: InspectReport) -> str {
+    let s = r.qa.to_table()
+    if !r.staging.is_empty() {
+        s.push("\nStages:\n")
+        for st in r.staging {
+            let atk = if st.has_attack_delta { "${in_fmt_signed(st.dry_attack_delta_db, 1u32)} dB" } else { "n/a" }
+            let mode = if st.bypassed { " [bypass]" } else if st.level_matched { " [matched]" } else { "" }
+            s.push("  ${st.name}${mode}: ${in_fmt_signed(st.delta_lufs, 1u32)} LU (${in_fmt(st.before_lufs, 1u32)} -> ${in_fmt(st.after_lufs, 1u32)}) | pk ${in_fmt(st.after_peak_db, 1u32)} dB | atk ${atk} | GR pk ${in_fmt(st.peak_gr_db, 1u32)} dB")
+            if !st.warning.is_empty() { s.push(" | WARN: ${st.warning}") }
+            s.push("\n")
+        }
+    }
+    if !r.hit_gr.is_empty() {
+        s.push("Hit GR (0-5 / 0-20 / 20-100 / peak dB):\n")
+        for h in r.hit_gr {
+            s.push("  ${h.stage} #${h.hit_idx} @ ${in_fmt(h.contact_s, 3u32)}s (k${h.key}): ${in_fmt(h.gr_5ms_db, 1u32)} / ${in_fmt(h.gr_20ms_db, 1u32)} / ${in_fmt(h.gr_100ms_db, 1u32)} / ${in_fmt(h.gr_peak_db, 1u32)} dB (crest loss ${in_fmt(h.crest_loss_db, 1u32)} dB)\n")
+        }
+    }
+    if !r.masking.advisories.is_empty() || r.masking.suppressed_count > 0 {
+        s.push("Masking (${r.masking.advisories.len()} listed, ${r.masking.suppressed_count} suppressed):\n")
+        for m in r.masking.advisories {
+            s.push("  ${m.stem_a} vs ${m.stem_b} @ ${in_fmt(m.band_hz, 0u32)} Hz (${in_fmt(m.start_s, 2u32)}s, ${in_fmt(m.dur_s * 1000.0, 0u32)} ms, gap ${in_fmt(m.overlap_db, 1u32)} dB): ${m.suggested_edit}\n")
+        }
+    }
+    s
+}
+
+/// Serializes `r` as a deterministic JSON object.
+pub fn InspectReport.to_json(r: InspectReport) -> str {
+    let s = "{\"qa\":"
+    s.push(r.qa.to_json())
+    s.push(",\"staging\":[")
+    for i in 0..r.staging.len() {
+        if i > 0 { s.push(",") }
+        let st = r.staging[i]
+        s.push("{\"name\":${in_json_str(st.name)},\"delta_lufs\":${in_fmt(st.delta_lufs, 2u32)},\"before_lufs\":${in_fmt(st.before_lufs, 2u32)},\"after_lufs\":${in_fmt(st.after_lufs, 2u32)},\"before_peak_db\":${in_fmt(st.before_peak_db, 2u32)},\"after_peak_db\":${in_fmt(st.after_peak_db, 2u32)},\"delta_crest_db\":${in_fmt(st.delta_crest_db, 2u32)},\"dry_attack_delta_db\":${in_fmt(st.dry_attack_delta_db, 2u32)},\"has_attack_delta\":${in_bool_str(st.has_attack_delta)},\"peak_gr_db\":${in_fmt(st.peak_gr_db, 2u32)},\"mean_hit_gr_5ms_db\":${in_fmt(st.mean_hit_gr_5ms_db, 2u32)},\"max_hit_gr_20ms_db\":${in_fmt(st.max_hit_gr_20ms_db, 2u32)},\"bypassed\":${in_bool_str(st.bypassed)},\"level_matched\":${in_bool_str(st.level_matched)},\"match_ready\":${in_bool_str(st.match_ready)},\"warning\":${in_json_str(st.warning)}}")
+    }
+    s.push("],\"hit_gr\":[")
+    for i in 0..r.hit_gr.len() {
+        if i > 0 { s.push(",") }
+        let h = r.hit_gr[i]
+        s.push("{\"stage\":${in_json_str(h.stage)},\"stage_idx\":${h.stage_idx},\"hit_idx\":${h.hit_idx},\"stem\":${h.stem},\"key\":${h.key},\"vel\":${in_fmt(h.vel, 3u32)},\"contact_s\":${in_fmt(h.contact_s, 4u32)},\"gr_5ms_db\":${in_fmt(h.gr_5ms_db, 2u32)},\"gr_20ms_db\":${in_fmt(h.gr_20ms_db, 2u32)},\"gr_100ms_db\":${in_fmt(h.gr_100ms_db, 2u32)},\"gr_peak_db\":${in_fmt(h.gr_peak_db, 2u32)},\"crest_loss_db\":${in_fmt(h.crest_loss_db, 2u32)}}")
+    }
+    s.push("],\"masking\":{\"suppressed_count\":${r.masking.suppressed_count},\"advisories\":[")
+    for i in 0..r.masking.advisories.len() {
+        if i > 0 { s.push(",") }
+        let m = r.masking.advisories[i]
+        s.push("{\"stem_a\":${in_json_str(m.stem_a)},\"stem_b\":${in_json_str(m.stem_b)},\"start_s\":${in_fmt(m.start_s, 3u32)},\"dur_s\":${in_fmt(m.dur_s, 3u32)},\"band_hz\":${in_fmt(m.band_hz, 1u32)},\"overlap_db\":${in_fmt(m.overlap_db, 2u32)},\"onset_coincident\":${in_bool_str(m.onset_coincident)},\"suggested_edit\":${in_json_str(m.suggested_edit)}}")
+    }
+    s.push("]}}")
+    s
+}
+
+priv fn in_fft_len_ms(sr: u32, ms: f64, lo: u64, hi: u64) -> u64 {
+    sg_fft_len_nearest(sr.to_f64(), ms * 0.001, lo, hi, 1.4)
+}
+
+/// Computes a `[nf * 48]` ERB-band dBFS grid for `buf` with bus-entry `(gl, gr)` gains.
+priv fn in_erb_grid(
+    buf: sounds.AudioBuffer, gl: f32, gr: f32, plan: sounds.FftPlan, edges: [u64],
+    hop: u64, nf: u64, mut re: Vec<f32>, mut im: Vec<f32>,
+) -> Vec<f32> {
+    let n = plan.n; let half = n / 2; let frames = buf.frames()
+    let grid: Vec<f32> = Vec.filled(nf * IN_ERB_BANDS, -120.0)
+    // Hann coherent gain 0.5, single-sided x2, ENBW 1.5 -> calibrated band-energy dBFS.
+    let norm = 4.0 / (n.to_f64() * std.f64.sqrt(1.5))
+    for t in 0..nf {
+        let start = (t * hop).to_i64() - half.to_i64()
+        for i in 0..n {
+            let p = start + i.to_i64()
+            re[i] = if p >= 0 && p.to_u64() < frames {
+                let fi = p.to_u64()
+                0.5 * (buf.samples[fi * 2] * gl + buf.samples[fi * 2 + 1] * gr) * plan.win[i]
+            } else { 0.0 }
+            im[i] = 0.0
+        }
+        plan.exec(mut re, mut im)
+        let off = t * IN_ERB_BANDS
+        for b in 0..IN_ERB_BANDS {
+            let k0 = edges[b]
+            let k1 = if edges[b + 1] > k0 { edges[b + 1] } else { k0 + 1 }
+            let sq: f64 = 0.0
+            for k in k0..k1 {
+                if k <= half {
+                    let rr = re[k].to_f64(); let ii = im[k].to_f64()
+                    sq += rr * rr + ii * ii
+                }
+            }
+            grid[off + b] = sounds.lin_to_db(std.f64.sqrt(sq) * norm)
+        }
+    }
+    grid
+}
+
+/// True when band `b` is a local spectral peak `>= 6 dB` above the median of `[b-3..=b+3] \ {b}`.
+priv fn in_is_spectral_peak(grid: [f32], t: u64, b: u64) -> bool {
+    let off = t * IN_ERB_BANDS; let val = grid[off + b]
+    if val <= -80.0 { return false }
+    if b > 0 && val < grid[off + b - 1] - 1.0 { return false }
+    if b + 1 < IN_ERB_BANDS && val < grid[off + b + 1] - 1.0 { return false }
+    let nb: [f32; 6] = [-120.0; 6]; let cnt: u64 = 0
+    let lo = if b >= 3 { b - 3 } else { 0 }
+    let hi = if b + 3 < IN_ERB_BANDS { b + 3 } else { IN_ERB_BANDS - 1 }
+    for k in lo..=hi {
+        if k == b { continue }
+        let x = grid[off + k]; let j = cnt
+        while j > 0 && nb[j - 1] > x { nb[j] = nb[j - 1]; j -= 1 }
+        nb[j] = x; cnt += 1
+    }
+    if cnt == 0 { return false }
+    let med = if cnt % 2 == 1 { nb[cnt / 2] } else { 0.5 * (nb[cnt / 2 - 1] + nb[cnt / 2]) }
+    val - med >= IN_MASK_PEAK_DB
+}
+
+priv fn in_span_has_onset_peak(
+    grid: [f32], hits: [sounds.HitStamp], sr: f64, hop_s: f64, b: u64, t0: u64, t1: u64,
+) -> bool {
+    if hits.is_empty() { return false }
+    // Average ERB dB across span frames within 80 ms of a hit to reject single-frame noise spikes.
+    let avg: [f32; 48] = [0.0; 48]; let cnt: u64 = 0
+    for t in t0..t1 {
+        let t_s = t.to_f64() * hop_s
+        let near = for h in hits {
+            if (t_s - h.contact.to_f64() / sr).abs() <= IN_MASK_ONSET_S { break true }
+        } else { false }
+        if !near { continue }
+        let off = t * IN_ERB_BANDS
+        for k in 0..IN_ERB_BANDS { avg[k] = avg[k] + grid[off + k] }
+        cnt += 1
+    }
+    if cnt == 0 { return false }
+    let inv = 1.0 / cnt.to_f32()
+    for k in 0..IN_ERB_BANDS { avg[k] = avg[k] * inv }
+    in_is_spectral_peak(avg, 0, b)
+}
+
+priv fn in_suggest_edit(name_a: str, name_b: str, mean_a: f64, mean_b: f64, band_hz: f32) -> str {
+    let louder = if mean_a >= mean_b { name_a } else { name_b }
+    let quieter = if mean_a >= mean_b { name_b } else { name_a }
+    if band_hz < 100.0 {
+        "audition gentle sidechain duck from ${louder} on ${quieter}"
+    } else {
+        "audition -2.5 dB dip at ${(band_hz + 0.5).to_u64()} Hz (Q 1.5) on ${quieter} with LevelMatched bypass"
+    }
+}
+
+/// Detects two-condition ERB-band masking conflicts across `stems` against `mix` without mutating either.
+/// Each stem's `gain_db` and equal-power `pan` are applied as it enters the bus.
+pub fn analyze_masking(stems: [sounds.Stem], mix: sounds.AudioBuffer) -> MaskingReport {
+    let ns = stems.len(); let mix_frames = mix.frames()
+    if ns < 2 || mix_frames == 0 { return MaskingReport {} }
+    let sr = in_rate_hz(mix.sample_rate); let sr_f = sr.to_f64()
+    let n = in_fft_len_ms(sr, 42.0, 512, 8192)
+    let hop = std.num.max(1u64, std.f64.floor(sr_f * IN_MASK_HOP_S + 0.5).to_u64())
+    let hop_s = hop.to_f64() / sr_f
+    let nf = (mix_frames + hop - 1) / hop
+    if nf == 0 { return MaskingReport {} }
+
+    let plan = sounds.FftPlan.new(n)
+    let (edges, centers) = ax_erb_layout(sr, n, IN_ERB_BANDS)
+    let re: Vec<f32> = Vec.filled(n, 0.0); let im: Vec<f32> = Vec.filled(n, 0.0)
+    let mix_grid = in_erb_grid(mix, 1.0, 1.0, plan, edges.view_of(), hop, nf, mut re, mut im)
+    let mix_peak: f32 = -120.0
+    for v in mix_grid { if v > mix_peak { mix_peak = v } }
+    let aud_floor = std.f32.max(IN_MASK_MIX_FLOOR_DB, mix_peak - IN_MASK_MIX_REL_DB)
+
+    let grids: Vec<Vec<f32>> = Vec.with_capacity(ns)
+    for si in 0..ns {
+        let st = stems[si]; let g = sounds.db_to_lin(st.gain_db); let (pl, pr) = sounds.equal_power_pan(st.pan)
+        grids.push(in_erb_grid(st.audio, g * pl, g * pr, plan, edges.view_of(), hop, nf, mut re, mut im))
+    }
+
+    let advisories: Vec<MaskingAdvisory> = []; let suppressed: u64 = 0
+    for ia in 0..ns {
+        let ga = grids[ia].view_of(); let sa = stems[ia]; let sr_a = in_rate_hz(sa.audio.sample_rate).to_f64()
+        for ib in (ia + 1)..ns {
+            let gb = grids[ib].view_of(); let sb = stems[ib]; let sr_b = in_rate_hz(sb.audio.sample_rate).to_f64()
+            for b in 0..IN_ERB_BANDS {
+                let bhz = centers[b]; let min_dur = if bhz < 250.0 { 0.060 } else { 0.120 }
+                let t: u64 = 0
+                while t < nf {
+                    let t0 = t; let gap_sum: f64 = 0.0; let a_sum: f64 = 0.0; let b_sum: f64 = 0.0
+                    while t < nf {
+                        let k = t * IN_ERB_BANDS + b
+                        let ak = ga[k]; let bk = gb[k]
+                        if !(mix_grid[k] > aud_floor && ak > -80.0 && bk > -80.0 && (ak - bk).abs() <= IN_MASK_GAP_DB) { break }
+                        gap_sum += (ak - bk).abs().to_f64(); a_sum += ak.to_f64(); b_sum += bk.to_f64()
+                        t += 1
+                    }
+                    if t == t0 { t += 1; continue }
+                    let span = t - t0; let dur_s = span.to_f64() * hop_s
+                    if dur_s + 1.0e-4 < min_dur { continue }
+                    let ok_a = in_span_has_onset_peak(ga, sa.hits.view_of(), sr_a, hop_s, b, t0, t)
+                    let ok_b = in_span_has_onset_peak(gb, sb.hits.view_of(), sr_b, hop_s, b, t0, t)
+                    if !(ok_a && ok_b) { suppressed += 1; continue }
+                    let inv = 1.0 / span.to_f64()
+                    advisories.push(MaskingAdvisory {
+                        stem_a: sa.name.clone(), stem_b: sb.name.clone(),
+                        start_s: (t0.to_f64() * hop_s).to_f32(), dur_s: dur_s.to_f32(),
+                        band_hz: bhz, overlap_db: (gap_sum * inv).to_f32(), onset_coincident: true,
+                        suggested_edit: in_suggest_edit(sa.name, sb.name, a_sum * inv, b_sum * inv, bhz),
+                    })
+                }
+            }
+        }
+    }
+    MaskingReport { advisories, suppressed_count: suppressed }
+}
+
+/// Renders a 1440x900 single-clip inspection sheet for `take` with a custom title and subtitle.
+pub fn inspect_titled(take: sounds.Take, title: str, subtitle: str) -> Canvas {
+    let rep = analyze_take(take)
+    let hit_frames: Vec<u64> = Vec.with_capacity(take.hits.len())
+    for h in take.hits { hit_frames.push(h.contact) }
+
+    let best_idx: u64 = 0; let best_pk: f32 = 0.0; let has_gr = false
+    for si in 0..take.stages.len() {
+        let pk = take.stages[si].gr.peak()
+        if pk > best_pk { best_pk = pk; best_idx = si; has_gr = true }
+    }
+
+    let gr_bins: Vec<f32> = []; let gr_hits: Vec<GrHitBar> = []
+    if has_gr {
+        let sl = take.stages[best_idx].gr.as_slice()
+        gr_bins = Vec.with_capacity(sl.len())
+        // `GrTrace` stores positive dB; `render_single_sheet` plots `gr_bins` on `[-18, 0]`.
+        for v in sl { gr_bins.push(-v.abs()) }
+        for h in rep.hit_gr {
+            if h.stage_idx != best_idx { continue }
+            if gr_hits.len() >= IN_MAX_GR_BARS { break }
+            gr_hits.push(GrHitBar {
+                label: "#${h.hit_idx}", gr_5ms: h.gr_5ms_db, gr_20ms: h.gr_20ms_db,
+                gr_100ms: h.gr_100ms_db, gr_peak: h.gr_peak_db,
+            })
+        }
+    }
+
+    let stage_notes: Vec<str> = Vec.with_capacity(rep.staging.len())
+    for st in rep.staging {
+        let note = "${st.name} ${in_fmt_signed(st.delta_lufs, 1u32)} LU"
+        if st.bypassed { note.push(" [bypass]") }
+        else if !st.warning.is_empty() { note.push(" (${st.warning})") }
+        stage_notes.push(note)
+    }
+
+    render_single_sheet(take.audio, SingleSheetSpec {
+        title: title.clone(), subtitle: subtitle.clone(),
+        hit_frames, gr_bins, gr_hop: sounds.GR_HOP, gr_hits, stage_notes,
+        lufs: rep.qa.integrated_lufs, true_peak_dbtp: rep.qa.true_peak_dbtp,
+        lra_lu: rep.qa.lra_lu, corr: rep.qa.stereo_correlation, clicks: rep.qa.click_count,
+    })
+}
+
+/// Renders a 1440x900 single-clip inspection sheet for `take` (`sounds.inspect(take).to_png()`).
+pub fn inspect(take: sounds.Take) -> Canvas {
+    inspect_titled(take, "TAKE INSPECT", "${take.hits.len()} hits · ${take.stages.len()} stages")
+}
+
+/// Renders a 1440x900 single-clip inspection sheet for a standalone `AudioBuffer`.
+pub fn inspect_wav(buf: sounds.AudioBuffer, title: str, subtitle: str) -> Canvas {
+    let qa = analyze_qa(buf, -18.0, 2.0, -1.0)
+    render_single_sheet(buf, SingleSheetSpec {
+        title: title.clone(), subtitle: subtitle.clone(),
+        lufs: qa.integrated_lufs, true_peak_dbtp: qa.true_peak_dbtp,
+        lra_lu: qa.lra_lu, corr: qa.stereo_correlation, clicks: qa.click_count,
+    })
+}
+
+priv fn in_test_sine(sr: u32, frames: u64, hz: f64, amp: f64, start: u64) -> sounds.AudioBuffer {
+    let b = sounds.AudioBuffer.silent(sr, frames); let sr_f = sr.to_f64()
+    for i in start..frames {
+        let s = (amp * std.f64.sin(std.f64.TAU * hz * (i - start).to_f64() / sr_f)).to_f32()
+        b.samples[i * 2] = s; b.samples[i * 2 + 1] = s
+    }
+    b
+}
+
+priv fn in_test_png_u32_be(p: [u8], off: u64) -> u32 {
+    (p[off].to_u32() << 24) | (p[off + 1].to_u32() << 16) | (p[off + 2].to_u32() << 8) | p[off + 3].to_u32()
+}
+
+test "verify.inspect: onset-aligned GR catches 9 dB clamp at 0-5 ms released by 120 ms" {
+    let rate = sounds.SampleRate.studio(); let frames = rate.frames(0.30)
+    let q0 = (rate.frames_ms(20.0) / sounds.QUANTUM) * sounds.QUANTUM
+    let tr = sounds.GrTrace.new(); tr.prepare(rate, frames)
+    let m = sounds.Meter {}; m.record(0, 9.0); m.record(16, 9.0)
+    tr.record(sounds.ProcessContext { frame: q0, lo: 0, hi: 64 }, m)
+    tr.record(sounds.ProcessContext { frame: q0 + rate.frames_ms(120.0), lo: 0, hi: 64 }, sounds.Meter {})
+    let hit = sounds.HitStamp { asked: q0, contact: q0, stem: 0u16, key: 36u8, vel: 0.95 }
+    let st = sounds.StageReport {
+        name: "bus_comp", gr: tr,
+        before: sounds.TapReport { peak_db: -3.0, rms_db: -15.0, lufs: -15.0, crest_db: 12.0 },
+        after: sounds.TapReport { peak_db: -6.0, rms_db: -15.0, lufs: -15.0, crest_db: 9.0 },
+    }
+    let take = sounds.Take { audio: in_test_sine(rate.hz_u32(), frames, 110.0, 0.3, q0), rate, hits: [hit], stages: [st] }
+    let rep = analyze_take(take)
+    assert rep.hit_gr.len() == 1
+    let hg = rep.hit_gr[0]
+    assert (hg.gr_5ms_db - 9.0).abs() < 0.01 && (hg.gr_20ms_db - 9.0).abs() < 0.01
+    assert hg.gr_100ms_db == 0.0 && (hg.gr_peak_db - 9.0).abs() < 0.01
+    assert (hg.crest_loss_db - 3.0).abs() < 0.01
+    assert take.stages[0].gr.over(hit, 120.0, 160.0) == 0.0
+    assert rep.staging[0].warning.contains("heavy onset GR (9.0 dB on hit)")
+    assert rep.to_table().contains("bus_comp") && rep.to_json().contains("\"gr_5ms_db\":9.00")
+}
+
+test "verify.inspect: gain staging warns on +4 LU and -12 dB dry-attack loss with latency" {
+    let rate = sounds.SampleRate.studio(); let frames = rate.frames(0.10)
+    let contact = rate.frames_ms(10.0); let lat: u32 = 32u32
+    let cb: Vec<f32> = Vec.filled(frames * 2, 0.0); let ca: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let drop_lin = sounds.db_to_lin(-12.0)
+    for f in contact..(contact + rate.frames_ms(8.0)) {
+        cb[f * 2] = 0.8; cb[f * 2 + 1] = 0.8
+        let af = f + lat.to_u64()
+        ca[af * 2] = 0.8 * drop_lin; ca[af * 2 + 1] = 0.8 * drop_lin
+    }
+    let hot = sounds.StageReport {
+        name: "boost", level_matched: true, match_ready: false,
+        before: sounds.TapReport { peak_db: -8.0, rms_db: -18.0, lufs: -18.0, crest_db: 10.0 },
+        after: sounds.TapReport { peak_db: -4.0, rms_db: -14.0, lufs: -14.0, crest_db: 10.0 },
+    }
+    let wash = sounds.StageReport {
+        name: "hall", latency: lat, cap_before: cb, cap_after: ca,
+        before: sounds.TapReport { peak_db: -2.0, rms_db: -16.0, lufs: -16.0, crest_db: 14.0 },
+        after: sounds.TapReport { peak_db: -14.0, rms_db: -16.0, lufs: -16.0, crest_db: 2.0 },
+    }
+    let take = sounds.Take {
+        audio: sounds.AudioBuffer.silent(rate.hz_u32(), frames), rate,
+        hits: [sounds.HitStamp { asked: contact, contact, key: 60u8, vel: 0.8 }], stages: [hot, wash],
+    }
+    let rep = analyze_take(take)
+    assert rep.staging.len() == 2 && (rep.staging[0].delta_lufs - 4.0).abs() < 0.01
+    assert rep.staging[0].warning.contains("adds +4.0 LU")
+    assert rep.staging[0].warning.contains("level match not ready")
+    assert rep.staging[1].has_attack_delta && (rep.staging[1].dry_attack_delta_db + 12.0).abs() < 0.25
+    assert rep.staging[1].warning.contains("dry attack (try DryUnity mix)")
+}
+
+test "verify.inspect: analyze_masking catches coincident 110 Hz and suppresses non-coincident/broadband" {
+    let rate = sounds.SampleRate.cd(); let sr = rate.hz_u32(); let frames = rate.frames(0.30)
+    let a_buf = in_test_sine(sr, frames, 110.0, 0.35, 0)
+    let b_buf = in_test_sine(sr, frames, 110.0, 0.30, 0)
+    let mix = sounds.AudioBuffer.silent(sr, frames)
+    for i in 0..(frames * 2) { mix.samples[i] = a_buf.samples[i] + b_buf.samples[i] }
+    let snap_a = a_buf.samples[200]; let snap_m = mix.samples[200]
+    let h0 = sounds.HitStamp { asked: 0, contact: rate.frames_ms(20.0), key: 45u8, vel: 0.9 }
+    let stems: Vec<sounds.Stem> = [
+        sounds.Stem { name: "kick", audio: a_buf, hits: [h0] },
+        sounds.Stem { name: "bass", audio: b_buf, hits: [h0] },
+    ]
+    let mr = analyze_masking(stems.view_of(), mix)
+    let found_110 = false
+    for adv in mr.advisories {
+        if adv.band_hz >= 80.0 && adv.band_hz <= 150.0 && adv.onset_coincident {
+            found_110 = true
+            assert adv.dur_s >= 0.06 && adv.overlap_db <= 6.0
+        }
+    }
+    assert found_110 && stems[0].audio.samples[200] == snap_a && mix.samples[200] == snap_m
+
+    // Missing hits -> suppressed, never listed.
+    let no_hit: Vec<sounds.Stem> = [
+        sounds.Stem { name: "pad_a", audio: in_test_sine(sr, frames, 110.0, 0.35, 0), hits: [] },
+        sounds.Stem { name: "pad_b", audio: in_test_sine(sr, frames, 110.0, 0.30, 0), hits: [h0] },
+    ]
+    let mr_nh = analyze_masking(no_hit.view_of(), mix)
+    assert mr_nh.advisories.is_empty() && mr_nh.suppressed_count > 0
+
+    // Broadband noise overlap with coincident hits -> suppressed (no >= 6 dB spectral peak).
+    let na = sounds.AudioBuffer.silent(sr, frames); let nb = sounds.AudioBuffer.silent(sr, frames); let nm = sounds.AudioBuffer.silent(sr, frames)
+    let s1: u64 = 12345; let s2: u64 = 67890
+    for i in 0..frames {
+        let va = sounds.rng_bipolar(mut s1) * 0.2; let vb = sounds.rng_bipolar(mut s2) * 0.2
+        na.samples[i * 2] = va; na.samples[i * 2 + 1] = va
+        nb.samples[i * 2] = vb; nb.samples[i * 2 + 1] = vb
+        nm.samples[i * 2] = va + vb; nm.samples[i * 2 + 1] = va + vb
+    }
+    let noise_stems: Vec<sounds.Stem> = [
+        sounds.Stem { name: "air_a", audio: na, hits: [h0] },
+        sounds.Stem { name: "air_b", audio: nb, hits: [h0] },
+    ]
+    let mr_n = analyze_masking(noise_stems.view_of(), nm)
+    assert mr_n.suppressed_count > 10 && mr_n.advisories.is_empty()
+}
+
+test "verify.inspect: inspect(take).to_png() yields valid 1440x900 PNG at 44.1, 48, and 96 kHz" {
+    let r96 = sounds.SampleRate.studio().scaled(2u32) ?? sounds.SampleRate.studio()
+    assert r96.hz_u32() == 96000u32
+    let rates: [sounds.SampleRate; 3] = [sounds.SampleRate.cd(), sounds.SampleRate.studio(), r96]
+    for ri in 0..3 {
+        let rate = rates[ri]; let frames = rate.frames(0.15)
+        let tr = sounds.GrTrace.new(); tr.prepare(rate, frames)
+        let m = sounds.Meter {}; m.record(0, 5.0)
+        tr.record(sounds.ProcessContext { frame: 0, lo: 0, hi: 64 }, m)
+        let take = sounds.Take {
+            audio: in_test_sine(rate.hz_u32(), frames, 440.0, 0.35, 0), rate,
+            hits: [sounds.HitStamp { asked: 0, contact: 0, key: 69u8, vel: 0.8 }],
+            stages: [sounds.StageReport { name: "comp", gr: tr }],
+        }
+        let png = inspect(take).to_png()
+        assert png.len() > 1000 && png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+        assert in_test_png_u32_be(png.view_of(), 16) == 1440u32
+        assert in_test_png_u32_be(png.view_of(), 20) == 900u32
+    }
+    let wav_c = inspect_wav(in_test_sine(sounds.SampleRate.cd().hz_u32(), 4096, 220.0, 0.25, 0), "WAV", "sub")
+    assert wav_c.width == 1440 && wav_c.height == 900
+}

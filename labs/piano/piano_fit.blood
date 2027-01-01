@@ -1,0 +1,724 @@
+/// Offline fitter and corpus inspector for `JazzGrand` v2 (pure Blood, no playback).
+/// `fit`, `inspect-sw`, and `salamander` read ONLY `split == "train"` rows from the canonical
+/// 16-column W8 manifests; sealed/bench manifests are refused.
+/// `trim-eval` slices a single WAV at `strike_onset - 2 ms` for fixed-window evaluation only.
+namespace sounds_labs.piano_fit
+
+priv const FV_BANDS: u64 = 16
+priv const FV_EDGES: [f64; 17] = [
+    55.0, 90.0, 145.0, 230.0, 360.0, 560.0, 860.0, 1300.0,
+    1950.0, 2900.0, 4200.0, 6000.0, 8400.0, 11400.0, 14800.0, 17800.0, 20500.0,
+]
+priv const FV_MAX_STR_MODES: u64 = 280
+priv const FV_KNOCK_MODES: u64 = 24
+
+priv fn fv_out(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; std.sys.Stdio.write_out("\n")? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("piano_fit: stdout error")
+    }
+}
+priv fn fv_err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("piano_fit: ${s}") }
+priv fn fv_f(x: f64, d: u32) -> str { sounds.fmt_fixed(x.to_f32(), d) }
+priv fn fv_db(p: f64) -> f64 { 10.0 * std.f64.log10(std.num.max(p, 1.0e-30)) }
+
+priv struct FvKeyGroup { midi: u8, vels: Vec<f32> = [], paths: Vec<str> = [] }
+priv struct FvSpec { mag: Vec<f32>, bin: f64 }
+
+priv fn fv_knot_of(vel: f32) -> u64 {
+    if vel < 0.42 { 0 } else if vel < 0.76 { 1 } else { 2 }
+}
+
+priv fn fv_load_train(manifest: str) -> Option<Vec<sounds_labs.piano_fit_export.FvRow>> needs { std.sys.Fs, std.sys.Stdio } {
+    if sounds_labs.piano_fit_export.is_sealed_name(manifest) {
+        fv_err("refusing sealed/bench manifest '${manifest}'")
+        return .None
+    }
+    let text = std.sys.Fs.read_text(manifest) catch {
+        std.sys.IoError { .. } => { fv_err("cannot read '${manifest}'"); return .None }
+        std.Malformed { .. } => { fv_err("bad UTF-8 in '${manifest}'"); return .None }
+    }
+    let parsed = sounds_labs.piano_fit_export.parse_train_manifest(manifest, text)
+    if !parsed.err.is_empty() { fv_err("${manifest}: ${parsed.err}"); return .None }
+    .Some(parsed.rows)
+}
+
+priv fn fv_group_keys(rows: [sounds_labs.piano_fit_export.FvRow]) -> Vec<FvKeyGroup> {
+    let out: Vec<FvKeyGroup> = []
+    for r in rows {
+        if r.midi < 21 || r.midi > 108 { continue }
+        let at = out.len()
+        for i in 0..out.len() { if out[i].midi == r.midi { at = i; break } }
+        if at == out.len() { out.push(FvKeyGroup { midi: r.midi }) }
+        out[at].vels.push(r.vel)
+        out[at].paths.push(r.path.clone())
+        let k = out[at].vels.len() - 1
+        while k > 0 && out[at].vels[k - 1] > out[at].vels[k] {
+            out[at].vels.swap(k - 1, k); out[at].paths.swap(k - 1, k); k -= 1
+        }
+    }
+    out.sort_by { a, b => if a.midi < b.midi { .Less } else if a.midi > b.midi { .Greater } else { .Equal } }
+    out
+}
+
+/// Stereo-RMS Hann spectrum (zero-padded to `plan.n`) so out-of-phase partials never cancel.
+priv fn fv_stereo_spec(plan: sounds.FftPlan, x: [f32], frames: u64, start: u64, win_len: u64) -> FvSpec {
+    let n = plan.n
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let avail = if frames > start { frames - start } else { 0 }
+    let take = std.num.min(std.num.min(n, win_len), avail)
+    let step = std.f64.TAU / std.num.max(1u64, take).to_f64()
+    for i in 0..take {
+        let w = (0.5 - 0.5 * std.f64.cos(i.to_f64() * step)).to_f32()
+        re[i] = x[2 * (start + i)] * w
+        im[i] = x[2 * (start + i) + 1] * w
+    }
+    plan.exec(mut re, mut im)
+    let mag: Vec<f32> = Vec.with_capacity(n / 2)
+    mag.push(1.0e-12)
+    for k in 1..(n / 2) {
+        let lr = 0.5 * (re[k] + re[n - k]); let li = 0.5 * (im[k] - im[n - k])
+        let rr = 0.5 * (im[k] + im[n - k]); let ri = 0.5 * (re[n - k] - re[k])
+        mag.push(std.f32.sqrt(0.5 * (lr * lr + li * li + rr * rr + ri * ri)) + 1.0e-12)
+    }
+    FvSpec { mag, bin: sounds.SR_F64 / n.to_f64() }
+}
+
+priv fn fv_peak(s: FvSpec, lo: f64, hi: f64) -> (f64, f32) {
+    let top = s.mag.len() - 2
+    let a = std.num.clamp((lo / s.bin).to_u64(), 1u64, top)
+    let b = std.num.clamp((hi / s.bin + 1.0).to_u64(), a, top)
+    let best = a
+    for k in a..=b { if s.mag[k] > s.mag[best] { best = k } }
+    let y0 = std.f64.ln(s.mag[best - 1].to_f64())
+    let y1 = std.f64.ln(s.mag[best].to_f64())
+    let y2 = std.f64.ln(s.mag[best + 1].to_f64())
+    let den = y0 - 2.0 * y1 + y2
+    let d = if den < -1.0e-9 { sounds.clamp_f64(0.5 * (y0 - y2) / den, -0.5, 0.5) } else { 0.0 }
+    ((best.to_f64() + d) * s.bin, s.mag[best])
+}
+
+priv fn fv_gap(s: FvSpec, hz: f64, spacing: f64) -> f32 {
+    let sum: f32 = 0.0; let cnt: f32 = 0.0
+    for side in 0..2 {
+        let c = if side == 0 { hz - 0.5 * spacing } else { hz + 0.5 * spacing }
+        let half = std.num.max(2.0, 0.12 * spacing / s.bin)
+        let a = std.num.max(1.0, c / s.bin - half).to_u64()
+        let b = std.num.min((c / s.bin + half).to_u64(), s.mag.len() - 1)
+        if a <= b { for k in a..=b { sum += s.mag[k]; cnt += 1.0 } }
+    }
+    sum / std.num.max(cnt, 1.0) + 1.0e-12
+}
+
+/// Tonal-rejecting broadband mean-square power per channel in 16 log-spaced bands.
+/// Uses `median / ln(2)` (exact for exponential/Gaussian noise bin power) to ignore leftover
+/// sinusoidal partial spikes while preserving true broadband hammer-felt & string residual.
+priv fn fv_band_noise_ms(plan: sounds.FftPlan, x: [f32], frames: u64, start: u64, len: u64, use_med: bool) -> [f64; 16] {
+    let out: [f64; 16] = [1.0e-20; 16]
+    if start >= frames || len < 64 { return out }
+    let n = plan.n
+    let take = std.num.min(std.num.min(n, len), frames - start)
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let wsq: f64 = 0.0
+    let step = std.f64.TAU / take.to_f64()
+    for i in 0..take {
+        let w = 0.5 - 0.5 * std.f64.cos(i.to_f64() * step)
+        wsq += w * w
+        let wf = w.to_f32()
+        re[i] = x[2 * (start + i)] * wf
+        im[i] = x[2 * (start + i) + 1] * wf
+    }
+    plan.exec(mut re, mut im)
+    let norm = 1.0 / (n.to_f64() * std.num.max(wsq, 1.0))
+    let bin = sounds.SR_F64 / n.to_f64()
+    let bins: Vec<f64> = []
+    for b in 0..FV_BANDS {
+        let ka = std.num.max(1u64, (FV_EDGES[b] / bin).to_u64())
+        let kb = std.num.min(n / 2 - 1, (FV_EDGES[b + 1] / bin).to_u64())
+        if kb <= ka { continue }
+        bins.clear()
+        let sum: f64 = 0.0
+        for k in ka..kb {
+            let pk = 0.5 * (re[k] * re[k] + im[k] * im[k] + re[n - k] * re[n - k] + im[n - k] * im[n - k]).to_f64()
+            sum += pk
+            if use_med { bins.push(pk) }
+        }
+        let p = if use_med && bins.len() >= 6 {
+            bins.sort_by { a, c => if a < c { .Less } else if a > c { .Greater } else { .Equal } }
+            // 2-channel sum of 2 exponential RVs is Gamma(2), p30/mean = 1.097/2 = 0.5485.
+            let med = bins[(bins.len() * 3) / 10] / 0.5485
+            std.num.min(sum, med * bins.len().to_f64())
+        } else {
+            sum * (if use_med { 0.35 } else { 1.0 })
+        }
+        out[b] = std.num.max(p * norm, 1.0e-20)
+    }
+    out
+}
+
+/// 12%->80% envelope rise time (ms) in 3 bands, clamped to physical hammer-contact bounds.
+priv fn fv_rise_of(e: [f64], max_h: u64) -> f64 {
+    let lim = std.num.min(e.len(), max_h)
+    let pk: f64 = 1.0e-12; let pki: u64 = 0
+    for i in 0..lim { if e[i] > pk { pk = e[i]; pki = i } }
+    let i10: u64 = 0; let i80: u64 = pki
+    for i in 0..=pki { if e[i] >= 0.12 * pk { i10 = i; break } }
+    for i in i10..=pki { if e[i] >= 0.80 * pk { i80 = i; break } }
+    std.num.max(0.25, (i80 - i10).to_f64() * 0.25)
+}
+
+priv fn fv_band_rise_ms(x: [f32], frames: u64, on: u64) -> [f64; 3] {
+    let from = if on > 48 { on - 48 } else { 0 }
+    let len = std.num.min(1920u64, frames - from)
+    let hop: u64 = 12
+    let nh = len / hop
+    if nh < 8 { return [2.5, 1.5, 0.9] }
+    let a_lo = 1.0 - std.f64.exp(-std.f64.TAU * 600.0 / sounds.SR_F64)
+    let a_hi = 1.0 - std.f64.exp(-std.f64.TAU * 2400.0 / sounds.SR_F64)
+    let lp1l: f64 = 0.0; let lp1r: f64 = 0.0; let lp2l: f64 = 0.0; let lp2r: f64 = 0.0
+    let e0: Vec<f64> = Vec.filled(nh, 0.0)
+    let e1: Vec<f64> = Vec.filled(nh, 0.0)
+    let e2: Vec<f64> = Vec.filled(nh, 0.0)
+    for h in 0..nh {
+        let s0: f64 = 0.0; let s1: f64 = 0.0; let s2: f64 = 0.0
+        for j in 0..hop {
+            let idx = 2 * (from + h * hop + j)
+            let l = x[idx].to_f64(); let r = x[idx + 1].to_f64()
+            lp1l += a_lo * (l - lp1l); lp1r += a_lo * (r - lp1r)
+            lp2l += a_hi * (l - lp2l); lp2r += a_hi * (r - lp2r)
+            let ml = lp2l - lp1l; let mr = lp2r - lp1r
+            let hl = l - lp2l; let hr = r - lp2r
+            s0 += lp1l * lp1l + lp1r * lp1r; s1 += ml * ml + mr * mr; s2 += hl * hl + hr * hr
+        }
+        e0[h] = std.f64.sqrt(s0); e1[h] = std.f64.sqrt(s1); e2[h] = std.f64.sqrt(s2)
+    }
+    [fv_rise_of(e0.view_of(), 56), fv_rise_of(e1.view_of(), 36), fv_rise_of(e2.view_of(), 24)]
+}
+
+/// Fast 1-mode complex damped-sinusoid fit for high-frequency partials (`>= 8 kHz`), using
+/// Hann-windowed baseband demodulation (via `piano_modefit.demodulate`, >100 dB LF sidelobe
+/// rejection, zero rectangular-window leakage from strong fundamentals!) and searching
+/// `sigma` up to `420/s` (`T60 = 16 ms`).
+priv fn fv_fit_fast_hf(layer: [sounds.AudioBuffer], on: [u64], hz: f64, sp: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let win_s = sounds.clamp_f64(3.4 / std.num.max(sp, 60.0), 0.004, 0.032)
+    let bb = sounds_labs.piano_modefit.demodulate(layer, on, hz, win_s, 0.0005, 0.55)
+    let nh = bb.t.len()
+    if nh < 4 { return (hz, 120.0, 0.0, 0.0, 0.0, 0.0) }
+    // Estimate peak early amplitude (for a strict back-projection sanity cap).
+    let early_pk: f64 = 0.0
+    for j in 0..std.num.min(4u64, nh) {
+        let mr = bb.y[j * 4]; let mi = bb.y[j * 4 + 1]
+        let sr_ = bb.y[j * 4 + 2]; let si = bb.y[j * 4 + 3]
+        let p = std.f64.sqrt(mr * mr + mi * mi + sr_ * sr_ + si * si)
+        if p > early_pk { early_pk = p }
+    }
+    if early_pk < 1.0e-8 { return (hz, 120.0, 0.0, 0.0, 0.0, 0.0) }
+    let sigmas: [f64; 12] = [3.0, 6.0, 11.0, 20.0, 34.0, 55.0, 85.0, 125.0, 175.0, 240.0, 320.0, 420.0]
+    let df_span = std.num.min(std.num.max(8.0, hz * 0.0010), 0.18 * sp)
+    let best_sc: f64 = -1.0
+    let best_sg: f64 = 60.0
+    let best_hz: f64 = hz
+    let best_a: [f64; 4] = [0.0; 4]
+    for fi in 0..9 {
+        let df = (fi.to_f64() - 4.0) / 4.0 * df_span
+        let om = std.f64.TAU * df
+        for sg in sigmas {
+            let mr: f64 = 0.0; let mi: f64 = 0.0; let sr_: f64 = 0.0; let si: f64 = 0.0
+            let den: f64 = 0.0
+            for j in 0..nh {
+                let t = bb.t[j]
+                let e = std.f64.exp(-sg * t)
+                if e < 1.0e-4 { break }
+                let br = e * std.f64.cos(om * t); let bi = e * std.f64.sin(om * t)
+                let w = bb.w[j]
+                let y0 = bb.y[j * 4]; let y1 = bb.y[j * 4 + 1]
+                let y2 = bb.y[j * 4 + 2]; let y3 = bb.y[j * 4 + 3]
+                mr += w * (br * y0 + bi * y1); mi += w * (br * y1 - bi * y0)
+                sr_ += w * (br * y2 + bi * y3); si += w * (br * y3 - bi * y2)
+                den += w * e * e
+            }
+            if den < 1.0e-18 { continue }
+            let sc = (mr * mr + mi * mi + sr_ * sr_ + si * si) / den
+            if sc > best_sc {
+                best_sc = sc; best_sg = sg; best_hz = hz + df
+                best_a = [mr / den, mi / den, sr_ / den, si / den]
+            }
+        }
+    }
+    // Cap back-projected t=0 amplitude to at most 2.4x the measured first-hop Hann amplitude.
+    let amp = std.f64.sqrt(best_a[0] * best_a[0] + best_a[1] * best_a[1] + best_a[2] * best_a[2] + best_a[3] * best_a[3])
+    let cap = 2.4 * early_pk
+    let g = if amp > cap && amp > 1.0e-12 { cap / amp } else { 1.0 }
+    let mr = best_a[0] * g; let mi = best_a[1] * g; let sr_ = best_a[2] * g; let si = best_a[3] * g
+    (best_hz, best_sg * 8.6858896, mr + sr_, mi + si, mr - sr_, mi - si)
+}
+
+priv struct FvPart {
+    n: u64
+    hz: f64
+    cents: f64
+    snr: f64
+    ref_l: u64
+    modes: Vec<sounds_labs.piano_fit_export.FvMode> = []
+}
+
+priv struct FvPlans {
+    pm: sounds_labs.piano_metrics.PartialPlans
+    p_big: sounds.FftPlan
+    p_med: sounds.FftPlan
+    p_sh: sounds.FftPlan
+    p_knk: sounds.FftPlan
+}
+
+priv fn fv_slice(b: sounds.AudioBuffer, from: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let avail = if b.frames() > from { b.frames() - from } else { 0 }
+    for i in 0..std.num.min(frames, avail) {
+        out[2 * i] = b.samples[2 * (from + i)]
+        out[2 * i + 1] = b.samples[2 * (from + i) + 1]
+    }
+    out
+}
+
+priv fn fv_find_partial(
+    s_tiny: FvSpec, s_sh: FvSpec, s_med: FvSpec, s_big: FvSpec, pred: f64, sp: f64, reach: f64,
+) -> (f64, f64) {
+    let tol = std.num.max(8.0, std.num.min(reach * sp, pred * 0.0045))
+    let best_hz = pred; let best_snr: f64 = -10.0
+    if sp > 220.0 && pred > 2500.0 {
+        let (h, m) = fv_peak(s_tiny, pred - tol, pred + tol)
+        let snr = 20.0 * std.f64.log10((m / fv_gap(s_tiny, h, sp)).to_f64())
+        if snr > best_snr { best_snr = snr; best_hz = h }
+    }
+    if sp > 45.0 && pred > 800.0 {
+        let (h, m) = fv_peak(s_sh, pred - tol, pred + tol)
+        let snr = 20.0 * std.f64.log10((m / fv_gap(s_sh, h, sp)).to_f64())
+        if snr > best_snr { best_snr = snr; best_hz = h }
+    }
+    if pred < 18500.0 {
+        let (h, m) = fv_peak(s_med, pred - tol, pred + tol)
+        let snr = 20.0 * std.f64.log10((m / fv_gap(s_med, h, sp)).to_f64())
+        if snr > best_snr { best_snr = snr; best_hz = h }
+    }
+    if pred < 5000.0 {
+        let (h, m) = fv_peak(s_big, pred - tol, pred + tol)
+        let snr = 20.0 * std.f64.log10((m / fv_gap(s_big, h, sp)).to_f64())
+        if snr > best_snr { best_snr = snr; best_hz = h }
+    }
+    (best_hz, best_snr)
+}
+
+/// Measures relative partial level (dB) of layer `l` vs `ref_l` using early demodulated energy above local gap.
+priv fn fv_partial_offset(
+    layers: [sounds.AudioBuffer], on: [u64], hz: f64, sp: f64, ref_l: u64, l: u64,
+) -> Option<f64> {
+    if l == ref_l { return .Some(0.0) }
+    let win_s = sounds.clamp_f64(3.6 / std.num.max(sp, 25.0), 0.004, 0.120)
+    let max_s = if hz > 8000.0 { 0.25 } else if hz > 3500.0 { 0.70 } else { 1.5 }
+    let skip_s = if hz > 6000.0 { 0.0008 } else { 0.0025 }
+    let s = sounds_labs.piano_modefit.demodulate(layers, on, hz, win_s, skip_s, max_s)
+    let g = sounds_labs.piano_modefit.demodulate(layers, on, hz + 0.45 * sp, win_s, skip_s, max_s)
+    let sum: f64 = 0.0; let sw: f64 = 0.0; let all: f64 = 0.0
+    for j in 0..s.t.len() {
+        let pl: f64 = 0.0; let pr: f64 = 0.0; let gl: f64 = 0.0; let gr: f64 = 0.0
+        for z in 0..4 {
+            let x = s.y[(j * s.signals + 2 * l) * 2 + z]
+            let y = s.y[(j * s.signals + 2 * ref_l) * 2 + z]
+            let q = g.y[(j * s.signals + 2 * l) * 2 + z]
+            let h = g.y[(j * s.signals + 2 * ref_l) * 2 + z]
+            pl += x * x; pr += y * y; gl += q * q; gr += h * h
+        }
+        let w = (if j == 0 { 0.004 } else { s.t[j] - s.t[j - 1] }) / (s.t[j] + 0.04)
+        all += w
+        if pl > 4.5 * gl && pr > 4.5 * gr { sum += w * fv_db(pl / pr); sw += w }
+    }
+    if sw > 0.10 * all && all > 0.0 { .Some(sum / sw) } else { .None }
+}
+
+priv fn fv_fit_key(
+    pl: FvPlans, midi: u8, vels: [f32], layers: [sounds.AudioBuffer],
+) -> sounds_labs.piano_fit_export.FvKeyRec {
+    let nl = layers.len()
+    let on: Vec<u64> = []
+    let knots: Vec<u64> = []
+    let has_layer: [bool; 3] = [false; 3]
+    for l in 0..nl {
+        on.push(sounds_labs.piano_metrics.strike_onset(layers[l].samples.view_of(), layers[l].frames(), midi))
+        let k = fv_knot_of(vels[l])
+        knots.push(k); has_layer[k] = true
+    }
+    // Reference layer: prefer mf (knot 1), else loudest.
+    let top = nl - 1
+    let ref_l = top
+    for l in 0..nl { if knots[l] == 1 { ref_l = l } }
+    // Tuning from loudest 1-2 layers, sliced at strike_onset (avoids pre-onset silence/rumble on A0).
+    let ts_top = fv_slice(layers[top], on[top], 72000)
+    let (f0, bb) = sounds_labs.piano_metrics.note_tuning(pl.pm, ts_top.view_of(), 72000, midi, true)
+    if nl > 1 && knots[top - 1] >= 1 {
+        let ts2 = fv_slice(layers[top - 1], on[top - 1], 72000)
+        let (f2, b2) = sounds_labs.piano_metrics.note_tuning(pl.pm, ts2.view_of(), 72000, midi, true)
+        let c = 1200.0 * std.f64.log2(f2 * std.f64.sqrt(1.0 + b2) / (f0 * std.f64.sqrt(1.0 + bb)))
+        if c.abs() < 8.0 { f0 = 0.5 * (f0 + f2); bb = std.f64.sqrt(bb * b2) }
+    }
+    // Clamp extreme tuning/inharmonicity outliers on very low/high keys against Steinway B priors.
+    let et_k = 440.0 * std.f64.pow(2.0, (midi.to_f64() - 69.0) / 12.0)
+    let lb_prior = if midi < 36 { -3.42 - 0.032 * (midi.to_f64() - 21.0) }
+        else if midi < 48 { -3.90 }
+        else { -3.90 + 0.037 * (midi.to_f64() - 48.0) }
+    bb = std.f64.pow(10.0, sounds.clamp_f64(std.f64.log10(std.num.max(bb, 1.0e-6)), lb_prior - 0.22, lb_prior + 0.22))
+    let f1_c = 1200.0 * std.f64.log2(f0 * std.f64.sqrt(1.0 + bb) / et_k)
+    let c_lo = if midi <= 24 { -34.0 } else if midi < 85 { -22.0 } else { -4.0 }
+    let c_hi = if midi <= 24 { -10.0 } else if midi < 85 { 14.0 } else { 58.0 }
+    if f1_c < c_lo || f1_c > c_hi {
+        let fb_c = if midi <= 24 { -26.0 + 3.5 * (midi.to_f64() - 21.0) } else { sounds.clamp_f64(f1_c, c_lo, c_hi) }
+        f0 = et_k * std.f64.pow(2.0, fb_c / 1200.0) / std.f64.sqrt(1.0 + bb)
+    }
+    // Precompute stereo-RMS spectra for ref_l and top.
+    let rt = fv_stereo_spec(pl.p_sh, layers[ref_l].samples.view_of(), layers[ref_l].frames(), on[ref_l] + 12, 1024)
+    let rs = fv_stereo_spec(pl.p_sh, layers[ref_l].samples.view_of(), layers[ref_l].frames(), on[ref_l] + 24, 4096)
+    let rm = fv_stereo_spec(pl.p_med, layers[ref_l].samples.view_of(), layers[ref_l].frames(), on[ref_l] + 192, 16384)
+    let rb = fv_stereo_spec(pl.p_big, layers[ref_l].samples.view_of(), layers[ref_l].frames(), on[ref_l] + 960, 65536)
+    let tt = if top == ref_l { rt.clone() } else { fv_stereo_spec(pl.p_sh, layers[top].samples.view_of(), layers[top].frames(), on[top] + 12, 1024) }
+    let ts = if top == ref_l { rs.clone() } else { fv_stereo_spec(pl.p_sh, layers[top].samples.view_of(), layers[top].frames(), on[top] + 24, 4096) }
+    let tm = if top == ref_l { rm.clone() } else { fv_stereo_spec(pl.p_med, layers[top].samples.view_of(), layers[top].frames(), on[top] + 192, 16384) }
+    let tb = if top == ref_l { rb.clone() } else { fv_stereo_spec(pl.p_big, layers[top].samples.view_of(), layers[top].frames(), on[top] + 960, 65536) }
+
+    let max_p: u64 = if midi < 36 { 150 } else if midi < 52 { 120 } else { 96 }
+    let scr = sounds_labs.piano_modefit.ModeScratch.new()
+    let parts: Vec<FvPart> = []
+    let off_tr: f64 = 0.0; let lean: f64 = 0.0
+    for n in 1..=max_p {
+        let law = sounds.inharmonic_hz(f0, n, bb)
+        let sp = if n == 1 { f0 } else { law - sounds.inharmonic_hz(f0, n - 1, bb) }
+        let pred = law + (off_tr + lean) * f0
+        if pred > 19800.0 || law > 20000.0 { break }
+        let (hr, sr) = fv_find_partial(rt, rs, rm, rb, pred, sp, 0.22)
+        let (ht, st) = if top == ref_l { (hr, sr) } else { fv_find_partial(tt, ts, tm, tb, pred, sp, 0.22) }
+        let use_top = top != ref_l && (sr < 20.0 && st > sr + 4.5)
+        let hz = if use_top { ht } else { hr }
+        let snr = if use_top { st } else { sr }
+        let src_l = if use_top { top } else { ref_l }
+        let gate = if pred < 4500.0 { 8.0 } else if pred < 10000.0 { 8.8 } else { 9.2 }
+        if snr > 15.0 && n > 3 && pred < 12000.0 {
+            let step = (hz - law) / f0 - off_tr
+            if step.abs() < 0.25 {
+                lean = 0.78 * lean + 0.22 * step
+                off_tr += 0.55 * (step - lean) + lean
+            }
+        } else {
+            off_tr += lean * 0.5
+        }
+        if snr < gate { continue }
+        let cents = 1200.0 * std.f64.log2(hz / law)
+        if cents.abs() > 280.0 { continue }
+        let fp = FvPart { n, hz, cents, snr, ref_l: src_l }
+        if hz >= 8500.0 && midi < 88 {
+            let (fh, dec, lr, li, rr, ri) = fv_fit_fast_hf(layers[src_l..(src_l + 1)], on[src_l..(src_l + 1)], hz, sp)
+            let fc = 1200.0 * std.f64.log2(fh / law)
+            let pk = lr * lr + li * li + rr * rr + ri * ri
+            if pk > 1.0e-14 && fc.abs() < 300.0 {
+                let m = sounds_labs.piano_fit_export.FvMode {
+                    n, cents: fc, hz: fh, decay: sounds.clamp_f64(dec, 4.0, 4200.0),
+                    l_re: lr, l_im: li, r_re: rr, r_im: ri, ref_knot: knots[src_l],
+                }
+                fp.modes.push(m)
+            }
+        } else {
+            let max_m: u64 = if hz < 4500.0 && n <= 24 { 3 } else if hz < 9500.0 && n <= 64 { 2 } else { 1 }
+            let win_s = if hz > 4500.0 { sounds.clamp_f64(3.4 / sp, 0.004, 0.055) } else { sounds.clamp_f64(4.1 / f0, 0.008, 0.140) }
+            let max_s = if hz > 8000.0 { 0.8 } else if hz > 4000.0 { 2.0 } else if midi < 60 { 7.0 } else if midi < 84 { 5.0 } else { 3.0 }
+            let skip_s = if hz > 5000.0 { 0.001 } else { 0.0025 }
+            let bb_d = sounds_labs.piano_modefit.demodulate(layers[src_l..(src_l + 1)], on[src_l..(src_l + 1)], hz, win_s, skip_s, max_s)
+            if bb_d.t.len() >= 6 {
+                let ms = sounds_labs.piano_modefit.fit_modes(bb_d, max_m, mut scr)
+                let am = sounds_labs.piano_modefit.mode_amps(bb_d, ms, 0, mut scr)
+                let as_ = sounds_labs.piano_modefit.mode_amps(bb_d, ms, 1, mut scr)
+                for k in 0..ms.count {
+                    let mr = am[2 * k]; let mi = am[2 * k + 1]
+                    let sr_ = as_[2 * k]; let si = as_[2 * k + 1]
+                    let mhz = hz + ms.lam[2 * k + 1] / std.f64.TAU
+                    let dec = 8.6858896 * std.f64.exp(ms.lam[2 * k])
+                    let mc = 1200.0 * std.f64.log2(mhz / law)
+                    if mhz > 20.0 && mhz < 20200.0 && mc.abs() < 310.0 {
+                        fp.modes.push(sounds_labs.piano_fit_export.FvMode {
+                            n, cents: mc, hz: mhz, decay: sounds.clamp_f64(dec, 0.08, 4500.0),
+                            l_re: mr + sr_, l_im: mi + si, r_re: mr - sr_, r_im: mi - si, ref_knot: knots[src_l],
+                        })
+                    }
+                }
+            }
+        }
+        if !fp.modes.is_empty() {
+            // Measure relative dB offset for every present layer.
+            let offs: [f64; 3] = [0.0; 3]; let h: [bool; 3] = [false; 3]
+            h[knots[src_l]] = true
+            for l in 0..nl {
+                if l == src_l { continue }
+                if fv_partial_offset(layers, on.view_of(), hz, sp, src_l, l) is .Some(d) {
+                    offs[knots[l]] = sounds.clamp_f64(d, -55.0, 55.0)
+                    h[knots[l]] = true
+                }
+            }
+            for k in 0..fp.modes.len() { fp.modes[k].off = offs; fp.modes[k].has = h }
+            parts.push(fp)
+        }
+    }
+    // Fill within-key missing layer offsets for quiet high partials from audible neighbors of the same key.
+    for l in 0..nl {
+        let kz = knots[l]
+        for i in 0..parts.len() {
+            if parts[i].modes[0].has[kz] { continue }
+            let rk = parts[i].modes[0].ref_knot
+            let num: f64 = 0.0; let den: f64 = 0.0
+            for j in 0..parts.len() {
+                let mj = parts[j].modes[0]
+                if !mj.has[kz] || mj.ref_knot != rk { continue }
+                let d = std.f64.log2(parts[j].hz / parts[i].hz)
+                let w = std.f64.exp(-4.0 * d * d)
+                num += w * mj.off[kz]; den += w
+            }
+            if den > 0.08 {
+                let est = num / den - (if kz < rk { 3.0 } else { 0.0 })
+                for k in 0..parts[i].modes.len() {
+                    parts[i].modes[k].off[kz] = sounds.clamp_f64(est, -55.0, 55.0)
+                    parts[i].modes[k].has[kz] = true
+                }
+            }
+        }
+    }
+    // Measure crisp physical onset ramps (12%->80% envelope, clamped to real hammer-contact bounds).
+    let u_key = sounds.clamp_f64((midi.to_f64() - 21.0) / 87.0, 0.0, 1.0)
+    let def_ms: [f64; 3] = [4.5 - 2.6 * u_key, 2.2 - 1.2 * u_key, 1.3 - 0.7 * u_key]
+    let lo_ms: [f64; 3] = [0.8, 0.45, 0.30]
+    let hi_ms: [f64; 3] = [7.5 - 3.5 * u_key, 3.8 - 1.4 * u_key, 2.6 - 1.0 * u_key]
+    let ramps: [f64; 9] = [0.0; 9]
+    let r_has: [bool; 3] = [false; 3]
+    let r_val: [[f64; 3]; 3] = [def_ms; 3]
+    for l in 0..nl {
+        let kz = knots[l]
+        let rm_ = fv_band_rise_ms(layers[l].samples.view_of(), layers[l].frames(), on[l])
+        for c in 0..3 {
+            // Blend 50% measured with physical hammer-contact curve to avoid noise-spike outliers.
+            let m_c = sounds.clamp_f64(0.55 * rm_[c] + 0.45 * def_ms[c], lo_ms[c], hi_ms[c])
+            r_val[kz][c] = m_c
+        }
+        r_has[kz] = true
+    }
+    for c in 0..3 {
+        let mid = if r_has[1] { r_val[1][c] } else if r_has[2] { r_val[2][c] * 1.22 } else { def_ms[c] }
+        let sft = if r_has[0] { std.num.max(r_val[0][c], mid * 0.95) } else { std.num.min(hi_ms[c] * 1.15, mid * 1.35) }
+        let hrd = if r_has[2] { std.num.min(r_val[2][c], mid * 1.05) } else { std.num.max(lo_ms[c], mid * 0.72) }
+        ramps[c * 3] = std.f64.log2(sft * 48.0)
+        ramps[c * 3 + 1] = std.f64.log2(mid * 48.0)
+        ramps[c * 3 + 2] = std.f64.log2(hrd * 48.0)
+    }
+
+    // Collect string modes (cap at FV_MAX_STR_MODES, keeping strongest + HF).
+    let strings: Vec<sounds_labs.piano_fit_export.FvMode> = []
+    for p in parts { for m in p.modes { strings.push(m.clone()) } }
+    if strings.len() > FV_MAX_STR_MODES {
+        strings.sort_by { a, c =>
+            let sa = a.peak_db() + (if a.n <= 24 { 20.0 } else if a.hz > 8000.0 { 12.0 } else { 0.0 })
+            let sc = c.peak_db() + (if c.n <= 24 { 20.0 } else if c.hz > 8000.0 { 12.0 } else { 0.0 })
+            if sa > sc { .Less } else if sa < sc { .Greater } else { .Equal }
+        }
+        strings.truncate(FV_MAX_STR_MODES)
+        strings.sort_by { a, c => if a.n < c.n { .Less } else if a.n > c.n { .Greater } else { .Equal } }
+    }
+
+    // Build residual of ref_l and top (first 0.5 s = 24000 frames) for knock + 16-band STN noise.
+    let rlen: u64 = 24000
+    let res_all: Vec<Vec<f32>> = []
+    for l in 0..nl {
+        let kz = knots[l]
+        let t = fv_slice(layers[l], on[l], rlen)
+        let syn: Vec<f32> = Vec.filled(rlen * 2, 0.0)
+        for m in strings {
+            if m.ref_knot != kz { continue } // only subtract exact phase-matched modes of this layer
+            let cl: u64 = if m.hz < 600.0 { 0 } else if m.hz < 2400.0 { 1 } else { 2 }
+            let rp = std.f64.pow(2.0, ramps[cl * 3 + kz]).to_u64()
+            let mr = 0.5 * (m.l_re + m.r_re); let mi = 0.5 * (m.l_im + m.r_im)
+            let sr_ = 0.5 * (m.l_re - m.r_re); let si = 0.5 * (m.l_im - m.r_im)
+            sounds_labs.piano_calibrate.add_mode(mut syn, 0, m.hz, m.decay * 0.11512925464970229, mr, mi, sr_, si, rp)
+        }
+        for i in 0..t.len() { t[i] = t[i] - syn[i] }
+        res_all.push(t)
+    }
+    // Extract 24 knock modes (wood thump + body + crisp attack pings up to 15 kHz) from ref_l residual.
+    let high = f0 > 400.0
+    let low_hz = sounds.clamp_f64(f0 * 0.62, 90.0, 900.0)
+    let thump: u64 = if high { 6 } else { 4 }
+    let mid_k: u64 = if high { 8 } else { 8 }
+    let hi_k: u64 = 6
+    let air_k: u64 = FV_KNOCK_MODES - thump - mid_k - hi_k
+    let tiers: [sounds_labs.piano_knock.KnockTier; 4] = [
+        sounds_labs.piano_knock.KnockTier { count: thump, lo: 68.0, hi: 260.0, t60: 0.24, t60_min: 0.024 },
+        sounds_labs.piano_knock.KnockTier { count: mid_k, lo: if high { 240.0 } else { 140.0 }, hi: std.num.max(low_hz, 1400.0), t60: 0.20, t60_min: 0.018 },
+        sounds_labs.piano_knock.KnockTier { count: hi_k, lo: 1400.0, hi: 4200.0, t60: 0.10, t60_min: 0.015 },
+        sounds_labs.piano_knock.KnockTier { count: air_k, lo: 4200.0, hi: 15000.0, t60: 0.06, t60_min: 0.012 },
+    ]
+    let str_pk: f64 = -80.0
+    for m in strings { if m.ref_knot == knots[ref_l] { str_pk = std.num.max(str_pk, m.peak_db()) } }
+    let km = sounds_labs.piano_knock.extract_knock(pl.p_knk, res_all[ref_l].view_of(), tiers)
+    let knocks: Vec<sounds_labs.piano_fit_export.FvMode> = []
+    for k in km {
+        let lr = k.mid_re + k.side_re; let li = k.mid_im + k.side_im
+        let rr = k.mid_re - k.side_re; let ri = k.mid_im - k.side_im
+        let kp = 10.0 * std.f64.log10(std.num.max(lr * lr + li * li, rr * rr + ri * ri) + 1.0e-20)
+        // Prevent early-phase string-subtraction leftovers from dominating as loud fake knock modes.
+        let cap_db = if k.hz < 0.72 * f0 { str_pk - 6.0 } else if k.hz < 4200.0 { str_pk - 10.0 } else { str_pk - 24.0 }
+        let kg = if kp > cap_db { std.f64.pow(10.0, (cap_db - kp) / 20.0) } else { 1.0 }
+        let m = sounds_labs.piano_fit_export.FvMode {
+            n: 0, cents: 0.0, hz: k.hz, decay: sounds.clamp_f64(k.sigma * 8.6858896, 20.0, 4800.0),
+            l_re: lr * kg, l_im: li * kg, r_re: rr * kg, r_im: ri * kg, ref_knot: knots[ref_l],
+        }
+        m.has[knots[ref_l]] = true
+        knocks.push(m)
+    }
+    // Subtract knock from ref_l residual for cleaner noise measurement.
+    let ksyn: Vec<f32> = Vec.filled(rlen * 2, 0.0)
+    for k in km { sounds_labs.piano_calibrate.add_mode(mut ksyn, 0, k.hz, k.sigma, k.mid_re, k.mid_im, k.side_re, k.side_im, 8) }
+    for i in 0..res_all[ref_l].len() { res_all[ref_l][i] -= ksyn[i] }
+
+    // 16-band tonal-rejecting STN broadband noise residual per present layer (floor-subtracted!).
+    let noise = sounds_labs.piano_fit_export.empty_noise_bands()
+    let ft_sum: [f64; 16] = [0.0; 16]; let st_sum: [f64; 16] = [0.0; 16]; let t_cnt: [f64; 16] = [0.0; 16]
+    for l in 0..nl {
+        let kz = knots[l]
+        let fr = layers[l].frames()
+        // UIowa WAVs fade out at the very end; read true stationary floor from pre-onset & 75% tail!
+        let fl_t_start = if fr > 48000 { (fr * 3) / 4 } else if fr > 16384 { fr - 16384 } else { 0 }
+        let fl_t = fv_band_noise_ms(pl.p_med, layers[l].samples.view_of(), fr, fl_t_start, 16384, true)
+        let fl_p = if on[l] > 2400 {
+            fv_band_noise_ms(pl.p_sh, layers[l].samples.view_of(), fr, 0, std.num.min(on[l] - 720, 4096u64), true)
+        } else { fl_t }
+        // Only ref_l has its full tonal bank subtracted; on other layers use the longer 1024/4096
+        // windows and attenuate slightly below 2 kHz so unsubtracted partials never inflate noise.
+        let is_ref = l == ref_l
+        let w0a = fv_band_noise_ms(pl.p_sh, res_all[l].view_of(), rlen, 0, 960, true)      // 0..20 ms
+        let w0b = fv_band_noise_ms(pl.p_sh, res_all[l].view_of(), rlen, 720, 1440, true)   // 15..45 ms
+        let w1 = fv_band_noise_ms(pl.p_sh, res_all[l].view_of(), rlen, 1680, 4096, true)   // 35..120 ms
+        let w2 = fv_band_noise_ms(pl.p_med, res_all[l].view_of(), rlen, 5760, 14400, true) // 120..420 ms
+        for b in 0..FV_BANDS {
+            let fl_b = std.num.max(fl_t[b], fl_p[b])
+            let fmul = if b >= 9 { 1.15 } else { 1.55 }
+            let gmul = if b >= 9 { 1.35 } else { 2.05 }
+            let floor = fmul * fl_b
+            let p0a = if w0a[b] > gmul * fl_b { w0a[b] - floor } else { 0.0 }
+            let p0b = if w0b[b] > gmul * fl_b { w0b[b] - floor } else { 0.0 }
+            let p1 = if w1[b] > gmul * fl_b { w1[b] - floor } else { 0.0 }
+            let p2 = if w2[b] > gmul * fl_b { w2[b] - floor } else { 0.0 }
+            // Keep low-band (<360 Hz) stochastic noise gentle; wood thump lives in knock modes.
+            let lo_scale = (if b < 2 { 0.06 } else if b < 4 { 0.18 } else if b < 6 { 0.55 } else { 1.0 })
+                * (if !is_ref && b < 8 { 0.35 } else { 1.0 })
+            let st60 = if p1 > 1.0e-15 && p2 > 1.0e-15 && p1 > p2 * 1.15 {
+                let drop_db = fv_db(p1 / p2)
+                sounds.clamp_f64(60.0 * 192.0 / drop_db, 55.0, 750.0)
+            } else { 160.0 }
+            let slow_at_0 = p1 * std.f64.pow(10.0, std.num.min(60.0 * 55.0 / st60, 4.0) / 10.0) * lo_scale * (if b < 8 { 0.25 } else { 0.70 })
+            let p0 = std.num.max(p0a, 0.65 * p0b) * lo_scale
+            let fast_p = std.num.max(0.0, p0 - 0.65 * slow_at_0)
+            let ft60 = if p0a > 1.0e-15 && p0b > 1.0e-15 && p0a > p0b * 1.2 {
+                let drop_db = fv_db(p0a / p0b)
+                sounds.clamp_f64(60.0 * 12.5 / drop_db, 6.0, 65.0)
+            } else { 18.0 }
+            noise[b].fast_db[kz] = if fast_p > 1.0e-14 { fv_db(fast_p) } else { -140.0 }
+            noise[b].slow_db[kz] = if slow_at_0 > 1.0e-14 { fv_db(slow_at_0) } else { -140.0 }
+            noise[b].has[kz] = is_ref || b >= 8
+            let wt = if l == top { 1.5 } else { 1.0 }
+            ft_sum[b] += wt * ft60; st_sum[b] += wt * st60; t_cnt[b] += wt
+        }
+    }
+    for b in 0..FV_BANDS {
+        if t_cnt[b] > 0.0 {
+            noise[b].fast_t60_ms = ft_sum[b] / t_cnt[b]
+            noise[b].slow_t60_ms = st_sum[b] / t_cnt[b]
+        }
+    }
+    // Knock offsets across layers come from the smooth 2D string-delta law in complete_missing_layers
+    // (0.78*dpp / 0.85*dff), avoiding unsubtracted-partial spikes on non-reference layers.
+    sounds_labs.piano_fit_export.FvKeyRec {
+        midi, f0, b: bb, has_layer, ramps, strings, knocks, noise,
+    }
+}
+
+priv fn fv_cmd_fit(manifest: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(rows) = fv_load_train(manifest) else { return 1 }
+    let groups = fv_group_keys(rows.view_of())
+    if groups.is_empty() { fv_err("no train keys found"); return 1 }
+    fv_out("fitting ${groups.len()} train keys (${rows.len()} rows) in parallel batches of 8...")
+    let pl = FvPlans {
+        pm: sounds_labs.piano_metrics.PartialPlans.new(),
+        p_big: sounds.FftPlan.new(65536),
+        p_med: sounds.FftPlan.new(16384),
+        p_sh: sounds.FftPlan.new(4096),
+        p_knk: sounds.FftPlan.new(32768),
+    }
+    let recs: Vec<sounds_labs.piano_fit_export.FvKeyRec> = []
+    let pos: u64 = 0
+    while pos < groups.len() {
+        let end = std.num.min(pos + 8, groups.len())
+        let sets: Vec<Vec<sounds.AudioBuffer>> = []
+        let idx: Vec<u64> = []
+        for i in pos..end {
+            let bufs: Vec<sounds.AudioBuffer> = []
+            for p in groups[i].paths {
+                let b = sounds.io.read_wav(p) catch { e => { fv_err("read '${p}': ${e.detail}"); return 1 } }
+                bufs.push(b)
+            }
+            sets.push(bufs)
+            idx.push(i - pos)
+        }
+        let batch = std.tasks.par_map(idx.view_of()) { j =>
+            let g = groups[pos + j]
+            fv_fit_key(pl, g.midi, g.vels.view_of(), sets[j].view_of())
+        }
+        for r in batch {
+            let max_hz: f64 = 0.0; let max_n: u64 = 0
+            for m in r.strings { if m.hz > max_hz { max_hz = m.hz; max_n = m.n } }
+            fv_out("  m=${r.midi} str=${r.strings.len()} knk=${r.knocks.len()} max=${max_n}@${fv_f(max_hz, 0u32)}Hz logB=${fv_f(std.f64.log10(r.b), 2u32)} r_ms=${fv_f(std.f64.pow(2.0, r.ramps[1]) / 48.0, 1u32)}/${fv_f(std.f64.pow(2.0, r.ramps[4]) / 48.0, 1u32)}/${fv_f(std.f64.pow(2.0, r.ramps[7]) / 48.0, 1u32)}")
+            recs.push(r.clone())
+        }
+        pos = end
+    }
+    sounds_labs.piano_fit_export.complete_missing_layers(mut recs)
+    std.sys.Fs.make_dir_all(out_dir) catch { std.sys.IoError { .. } => { fv_err("mkdir '${out_dir}' failed"); return 1 } }
+    let parts = sounds_labs.piano_fit_export.export_v2_tables(recs.view_of(), out_dir)
+    if parts == 0 { return 1 }
+    let tot_s: u64 = 0; let tot_k: u64 = 0
+    for r in recs { tot_s += r.strings.len(); tot_k += r.knocks.len() }
+    fv_out("DONE: ${recs.len()} keys, ${tot_s} string + ${tot_k} knock = ${tot_s + tot_k} modes -> ${parts} files in ${out_dir}")
+    0
+}
+
+priv fn fv_cmd_trim_eval(in_p: str, midi: u8, dur_s: f64, out_p: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let b = sounds.io.read_wav(in_p) catch { e => { fv_err(e.detail); return 1 } }
+    let fr = b.frames()
+    let on = sounds_labs.piano_metrics.strike_onset(b.samples.view_of(), fr, midi)
+    let from = if on > 96 { on - 96 } else { 0 }
+    let want = std.num.min((dur_s * sounds.SR_F64 + 0.5).to_u64(), fr - from)
+    let out = sounds.AudioBuffer.silent(sounds.SR, want)
+    for i in 0..want {
+        let g = if i < 48 { i.to_f32() / 48.0 } else { 1.0 }
+        out.samples[2 * i] = b.samples[2 * (from + i)] * g
+        out.samples[2 * i + 1] = b.samples[2 * (from + i) + 1] * g
+    }
+    sounds.apply_tail_fade(mut out, 30.0)
+    sounds.io.write_wav(out_p, out) catch { e => { fv_err(e.detail); return 1 } }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "fit" { return fv_cmd_fit(args[1], args[2]) }
+        if args.len() == 5 && args[0] == "trim-eval" {
+            let m = sounds.clamp_f64(std.num.parse_f64(args[2]) ?? 60.0, 21.0, 108.0).to_u8()
+            let d = sounds.clamp_f64(std.num.parse_f64(args[3]) ?? 4.0, 0.2, 60.0)
+            return fv_cmd_trim_eval(args[1], m, d, args[4])
+        }
+        fv_err("usage: piano_fit fit <piano_steinway.tsv> <out_dir> | trim-eval <in.wav> <midi> <dur_s> <out.wav>")
+        1
+    }
+}

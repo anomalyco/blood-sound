@@ -1,0 +1,250 @@
+/// Background DSP worker queue backed by `std.sync.Channel` + `std.sync.Shared<Mutex<JqStats>>`,
+/// executed on a dedicated OS thread inside `std.tasks.PoolTasks`.
+namespace sounds_studio
+
+priv const JQ_MAX_WAITING: u32 = 16u32
+
+@derive(Copy, Eq, Show)
+priv struct JqStats {
+    running: u32 = 0u32
+    waiting: u32 = 0u32
+}
+
+@derive(Eq, Show)
+priv enum JqJob {
+    Ingest { project_id: str, take_id: str, auto_clean: bool }
+    Clean(CleanJob)
+    Mod(ModJob)
+    Analyze(AnalyzeJob)
+    Sketch(SketchJob)
+    Match(MatchJob)
+}
+
+@derive(Copy, Eq)
+priv enum JqPriority { AlwaysQueue, Bounded }
+
+/// Atomically reserves one waiting slot before mutating project state.
+priv fn jq_reserve(
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+    prio: JqPriority,
+) fails { StudioError } {
+    let accepted = stats.with_mutex({ mut st =>
+        if prio == .Bounded && st.waiting >= JQ_MAX_WAITING {
+            false
+        } else {
+            st.waiting = st.waiting + 1u32
+            true
+        }
+    })
+    if !accepted {
+        fail .Busy { detail: "job queue is full; retry shortly" }
+    }
+}
+
+/// Releases a slot previously acquired with `jq_reserve` when preparation or send fails.
+priv fn jq_release(stats: view std.sync.Shared<std.sync.Mutex<JqStats>>) {
+    stats.with_mutex({ mut st =>
+        if st.waiting > 0u32 { st.waiting = st.waiting - 1u32 }
+    })
+}
+
+/// Enqueues `job` using a slot already reserved by `jq_reserve`, releasing it if `ch` is closed.
+priv fn jq_send_reserved(
+    ch: std.sync.Channel<JqJob>,
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+    move job: JqJob,
+) fails { StudioError } {
+    match ch.send(move job) {
+        .Ok(_) => (),
+        .Err(_) => {
+            jq_release(stats)
+            fail .Busy { detail: "worker queue is closed" }
+        },
+    }
+}
+
+priv fn jq_submit(
+    ch: std.sync.Channel<JqJob>,
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+    move job: JqJob,
+    prio: JqPriority,
+) fails { StudioError } {
+    jq_reserve(stats, prio)?
+    jq_send_reserved(ch, stats, move job)?
+}
+
+priv fn jq_snapshot(stats: view std.sync.Shared<std.sync.Mutex<JqStats>>) -> JqStats {
+    stats.with_mutex({ mut st => JqStats { running: st.running, waiting: st.waiting } })
+}
+
+priv struct JqModRef {
+    project_id: str
+    take_id: str
+    mod_id: str
+}
+
+priv fn jq_fail_take(dirs: StudioDirs, r: JbItemRef, msg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let _ = mi_mutate_project(dirs, r.project_id, { mut p =>
+            for i in 0..p.takes.len() {
+                if p.takes[i].id == r.item_id {
+                    p.takes[i].status = "failed"
+                    p.takes[i].error = msg.clone()
+                }
+            }
+            ()
+        })?
+    } catch {
+        e => std.sys.Stdio.eprintln("sounds-studio: fail_take: ${e.detail()}"),
+    }
+    try {
+        let _ = mi_append_inbox(dirs, InboxEvent {
+            kind: "take_failed",
+            project_id: r.project_id.clone(),
+            take_id: r.item_id.clone(),
+            text: msg.clone(),
+        })?
+    } catch {
+        e => std.sys.Stdio.eprintln("sounds-studio: fail_take inbox: ${e.detail()}"),
+    }
+}
+
+priv fn jq_fail_mod(dirs: StudioDirs, r: JqModRef, msg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let _ = mi_mutate_project(dirs, r.project_id, { mut p =>
+            for i in 0..p.takes.len() {
+                if p.takes[i].id == r.take_id {
+                    for j in 0..p.takes[i].mods.len() {
+                        if p.takes[i].mods[j].id == r.mod_id {
+                            p.takes[i].mods[j].status = "failed"
+                            p.takes[i].mods[j].error = msg.clone()
+                        }
+                    }
+                }
+            }
+            ()
+        })?
+    } catch {
+        e => std.sys.Stdio.eprintln("sounds-studio: fail_mod: ${e.detail()}"),
+    }
+}
+
+priv fn jq_fail_idea(dirs: StudioDirs, r: JbItemRef, msg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let _ = mi_mutate_project(dirs, r.project_id, { mut p =>
+            for i in 0..p.ideas.len() {
+                if p.ideas[i].id == r.item_id {
+                    p.ideas[i].status = "failed"
+                    p.ideas[i].error = msg.clone()
+                }
+            }
+            ()
+        })?
+    } catch {
+        e => std.sys.Stdio.eprintln("sounds-studio: fail_idea: ${e.detail()}"),
+    }
+}
+
+priv fn jq_fail_patch(dirs: StudioDirs, r: JbItemRef, msg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let _ = mi_mutate_project(dirs, r.project_id, { mut p =>
+            for i in 0..p.patches.len() {
+                if p.patches[i].id == r.item_id {
+                    p.patches[i].status = "failed"
+                    p.patches[i].error = msg.clone()
+                }
+            }
+            ()
+        })?
+    } catch {
+        e => std.sys.Stdio.eprintln("sounds-studio: fail_patch: ${e.detail()}"),
+    }
+}
+
+priv fn jq_run_one(dirs: StudioDirs, job: JqJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    match job {
+        .Ingest { project_id: pid, take_id: tid, auto_clean } => {
+            try {
+                let _ = jb_run_ingest(dirs, pid, tid, auto_clean)?
+            } catch {
+                e => jq_fail_take(dirs, JbItemRef { project_id: pid.clone(), item_id: tid.clone() }, e.detail()),
+            }
+        },
+        .Clean(j) => {
+            let pid = j.project_id.clone()
+            let tid = j.take_id.clone()
+            try {
+                let _ = run_clean(dirs, j)?
+            } catch {
+                e => jq_fail_take(dirs, JbItemRef { project_id: pid, item_id: tid }, e.detail()),
+            }
+        },
+        .Mod(j) => {
+            let pid = j.project_id.clone()
+            let tid = j.take_id.clone()
+            let mid = j.mod_id.clone()
+            try {
+                let _ = run_mod(dirs, j)?
+            } catch {
+                e => jq_fail_mod(dirs, JqModRef { project_id: pid, take_id: tid, mod_id: mid }, e.detail()),
+            }
+        },
+        .Analyze(j) => {
+            let pid = j.project_id.clone()
+            let tid = j.take_id.clone()
+            try {
+                let _ = run_analyze(dirs, j)?
+            } catch {
+                e => jq_fail_take(dirs, JbItemRef { project_id: pid, item_id: tid }, e.detail()),
+            }
+        },
+        .Sketch(j) => {
+            let pid = j.project_id.clone()
+            let iid = j.idea_id.clone()
+            try {
+                let _ = run_sketch(dirs, j)?
+            } catch {
+                e => jq_fail_idea(dirs, JbItemRef { project_id: pid, item_id: iid }, e.detail()),
+            }
+        },
+        .Match(j) => {
+            let pid = j.project_id.clone()
+            let patch_id = j.patch_id.clone()
+            try {
+                let _ = run_match(dirs, j)?
+            } catch {
+                e => jq_fail_patch(dirs, JbItemRef { project_id: pid, item_id: patch_id }, e.detail()),
+            }
+        },
+    }
+}
+
+/// Runs queued DSP jobs sequentially on a dedicated worker thread until `ch` is closed and drained.
+priv fn jq_worker_loop(
+    data_dir: str,
+    asr: AsrConfig,
+    test_delay_ms: u64,
+    ch: std.sync.Channel<JqJob>,
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let dirs = StudioDirs { data: data_dir.clone(), asr: asr.clone() }
+    loop {
+        let next: Option<JqJob> = try {
+            .Some(ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        let .Some(job) = next else { break }
+        stats.with_mutex({ mut st =>
+            if st.waiting > 0u32 { st.waiting = st.waiting - 1u32 }
+            st.running = st.running + 1u32
+        })
+        if test_delay_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(test_delay_ms.to_i64()))
+        }
+        jq_run_one(dirs, job)
+        stats.with_mutex({ mut st =>
+            if st.running > 0u32 { st.running = st.running - 1u32 }
+        })
+    }
+}

@@ -1,0 +1,656 @@
+/// Pure-Blood offline H+N+T v2 acoustic analyzer and parametric table fitter for jazz horns.
+/// Extracts up to 192 harmonics, 8-keyframe time-varying trajectories, 16-band release slopes,
+/// 32-band BH4 inter-harmonic residual noise (attack/sustain/release), pitch-synchronous HF
+/// modulation depths (f0, 2*f0), fixed-frequency bore/bell formants, Harmon mute transfer
+/// curves, and parametric key-click / breath-noise profiles. Zero raw PCM emitted.
+namespace sounds.verify
+priv const HR_LN2: f64 = 0.6931471805599453
+priv const HR_EPS: f64 = 1.0e-20
+
+/// Measured H+N+T v2 summary of one isolated acoustic horn note.
+pub struct HornNoteFit {
+    pub valid: bool = false
+    pub midi: u8 = 60u8
+    pub vel: f32 = 0.7
+    pub f0_hz: f64 = 261.6
+    pub onset_s: f64 = 0.0
+    pub offset_s: f64 = 0.0
+    pub active_s: f64 = 0.0
+    pub raw_rms_db: f64 = -120.0
+    pub floor_rms_db: f64 = -120.0
+    pub rise_ms: f64 = 25.0
+    pub scoop_cents: f64 = 0.0
+    pub centroid_hz: f64 = 1000.0
+    pub crest_db: f64 = 10.0
+    pub kurtosis: f64 = 3.0
+    pub psync1: f64 = 0.25
+    pub psync2: f64 = 0.08
+    pub res_mean_db: f64 = -45.0
+    /// Steady total harmonic levels (`H2_GRID`), dB relative to steady total RMS.
+    pub harm_db: Vec<f32> = []
+    /// Raw per-harmonic steady levels (`H2_MAX_H`), dB relative to steady total RMS.
+    pub raw_h_db: Vec<f32> = []
+    /// 8 keyframes x 16 trajectory bands, dB relative to steady.
+    pub traj_db: Vec<f32> = []
+    /// 16-band release decay-rate multiplier (1.0 = fundamental release rate).
+    pub rel_mult: Vec<f32> = []
+    /// 3 x 32 residual noise bands (0=atk, 1=sus, 2=rel), dB relative to steady total RMS.
+    pub noise_db: Vec<f32> = []
+    /// 8 octave-band steady energies (dB rel total): 60-125, 125-250, 250-500, 500-1k, 1-2k, 2-4k, 4-8k, 8-16k.
+    pub oct_db: [f32; 8] = [-90.0; 8]
+}
+
+/// Parametric analysis of an unpitched key-click or breath-noise clip.
+pub struct HornNoiseFit {
+    pub valid: bool = false
+    pub rms_db: f64 = -120.0
+    pub decay_ms: f64 = 10.0
+    pub env_db: [f32; 32] = [-90.0; 32]
+    pub mode_hz: [f32; 4] = [300.0, 650.0, 1400.0, 3000.0]
+    pub mode_amp: [f32; 4] = [0.0; 4]
+    pub mode_decay_ms: [f32; 4] = [8.0, 6.0, 4.0, 2.5]
+}
+
+priv fn hr_median_f64(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() { return 0.0 }
+    et_sort_f64(mut v)
+    et_quantile_sorted(v.view_of(), 0.50)
+}
+@inline
+priv fn hr_pow(re: [f32], im: [f32], k: u64) -> f64 {
+    let r = re[k].to_f64(); let m = im[k].to_f64(); r * r + m * m
+}
+
+/// Detects `(onset_frame, offset_frame, steady_rms, floor_rms, rise_ms)` on a mono note.
+pub fn horn_detect_bounds(x: [f32], sr: f64) -> (u64, u64, f64, f64, f64) {
+    let n = x.len()
+    let hop = std.num.max(16u64, std.f64.round(0.002 * sr).to_u64())
+    let nf = n / hop
+    if nf < 8 { return (0, n, 0.0, 0.0, 20.0) }
+    let env: Vec<f64> = Vec.with_capacity(nf)
+    let pk: f64 = 0.0
+    for fi in 0..nf {
+        let a = fi * hop
+        let b = std.num.min(n, a + hop)
+        let s: f64 = 0.0
+        for i in a..b { let v = x[i].to_f64(); s += v * v }
+        let r = std.f64.sqrt(s / (b - a).to_f64())
+        if r > pk { pk = r }
+        env.push(r)
+    }
+    if pk < 1.0e-6 { return (0, n, 0.0, 0.0, 20.0) }
+    // Smooth 5-frame (10 ms) envelope for robust threshold crossing.
+    let sm: Vec<f64> = Vec.filled(nf, 0.0)
+    for fi in 0..nf {
+        let a = if fi >= 2 { fi - 2 } else { 0 }
+        let b = std.num.min(nf, fi + 3)
+        let s: f64 = 0.0
+        for j in a..b { s += env[j] }
+        sm[fi] = s / (b - a).to_f64()
+    }
+    // Active frames above -18 dB of peak give steady RMS (median).
+    let act: Vec<f64> = []
+    let th_act = pk * 0.125
+    for fi in 0..nf { if sm[fi] >= th_act { act.push(sm[fi]) } }
+    let steady = if act.len() >= 3 { hr_median_f64(mut act) } else { pk * 0.5 }
+    // First crossing of -12 dB below steady, then walk back to -38 dB (or pre-onset floor * 2.5).
+    let th_hi = steady * 0.25
+    let first_hi: u64 = 0
+    while first_hi + 1 < nf && sm[first_hi] < th_hi { first_hi += 1 }
+    // Estimate pre-onset floor from quietest 10% of frames before first_hi (or overall 5th pct).
+    let fl_vals: Vec<f64> = []
+    if first_hi >= 25 {
+        for fi in 0..(first_hi - 10) { fl_vals.push(env[fi]) }
+    } else {
+        for fi in 0..nf { fl_vals.push(env[fi]) }
+    }
+    et_sort_f64(mut fl_vals)
+    let floor_rms = if first_hi >= 25 {
+        std.num.min(fl_vals[fl_vals.len() / 2], steady * 0.08)
+    } else {
+        std.num.min(fl_vals[0], steady * 0.005)
+    }
+    let th_on = std.num.max(steady * 0.015, std.num.min(steady * 0.08, floor_rms * 2.5))
+    let on_f = first_hi
+    let max_back = std.num.min(first_hi, 45u64) // at most 90 ms before -12 dB (reject pre-attack inhale)
+    let back: u64 = 0
+    while on_f > 0 && back < max_back && sm[on_f - 1] > th_on {
+        on_f -= 1
+        back += 1
+    }
+    // Offset: last frame above -14 dB of steady.
+    let th_off = steady * 0.20
+    let off_f = nf - 1
+    while off_f > on_f + 4 && sm[off_f] < th_off { off_f -= 1 }
+    // 10% -> 90% rise time against the initial 120 ms attack plateau so slow crescendos / late peaks
+    // do not inflate attack rise time (further median-smoothed across pitches by horn_smooth_layer_attacks).
+    let r_end = std.num.min(off_f + 1, on_f + 60)
+    let atk_pk: f64 = steady * 0.5
+    for fi in on_f..r_end { if sm[fi] > atk_pk { atk_pk = sm[fi] } }
+    let ref_lvl = std.num.min(atk_pk, steady * 0.88)
+    let f10 = on_f
+    while f10 < r_end && sm[f10] < 0.10 * ref_lvl { f10 += 1 }
+    let f90 = f10
+    while f90 < r_end && sm[f90] < 0.90 * ref_lvl { f90 += 1 }
+    let rise_ms = sounds.clamp_f64((f90 - f10).to_f64() * (hop.to_f64() * 1000.0 / sr), 4.0, 110.0)
+    (on_f * hop, std.num.min(n, (off_f + 1) * hop), steady, floor_rms, rise_ms)
+}
+
+/// Refines F0 near `f_nom` (+-120 cents) using harmonic-sum magnitude on a BH4-windowed FFT.
+priv fn hr_refine_f0_fft(re: [f32], im: [f32], df: f64, f_nom: f64, half: u64) -> f64 {
+    let lo = f_nom * 0.93
+    let hi = f_nom * 1.07
+    let best_f = f_nom
+    let best_s: f64 = -1.0
+    let steps: u64 = 140
+    for si in 0..=steps {
+        let f = lo + (hi - lo) * si.to_f64() / steps.to_f64()
+        let s: f64 = 0.0
+        for h in 1..=8 {
+            let kf = f * h.to_f64() / df
+            let k = std.f64.round(kf).to_u64()
+            if k >= 2 && k + 1 < half {
+                let p0 = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+                let pm = re[k - 1].to_f64() * re[k - 1].to_f64() + im[k - 1].to_f64() * im[k - 1].to_f64()
+                let pp = re[k + 1].to_f64() * re[k + 1].to_f64() + im[k + 1].to_f64() * im[k + 1].to_f64()
+                s += std.f64.sqrt(std.num.max(p0, std.num.max(pm, pp))) / (h.to_f64() * 0.35 + 0.65)
+            }
+        }
+        if s > best_s { best_s = s; best_f = f }
+    }
+    // Parabolic refinement weighted across strong harmonics 1..12.
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for h in 1..=12 {
+        let kc = std.f64.round(best_f * h.to_f64() / df).to_u64()
+        if kc < 3 || kc + 3 >= half { continue }
+        let kp = kc
+        let mp: f64 = -1.0
+        for k in (kc - 2)..=(kc + 2) {
+            let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+            if p > mp { mp = p; kp = k }
+        }
+        if kp < 1 || kp + 1 >= half || mp < 1.0e-14 { continue }
+        let lm = 0.5 * std.f64.ln(re[kp - 1].to_f64() * re[kp - 1].to_f64() + im[kp - 1].to_f64() * im[kp - 1].to_f64() + HR_EPS)
+        let l0 = 0.5 * std.f64.ln(mp + HR_EPS)
+        let lp = 0.5 * std.f64.ln(re[kp + 1].to_f64() * re[kp + 1].to_f64() + im[kp + 1].to_f64() * im[kp + 1].to_f64() + HR_EPS)
+        let d = lm - 2.0 * l0 + lp
+        let delta = if d < -1.0e-9 { sounds.clamp_f64(0.5 * (lm - lp) / d, -0.5, 0.5) } else { 0.0 }
+        let fh = (kp.to_f64() + delta) * df / h.to_f64()
+        if (fh - best_f).abs() < 0.015 * best_f {
+            let w = std.f64.sqrt(mp) * h.to_f64()
+            num += w * fh
+            den += w
+        }
+    }
+    if den > 0.0 { num / den } else { best_f }
+}
+
+/// Computes 32-band inter-harmonic residual power (relative to `ref_e_tot`) using BH4 median/ln(2).
+priv fn hr_res_32(
+    re: [f32], im: [f32], half: u64, df: f64, f0: f64, pad: f64,
+    e_norm: f64, fmax: f64, floor_psd: [f64], mut out_pow: [f64],
+) {
+    let spacing = f0 / df
+    let mask_r = 3.5 * pad
+    for b in 0..sounds.H2_NBANDS {
+        let (lo, hi_raw) = sounds.h2_nband_edges(b)
+        let hi = std.num.min(hi_raw, fmax)
+        if hi <= lo * 1.04 { out_pow[b] = 1.0e-12; continue }
+        let k0 = std.num.max(1u64, std.f64.ceil(lo / df).to_u64())
+        let k1 = std.num.min(half, std.f64.floor(hi / df).to_u64())
+        let inter: Vec<f64> = []
+        // Widen search slightly on the lowest bands if too few inter-harmonic bins fall inside.
+        let s0 = if k1 < k0 + 4 && k0 > 2 { k0 - 2 } else { k0 }
+        let s1 = if k1 < k0 + 4 { std.num.min(half, k1 + 3) } else { k1 }
+        for k in s0..=s1 {
+            let kf = k.to_f64()
+            let h = std.f64.round(kf / spacing)
+            let dist = if h >= 1.0 { (kf - h * spacing).abs() } else { kf }
+            if dist > mask_r {
+                inter.push(re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64())
+            }
+        }
+        if inter.is_empty() {
+            // Fall back to minimum bin in band if spacing is very tight.
+            let mn: f64 = 1.0e30
+            for k in s0..=s1 {
+                let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+                if p < mn { mn = p }
+            }
+            out_pow[b] = if mn < 1.0e29 { std.num.max(1.0e-12, mn * (hi - lo) / (df * e_norm)) } else { 1.0e-12 }
+            continue
+        }
+        let p_bin = hr_median_f64(mut inter) / HR_LN2
+        let p_clean = std.num.max(p_bin * 0.08, p_bin - floor_psd[b])
+        let n_bins = (hi - lo) / df
+        out_pow[b] = std.num.max(1.0e-12, p_clean * n_bins / e_norm)
+    }
+}
+
+/// Measures `m1, m2` pitch-synchronous HF (2-16 kHz) residual modulation depths on `x[a..b]`.
+priv fn hr_measure_psync(x: [f32], a: u64, b: u64, rate: sounds.SampleRate, f0: f64) -> (f64, f64) {
+    let sr = rate.hz()
+    if f0 < 60.0 || f0 > 1200.0 || b <= a + rate.frames(0.10) { return (0.28, 0.08) }
+    let len = std.num.min(b - a, rate.frames(0.45))
+    let hi_hz = std.num.min(16000.0, 0.44 * sr).to_f32()
+    let h1 = sounds.RateBiquad.highpass(rate, 2000.0, 0.707)
+    let h2 = sounds.RateBiquad.highpass(rate, 2000.0, 0.707)
+    let l1 = sounds.RateBiquad.lowpass(rate, hi_hz, 0.707)
+    let hp: Vec<f32> = Vec.with_capacity(len)
+    for i in 0..len { hp.push(l1.step(h2.step(h1.step(x[a + i])))) }
+    let t0 = sr / f0
+    let per = std.num.max(24u64, std.f64.round(t0).to_u64())
+    let start = std.num.max(per * 2 + 12, rate.frames(0.02))
+    if len <= start + per * 6 + 12 { return (0.28, 0.08) }
+    let s0: f64 = 0.0; let c1: f64 = 0.0; let s1: f64 = 0.0; let c2: f64 = 0.0; let s2: f64 = 0.0
+    let pos = start
+    let phi: f64 = 0.0
+    while pos + per + 12 < len {
+        let (tl, _, al) = ez_refine_lag(hp.view_of(), pos, pos + per, t0)
+        if al > 0.0 {
+            for i in pos..(pos + per) {
+                let rv = (hp[i].to_f64() - al * ez_sinc16(hp.view_of(), i.to_f64() - tl)).abs()
+                s0 += rv
+                c1 += rv * std.f64.cos(phi)
+                s1 += rv * std.f64.sin(phi)
+                c2 += rv * std.f64.cos(2.0 * phi)
+                s2 += rv * std.f64.sin(2.0 * phi)
+                phi += std.f64.TAU / std.num.max(8.0, tl)
+            }
+        }
+        pos += per
+    }
+    if s0 < 1.0e-9 { return (0.28, 0.08) }
+    let m1 = sounds.clamp_f64(2.0 * std.f64.sqrt(c1 * c1 + s1 * s1) / s0, 0.0, 0.95)
+    let m2 = sounds.clamp_f64(2.0 * std.f64.sqrt(c2 * c2 + s2 * s2) / s0, 0.0, 0.65)
+    (m1, m2)
+}
+
+/// Computes normalized BH4 FFT of `x[pos..pos+ul]` zero-padded to `plan.n`; returns `(e_tot, win_pow)`.
+priv fn hr_fft_bh4(x: [f32], pos: u64, ul: u64, plan: sounds.FftPlan, mut re: Vec<f32>, mut im: Vec<f32>) -> (f64, f64) {
+    let n = plan.n
+    let u = std.num.min(ul, n)
+    let wp: f64 = 0.0
+    for i in 0..u {
+        let w = ez_bh4(i, u)
+        wp += w * w
+        let s = if pos + i < x.len() { x[pos + i].to_f64() } else { 0.0 }
+        re[i] = (s * w).to_f32()
+        im[i] = 0.0
+    }
+    for i in u..n { re[i] = 0.0; im[i] = 0.0 }
+    plan.exec(mut re, mut im)
+    let half = n / 2
+    let e: f64 = 0.0
+    for k in 1..=half { e += re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+    (e, wp)
+}
+
+/// Measures harmonic power (1..H2_MAX_H) in a BH4 FFT normalized so a unit-RMS sine gives 1.0.
+priv fn hr_harm_powers(
+    re: [f32], im: [f32], half: u64, df: f64, f0: f64, pad: f64,
+    e_norm: f64, fmax: f64, sub_noise: bool, mut out_p: [f64],
+) {
+    let spacing = f0 / df
+    let r_lobe = std.num.min(3.5 * pad, 0.44 * spacing)
+    for h in 1..=sounds.H2_MAX_H {
+        let fh = h.to_f64() * f0
+        if fh > fmax { out_p[h - 1] = 1.0e-12; continue }
+        let kc = fh / df
+        let k0 = std.num.max(1u64, std.f64.ceil(kc - r_lobe).to_u64())
+        let k1 = std.num.min(half, std.f64.floor(kc + r_lobe).to_u64())
+        let sp: f64 = 0.0
+        for k in k0..=k1 { sp += re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+        if sub_noise && spacing > 2.0 * r_lobe + 2.0 {
+            // Estimate local noise floor from flanking inter-harmonic bins.
+            let fl: Vec<f64> = []
+            let la = std.num.max(1u64, std.f64.floor(kc - 0.5 * spacing).to_u64())
+            let rb = std.num.min(half, std.f64.ceil(kc + 0.5 * spacing).to_u64())
+            for k in la..k0 { fl.push(re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()) }
+            for k in (k1 + 1)..=rb { fl.push(re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()) }
+            if fl.len() >= 2 {
+                let nb = hr_median_f64(mut fl) / HR_LN2
+                let n_sub = nb * (k1 - k0 + 1).to_f64()
+                sp = std.num.max(sp * 0.02, sp - n_sub)
+            }
+        }
+        out_p[h - 1] = std.num.max(1.0e-12, sp / e_norm)
+    }
+}
+
+/// Analyzes one isolated acoustic horn recording into a [[HornNoteFit]].
+/// `fmax_hz` caps analysis (pass `12000.0` for `lossy=1`, `20000.0` for lossless).
+pub fn horn_analyze_note(buf: sounds.AudioBuffer, midi: u8, vel: f32, fmax_hz: f64) -> HornNoteFit {
+    let bad = HornNoteFit {}
+    let rate = sounds.SampleRate.from_hz(buf.sample_rate) catch { sounds.RateError { .. } => return bad }
+    let sr = rate.hz()
+    let mono = sounds.mono_from_buf(buf)
+    let n = mono.len()
+    if n < rate.frames(0.08) { return bad }
+    let (on, off, steady_rms, floor_rms, rise_ms) = horn_detect_bounds(mono.view_of(), sr)
+    if steady_rms < 1.0e-5 || off <= on + rate.frames(0.04) { return bad }
+    let act_len = off - on
+    let act_s = act_len.to_f64() / sr
+    let f_nom = sounds.midi_to_hz(midi.to_f32()).to_f64()
+    let fmax = std.num.min(fmax_hz, std.num.min(20000.0, 0.45 * sr))
+
+    // Choose sustain FFT size so spacing >= 10 bins (clean BH4 inter-harmonic gaps).
+    let need = std.f64.ceil(11.0 * sr / std.num.max(55.0, f_nom)).to_u64()
+    let base_n = std.f64.round(0.080 * sr).to_u64()
+    let n_fft = std.num.clamp(sounds.fft_next_pow2(std.num.max(need, base_n)), 2048u64, 16384u64)
+    let plan = sounds.FftPlan.new(n_fft)
+    let half = n_fft / 2
+    let df = sr / n_fft.to_f64()
+    let re: Vec<f32> = Vec.filled(n_fft, 0.0)
+    let im: Vec<f32> = Vec.filled(n_fft, 0.0)
+
+    // Pre-onset room/preamp noise floor PSD (per bin, scaled to full n_fft BH4 window).
+    let floor_psd: Vec<f64> = Vec.filled(sounds.H2_NBANDS, 0.0)
+    let ul_sus = std.num.min(n_fft, std.num.max(std.f64.ceil(10.0 * sr / std.num.max(55.0, f_nom)).to_u64(), std.num.min(act_len, n_fft)))
+    if on >= ul_sus + rate.frames(0.04) && floor_rms < steady_rms * 0.008 {
+        let (_, _) = hr_fft_bh4(mono.view_of(), on - ul_sus - rate.frames(0.03), ul_sus, plan, mut re, mut im)
+        for b in 0..sounds.H2_NBANDS {
+            let (lo, hi) = sounds.h2_nband_edges(b)
+            let k0 = std.num.max(1u64, std.f64.ceil(lo / df).to_u64())
+            let k1 = std.num.min(half, std.f64.floor(hi / df).to_u64())
+            let vs: Vec<f64> = []
+            for k in k0..=k1 { vs.push(hr_pow(re.view_of(), im.view_of(), k)) }
+            if !vs.is_empty() { floor_psd[b] = 0.55 * hr_median_f64(mut vs) / HR_LN2 }
+        }
+    }
+
+    // Steady sustain region: [22%, 78%] of active note, capped to first 2.5 s so long 15 s notes stay fast.
+    let s_a = on + std.num.min(rate.frames(0.18), act_len / 5)
+    let s_b = std.num.min(on + rate.frames(2.5), off - std.num.min(rate.frames(0.08), act_len / 6))
+    let s_end = if s_b > s_a + ul_sus { s_b } else { std.num.min(n, on + std.num.max(act_len, ul_sus)) }
+    let s_beg = if s_end > s_a + ul_sus { s_a } else { on }
+    let ul = std.num.min(ul_sus, s_end - s_beg)
+    if ul < 256 { return bad }
+    let pad = n_fft.to_f64() / ul.to_f64()
+
+    // Sample up to 6 sustain frames.
+    let n_frames: u64 = if s_end > s_beg + ul { std.num.min(6u64, 1 + (s_end - s_beg - ul) / std.num.max(1u64, ul / 2)) } else { 1 }
+    let h_acc: Vec<f64> = Vec.filled(sounds.H2_MAX_H, 0.0)
+    let h_raw_acc: Vec<f64> = Vec.filled(sounds.H2_MAX_H, 0.0)
+    let h_tmp: Vec<f64> = Vec.filled(sounds.H2_MAX_H, 0.0)
+    let r_acc: Vec<f64> = Vec.filled(sounds.H2_NBANDS, 0.0)
+    let r_tmp: Vec<f64> = Vec.filled(sounds.H2_NBANDS, 0.0)
+    let oct_acc: [f64; 8] = [0.0; 8]
+    let oct_edges: [f64; 9] = [60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+    let f0_sum: f64 = 0.0; let e_ref_sum: f64 = 0.0; let wp_ref: f64 = 1.0
+    let cent_num: f64 = 0.0; let cent_den: f64 = 0.0
+    let used: u64 = 0
+    for fi in 0..n_frames {
+        let pos = if n_frames == 1 { s_beg } else { s_beg + (s_end - s_beg - ul) * fi / (n_frames - 1) }
+        let (et, wp) = hr_fft_bh4(mono.view_of(), pos, ul, plan, mut re, mut im)
+        if et < 1.0e-12 { continue }
+        let f0 = hr_refine_f0_fft(re.view_of(), im.view_of(), df, f_nom, half)
+        hr_harm_powers(re.view_of(), im.view_of(), half, df, f0, pad, et, fmax, true, mut h_tmp.items.slice_mut(0, sounds.H2_MAX_H))
+        for h in 0..sounds.H2_MAX_H { h_acc[h] += h_tmp[h] }
+        hr_harm_powers(re.view_of(), im.view_of(), half, df, f0, pad, et, fmax, false, mut h_tmp.items.slice_mut(0, sounds.H2_MAX_H))
+        for h in 0..sounds.H2_MAX_H { h_raw_acc[h] += h_tmp[h] }
+        hr_res_32(re.view_of(), im.view_of(), half, df, f0, pad, et, fmax, floor_psd.view_of(), mut r_tmp.items.slice_mut(0, sounds.H2_NBANDS))
+        for b in 0..sounds.H2_NBANDS { r_acc[b] += r_tmp[b] }
+        for k in 1..=half {
+            let fk = k.to_f64() * df
+            if fk > fmax { break }
+            let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+            let m = std.f64.sqrt(p)
+            cent_num += m * fk; cent_den += m
+            for ob in 0..8 {
+                if fk >= oct_edges[ob] && fk < oct_edges[ob + 1] { oct_acc[ob] += p / et; break }
+            }
+        }
+        f0_sum += f0; e_ref_sum += et; wp_ref = wp; used += 1
+    }
+    if used == 0 { return bad }
+    let inv_u = 1.0 / used.to_f64()
+    let f0_med = f0_sum * inv_u
+    let e_ref = e_ref_sum * inv_u
+    let raw_h_db: Vec<f32> = Vec.filled(sounds.H2_MAX_H, -110.0)
+    for h in 0..sounds.H2_MAX_H {
+        h_acc[h] *= inv_u
+        raw_h_db[h] = sounds.clamp_f64(10.0 * std.f64.log10(h_acc[h] + HR_EPS), -110.0, 0.0).to_f32()
+    }
+    // Map 192 harmonics onto the 56-point grid (exact 1..24, power-averaged in log bins 24..55).
+    let harm_db: Vec<f32> = Vec.filled(sounds.H2_GRID, -110.0)
+    for g in 0..sounds.H2_GRID {
+        if g < 24 {
+            harm_db[g] = raw_h_db[g]
+        } else {
+            let hc = sounds.h2_grid_h(g)
+            let h_lo = std.num.max(1u64, std.f64.floor(hc * 0.96).to_u64())
+            let h_hi = std.num.min(sounds.H2_MAX_H, std.f64.ceil(hc * 1.04).to_u64())
+            let sp: f64 = 0.0; let cnt: f64 = 0.0
+            for h in h_lo..=h_hi { sp += h_acc[h - 1]; cnt += 1.0 }
+            let p = if cnt > 0.0 { sp / cnt } else { 1.0e-12 }
+            harm_db[g] = sounds.clamp_f64(10.0 * std.f64.log10(p + HR_EPS), -110.0, 0.0).to_f32()
+        }
+    }
+
+    // Sustain, attack, and release 32-band residual noise (dB rel steady total RMS).
+    let noise_db: Vec<f32> = Vec.filled(3 * sounds.H2_NBANDS, -110.0)
+    let res_sum: f64 = 0.0; let res_cnt: f64 = 0.0
+    for b in 0..sounds.H2_NBANDS {
+        let db = sounds.clamp_f64(10.0 * std.f64.log10(r_acc[b] * inv_u + HR_EPS), -110.0, -3.0)
+        noise_db[sounds.H2_NBANDS + b] = db.to_f32()
+        let fc = sounds.h2_nband_hz(b)
+        if fc >= 150.0 && fc <= 16000.0 { res_sum += db; res_cnt += 1.0 }
+    }
+    // Attack residual: BH4 window starting at onset (scaled by win_pow ratio vs sustain).
+    let ul_atk = std.num.min(n - on, std.num.max(std.f64.ceil(9.5 * sr / std.num.max(55.0, f0_med)).to_u64(), rate.frames(0.055)))
+    let ul_atk_c = std.num.min(ul_atk, n_fft)
+    let (ea, wpa) = hr_fft_bh4(mono.view_of(), on, ul_atk_c, plan, mut re, mut im)
+    let e_norm_a = e_ref * (wpa / std.num.max(1.0, wp_ref))
+    let fl_a: Vec<f64> = Vec.filled(sounds.H2_NBANDS, 0.0)
+    for b in 0..sounds.H2_NBANDS { fl_a[b] = floor_psd[b] * (wpa / std.num.max(1.0, wp_ref)) }
+    if ea > 1.0e-12 && ul_atk_c >= 256 {
+        let fa = hr_refine_f0_fft(re.view_of(), im.view_of(), df, f0_med, half)
+        hr_res_32(re.view_of(), im.view_of(), half, df, fa, n_fft.to_f64() / ul_atk_c.to_f64(), e_norm_a, fmax, fl_a.view_of(), mut r_tmp.items.slice_mut(0, sounds.H2_NBANDS))
+        for b in 0..sounds.H2_NBANDS {
+            noise_db[b] = sounds.clamp_f64(10.0 * std.f64.log10(r_tmp[b] + HR_EPS), -110.0, 0.0).to_f32()
+        }
+    } else {
+        for b in 0..sounds.H2_NBANDS { noise_db[b] = noise_db[sounds.H2_NBANDS + b] }
+    }
+    // Release residual: window starting near offset.
+    let rel_pos = if off > rate.frames(0.015) { off - rate.frames(0.015) } else { off }
+    if n > rel_pos + 512 {
+        let ul_rel = std.num.min(n - rel_pos, std.num.min(n_fft, rate.frames(0.11)))
+        let (er, wpr) = hr_fft_bh4(mono.view_of(), rel_pos, ul_rel, plan, mut re, mut im)
+        let e_norm_r = e_ref * (wpr / std.num.max(1.0, wp_ref))
+        for b in 0..sounds.H2_NBANDS { fl_a[b] = floor_psd[b] * (wpr / std.num.max(1.0, wp_ref)) }
+        if er > 1.0e-12 {
+            hr_res_32(re.view_of(), im.view_of(), half, df, f0_med, n_fft.to_f64() / ul_rel.to_f64(), e_norm_r, fmax, fl_a.view_of(), mut r_tmp.items.slice_mut(0, sounds.H2_NBANDS))
+            for b in 0..sounds.H2_NBANDS {
+                noise_db[2 * sounds.H2_NBANDS + b] = sounds.clamp_f64(10.0 * std.f64.log10(r_tmp[b] + HR_EPS), -110.0, -3.0).to_f32()
+            }
+        } else {
+            for b in 0..sounds.H2_NBANDS { noise_db[2 * sounds.H2_NBANDS + b] = noise_db[sounds.H2_NBANDS + b] - 6.0 }
+        }
+    } else {
+        for b in 0..sounds.H2_NBANDS { noise_db[2 * sounds.H2_NBANDS + b] = noise_db[sounds.H2_NBANDS + b] - 6.0 }
+    }
+
+    // 8-keyframe time-varying trajectory (16 harmonic bands, dB relative to steady).
+    let traj_db: Vec<f32> = Vec.filled(sounds.H2_FRAMES * sounds.H2_TBANDS, 0.0)
+    let per_s = 1.0 / std.num.max(55.0, f0_med)
+    let scoop_cents: f64 = 0.0
+    // Steady un-subtracted power per tband (matches keyframe estimator so noise-floor bands never inflate +18 dB).
+    let tb_ref: [f64; 16] = [1.0e-10; 16]
+    let tb_lo: [u64; 16] = [1u64; 16]; let tb_hi: [u64; 16] = [1u64; 16]
+    for tb in 0..sounds.H2_TBANDS {
+        let lo_h = if tb < 6 { tb + 1 } else { std.num.max(1u64, std.f64.round(std.f64.sqrt(sounds.h2_tband_h(tb - 1).to_f64() * sounds.h2_tband_h(tb).to_f64())).to_u64()) }
+        let hi_h = if tb < 6 { tb + 1 } else if tb + 1 == sounds.H2_TBANDS { sounds.H2_MAX_H } else { std.num.min(sounds.H2_MAX_H, std.f64.round(std.f64.sqrt(sounds.h2_tband_h(tb).to_f64() * sounds.h2_tband_h(tb + 1).to_f64())).to_u64()) }
+        tb_lo[tb] = lo_h; tb_hi[tb] = std.num.max(lo_h, hi_h)
+        let sp: f64 = 0.0
+        for h in lo_h..=tb_hi[tb] { sp += h_raw_acc[h - 1] * inv_u }
+        tb_ref[tb] = std.num.max(1.0e-10, sp)
+    }
+    let last_valid_fi: u64 = 0
+    for fi in 0..sounds.H2_FRAMES {
+        let ts = sounds.h2_frame_s(fi).to_f64()
+        if ts > act_s * 0.92 && fi > 0 {
+            // Short note: hold last valid frame gently toward 0 dB.
+            for tb in 0..sounds.H2_TBANDS {
+                traj_db[fi * sounds.H2_TBANDS + tb] = traj_db[last_valid_fi * sounds.H2_TBANDS + tb] * 0.5
+            }
+            continue
+        }
+        let win_s = if fi <= 1 { std.num.max(3.5 * per_s, 0.010) }
+            else if fi <= 3 { std.num.max(4.5 * per_s, 0.020) }
+            else if fi <= 5 { std.num.max(6.5 * per_s, 0.040) }
+            else { std.num.max(8.5 * per_s, 0.075) }
+        let ul_k = std.num.clamp(std.f64.round(win_s * sr).to_u64(), 128u64, n_fft)
+        let center = on + std.f64.round(ts * sr).to_u64()
+        let pos = if center >= ul_k / 2 { std.num.min(if n > ul_k { n - ul_k } else { 0 }, center - ul_k / 2) } else { 0 }
+        let (ek, wpk) = hr_fft_bh4(mono.view_of(), pos, ul_k, plan, mut re, mut im)
+        let e_norm_k = e_ref * (wpk / std.num.max(1.0, wp_ref))
+        let fk = if ek > e_norm_k * 1.0e-4 { hr_refine_f0_fft(re.view_of(), im.view_of(), df, f0_med, half) } else { f0_med }
+        if fi == 2 { scoop_cents = sounds.clamp_f64(1200.0 * std.f64.log2(fk / f0_med), -100.0, 100.0) }
+        hr_harm_powers(re.view_of(), im.view_of(), half, df, fk, n_fft.to_f64() / ul_k.to_f64(), e_norm_k, fmax, false, mut h_tmp.items.slice_mut(0, sounds.H2_MAX_H))
+        // Also weight early frames (4, 12 ms) by exact local 6 ms RMS so a 25 ms low-note window doesn't smear onset too loud.
+        let rms_corr: f64 = 1.0
+        if fi <= 2 {
+            let rw = std.num.max(64u64, rate.frames(0.008))
+            let ra = if center >= rw / 2 { center - rw / 2 } else { 0 }
+            let rb = std.num.min(n, ra + rw)
+            let sq: f64 = 0.0
+            for i in ra..rb { let v = mono[i].to_f64(); sq += v * v }
+            let loc_p = sq / std.num.max(1u64, rb - ra).to_f64()
+            let win_p = (ek / std.num.max(HR_EPS, e_norm_k)) * (steady_rms * steady_rms)
+            if win_p > 1.0e-12 { rms_corr = sounds.clamp_f64(loc_p / win_p, 0.0001, 2.0) }
+        }
+        // Correct for wider BH4 main-lobe capturing more noise on short early windows in weak HF bands.
+        let lobe_ratio = std.num.min(1.0, ul_k.to_f64() / ul.to_f64())
+        for tb in 0..sounds.H2_TBANDS {
+            if tb_lo[tb].to_f64() * f0_med > fmax {
+                traj_db[fi * sounds.H2_TBANDS + tb] = if tb > 0 { traj_db[fi * sounds.H2_TBANDS + tb - 1] } else { 0.0 }
+                continue
+            }
+            let sp: f64 = 0.0
+            for h in tb_lo[tb]..=tb_hi[tb] { sp += h_tmp[h - 1] }
+            let cap_hi = if tb_ref[tb] < 1.0e-5 { 1.5 } else { 6.5 }
+            let adj = if tb_ref[tb] < 1.0e-6 { lobe_ratio } else { 1.0 }
+            let d = 10.0 * std.f64.log10((sp * rms_corr * adj + 1.0e-12) / tb_ref[tb])
+            traj_db[fi * sounds.H2_TBANDS + tb] = sounds.clamp_f64(d, -60.0, cap_hi).to_f32()
+        }
+        last_valid_fi = fi
+    }
+    // Anchor sustain keyframes (350..900 ms) smoothly to 0 dB so steady level matches harm_db.
+    if last_valid_fi >= 6 {
+        for tb in 0..sounds.H2_TBANDS {
+            let anc = if last_valid_fi >= 7 {
+                0.5 * (traj_db[6 * sounds.H2_TBANDS + tb] + traj_db[7 * sounds.H2_TBANDS + tb])
+            } else {
+                traj_db[6 * sounds.H2_TBANDS + tb]
+            }
+            let cap_hi: f32 = if tb_ref[tb] < 1.0e-5 { 1.5 } else { 6.0 }
+            for fi in 0..sounds.H2_FRAMES {
+                let v = traj_db[fi * sounds.H2_TBANDS + tb] - anc
+                traj_db[fi * sounds.H2_TBANDS + tb] = sounds.clamp_f32(v, -60.0, cap_hi)
+            }
+        }
+    }
+
+    // 16-band release slope multiplier (compare offset - 40 ms vs offset + 45 ms).
+    let rel_mult: Vec<f32> = Vec.filled(sounds.H2_TBANDS, 1.0)
+    for tb in 0..sounds.H2_TBANDS {
+        // Default gentle acoustic tilt: upper partials die faster than fundamental.
+        rel_mult[tb] = (1.0 + 1.4 * (tb.to_f64() / 15.0)).to_f32()
+    }
+    let ul_r = std.num.clamp(std.f64.round(std.num.max(5.0 * per_s, 0.035) * sr).to_u64(), 256u64, n_fft)
+    if off > on + ul_r + rate.frames(0.03) && n > off + ul_r + rate.frames(0.02) {
+        let (_, wp0) = hr_fft_bh4(mono.view_of(), off - ul_r - rate.frames(0.01), ul_r, plan, mut re, mut im)
+        let p0: Vec<f64> = Vec.filled(sounds.H2_MAX_H, 0.0)
+        hr_harm_powers(re.view_of(), im.view_of(), half, df, f0_med, n_fft.to_f64() / ul_r.to_f64(), e_ref * (wp0 / wp_ref), fmax, false, mut p0.items.slice_mut(0, sounds.H2_MAX_H))
+        let (_, wp1) = hr_fft_bh4(mono.view_of(), off + rate.frames(0.015), ul_r, plan, mut re, mut im)
+        let p1: Vec<f64> = Vec.filled(sounds.H2_MAX_H, 0.0)
+        hr_harm_powers(re.view_of(), im.view_of(), half, df, f0_med, n_fft.to_f64() / ul_r.to_f64(), e_ref * (wp1 / wp_ref), fmax, false, mut p1.items.slice_mut(0, sounds.H2_MAX_H))
+        let d0 = std.num.max(3.0, 10.0 * std.f64.log10((p0[0] + 1.0e-10) / (p1[0] + 1.0e-10)))
+        for tb in 0..sounds.H2_TBANDS {
+            let hc = std.num.clamp(std.f64.round(sounds.h2_tband_h(tb).to_f64()).to_u64(), 1u64, sounds.H2_MAX_H)
+            if hc.to_f64() * f0_med > fmax || p0[hc - 1] < 1.0e-7 { continue }
+            let dtb = 10.0 * std.f64.log10((p0[hc - 1] + 1.0e-10) / (p1[hc - 1] + 1.0e-10))
+            rel_mult[tb] = sounds.clamp_f64(dtb / d0, 0.65, 3.8).to_f32()
+        }
+    }
+
+    // Crest factor & kurtosis over steady sustain region.
+    let m2: f64 = 0.0; let m4: f64 = 0.0; let pk_s: f64 = 0.0
+    for i in s_beg..s_end {
+        let v = mono[i].to_f64()
+        let av = v.abs()
+        if av > pk_s { pk_s = av }
+        let v2 = v * v
+        m2 += v2; m4 += v2 * v2
+    }
+    let sc = std.num.max(1u64, s_end - s_beg).to_f64()
+    m2 /= sc; m4 /= sc
+    let rms_s = std.f64.sqrt(m2)
+    let crest_db = if rms_s > 1.0e-9 { 20.0 * std.f64.log10(pk_s / rms_s) } else { 10.0 }
+    let kurtosis = if m2 > 1.0e-16 { m4 / (m2 * m2) } else { 3.0 }
+    let (ps1, ps2) = hr_measure_psync(mono.view_of(), s_beg, s_end, rate, f0_med)
+
+    let oct_db: [f32; 8] = [-90.0; 8]
+    for ob in 0..8 { oct_db[ob] = sounds.clamp_f64(10.0 * std.f64.log10(oct_acc[ob] * inv_u + HR_EPS), -90.0, 0.0).to_f32() }
+
+    HornNoteFit {
+        valid: true, midi, vel, f0_hz: f0_med,
+        onset_s: on.to_f64() / sr, offset_s: off.to_f64() / sr, active_s: act_s,
+        raw_rms_db: 20.0 * std.f64.log10(steady_rms + 1.0e-12),
+        floor_rms_db: 20.0 * std.f64.log10(floor_rms + 1.0e-12),
+        rise_ms, scoop_cents,
+        centroid_hz: if cent_den > 0.0 { cent_num / cent_den } else { 1000.0 },
+        crest_db, kurtosis, psync1: ps1, psync2: ps2,
+        res_mean_db: if res_cnt > 0.0 { res_sum / res_cnt } else { -60.0 },
+        harm_db, raw_h_db, traj_db, rel_mult, noise_db, oct_db,
+    }
+}
+
+/// Estimates a smooth fixed-frequency bore/bell formant curve (`H2_BODY_N`, dB) across `fits`.
+/// Zero-centered over 250..3500 Hz and clamped to `[-14, +14]` dB so `source = total - body` stays well-scaled.
+pub fn horn_fit_body(fits: [HornNoteFit]) -> Vec<f32> {
+    let raw: Vec<f64> = Vec.filled(sounds.H2_BODY_N, 0.0)
+    let wsum: Vec<f64> = Vec.filled(sounds.H2_BODY_N, 0.0)
+    let scale = (sounds.H2_BODY_N - 1).to_f64() / std.f64.log2(20000.0 / 60.0)
+    for ft in fits {
+        if !ft.valid { continue }
+        for h in 1..=sounds.H2_MAX_H {
+            let fh = h.to_f64() * ft.f0_hz
+            if fh < 65.0 || fh > 19000.0 { continue }
+            let db = ft.raw_h_db[h - 1].to_f64()
+            if db < -88.0 { continue }
+            // Remove nominal -9 dB/oct source rolloff so body captures fixed-frequency formants, not tilt.
+            let slope = -9.0 * std.f64.log2(h.to_f64())
+            let resid = sounds.clamp_f64(db - slope, -30.0, 30.0)
+            let pos = std.f64.log2(fh / 60.0) * scale
+            let ic = std.f64.round(pos).to_i64()
+            for di in 0..=8u64 {
+                let idx = ic + di.to_i64() - 4
+                if idx >= 0 && idx < sounds.H2_BODY_N.to_i64() {
+                    let u = (idx.to_f64() - pos) / 2.2
+                    let w = std.f64.exp(-0.5 * u * u)
+                    raw[idx.to_u64()] += w * resid
+                    wsum[idx.to_u64()] += w
+                }
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.filled(sounds.H2_BODY_N, 0.0)
+    let c_sum: f64 = 0.0; let c_cnt: f64 = 0.0
+    for i in 0..sounds.H2_BODY_N {
+        let v = if wsum[i] > 1.0 { raw[i] / wsum[i] } else { 0.0 }
+        out[i] = v.to_f32()
+        let f = sounds.h2_body_hz(i)
+        if f >= 250.0 && f <= 3500.0 && wsum[i] > 1.0 { c_sum += v; c_cnt += 1.0 }
+    }
+    let mean = if c_cnt > 0.0 { c_sum / c_cnt } else { 0.0 }
+    // Keep 65% of the smooth formant curve (regularized so extreme high/low extrapolation stays gentle).
+    for i in 0..sounds.H2_BODY_N {
+        let v = if wsum[i] > 1.0 { 0.65 * (out[i].to_f64() - mean) } else { 0.0 }
+        out[i] = sounds.clamp_f64(v, -12.0, 12.0).to_f32()
+    }
+    out
+}

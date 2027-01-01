@@ -1,0 +1,742 @@
+/// Rate-aware, zero-allocation-per-eval acoustic metrics for drums, cymbals, and percussion
+/// (`caps: []`): 6-window 32-band ERB envelopes, 6-band decay + T20/T30, dual-band flatness &
+/// peak prominence, pitch-glide trajectory, transient crest/rise, roughness, and velocity pairs.
+namespace sounds.verify
+pub const DRUM_ERB_BANDS: u64 = 32
+pub const DRUM_WINDOWS: u64 = 6
+pub const DRUM_BANDS: u64 = 6
+pub const DRUM_ENV_MAX: u64 = 128
+
+priv const DM_FLOOR_DB: f32 = -55.0
+priv const DM_ENV_FLOOR_DB: f32 = -50.0
+priv const DM_CEIL_DB: f32 = 20.0
+priv const DM_LOG10_2: f32 = 0.30103
+priv const DM_ONSET_THR: f32 = 0.063095734 // -24 dB below peak
+priv const DM_WIN_LO_MS: [f32; 6] = [0.0, 5.0, 20.0, 60.0, 180.0, 500.0]
+priv const DM_WIN_HI_MS: [f32; 6] = [5.0, 20.0, 60.0, 180.0, 500.0, 1500.0]
+priv const DM_WIN_W: [f32; 6] = [1.2, 1.2, 1.3, 1.1, 0.9, 0.8]
+priv const DM_WIN_PLAN: [u64; 6] = [0, 1, 2, 3, 3, 3]
+priv const DM_WIN_MAX_F: [u64; 6] = [1, 2, 2, 2, 3, 4]
+priv const DM_BAND_LO: [f32; 6] = [35.0, 110.0, 250.0, 700.0, 2000.0, 6000.0]
+priv const DM_BAND_HI: [f32; 6] = [110.0, 250.0, 700.0, 2000.0, 6000.0, 16000.0]
+
+/// Acoustic family controlling pitch-glide search and composite metric weighting.
+@derive(Copy, Eq, Show)
+pub enum DrumMetricKind { Shell, Snare, Cymbal, Perc }
+
+/// Shared immutable, rate-aware FFT plans, ERB bin tables, and 6-band filter prototypes.
+pub struct DrumMetricPlans {
+    pub rate: sounds.SampleRate, pub p256: sounds.FftPlan, pub p512: sounds.FftPlan, pub p1024: sounds.FftPlan, pub p2048: sounds.FftPlan, pub p4096: sounds.FftPlan
+    pub erb_lo: Vec<u64>, pub erb_hi: Vec<u64>, pub erb_log2_hz: Vec<f32>
+    pub band_bp: [sounds.RateBiquad; 6], pub rough_hp: sounds.RateBiquad, pub preroll: u64, pub max_shift: i64, pub max_eval: u64
+}
+
+priv fn dm_plan_n(idx: u64) -> u64 { match idx { 0 => 256, 1 => 512, 2 => 1024, _ => 2048 } }
+
+/// Builds packed `[plan * bands + b]` ERB bin ranges and per-band `log2(center_hz)` tables.
+priv fn dm_erb_bank(fs: f64, f_lo: f64, f_hi: f64, bands: u64, plan_ns: [u64]) -> (Vec<u64>, Vec<u64>, Vec<f32>) {
+    let np = plan_ns.len()
+    let e_lo = et_hz_to_erb(f_lo); let e_hi = et_hz_to_erb(f_hi)
+    let erb_lo: Vec<u64> = Vec.filled(np * bands, 1); let erb_hi: Vec<u64> = Vec.filled(np * bands, 2)
+    let erb_log2_hz: Vec<f32> = Vec.filled(bands, 0.0)
+    for b in 0..bands {
+        let t0 = b.to_f64() / bands.to_f64(); let t1 = (b + 1).to_f64() / bands.to_f64()
+        let h0 = et_erb_to_hz(e_lo + (e_hi - e_lo) * t0); let h1 = et_erb_to_hz(e_lo + (e_hi - e_lo) * t1)
+        erb_log2_hz[b] = std.f64.log2(et_erb_to_hz(e_lo + (e_hi - e_lo) * 0.5 * (t0 + t1))).to_f32()
+        for s in 0..np {
+            let n = plan_ns[s]; let half = n / 2; let bin_hz = fs / n.to_f64()
+            let r0 = (h0 / bin_hz).to_u64(); let r1 = (h1 / bin_hz + 0.5).to_u64()
+            let lo = if r0 < 1 { 1 } else if r0 >= half { half } else { r0 }
+            let hi = std.num.min(if r1 <= lo { lo + 1 } else { r1 }, half + 1)
+            let k = s * bands + b; erb_lo[k] = lo; erb_hi[k] = hi
+        }
+    }
+    (erb_lo, erb_hi, erb_log2_hz)
+}
+
+/// Builds rate-aware FFT plans and filterbank prototypes for `sr`.
+pub fn DrumMetricPlans.new(sr: sounds.SampleRate) -> DrumMetricPlans {
+    let fs = sr.hz()
+    let plan_ns: [u64; 4] = [256, 512, 1024, 2048]
+    let f_hi = std.num.max(std.num.min(18000.0, 0.45 * fs), 1000.0)
+    let (erb_lo, erb_hi, erb_log2_hz) = dm_erb_bank(fs, 30.0, f_hi, DRUM_ERB_BANDS, plan_ns)
+    let bp: [sounds.RateBiquad; 6] = [sounds.RateBiquad.identity(); 6]
+    let hi_cap = 0.46 * fs
+    for b in 0..DRUM_BANDS {
+        let lo = std.num.min(DM_BAND_LO[b].to_f64(), hi_cap * 0.8)
+        let hi = std.num.max(std.num.min(DM_BAND_HI[b].to_f64(), hi_cap), lo * 1.15)
+        let fc = std.f64.sqrt(lo * hi)
+        bp[b] = sounds.RateBiquad.bandpass(sr, fc.to_f32(), sounds.clamp_f64(fc / (hi - lo), 0.35, 3.0).to_f32())
+    }
+    DrumMetricPlans {
+        rate: sr, p256: sounds.FftPlan.new(256), p512: sounds.FftPlan.new(512),
+        p1024: sounds.FftPlan.new(1024), p2048: sounds.FftPlan.new(2048), p4096: sounds.FftPlan.new(4096),
+        erb_lo, erb_hi, erb_log2_hz, band_bp: bp, rough_hp: sounds.RateBiquad.highpass(sr, 700.0, 0.707),
+        preroll: std.num.max(1u64, sr.frames_ms(1.0)),
+        max_shift: std.num.max(1u64, sr.frames_ms(15.0)).to_i64(), max_eval: sr.frames(2.5),
+    }
+}
+
+/// Precomputed acoustic features for one reference drum recording.
+pub struct DrumRefClip {
+    pub tag: str, pub kind: DrumMetricKind, pub vel: f32, pub rate: sounds.SampleRate, pub eval_frames: u64, pub onset_frame: u64
+    pub raw_rms_db: f32, pub pair_cent_log2: f32, pub crest10_db: f32, pub rise_ms: f32, pub side_ratio: f32, pub erb_peak: f32
+    pub win_active: [bool; 6], pub win_erb_db: Vec<f32>, pub cent_hz: f32, pub env_hop: u64, pub env_n: u64, pub env_peak: f32
+    pub band_env_db: Vec<f32>, pub band_rel_db: [f32; 6], pub band_w: [f32; 6], pub band_t20_s: [f32; 6], pub band_t30_s: [f32; 6]
+    pub t20_s: f32, pub flat_lo: f32, pub flat_hi: f32, pub prom_lo: f32, pub prom_hi: f32, pub lo_w: f32, pub hi_w: f32
+    pub f_traj: [f32; 3], pub rough_db: f32
+}
+
+/// Reusable scratch storage for strictly zero-allocation [[score_drum_clip]].
+pub struct DrumScratch {
+    pub mono: Vec<f32>, pub re: Vec<f32>, pub im: Vec<f32>, pub pow_acc: Vec<f32>, pub win_pow: Vec<f32>
+    pub win_db: Vec<f32>, pub band_sq: Vec<f32>, pub full_sq: Vec<f32>, pub rough_env: Vec<f32>
+}
+
+/// Allocates scratch buffers supporting clips up to `max_frames` stereo frames.
+pub fn DrumScratch.new(max_frames: u64) -> DrumScratch {
+    let mf = if max_frames < 4096 { 4096 } else { max_frames }
+    DrumScratch {
+        mono: Vec.filled(mf, 0.0), re: Vec.filled(4096, 0.0), im: Vec.filled(4096, 0.0),
+        pow_acc: Vec.filled(2049, 0.0), win_pow: Vec.filled(DRUM_WINDOWS * DRUM_ERB_BANDS, 0.0),
+        win_db: Vec.filled(DRUM_WINDOWS * DRUM_ERB_BANDS, 0.0),
+        band_sq: Vec.filled(DRUM_BANDS * DRUM_ENV_MAX, 0.0),
+        full_sq: Vec.filled(DRUM_ENV_MAX, 0.0), rough_env: Vec.filled(256, 0.0),
+    }
+}
+
+/// Allocates scratch buffers sized for up to 2.5 s at `sr`.
+pub fn DrumScratch.for_rate(sr: sounds.SampleRate) -> DrumScratch { DrumScratch.new(sr.frames(2.5)) }
+
+/// Per-clip drum evaluation breakdown (lower is better; `0.0` on identical audio).
+@derive(Show)
+pub struct DrumScore {
+    pub kind: DrumMetricKind, pub total: f32, pub erb_win_db: f32, pub atk_db: f32, pub band_env_db: f32, pub t20_oct: f32
+    pub flat_lo_err: f32, pub flat_hi_err: f32, pub prom_lo_err: f32, pub prom_hi_err: f32, pub f0_st: f32, pub glide_st: f32
+    pub crest_db: f32, pub rough_err: f32, pub cent_oct: f32, pub stereo_err: f32, pub f0_ref_hz: f32, pub f0_syn_hz: f32
+    pub cent_ref_hz: f32, pub cent_syn_hz: f32, pub t20_ref_ms: f32, pub t20_syn_ms: f32, pub flat_lo_ref: f32, pub flat_lo_syn: f32
+    pub prom_lo_ref: f32, pub prom_lo_syn: f32, pub flat_hi_ref: f32, pub flat_hi_syn: f32, pub prom_hi_ref: f32, pub prom_hi_syn: f32
+    pub band_delta_db: [f32; 6], pub nan_count: u64
+}
+
+@derive(Copy)
+priv struct DmExtract { ok: bool, onset: u64, crest10_db: f32, rise_ms: f32, side_ratio: f32, nans: u64 }
+priv struct DmBandStats { hop: u64, ne: u64, peak: f32, rel_db: [f32; 6], t20: [f32; 6], t30: [f32; 6], full_t20: f32 }
+
+@inline
+priv fn dm_pow_db(r: f32, lo: f32, hi: f32) -> f32 { if !(r > 1.0e-7) { lo } else { sounds.clamp_f32(10.0 * DM_LOG10_2 * sounds.fast_log2_pos(r), lo, hi) } }
+
+priv fn dm_extract_mono(
+    plans: DrumMetricPlans, buf: sounds.AudioBuffer, eval_frames: u64,
+    ref_onset: u64, is_ref: bool, mut dst: Vec<f32>,
+) -> DmExtract {
+    let samples = buf.samples.view_of(); let avail = samples.len() / 2
+    let n = std.num.min(eval_frames, dst.len()); let nans: u64 = 0; let pk: f32 = 0.0
+    for i in 0..avail {
+        let l = samples[i * 2]; let r = samples[i * 2 + 1]
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) { nans += 1 }
+        else { let am = std.f32.abs(0.5 * (l + r)); if am > pk { pk = am } }
+    }
+    if !(pk > 1.0e-7) || n == 0 {
+        for i in 0..n { dst[i] = 0.0 }
+        return DmExtract { ok: false, onset: 0, crest10_db: 0.0, rise_ms: 0.0, side_ratio: 0.0, nans }
+    }
+    let thr = pk * DM_ONSET_THR; let onset: u64 = 0
+    for i in 0..avail {
+        let l = samples[i * 2]; let r = samples[i * 2 + 1]
+        if std.f32.is_finite(l) && std.f32.is_finite(r) && std.f32.abs(0.5 * (l + r)) >= thr {
+            onset = i; break
+        }
+    }
+    let pre = plans.preroll.to_i64()
+    let src_off: i64 = if is_ref { onset.to_i64() - pre } else {
+        let d = std.num.clamp(onset.to_i64() - ref_onset.to_i64(), -plans.max_shift, plans.max_shift)
+        ref_onset.to_i64() + d - pre
+    }
+    let mid_sq: f64 = 0.0; let side_sq: f64 = 0.0; let avail_i = avail.to_i64()
+    for i in 0..n {
+        let si = i.to_i64() + src_off
+        let m: f32 = if si >= 0 && si < avail_i {
+            let u = si.to_u64(); let l = samples[u * 2]; let r = samples[u * 2 + 1]
+            if std.f32.is_finite(l) && std.f32.is_finite(r) {
+                let sd = (0.5 * (l - r)).to_f64(); side_sq += sd * sd; 0.5 * (l + r)
+            } else { 0.0 }
+        } else { 0.0 }
+        dst[i] = m; let md = m.to_f64(); mid_sq += md * md
+    }
+    let rms = std.f64.sqrt(mid_sq / n.to_f64())
+    if !(rms > 1.0e-8) {
+        return DmExtract { ok: false, onset, crest10_db: 0.0, rise_ms: 0.0, side_ratio: 0.0, nans }
+    }
+    let inv = (1.0 / rms).to_f32()
+    for i in 0..n { dst[i] *= inv }
+    let s0 = std.num.min(plans.preroll, n); let s10 = std.num.min(s0 + std.num.max(1u64, plans.rate.frames_ms(10.0)), n)
+    let pk10: f32 = 0.0; let sq10: f64 = 0.0
+    for i in s0..s10 { let av = std.f32.abs(dst[i]); if av > pk10 { pk10 = av }; let d = av.to_f64(); sq10 += d * d }
+    let rms10 = if s10 > s0 { std.f64.sqrt(sq10 / (s10 - s0).to_f64()) } else { 0.0 }
+    let crest10_db = if rms10 > 1.0e-8 && pk10.to_f64() > rms10 { (20.0 * std.f64.log10(pk10.to_f64() / rms10)).to_f32() } else { 0.0 }
+    let s3 = std.num.min(s0 + std.num.max(1u64, plans.rate.frames_ms(3.0)), n); let r_thr = pk10 * 0.9; let rise_f = s3 - s0
+    for i in s0..s3 { if std.f32.abs(dst[i]) >= r_thr { rise_f = i - s0; break } }
+    let rise_ms = (rise_f.to_f64() * 1000.0 / plans.rate.hz()).to_f32()
+    DmExtract { ok: true, onset, crest10_db, rise_ms, side_ratio: std.f64.sqrt(side_sq / (mid_sq + side_sq + 1.0e-18)).to_f32(), nans }
+}
+
+priv fn dm_run_fft(plan: sounds.FftPlan, mono: [f32], limit: u64, start: u64, mut re: Vec<f32>, mut im: Vec<f32>) {
+    for i in 0..plan.n { let idx = start + i; re[i] = if idx < limit { mono[idx] * plan.win[i] } else { 0.0 }; im[i] = 0.0 }
+    plan.exec(mut re, mut im)
+}
+
+priv fn dm_add_erb_frame(
+    plans: DrumMetricPlans, pidx: u64, mono: [f32], limit: u64, start: u64,
+    mut re: Vec<f32>, mut im: Vec<f32>, mut dst: Vec<f32>, dst_off: u64,
+) {
+    match pidx {
+        0 => dm_run_fft(plans.p256, mono, limit, start, mut re, mut im)
+        1 => dm_run_fft(plans.p512, mono, limit, start, mut re, mut im)
+        2 => dm_run_fft(plans.p1024, mono, limit, start, mut re, mut im)
+        _ => dm_run_fft(plans.p2048, mono, limit, start, mut re, mut im)
+    }
+    let n = dm_plan_n(pidx); let inv_n2 = 1.0 / (n.to_f32() * n.to_f32())
+    let base = pidx * DRUM_ERB_BANDS
+    for b in 0..DRUM_ERB_BANDS {
+        let lo = plans.erb_lo[base + b]; let hi = plans.erb_hi[base + b]; let acc: f64 = 0.0
+        for k in lo..hi { let rv = re[k]; let iv = im[k]; acc += (rv * rv + iv * iv).to_f64() }
+        dst[dst_off + b] += (acc / (hi - lo).to_f64()).to_f32() * inv_n2
+    }
+}
+
+priv fn dm_compute_erb_windows(
+    plans: DrumMetricPlans, frames: u64, ref_peak: f32, mut scr: DrumScratch,
+) -> (f32, [bool; 6], f32) {
+    for i in 0..(DRUM_WINDOWS * DRUM_ERB_BANDS) { scr.win_pow[i] = 0.0 }
+    let win_e: [f64; 6] = [0.0; 6]; let pk_we: f64 = 0.0; let own_pk: f32 = 1.0e-18
+    let cent_w: f64 = 0.0; let cent_s: f64 = 0.0
+    for w in 0..DRUM_WINDOWS {
+        let s0 = plans.preroll + plans.rate.frames_ms(DM_WIN_LO_MS[w])
+        if s0 >= frames { continue }
+        let s1 = std.num.min(plans.preroll + plans.rate.frames_ms(DM_WIN_HI_MS[w]), frames)
+        let span = s1 - s0; if span < 16 { continue }
+        let pidx = DM_WIN_PLAN[w]; let n = dm_plan_n(pidx); let max_f = DM_WIN_MAX_F[w]
+        let hop = std.num.max(n / 2, span / max_f)
+        let nf = std.num.min(if span <= hop { 1u64 } else { (span + hop - 1) / hop }, max_f)
+        let off = w * DRUM_ERB_BANDS; let lim = std.num.min(frames, s1 + n / 4)
+        for fi in 0..nf {
+            dm_add_erb_frame(plans, pidx, scr.mono.view_of(), lim, s0 + fi * hop, mut scr.re, mut scr.im, mut scr.win_pow, off)
+        }
+        let inv_nf = 1.0 / nf.to_f32(); let esum: f64 = 0.0
+        for b in 0..DRUM_ERB_BANDS {
+            let p = scr.win_pow[off + b] * inv_nf; scr.win_pow[off + b] = p
+            if p > own_pk { own_pk = p }; esum += p.to_f64()
+        }
+        win_e[w] = esum; if esum > pk_we { pk_we = esum }
+        if w < 5 {
+            let dur_w = (DM_WIN_HI_MS[w] - DM_WIN_LO_MS[w]).to_f64()
+            for b in 0..DRUM_ERB_BANDS {
+                let wt = scr.win_pow[off + b].to_f64() * dur_w
+                cent_w += wt; cent_s += wt * plans.erb_log2_hz[b].to_f64()
+            }
+        }
+    }
+    let inv_pk = 1.0 / (if ref_peak > 0.0 { ref_peak } else { own_pk })
+    let active: [bool; 6] = [false; 6]; let gate = pk_we * 1.584893e-5 // -48 dB
+    for w in 0..DRUM_WINDOWS {
+        active[w] = win_e[w] > gate && win_e[w] > 1.0e-18
+        let off = w * DRUM_ERB_BANDS
+        for b in 0..DRUM_ERB_BANDS {
+            scr.win_db[off + b] = dm_pow_db(scr.win_pow[off + b] * inv_pk, DM_FLOOR_DB, DM_CEIL_DB)
+        }
+    }
+    let cent_hz = if cent_w > 1.0e-18 { std.f64.pow(2.0, cent_s / cent_w).to_f32() } else { 1000.0 }
+    (own_pk, active, cent_hz)
+}
+
+priv fn dm_schroeder_t(sq: [f32], off: u64, n: u64, dt: f64) -> (f32, f32) {
+    let pk: f32 = 0.0; let pk_i: u64 = 0
+    for i in 0..n { let v = sq[off + i]; if v > pk { pk = v; pk_i = i } }
+    let tail: f64 = 0.0
+    for i in pk_i..n { tail += sq[off + i].to_f64() }
+    if !(tail > 1.0e-18) { return (0.0, 0.0) }
+    let full = ((n - pk_i).to_f64() * dt).to_f32()
+    let t20 = full; let t30 = full; let rem = tail; let g20 = false; let g30 = false
+    for i in pk_i..n {
+        let frac = rem / tail; let el = ((i - pk_i).to_f64() * dt).to_f32()
+        if !g20 && frac <= 0.01 { t20 = el; g20 = true }
+        if !g30 && frac <= 0.001 { t30 = el; g30 = true; break }
+        rem -= sq[off + i].to_f64(); if rem < 0.0 { rem = 0.0 }
+    }
+    (t20, t30)
+}
+
+priv fn dm_compute_bands(
+    plans: DrumMetricPlans, frames: u64, ref_peak: f32, mut scr: DrumScratch,
+) -> DmBandStats {
+    let min_hop = std.num.max(16u64, plans.rate.frames_ms(4.0))
+    let hop = std.num.max(min_hop, (frames + DRUM_ENV_MAX - 1) / DRUM_ENV_MAX)
+    let ne = std.num.clamp((frames + hop - 1) / hop, 1u64, DRUM_ENV_MAX)
+    let f0 = plans.band_bp[0]; let f1 = plans.band_bp[1]; let f2 = plans.band_bp[2]
+    let f3 = plans.band_bp[3]; let f4 = plans.band_bp[4]; let f5 = plans.band_bp[5]
+    let b_tot: [f64; 6] = [0.0; 6]; let own_pk: f32 = 1.0e-18
+    for fi in 0..ne {
+        let s0 = fi * hop; let s1 = std.num.min(s0 + hop, frames)
+        let a0: f32 = 0.0; let a1: f32 = 0.0; let a2: f32 = 0.0
+        let a3: f32 = 0.0; let a4: f32 = 0.0; let a5: f32 = 0.0; let af: f32 = 0.0
+        for i in s0..s1 {
+            let x = scr.mono[i]
+            let y0 = f0.step(x); let y1 = f1.step(x); let y2 = f2.step(x)
+            let y3 = f3.step(x); let y4 = f4.step(x); let y5 = f5.step(x)
+            a0 += y0 * y0; a1 += y1 * y1; a2 += y2 * y2
+            a3 += y3 * y3; a4 += y4 * y4; a5 += y5 * y5; af += x * x
+        }
+        let inv = 1.0 / std.num.max(s1 - s0, 1u64).to_f32()
+        let vals: [f32; 6] = [a0 * inv, a1 * inv, a2 * inv, a3 * inv, a4 * inv, a5 * inv]
+        for b in 0..DRUM_BANDS {
+            let vf = vals[b]; scr.band_sq[b * DRUM_ENV_MAX + fi] = vf
+            b_tot[b] += vf.to_f64(); if vf > own_pk { own_pk = vf }
+        }
+        scr.full_sq[fi] = af * inv
+    }
+    let dt = hop.to_f64() / plans.rate.hz()
+    let t20: [f32; 6] = [0.0; 6]; let t30: [f32; 6] = [0.0; 6]; let rel_db: [f32; 6] = [0.0; 6]
+    let sum_all: f64 = 1.0e-18
+    for b in 0..DRUM_BANDS { sum_all += b_tot[b] }
+    for b in 0..DRUM_BANDS {
+        let (x20, x30) = dm_schroeder_t(scr.band_sq.view_of(), b * DRUM_ENV_MAX, ne, dt)
+        t20[b] = x20; t30[b] = x30; rel_db[b] = dm_pow_db((b_tot[b] / sum_all).to_f32(), -60.0, 0.0)
+    }
+    let (full_t20, _ft30) = dm_schroeder_t(scr.full_sq.view_of(), 0, ne, dt)
+    let inv_pk = 1.0 / (if ref_peak > 0.0 { ref_peak } else { own_pk })
+    for b in 0..DRUM_BANDS {
+        let off = b * DRUM_ENV_MAX
+        for fi in 0..ne {
+            scr.band_sq[off + fi] = dm_pow_db(scr.band_sq[off + fi] * inv_pk, DM_ENV_FLOOR_DB, DM_CEIL_DB)
+        }
+    }
+    DmBandStats { hop, ne, peak: own_pk, rel_db, t20, t30, full_t20 }
+}
+
+priv fn dm_median13(mut buf: [f32; 13], len: u64) -> f32 {
+    for i in 1..len {
+        let key = buf[i]; let j = i
+        while j > 0 && buf[j - 1] > key { buf[j] = buf[j - 1]; j -= 1 }
+        buf[j] = key
+    }
+    buf[len / 2]
+}
+
+priv fn dm_band_tonality(pow: [f32], half: u64, bin_hz: f64, lo_hz: f64, hi_hz: f64) -> (f32, f32, f64) {
+    let b_lo = std.num.max(1u64, (lo_hz / bin_hz + 0.5).to_u64())
+    let b_hi = std.num.min(half - 1, (hi_hz / bin_hz).to_u64())
+    if b_hi <= b_lo + 4 { return (0.0, 0.0, 0.0) }
+    let max_p: f64 = 0.0
+    for k in b_lo..=b_hi { let p = pow[k].to_f64(); if p > max_p { max_p = p } }
+    if !(max_p > 1.0e-18) { return (0.0, 0.0, 0.0) }
+    let floor_p = max_p * 1.0e-6; let sum_p: f64 = 0.0; let sum_log: f64 = 0.0
+    let cnt = (b_hi - b_lo + 1).to_f64()
+    for k in b_lo..=b_hi {
+        let p = std.num.max(pow[k].to_f64(), floor_p); sum_p += p; sum_log += std.f64.log10(p)
+    }
+    let flat = sounds.clamp_f64(10.0 * (sum_log / cnt - std.f64.log10(sum_p / cnt)), -60.0, 0.0).to_f32()
+    let gate_p = max_p * 1.0e-3; let top4: [f32; 4] = [0.0; 4]; let win: [f32; 13] = [0.0; 13]
+    for k in b_lo..=b_hi {
+        let pk = pow[k].to_f64()
+        if pk <= gate_p { continue }
+        if k > b_lo && k < b_hi && (pk < pow[k - 1].to_f64() || pk < pow[k + 1].to_f64()) { continue }
+        let w0 = if k > 6 { k - 6 } else { 1 }; let w1 = std.num.min(half, k + 6); let wl: u64 = 0
+        for j in w0..=w1 { win[wl] = std.num.max(pow[j].to_f64(), floor_p).to_f32(); wl += 1 }
+        let med = dm_median13(mut win, wl).to_f64()
+        if med > 0.0 {
+            let pr = sounds.clamp_f64(10.0 * std.f64.log10(pk / med), 0.0, 60.0).to_f32()
+            if pr > top4[3] {
+                top4[3] = pr; let j: u64 = 3
+                while j > 0 && top4[j] > top4[j - 1] {
+                    let t = top4[j - 1]; top4[j - 1] = top4[j]; top4[j] = t; j -= 1
+                }
+            }
+        }
+    }
+    let nz: u64 = 0; let tsum: f32 = 0.0
+    for i in 0..4 { if top4[i] > 0.0 { tsum += top4[i]; nz += 1 } }
+    (flat, 0.5 * top4[0] + 0.5 * (if nz > 0 { tsum / nz.to_f32() } else { 0.0 }), max_p)
+}
+
+priv fn dm_compute_tonality(plans: DrumMetricPlans, frames: u64, mut scr: DrumScratch) -> (f32, f32, f32, f32, f32, f32) {
+    let s0 = std.num.min(plans.preroll + plans.rate.frames_ms(10.0), frames / 3)
+    let s1 = std.num.min(plans.preroll + plans.rate.frames_ms(350.0), frames)
+    if s1 <= s0 + 64 { return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+    let n = plans.p2048.n; let half = n / 2; let span = s1 - s0
+    let hop = std.num.max(n / 2, span / 4)
+    let nf = std.num.min(if span <= hop { 1u64 } else { (span + hop - 1) / hop }, 4u64)
+    for k in 0..=half { scr.pow_acc[k] = 0.0 }
+    for fi in 0..nf {
+        dm_run_fft(plans.p2048, scr.mono.view_of(), s1, s0 + fi * hop, mut scr.re, mut scr.im)
+        for k in 0..=half { let rv = scr.re[k]; let iv = scr.im[k]; scr.pow_acc[k] += rv * rv + iv * iv }
+    }
+    let fs = plans.rate.hz(); let bin_hz = fs / n.to_f64()
+    let (fl, pl, ml) = dm_band_tonality(scr.pow_acc.view_of(), half, bin_hz, 150.0, 1500.0)
+    let (fh, ph, mh) = dm_band_tonality(scr.pow_acc.view_of(), half, bin_hz, 2000.0, std.num.min(12000.0, 0.45 * fs))
+    let m_all = std.num.max(ml, mh)
+    let lo_w: f32 = if m_all > 1.0e-18 && ml > m_all * 1.0e-5 { 1.0 } else { 0.15 }
+    let hi_w: f32 = if m_all > 1.0e-18 && mh > m_all * 1.0e-5 { 1.0 } else { 0.15 }
+    (fl, pl, fh, ph, lo_w, hi_w)
+}
+
+priv fn dm_peak_hz_slice(
+    plans: DrumMetricPlans, frames: u64, t0_ms: f32, t1_ms: f32,
+    lo_hz: f64, hi_hz: f64, mut scr: DrumScratch,
+) -> f32 {
+    let s0 = plans.preroll + plans.rate.frames_ms(t0_ms)
+    let s1 = std.num.min(plans.preroll + plans.rate.frames_ms(t1_ms), frames)
+    if s1 <= s0 + 32 { return 0.0 }
+    let n = plans.p4096.n; let len = std.num.min(s1 - s0, n)
+    let (sd, cd) = std.f64.sin_cos(std.f64.TAU / len.to_f64())
+    let cs: f64 = 1.0; let sn: f64 = 0.0; let e: f64 = 0.0
+    for i in 0..len {
+        let v = scr.mono[s0 + i] * (0.5 - 0.5 * cs).to_f32()
+        scr.re[i] = v; scr.im[i] = 0.0; e += v.to_f64() * v.to_f64()
+        let nc = cs * cd - sn * sd; sn = sn * cd + cs * sd; cs = nc
+    }
+    if !(e > 1.0e-6 * len.to_f64()) { return 0.0 }
+    for i in len..n { scr.re[i] = 0.0; scr.im[i] = 0.0 }
+    plans.p4096.exec(mut scr.re, mut scr.im)
+    let bin_hz = plans.rate.hz() / n.to_f64()
+    let b_lo = std.num.max(2u64, (lo_hz / bin_hz).to_u64())
+    let b_hi = std.num.min(n / 2 - 2, (hi_hz / bin_hz + 0.5).to_u64())
+    if b_hi <= b_lo { return 0.0 }
+    let best_k = b_lo; let best_p: f64 = -1.0
+    for k in b_lo..=b_hi {
+        let p = (scr.re[k] * scr.re[k] + scr.im[k] * scr.im[k]).to_f64()
+        if p > best_p { best_p = p; best_k = k }
+    }
+    if !(best_p > 1.0e-12) { return 0.0 }
+    let pm = std.f64.ln(std.num.max((scr.re[best_k - 1] * scr.re[best_k - 1] + scr.im[best_k - 1] * scr.im[best_k - 1]).to_f64(), 1.0e-20))
+    let p0 = std.f64.ln(best_p)
+    let pp = std.f64.ln(std.num.max((scr.re[best_k + 1] * scr.re[best_k + 1] + scr.im[best_k + 1] * scr.im[best_k + 1]).to_f64(), 1.0e-20))
+    let den = pm - 2.0 * p0 + pp
+    let delta = if den < -1.0e-9 { sounds.clamp_f64(0.5 * (pm - pp) / den, -0.5, 0.5) } else { 0.0 }
+    ((best_k.to_f64() + delta) * bin_hz).to_f32()
+}
+
+priv fn dm_compute_pitch_glide(plans: DrumMetricPlans, kind: DrumMetricKind, frames: u64, mut scr: DrumScratch) -> [f32; 3] {
+    let (lo, hi): (f64, f64) = match kind {
+        .Shell => (32.0, 380.0), .Snare => (90.0, 420.0),
+        .Perc => (150.0, 1200.0), .Cymbal => return [0.0, 0.0, 0.0],
+    }
+    [
+        dm_peak_hz_slice(plans, frames, 0.0, 15.0, lo, hi * 1.4, mut scr),
+        dm_peak_hz_slice(plans, frames, 15.0, 45.0, lo, hi * 1.2, mut scr),
+        dm_peak_hz_slice(plans, frames, 45.0, 150.0, lo, hi, mut scr),
+    ]
+}
+
+priv fn dm_compute_roughness(plans: DrumMetricPlans, kind: DrumMetricKind, frames: u64, mut scr: DrumScratch) -> f32 {
+    let s0 = plans.preroll + plans.rate.frames_ms(10.0); let s1 = std.num.min(plans.preroll + plans.rate.frames_ms(260.0), frames)
+    let hop = std.num.max(8u64, plans.rate.frames_ms(2.0)); if s1 <= s0 + hop * 6 { return 0.0 }
+    let nb = std.num.min((s1 - s0) / hop, scr.rough_env.len()); let hp = plans.rough_hp; let use_hp = !(kind is .Shell); let pk: f32 = 1.0e-12
+    for b in 0..nb {
+        let a = s0 + b * hop; let sq: f64 = 0.0
+        for i in a..(a + hop) { let d = (if use_hp { hp.step(scr.mono[i]) } else { scr.mono[i] }).to_f64(); sq += d * d }
+        let m = (sq / hop.to_f64()).to_f32(); scr.rough_env[b] = m; if m > pk { pk = m }
+    }
+    let inv = 1.0 / pk; for b in 0..nb { scr.rough_env[b] = dm_pow_db(scr.rough_env[b] * inv, -45.0, 0.0) }
+    let acc: f64 = 0.0; let cnt: u64 = 0
+    for b in 1..(nb - 1) {
+        if scr.rough_env[b] > -38.0 { let d2 = (scr.rough_env[b] - 0.5 * (scr.rough_env[b - 1] + scr.rough_env[b + 1])).to_f64(); acc += d2 * d2; cnt += 1 }
+    }
+    if cnt < 4 { 0.0 } else { std.f64.sqrt(acc / cnt.to_f64()).to_f32() }
+}
+
+priv fn dm_pair_stats(buf: sounds.AudioBuffer, sr: sounds.SampleRate) -> (f32, f32) {
+    let samples = buf.samples.view_of(); let n = samples.len() / 2
+    if n == 0 { return (-120.0, 10.0) }
+    let sq: f64 = 0.0; let pk: f32 = 0.0
+    for i in 0..n {
+        let m = 0.5 * (samples[i * 2] + samples[i * 2 + 1])
+        if std.f32.is_finite(m) { let am = std.f32.abs(m); if am > pk { pk = am }; let d = m.to_f64(); sq += d * d }
+    }
+    let rms = std.f64.sqrt(sq / n.to_f64()); if !(pk > 1.0e-7) || !(rms > 1.0e-8) { return (-120.0, 10.0) }
+    let thr = pk * DM_ONSET_THR; let onset: u64 = 0
+    for i in 0..n { let m = 0.5 * (samples[i * 2] + samples[i * 2 + 1]); if std.f32.is_finite(m) && std.f32.abs(m) >= thr { onset = i; break } }
+    let plan = sounds.FftPlan.new(1024); let re: Vec<f32> = Vec.filled(1024, 0.0); let im: Vec<f32> = Vec.filled(1024, 0.0)
+    let span = std.num.min(n - onset, sr.frames_ms(200.0)); let hop = std.num.max(512u64, span / 6)
+    let nf = std.num.min(if span <= hop { 1u64 } else { (span + hop - 1) / hop }, 6u64)
+    let bin_hz = sr.hz() / 1024.0; let sw: f64 = 0.0; let sc: f64 = 0.0
+    for fi in 0..nf {
+        let st = onset + fi * hop
+        for i in 0..1024 {
+            let idx = st + i
+            let v = if idx < n { let m = 0.5 * (samples[idx * 2] + samples[idx * 2 + 1]); if std.f32.is_finite(m) { m } else { 0.0 } } else { 0.0 }
+            re[i] = v * plan.win[i]; im[i] = 0.0
+        }
+        plan.exec(mut re, mut im)
+        for k in 1..512 { let p = (re[k] * re[k] + im[k] * im[k]).to_f64(); sw += p; sc += p * std.f64.log2(k.to_f64() * bin_hz) }
+    }
+    (sounds.lin_to_db(rms), if sw > 1.0e-18 { (sc / sw).to_f32() } else { 10.0 })
+}
+
+priv fn dm_copy_vec(src: [f32], n: u64) -> Vec<f32> { let out: Vec<f32> = Vec.filled(n, 0.0); for i in 0..n { out[i] = src[i] }; out }
+
+/// Precomputes a [[DrumRefClip]] from a stereo `AudioBuffer` at `plans.rate`.
+pub fn DrumRefClip.from_buffer(
+    plans: DrumMetricPlans, buf: sounds.AudioBuffer, kind: DrumMetricKind, vel: f32, tag: str,
+) -> DrumRefClip {
+    let ef = std.num.clamp(buf.frames(), std.num.max(256u64, plans.rate.frames_ms(10.0)), plans.max_eval)
+    let scr = DrumScratch.new(ef)
+    let ex = dm_extract_mono(plans, buf, ef, 0, true, mut scr.mono)
+    let (erb_peak, win_active, cent_hz) = dm_compute_erb_windows(plans, ef, 0.0, mut scr)
+    let bs = dm_compute_bands(plans, ef, 0.0, mut scr)
+    let max_rel: f32 = -60.0
+    for b in 0..DRUM_BANDS { if bs.rel_db[b] > max_rel { max_rel = bs.rel_db[b] } }
+    let band_w: [f32; 6] = [0.0; 6]; let w_sum: f32 = 0.0
+    for b in 0..DRUM_BANDS {
+        let gap = max_rel - bs.rel_db[b]
+        let w = if gap <= 36.0 { sounds.clamp_f32(1.0 - gap / 45.0, 0.2, 1.0) } else { 0.0 }
+        band_w[b] = w; w_sum += w
+    }
+    if w_sum > 0.0 { for b in 0..DRUM_BANDS { band_w[b] /= w_sum } }
+    let (flat_lo, prom_lo, flat_hi, prom_hi, lo_w, hi_w) = dm_compute_tonality(plans, ef, mut scr)
+    let f_traj = dm_compute_pitch_glide(plans, kind, ef, mut scr)
+    let rough_db = dm_compute_roughness(plans, kind, ef, mut scr)
+    let (raw_rms_db, pair_cent_log2) = dm_pair_stats(buf, plans.rate)
+    DrumRefClip {
+        tag: tag.clone(), kind, vel, rate: plans.rate, eval_frames: ef, onset_frame: ex.onset,
+        raw_rms_db, pair_cent_log2, crest10_db: ex.crest10_db, rise_ms: ex.rise_ms,
+        side_ratio: ex.side_ratio, erb_peak, win_active,
+        win_erb_db: dm_copy_vec(scr.win_db.view_of(), DRUM_WINDOWS * DRUM_ERB_BANDS),
+        cent_hz, env_hop: bs.hop, env_n: bs.ne, env_peak: bs.peak,
+        band_env_db: dm_copy_vec(scr.band_sq.view_of(), DRUM_BANDS * DRUM_ENV_MAX),
+        band_rel_db: bs.rel_db, band_w, band_t20_s: bs.t20, band_t30_s: bs.t30,
+        t20_s: bs.full_t20, flat_lo, flat_hi, prom_lo, prom_hi, lo_w, hi_w, f_traj, rough_db,
+    }
+}
+
+priv fn dm_pick_f0(tr: [f32; 3]) -> f32 { if tr[2] > 0.0 { tr[2] } else if tr[1] > 0.0 { tr[1] } else { tr[0] } }
+priv fn dm_st_diff(a: f32, b: f32) -> f32 { if !(a > 1.0) || !(b > 1.0) { 0.0 } else { (12.0 * std.f64.log2(a.to_f64() / b.to_f64())).to_f32() } }
+
+/// Scores `syn_buf` against precomputed `ref_clip`. Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn score_drum_clip(
+    plans: DrumMetricPlans, ref_clip: DrumRefClip, syn_buf: sounds.AudioBuffer, mut scr: DrumScratch,
+) -> DrumScore {
+    let ef = std.num.min(ref_clip.eval_frames, scr.mono.len())
+    let ex = dm_extract_mono(plans, syn_buf, ef, ref_clip.onset_frame, false, mut scr.mono)
+    let f0_ref = dm_pick_f0(ref_clip.f_traj)
+    if !ex.ok {
+        return DrumScore {
+            kind: ref_clip.kind, total: 60.0 + (if ex.nans > 0 { 100.0 } else { 0.0 }),
+            erb_win_db: 50.0, atk_db: 50.0, band_env_db: 50.0, t20_oct: 6.0,
+            flat_lo_err: 30.0, flat_hi_err: 30.0, prom_lo_err: 30.0, prom_hi_err: 30.0,
+            f0_st: 24.0, glide_st: 12.0, crest_db: ref_clip.crest10_db, rough_err: ref_clip.rough_db,
+            cent_oct: 4.0, stereo_err: ref_clip.side_ratio, f0_ref_hz: f0_ref, f0_syn_hz: 0.0,
+            cent_ref_hz: ref_clip.cent_hz, cent_syn_hz: 0.0, t20_ref_ms: ref_clip.t20_s * 1000.0, t20_syn_ms: 0.0,
+            flat_lo_ref: ref_clip.flat_lo, flat_lo_syn: 0.0, prom_lo_ref: ref_clip.prom_lo, prom_lo_syn: 0.0,
+            flat_hi_ref: ref_clip.flat_hi, flat_hi_syn: 0.0, prom_hi_ref: ref_clip.prom_hi, prom_hi_syn: 0.0,
+            band_delta_db: [-50.0; 6], nan_count: ex.nans,
+        }
+    }
+    let (_pk, _act, cent_syn) = dm_compute_erb_windows(plans, ef, ref_clip.erb_peak, mut scr)
+    let ew_sum: f64 = 0.0; let ew_w: f64 = 0.0; let ak_sum: f64 = 0.0; let ak_n: u64 = 0
+    for w in 0..DRUM_WINDOWS {
+        if !ref_clip.win_active[w] { continue }
+        let off = w * DRUM_ERB_BANDS; let acc: f64 = 0.0
+        for b in 0..DRUM_ERB_BANDS { acc += std.f64.abs((scr.win_db[off + b] - ref_clip.win_erb_db[off + b]).to_f64()) }
+        let mean = acc / DRUM_ERB_BANDS.to_f64(); let wt = DM_WIN_W[w].to_f64()
+        ew_sum += wt * mean; ew_w += wt
+        if w < 2 { ak_sum += mean; ak_n += 1 }
+    }
+    let erb_win_db = if ew_w > 0.0 { (ew_sum / ew_w).to_f32() } else { 0.0 }
+    let atk_db = if ak_n > 0 { (ak_sum / ak_n.to_f64()).to_f32() } else { 0.0 }
+
+    let bs = dm_compute_bands(plans, ef, ref_clip.env_peak, mut scr)
+    let ne = std.num.min(ref_clip.env_n, bs.ne)
+    let be_sum: f64 = 0.0; let bt_sum: f64 = 0.0; let band_delta_db: [f32; 6] = [0.0; 6]
+    for b in 0..DRUM_BANDS {
+        band_delta_db[b] = bs.rel_db[b] - ref_clip.band_rel_db[b]
+        let wt = ref_clip.band_w[b].to_f64(); if !(wt > 0.0) { continue }
+        let off = b * DRUM_ENV_MAX; let acc: f64 = 0.0
+        for fi in 0..ne { acc += std.f64.abs((scr.band_sq[off + fi] - ref_clip.band_env_db[off + fi]).to_f64()) }
+        be_sum += wt * (acc / ne.to_f64())
+        let d20 = std.f64.abs(std.f64.log2((bs.t20[b].to_f64() + 0.004) / (ref_clip.band_t20_s[b].to_f64() + 0.004)))
+        let d30 = std.f64.abs(std.f64.log2((bs.t30[b].to_f64() + 0.006) / (ref_clip.band_t30_s[b].to_f64() + 0.006)))
+        bt_sum += wt * (0.6 * d20 + 0.4 * d30)
+    }
+    let full_d20 = std.f64.abs(std.f64.log2((bs.full_t20.to_f64() + 0.004) / (ref_clip.t20_s.to_f64() + 0.004)))
+    let band_env_db = be_sum.to_f32(); let t20_oct = (0.65 * bt_sum + 0.35 * full_d20).to_f32()
+
+    let (fl_s, pl_s, fh_s, ph_s, _lw, _hw) = dm_compute_tonality(plans, ef, mut scr)
+    let flat_lo_err = std.f32.abs(fl_s - ref_clip.flat_lo); let flat_hi_err = std.f32.abs(fh_s - ref_clip.flat_hi)
+    let prom_lo_err = std.f32.abs(pl_s - ref_clip.prom_lo); let prom_hi_err = std.f32.abs(ph_s - ref_clip.prom_hi)
+
+    let tr_s = dm_compute_pitch_glide(plans, ref_clip.kind, ef, mut scr); let f0_syn = dm_pick_f0(tr_s)
+    let f0_st = sounds.clamp_f32(std.f32.abs(dm_st_diff(f0_syn, f0_ref)), 0.0, 24.0)
+    let glide_st = if ref_clip.kind is .Cymbal { 0.0 } else {
+        let g0 = std.f32.abs(dm_st_diff(tr_s[0], f0_syn) - dm_st_diff(ref_clip.f_traj[0], f0_ref))
+        let g1 = std.f32.abs(dm_st_diff(tr_s[1], f0_syn) - dm_st_diff(ref_clip.f_traj[1], f0_ref))
+        sounds.clamp_f32(0.5 * (g0 + g1), 0.0, 24.0)
+    }
+    let crest_db = std.f32.abs(ex.crest10_db - ref_clip.crest10_db) + 1.5 * std.f32.abs(ex.rise_ms - ref_clip.rise_ms)
+    let rough_err = std.f32.abs(dm_compute_roughness(plans, ref_clip.kind, ef, mut scr) - ref_clip.rough_db)
+    let cent_oct = std.f64.abs(std.f64.log2(
+        std.num.max(cent_syn.to_f64(), 20.0) / std.num.max(ref_clip.cent_hz.to_f64(), 20.0),
+    )).to_f32()
+    let stereo_err = if ref_clip.side_ratio < 0.01 { 0.0 } else { std.f32.abs(ex.side_ratio - ref_clip.side_ratio) }
+
+    let (w_f0, w_gl, w_lo, w_hi, w_rg): (f32, f32, f32, f32, f32) = match ref_clip.kind {
+        .Shell => (0.14, 0.08, 0.055, 0.020, 0.04), .Snare => (0.10, 0.05, 0.045, 0.055, 0.10),
+        .Cymbal => (0.0, 0.0, 0.025, 0.075, 0.09), .Perc => (0.06, 0.02, 0.050, 0.050, 0.08),
+    }
+    let total = 0.16 * erb_win_db + 0.08 * atk_db + 0.10 * band_env_db + 0.65 * t20_oct
+        + w_lo * (flat_lo_err + 0.85 * prom_lo_err) * ref_clip.lo_w
+        + w_hi * (flat_hi_err + 0.85 * prom_hi_err) * ref_clip.hi_w
+        + w_f0 * f0_st + w_gl * glide_st + 0.06 * crest_db + w_rg * rough_err
+        + 0.55 * cent_oct + 0.35 * stereo_err + (if ex.nans > 0 { 100.0 } else { 0.0 })
+    DrumScore {
+        kind: ref_clip.kind, total, erb_win_db, atk_db, band_env_db, t20_oct,
+        flat_lo_err, flat_hi_err, prom_lo_err, prom_hi_err, f0_st, glide_st,
+        crest_db, rough_err, cent_oct, stereo_err, f0_ref_hz: f0_ref, f0_syn_hz: f0_syn,
+        cent_ref_hz: ref_clip.cent_hz, cent_syn_hz: cent_syn,
+        t20_ref_ms: ref_clip.t20_s * 1000.0, t20_syn_ms: bs.full_t20 * 1000.0,
+        flat_lo_ref: ref_clip.flat_lo, flat_lo_syn: fl_s, prom_lo_ref: ref_clip.prom_lo, prom_lo_syn: pl_s,
+        flat_hi_ref: ref_clip.flat_hi, flat_hi_syn: fh_s, prom_hi_ref: ref_clip.prom_hi, prom_hi_syn: ph_s,
+        band_delta_db, nan_count: ex.nans,
+    }
+}
+
+/// Compares soft-to-hard velocity morphing; returns `(centroid_shift_oct_err, rms_span_db_err)`.
+pub fn score_drum_pair_vel(
+    soft_ref: DrumRefClip, hard_ref: DrumRefClip, soft_syn: sounds.AudioBuffer, hard_syn: sounds.AudioBuffer,
+) -> (f32, f32) {
+    let (ss_db, ss_c) = dm_pair_stats(soft_syn, soft_ref.rate)
+    let (hs_db, hs_c) = dm_pair_stats(hard_syn, hard_ref.rate)
+    let c_err = std.f32.abs((hs_c - ss_c) - (hard_ref.pair_cent_log2 - soft_ref.pair_cent_log2))
+    let r_err = std.f32.abs((hs_db - ss_db) - (hard_ref.raw_rms_db - soft_ref.raw_rms_db))
+    (c_err, r_err)
+}
+
+priv fn dm_band_label(b: u64) -> str {
+    match b {
+        0 => "35-110Hz sub", 1 => "110-250Hz punch", 2 => "250-700Hz body",
+        3 => "700-2kHz mid", 4 => "2-6kHz crack", _ => "6-16kHz air",
+    }
+}
+
+/// Produces a concise plain-English one-line diagnosis of the largest acoustic gaps in `s`.
+pub fn drum_ref_diagnosis(s: DrumScore) -> str {
+    let parts: Vec<str> = []
+    if s.nan_count > 0 { parts.push("NaN samples (${s.nan_count})") }
+    let worst_b: u64 = 0; let worst_abs: f32 = 0.0
+    for b in 0..DRUM_BANDS {
+        let a = std.f32.abs(s.band_delta_db[b]); if a > worst_abs { worst_abs = a; worst_b = b }
+    }
+    if worst_abs >= 4.0 {
+        let d = s.band_delta_db[worst_b]; let lbl = dm_band_label(worst_b)
+        if d < 0.0 { parts.push("missing $lbl (${sounds.fmt_fixed(d, 1u32)}dB)") }
+        else { parts.push("excess $lbl (+${sounds.fmt_fixed(d, 1u32)}dB)") }
+    }
+    if !(s.kind is .Cymbal) && s.f0_st >= 1.5 && s.f0_ref_hz > 1.0 && s.f0_syn_hz > 1.0 {
+        let dir = if s.f0_syn_hz > s.f0_ref_hz { "sharp" } else { "flat" }
+        parts.push("f0 $dir (${sounds.fmt_fixed(s.f0_syn_hz, 0u32)} vs ${sounds.fmt_fixed(s.f0_ref_hz, 0u32)}Hz)")
+    }
+    let dfh = s.flat_hi_syn - s.flat_hi_ref; let dph = s.prom_hi_syn - s.prom_hi_ref
+    if (dfh >= 4.0 && dph <= 2.0) || (dph <= -5.0 && dfh > -2.0) {
+        parts.push("hi too hissy (flat +${sounds.fmt_fixed(std.num.max(dfh, 0.0), 1u32)}dB, prom ${sounds.fmt_fixed(dph, 1u32)}dB)")
+    } else if dph >= 5.0 {
+        parts.push("hi too ringy/siney (prom +${sounds.fmt_fixed(dph, 1u32)}dB)")
+    } else if dfh <= -6.0 {
+        parts.push("hi too narrow/dark (flat ${sounds.fmt_fixed(dfh, 1u32)}dB)")
+    }
+    let dpl = s.prom_lo_syn - s.prom_lo_ref
+    if dpl >= 6.0 { parts.push("lo too siney (prom +${sounds.fmt_fixed(dpl, 1u32)}dB)") }
+    else if dpl <= -6.0 { parts.push("lo lacks modal ring (prom ${sounds.fmt_fixed(dpl, 1u32)}dB)") }
+    if s.t20_ref_ms > 2.0 && s.t20_syn_ms > 0.5 {
+        let r = s.t20_syn_ms / s.t20_ref_ms
+        if r < 0.65 { parts.push("tail ${sounds.fmt_fixed(1.0 / r, 1u32)}x too short") }
+        else if r > 1.55 { parts.push("tail ${sounds.fmt_fixed(r, 1u32)}x too long") }
+    }
+    if s.atk_db >= 9.0 { parts.push("attack mismatch (${sounds.fmt_fixed(s.atk_db, 1u32)}dB)") }
+    if parts.is_empty() { "close match" } else { std.text.join(parts, "; ") }
+}
+
+/// Formats a compact human-readable single-line summary of `s`.
+pub fn DrumScore.to_line(s: DrumScore) -> str {
+    let out = "tot=${sounds.fmt_fixed(s.total, 3u32)} erb=${sounds.fmt_fixed(s.erb_win_db, 2u32)} atk=${sounds.fmt_fixed(s.atk_db, 2u32)} benv=${sounds.fmt_fixed(s.band_env_db, 2u32)} t20=${sounds.fmt_fixed(s.t20_oct, 2u32)}o"
+    out.push(" fl=${sounds.fmt_fixed(s.flat_lo_err, 1u32)}/${sounds.fmt_fixed(s.flat_hi_err, 1u32)} pr=${sounds.fmt_fixed(s.prom_lo_err, 1u32)}/${sounds.fmt_fixed(s.prom_hi_err, 1u32)}")
+    out.push(" f0=${sounds.fmt_fixed(s.f0_st, 1u32)}st gl=${sounds.fmt_fixed(s.glide_st, 1u32)}st cr=${sounds.fmt_fixed(s.crest_db, 1u32)} rg=${sounds.fmt_fixed(s.rough_err, 2u32)} c=${sounds.fmt_fixed(s.cent_oct, 2u32)}o")
+    out
+}
+
+/// Serializes `s` as a single-line JSON object.
+pub fn DrumScore.to_json(s: DrumScore) -> str {
+    let out = "{\"total\":${sounds.fmt_fixed(s.total, 4u32)},\"erb_win_db\":${sounds.fmt_fixed(s.erb_win_db, 3u32)},\"atk_db\":${sounds.fmt_fixed(s.atk_db, 3u32)},\"band_env_db\":${sounds.fmt_fixed(s.band_env_db, 3u32)},"
+    out.push("\"t20_oct\":${sounds.fmt_fixed(s.t20_oct, 4u32)},\"flat_lo_err\":${sounds.fmt_fixed(s.flat_lo_err, 3u32)},\"flat_hi_err\":${sounds.fmt_fixed(s.flat_hi_err, 3u32)},\"prom_lo_err\":${sounds.fmt_fixed(s.prom_lo_err, 3u32)},")
+    out.push("\"prom_hi_err\":${sounds.fmt_fixed(s.prom_hi_err, 3u32)},\"f0_st\":${sounds.fmt_fixed(s.f0_st, 3u32)},\"glide_st\":${sounds.fmt_fixed(s.glide_st, 3u32)},\"crest_db\":${sounds.fmt_fixed(s.crest_db, 3u32)},")
+    out.push("\"rough_err\":${sounds.fmt_fixed(s.rough_err, 3u32)},\"cent_oct\":${sounds.fmt_fixed(s.cent_oct, 4u32)},\"stereo_err\":${sounds.fmt_fixed(s.stereo_err, 4u32)},\"f0_ref_hz\":${sounds.fmt_fixed(s.f0_ref_hz, 2u32)},")
+    out.push("\"f0_syn_hz\":${sounds.fmt_fixed(s.f0_syn_hz, 2u32)},\"cent_ref_hz\":${sounds.fmt_fixed(s.cent_ref_hz, 1u32)},\"cent_syn_hz\":${sounds.fmt_fixed(s.cent_syn_hz, 1u32)},\"t20_ref_ms\":${sounds.fmt_fixed(s.t20_ref_ms, 2u32)},")
+    out.push("\"t20_syn_ms\":${sounds.fmt_fixed(s.t20_syn_ms, 2u32)},\"flat_hi_ref\":${sounds.fmt_fixed(s.flat_hi_ref, 2u32)},\"flat_hi_syn\":${sounds.fmt_fixed(s.flat_hi_syn, 2u32)},\"prom_hi_ref\":${sounds.fmt_fixed(s.prom_hi_ref, 2u32)},")
+    out.push("\"prom_hi_syn\":${sounds.fmt_fixed(s.prom_hi_syn, 2u32)},\"nan_count\":${s.nan_count}}")
+    out
+}
+
+// --- Tests ---
+
+priv fn dm_test_modes(sr: sounds.SampleRate, dur_s: f64, freqs: [f64], tau_s: f64, noise_amp: f64, gain: f64) -> sounds.AudioBuffer {
+    let n = sr.frames(dur_s); let buf = sounds.AudioBuffer.silent(sr.hz_u32(), n)
+    let fs = sr.hz(); let pre = sr.frames_ms(2.0); let rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+    for i in pre..n {
+        let t = (i - pre).to_f64() / fs; let env = std.f64.exp(-t / tau_s); let acc: f64 = 0.0
+        for fi in 0..freqs.len() { acc += std.f64.sin(std.f64.TAU * freqs[fi] * t) / (1.0 + 0.15 * fi.to_f64()) }
+        let v = ((acc * 0.25 + sounds.rng_bipolar(mut rng).to_f64() * noise_amp) * env * gain).to_f32()
+        buf.samples[i * 2] = v; buf.samples[i * 2 + 1] = v
+    }
+    buf
+}
+
+test "verify.drum_metrics: self-score is exact zero at 48k and 44.1k, zero-alloc" {
+    let rates: [sounds.SampleRate; 2] = [sounds.SampleRate.studio(), sounds.SampleRate.cd()]
+    for ri in 0..2 {
+        let sr = rates[ri]; let plans = DrumMetricPlans.new(sr)
+        let freqs: [f64; 5] = [185.0, 290.0, 470.0, 1120.0, 3400.0]
+        let buf = dm_test_modes(sr, 0.35, freqs, 0.08, 0.12, 0.7)
+        let rc = DrumRefClip.from_buffer(plans, buf, .Snare, 0.8, "self")
+        let scr = DrumScratch.new(rc.eval_frames)
+        let a0 = std.perf.heap_allocs()
+        let sc = score_drum_clip(plans, rc, buf, mut scr)
+        assert(std.perf.heap_allocs() == a0)
+        assert(sc.total == 0.0 && sc.erb_win_db == 0.0 && sc.f0_st == 0.0)
+        assert(sc.to_json().starts_with("{\"total\":0.0000") && sc.to_line().starts_with("tot=0.000"))
+        assert(drum_ref_diagnosis(sc) == "close match")
+    }
+}
+
+test "verify.drum_metrics: penalizes toy single sine vs rich shell and noise vs metallic modes" {
+    let sr = sounds.SampleRate.studio(); let plans = DrumMetricPlans.new(sr); let scr = DrumScratch.for_rate(sr)
+    let rich_f: [f64; 6] = [120.0, 192.0, 275.0, 410.0, 620.0, 980.0]; let toy_f: [f64; 1] = [120.0]
+    let rc_rich = DrumRefClip.from_buffer(plans, dm_test_modes(sr, 0.4, rich_f, 0.10, 0.08, 0.8), .Shell, 0.8, "rich")
+    let s_toy = score_drum_clip(plans, rc_rich, dm_test_modes(sr, 0.4, toy_f, 0.10, 0.0, 0.8), mut scr)
+    assert(s_toy.total > 2.0 && s_toy.erb_win_db > 5.0)
+
+    let cym_f: [f64; 8] = [2310.0, 2890.0, 3570.0, 4420.0, 5390.0, 6710.0, 8190.0, 9830.0]
+    let no_f: [f64; 0] = []; let one_hi: [f64; 1] = [4420.0]
+    let rc_cym = DrumRefClip.from_buffer(plans, dm_test_modes(sr, 0.45, cym_f, 0.14, 0.02, 0.7), .Cymbal, 0.8, "cym")
+    let s_hiss = score_drum_clip(plans, rc_cym, dm_test_modes(sr, 0.45, no_f, 0.14, 0.6, 0.7), mut scr)
+    assert(s_hiss.flat_hi_err > 6.0 && s_hiss.prom_hi_err > 6.0 && s_hiss.flat_hi_syn > s_hiss.flat_hi_ref)
+    assert(drum_ref_diagnosis(s_hiss).contains("hissy"))
+
+    let s_wh = score_drum_clip(plans, rc_cym, dm_test_modes(sr, 0.45, one_hi, 0.14, 0.0, 0.7), mut scr)
+    assert(s_wh.total > 2.0 && s_wh.flat_hi_syn < s_wh.flat_hi_ref)
+}
+
+test "verify.drum_metrics: velocity-pair consistency and pitch-glide shift" {
+    let sr = sounds.SampleRate.studio(); let plans = DrumMetricPlans.new(sr)
+    let soft_f: [f64; 2] = [140.0, 280.0]; let hard_f: [f64; 4] = [140.0, 420.0, 1400.0, 3800.0]
+    let soft = dm_test_modes(sr, 0.25, soft_f, 0.07, 0.02, 0.15)
+    let hard = dm_test_modes(sr, 0.25, hard_f, 0.09, 0.10, 0.90)
+    let rs = DrumRefClip.from_buffer(plans, soft, .Shell, 0.25, "s")
+    let rh = DrumRefClip.from_buffer(plans, hard, .Shell, 0.90, "h")
+    let (c0, r0) = score_drum_pair_vel(rs, rh, soft, hard)
+    assert(c0 == 0.0 && r0 == 0.0)
+    let (c1, r1) = score_drum_pair_vel(rs, rh, hard, hard)
+    assert(c1 > 0.5 && r1 > 8.0)
+    let hi_f: [f64; 2] = [210.0, 420.0]; let scr = DrumScratch.new(rs.eval_frames)
+    let sp = score_drum_clip(plans, rs, dm_test_modes(sr, 0.25, hi_f, 0.07, 0.02, 0.5), mut scr)
+    assert(sp.f0_st > 6.0 && sp.f0_st < 8.0)
+}

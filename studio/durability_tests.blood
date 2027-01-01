@@ -1,0 +1,428 @@
+/// Crash-boundary, concurrency, lock-ownership, and legacy-compatibility tests for `sounds_studio`.
+namespace sounds_studio
+
+priv fn st_dt_run_analyze_dsp(
+    dirs: StudioDirs,
+    job: AnalyzeJob,
+    snap: JbAnalyzeSnap,
+) -> (VoiceAnalysis, Option<ProsodyFile>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio
+} fails { StudioError } {
+    let pdir = mi_project_dir(dirs, job.project_id)
+    od_analyze_take(OdAnalyzeReq {
+        in_path: "${pdir}/${snap.in_rel}",
+        take_id: job.take_id.clone(),
+        source: if snap.use_clean { "clean" } else { "raw" },
+        take_kind: snap.take_kind.clone(),
+        body: job.body.clone(),
+        asr: dirs.asr.clone(),
+        tmp_dir: "${dirs.data}/.tmp/asr",
+        preserve_user_words: snap.preserve_user_words.clone(),
+    })?
+}
+
+priv fn st_dt_try_lock_blocked(lock_path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let l = mi_lock_dir_for(lock_path, timeout_ms)?
+        mi_unlock_dir(move l)
+        false
+    } catch {
+        e => e is .Locked(_),
+    }
+}
+
+test "studio.durability: lock ownership, no mtime steal, non-owner unlock, and MemFs" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-dt-lock-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        let dirs = StudioDirs { data: root.clone() }
+        let p = jb_create_project(dirs, JbCreateProject { title: "Lock", id: "lock-1" }) catch { _ => { assert false; return } }
+        let t_work = TakeMeta { id: "take-01", name: "T", status: "working" }
+        let _ = change_project(dirs, p.id, .PutTake(t_work)) catch { _ => { assert false; return } }
+        let lp = "${mi_project_dir(dirs, p.id)}/.lock"
+
+        // (a) Live lock with mtime 60 s in the past is NOT stolen; contender fails closed on deadline.
+        let lock1 = mi_lock_dir_for(lp, 50u64) catch { _ => { assert false; return } }
+        let old_ts = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 60_000_000_000 }
+        std.sys.Fs.set_times(lp, .Omit, .At { value: old_ts }) ?? ()
+        let t0 = std.sys.Clock.now()
+        assert st_dt_try_lock_blocked(lp, 40u64)
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert elapsed_ns < 2_000_000_000u64
+
+        // recover_interrupted skips a project whose lock is actively held (never steals or clears it).
+        assert recover_interrupted(dirs) == 0
+        let still_working = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        assert still_working.takes[0].status == "working"
+
+        // (b) A separate non-owning descriptor/MiLock cannot release the active holder's lock.
+        let stale_fd = std.sys.Fs.open(lp, .ReadWriteCreateNoFollow) catch { _ => { assert false; return } }
+        let stale_lock = MiLock { path: lp.clone(), fd: move stale_fd }
+        mi_unlock_dir(move stale_lock)
+        assert st_dt_try_lock_blocked(lp, 20u64)
+
+        // (c) Normal unlock releases the lock so the next writer (and recovery) proceeds immediately.
+        mi_unlock_dir(move lock1)
+        let lock2 = mi_lock_dir_for(lp, 0u64) catch { _ => { assert false; return } }
+        mi_unlock_dir(move lock2)
+        assert recover_interrupted(dirs) == 1
+
+        // (d) Legacy lock directory fails closed with Locked naming the path.
+        let legacy_lp = "${root}/legacy.lock"
+        std.sys.Fs.create_dir(legacy_lp) ?? ()
+        let legacy_ok: bool = try {
+            let l = mi_lock_dir_for(legacy_lp, 0u64)?
+            mi_unlock_dir(move l)
+            false
+        } catch {
+            e => match e {
+                .Locked(d) => d.contains(legacy_lp),
+                _ => false,
+            },
+        }
+        assert legacy_ok
+
+        // (e) Same exclusive ownership semantics under MemFs.
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/mem") ?? ()
+            let ml1 = mi_lock_dir_for("/mem/.lock", 0u64) catch { _ => { assert false; return } }
+            assert st_dt_try_lock_blocked("/mem/.lock", 0u64)
+            mi_unlock_dir(move ml1)
+            let ml2 = mi_lock_dir_for("/mem/.lock", 0u64) catch { _ => { assert false; return } }
+            mi_unlock_dir(move ml2)
+        }
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+test "studio.durability: interleaved words edits, concurrent analysis, and crash boundary" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-dt-pros-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        let dirs = StudioDirs { data: root.clone() }
+        let p = jb_create_project(dirs, JbCreateProject { title: "Interleave", id: "int-1" }) catch { _ => { assert false; return } }
+        let pdir = mi_project_dir(dirs, p.id)
+        let tdir = "${pdir}/takes/take-01"
+        let pj_abs = mi_project_json_path(dirs, p.id)
+        std.sys.Fs.make_dir_all(tdir) ?? ()
+        let raw_rel = "takes/take-01/raw.wav"
+        st_make_syllables_wav("${pdir}/${raw_rel}", 48000u32)
+        let t0 = TakeMeta { id: "take-01", name: "Voice", kind: "vocal", status: "ready", raw: raw_rel }
+        let _ = change_project(dirs, p.id, .PutTake(t0)) catch { _ => { assert false; return } }
+        let tref = JbItemRef { project_id: p.id.clone(), item_id: "take-01" }
+        let job = AnalyzeJob { project_id: p.id.clone(), take_id: "take-01", body: AnalyzeBody { mode: "melody" } }
+        let bad_commit = "${pdir}/blocked-pj"
+        std.sys.Fs.make_dir_all(bad_commit) ?? ()
+
+        // Initial analysis produces automatic prosody (no user words).
+        let _ = run_analyze(dirs, job) catch { _ => { assert false; return } }
+        let p_init = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        let init_p_rel = p_init.takes[0].prosody.clone()
+        let .Some(init_pf) = mp_load_prosody_file("${pdir}/${init_p_rel}") else { assert false; return }
+        // Seed automatic (ASR) words onto a legacy fixed-path prosody.json + analysis.json to also
+        // verify backwards compatibility and retirement of legacy sidecars.
+        let asr_pf = mp_realign_file(init_pf, "auto hello")
+        asr_pf.words_source = "asr"
+        let leg_p_rel = "takes/take-01/prosody.json"
+        let leg_a_rel = "takes/take-01/analysis.json"
+        mi_write_text_atomic("${pdir}/${leg_p_rel}", std.json.encode(asr_pf)) catch { _ => { assert false; return } }
+        let init_a_bytes = std.sys.Fs.read("${pdir}/${p_init.takes[0].analysis}") ?? []
+        mi_write_bytes_atomic("${pdir}/${leg_a_rel}", init_a_bytes.view_of()) catch { _ => { assert false; return } }
+        std.sys.Fs.remove("${pdir}/${init_p_rel}") ?? ()
+        std.sys.Fs.remove("${pdir}/${p_init.takes[0].analysis}") ?? ()
+        let t_leg = p_init.takes[0].clone()
+        t_leg.prosody = leg_p_rel.clone()
+        t_leg.analysis = leg_a_rel.clone()
+        t_leg.transcript = asr_pf.transcript.clone()
+        let _ = change_project(dirs, p.id, .PutTake(t_leg)) catch { _ => { assert false; return } }
+
+        // (a) Simulate a words edit paused right after staging its immutable sidecar (before
+        //     project.json rename), plus a crash/restart at that exact boundary.
+        let pj_snap = std.sys.Fs.read(pj_abs) ?? []
+        let pr_snap = std.sys.Fs.read("${pdir}/${leg_p_rel}") ?? []
+        let tent_pf = mp_realign_file(asr_pf, "failed tentative edit")
+        let p_slot = MiSidecarSlot { pdir: pdir.clone(), take_id: "take-01", stem: "prosody" }
+        let tent_rel = mi_stage_take_sidecar(p_slot, std.json.encode(tent_pf)) catch { _ => { assert false; return } }
+        assert tent_rel != leg_p_rel
+        assert recover_interrupted(dirs) == 0
+        let reopened = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        assert reopened.takes[0].prosody == leg_p_rel
+        assert reopened.takes[0].transcript == asr_pf.transcript
+        assert (std.sys.Fs.read(pj_abs) ?? []) == pj_snap
+        assert (std.sys.Fs.read("${pdir}/${leg_p_rel}") ?? []) == pr_snap
+
+        // Start analysis while the uncommitted tentative sidecar sits on disk.
+        let snap_a = jb_analyze_snapshot(dirs, job) catch { _ => { assert false; return } }
+        assert snap_a.preserve_user_words == ""
+        let (va_a, pf_a) = st_dt_run_analyze_dsp(dirs, job, snap_a) catch { _ => { assert false; return } }
+
+        // Fail the words edit (both an actual failed mp_set_take_words_at and removing tent_rel).
+        let w_fail: Result<(u64, TakeMeta), StudioError> = try {
+            .Ok(mp_set_take_words_at(dirs, tref, "failed tentative edit", .CachedOnly, bad_commit)?)
+        } catch { e => .Err(e) }
+        assert w_fail is .Err(.WriteFailed(_))
+        std.sys.Fs.remove("${pdir}/${tent_rel}") ?? ()
+
+        // Analysis commits and MUST NOT publish the failed edit's words; legacy sidecars retire.
+        jb_analyze_commit(dirs, job, snap_a, va_a, pf_a, pj_abs) catch { _ => { assert false; return } }
+        let p_after_a = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        let .Some(pf_after_a) = mp_load_prosody_file("${pdir}/${p_after_a.takes[0].prosody}") else { assert false; return }
+        assert p_after_a.takes[0].transcript == pf_after_a.transcript
+        assert !p_after_a.takes[0].transcript.contains("tentative")
+        assert pf_after_a.words_source != "user"
+        assert !(std.sys.Fs.exists("${pdir}/${leg_p_rel}") ?? true)
+        assert !(std.sys.Fs.exists("${pdir}/${leg_a_rel}") ?? true)
+
+        // (b) Analysis vs concurrent committed edit to `user` words: re-aligns onto the newer user words.
+        let snap_b = jb_analyze_snapshot(dirs, job) catch { _ => { assert false; return } }
+        let (va_b, pf_b) = st_dt_run_analyze_dsp(dirs, job, snap_b) catch { _ => { assert false; return } }
+        let (_, tw_user) = mp_set_take_words(dirs, tref, "fresh user lyric") catch { _ => { assert false; return } }
+        jb_analyze_commit(dirs, job, snap_b, va_b, pf_b, pj_abs) catch { _ => { assert false; return } }
+        let p_after_b = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        let .Some(pf_after_b) = mp_load_prosody_file("${pdir}/${p_after_b.takes[0].prosody}") else { assert false; return }
+        assert p_after_b.takes[0].transcript == tw_user.transcript
+        assert pf_after_b.transcript == tw_user.transcript
+        assert pf_after_b.words_source == "user" && pf_after_b.words.len() == 3
+        assert !(std.sys.Fs.exists("${pdir}/${tw_user.prosody}") ?? true)
+
+        // (c) Analysis vs concurrent committed change back to automatic (`asr`) words:
+        //     stale analysis carrying `user` words must fail with Conflict and leave files untouched.
+        let snap_c = jb_analyze_snapshot(dirs, job) catch { _ => { assert false; return } }
+        assert snap_c.preserve_user_words == tw_user.transcript
+        let (va_c, pf_c) = st_dt_run_analyze_dsp(dirs, job, snap_c) catch { _ => { assert false; return } }
+        let auto_pf = mp_realign_file(pf_after_b, "auto lyric")
+        auto_pf.words_source = "asr"
+        let auto_rel = mi_stage_take_sidecar(p_slot, std.json.encode(auto_pf)) catch { _ => { assert false; return } }
+        let t_auto = p_after_b.takes[0].clone()
+        t_auto.prosody = auto_rel.clone()
+        t_auto.transcript = auto_pf.transcript.clone()
+        let _ = change_project(dirs, p.id, .PutTake(t_auto)) catch { _ => { assert false; return } }
+        let pj_c = std.sys.Fs.read(pj_abs) ?? []
+        let pr_c = std.sys.Fs.read("${pdir}/${auto_rel}") ?? []
+        let td_c = st_rt_list_names(tdir)
+        let res_c: Result<(), StudioError> = try {
+            jb_analyze_commit(dirs, job, snap_c, va_c, pf_c, pj_abs)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert res_c is .Err(.Conflict(_))
+        assert (std.sys.Fs.read(pj_abs) ?? []) == pj_c
+        assert (std.sys.Fs.read("${pdir}/${auto_rel}") ?? []) == pr_c
+        assert st_rt_list_names(tdir) == td_c
+        assert st_rt_lock_is_free("${pdir}/.lock")
+
+        // (d) Failed analysis project.json commit cleans BOTH staged analysis and prosody sidecars.
+        let snap_d = jb_analyze_snapshot(dirs, job) catch { _ => { assert false; return } }
+        let (va_d, pf_d) = st_dt_run_analyze_dsp(dirs, job, snap_d) catch { _ => { assert false; return } }
+        let res_d: Result<(), StudioError> = try {
+            jb_analyze_commit(dirs, job, snap_d, va_d, pf_d, bad_commit)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert res_d is .Err(.WriteFailed(_))
+        assert (std.sys.Fs.read(pj_abs) ?? []) == pj_c
+        assert st_rt_list_names(tdir) == td_c
+        assert st_rt_lock_is_free("${pdir}/.lock")
+
+        // (e) CachedOnly project precheck propagates non-NotFound errors (NotDir) instead of NotFound.
+        std.sys.write_text("${root}/projects/not-a-dir", "file") ?? ()
+        let nd_res: Result<(u64, TakeMeta), StudioError> = try {
+            .Ok(mp_set_take_words_mode(dirs, JbItemRef { project_id: "not-a-dir", item_id: "take-01" }, "hi", .CachedOnly)?)
+        } catch { e => .Err(e) }
+        assert nd_res is .Err(.WriteFailed(_))
+
+        // Sidecar path validator and media_path accept versioned sidecars and reject traversal.
+        assert mi_is_take_sidecar_rel("take-01", "takes/take-01/prosody.json", "prosody")
+        assert mi_is_take_sidecar_rel("take-01", "takes/take-01/prosody-0123456789abcdef.json", "prosody")
+        assert !mi_is_take_sidecar_rel("take-01", "takes/take-01/../prosody.json", "prosody")
+        assert !mi_is_take_sidecar_rel("take-01", "takes/take-02/prosody.json", "prosody")
+        assert !mi_is_take_sidecar_rel("take-01", "takes/take-01/prosody-XYZ.json", "prosody")
+        assert st_media("takes/take-01/prosody-0123456789abcdef.json") is .Ok(_)
+        assert st_media("takes/take-01/analysis-0123456789abcdef.json") is .Ok(_)
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+test "studio.durability: rx_ab legacy flat migration, orphan gen, and strict prior manifest" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-dt-rx-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all("${root}/in") ?? ()
+        let w_raw = "${root}/in/raw.wav"
+        let w_rx = "${root}/in/rx.wav"
+        let w_soft = "${root}/in/soft.wav"
+        st_make_tone_wav(w_raw, 48000u32, 12000, 0.2)
+        st_make_tone_wav(w_rx, 48000u32, 12000, 0.22)
+        st_make_tone_wav(w_soft, 48000u32, 12000, 0.21)
+
+        // Generation name validation.
+        assert rx_valid_gen("")
+        assert rx_valid_gen("g-0123456789abcdef")
+        assert !rx_valid_gen("g-")
+        assert !rx_valid_gen("g-ABCD")
+        assert !rx_valid_gen("g-../a")
+        assert !rx_valid_gen("../x")
+        assert !rx_valid_gen("foo")
+
+        // (a) Build a legacy flat set whose manifest.json omits "gen".
+        let dirs = StudioDirs { data: root.clone() }
+        let sdir = "${root}/rx-ab/leg1"
+        std.sys.Fs.make_dir_all("${sdir}/removed") ?? ()
+        let toks: Vec<str> = ["aa22", "bb33", "cc44", "dd55", "ee66"]
+        let engs: Vec<str> = ["raw", "rx_institute", "rx_soft", "blood_institute", "blood_soft"]
+        let clips: Vec<RxAbClip> = []
+        let wav_bs = std.sys.Fs.read(w_raw) ?? []
+        for i in 0..5 {
+            mi_write_bytes_atomic("${sdir}/${toks[i]}.wav", wav_bs.view_of()) catch { _ => { assert false; return } }
+            clips.push(RxAbClip { token: toks[i].clone(), engine: engs[i].clone() })
+        }
+        std.sys.write_text("${sdir}/diff.png", "legacy-diff") ?? ()
+        mi_write_bytes_atomic("${sdir}/removed/blood_institute-clicks.wav", wav_bs.view_of()) catch { _ => { assert false; return } }
+        let leg_man = RxAbManifest {
+            schema: 1u32, id: "leg1", label: "Legacy", round: 1u32, dur_s: 0.25,
+            clips,
+            removed: [RxAbRemoved { engine: "blood_institute", kind: "clicks", file: "removed/blood_institute-clicks.wav", peak: 0.1 }],
+        }
+        let leg_json = std.json.encode(leg_man).replace(",\"gen\":\"\"", "")
+        assert !leg_json.contains("\"gen\"")
+        std.sys.write_text("${sdir}/manifest.json", leg_json) ?? ()
+
+        let loaded = rx_load_manifest(dirs, "leg1") catch { _ => { assert false; return } }
+        assert loaded.gen == ""
+
+        let ctx = RoContext { dirs: dirs.clone(), web_dir: root.clone(), start_ns: 0 }
+        let ch = std.sync.Channel.unbounded<JqJob>()
+        let stats = std.sync.Shared.new_mutex(JqStats {})
+        let empty: [u8; 0] = []
+
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/leg1/aa22.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/leg1/diff.png HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 403u16
+
+        let sc1: Vec<RxAbScore> = []
+        for i in 0..5 { sc1.push(RxAbScore { token: toks[i].clone(), score: 4u32 }) }
+        let _ = rx_ab_vote(dirs, RxAbVote { set_id: "leg1", round: 1u32, comment: "v1", scores: sc1 }) catch { _ => { assert false; return } }
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/leg1/diff.png HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/leg1/removed/blood_institute-clicks.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+
+        // (b) Simulated crash mid-reinit / never-absent invariant: orphaned g-deadbeef alongside
+        //     valid manifest.json is invisible to view, blocked on direct HTTP access, and voting works.
+        std.sys.Fs.make_dir_all("${sdir}/g-deadbeef/removed") ?? ()
+        std.sys.write_text("${sdir}/g-deadbeef/diff.png", "orphan-diff") ?? ()
+        let v_mid = rx_ab_view(dirs)
+        assert v_mid.sets.len() == 1 && v_mid.sets[0].round == 2u32 && v_mid.sets[0].votes == 1
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/leg1/g-deadbeef/diff.png HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 403u16
+        let sc2: Vec<RxAbScore> = []
+        for i in 0..5 { sc2.push(RxAbScore { token: v_mid.sets[0].clips[i].token.clone(), score: 5u32 }) }
+        let _ = rx_ab_vote(dirs, RxAbVote { set_id: "leg1", round: 2u32, comment: "v2", scores: sc2 }) catch { _ => { assert false; return } }
+        assert (rx_load_manifest(dirs, "leg1") catch { _ => { assert false; return } }).round == 3u32
+
+        // (c) Reinit migrates legacy flat set to g-<nonce>, retires flat files, and removes g-deadbeef.
+        let m2 = rx_ab_init(dirs, RxInitReq {
+            set_id: "leg1", label: "Migrated", raw_path: w_raw.clone(), rx_path: w_rx.clone(), rx_soft_path: w_soft.clone(),
+        }) catch { _ => { assert false; return } }
+        assert m2.gen.starts_with("g-") && m2.gen != "g-deadbeef"
+        let expect_leg: Vec<str> = [m2.gen.clone(), "manifest.json"]
+        expect_leg.sort()
+        assert st_rt_list_names(sdir) == expect_leg
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/leg1/diff.png HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 403u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/leg1/${m2.clips[0].token}.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+
+        // (d) Malformed prior manifest, invalid gen, and directory-at-manifest fail without touching sdir.
+        let bad1 = "${root}/rx-ab/bad1"
+        std.sys.Fs.make_dir_all(bad1) ?? ()
+        std.sys.write_text("${bad1}/manifest.json", "{not valid json") ?? ()
+        std.sys.write_text("${bad1}/keep.wav", "sentinel") ?? ()
+        let snap_b1 = st_rt_snapshot_set(bad1)
+        let r_b1: Result<RxAbManifest, StudioError> = try {
+            .Ok(rx_ab_init(dirs, RxInitReq {
+                set_id: "bad1", label: "B1", raw_path: w_raw.clone(), rx_path: w_rx.clone(), rx_soft_path: w_soft.clone(),
+            })?)
+        } catch { e => .Err(e) }
+        assert r_b1 is .Err(.WriteFailed(_))
+        assert st_rt_snapshot_set(bad1) == snap_b1
+
+        let bad2 = "${root}/rx-ab/bad2"
+        std.sys.Fs.make_dir_all(bad2) ?? ()
+        std.sys.write_text("${bad2}/manifest.json", "{\"schema\":1,\"id\":\"bad2\",\"label\":\"B2\",\"gen\":\"../evil\"}") ?? ()
+        let snap_b2 = st_rt_snapshot_set(bad2)
+        let r_b2: Result<RxAbManifest, StudioError> = try {
+            .Ok(rx_ab_init(dirs, RxInitReq {
+                set_id: "bad2", label: "B2", raw_path: w_raw.clone(), rx_path: w_rx.clone(), rx_soft_path: w_soft.clone(),
+            })?)
+        } catch { e => .Err(e) }
+        assert r_b2 is .Err(.WriteFailed(_))
+        assert st_rt_snapshot_set(bad2) == snap_b2
+
+        let bad3 = "${root}/rx-ab/bad3"
+        std.sys.Fs.make_dir_all("${bad3}/manifest.json") ?? ()
+        let snap_b3 = st_rt_snapshot_set(bad3)
+        let r_b3: Result<RxAbManifest, StudioError> = try {
+            .Ok(rx_ab_init(dirs, RxInitReq {
+                set_id: "bad3", label: "B3", raw_path: w_raw, rx_path: w_rx, rx_soft_path: w_soft,
+            })?)
+        } catch { e => .Err(e) }
+        assert r_b3 is .Err(.WriteFailed(_))
+        assert st_rt_snapshot_set(bad3) == snap_b3
+
+        ch.close()
+        stats.release_mutex()
+        ch.release()
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+test "studio.durability: sketch snapshot survives concurrent words edit retiring sidecar" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-dt-sk-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        let dirs = StudioDirs { data: root.clone() }
+        let p = jb_create_project(dirs, JbCreateProject { title: "SketchRace", id: "sk-1" }) catch { _ => { assert false; return } }
+        let pdir = mi_project_dir(dirs, p.id)
+        let tdir = "${pdir}/takes/take-01"
+        std.sys.Fs.make_dir_all(tdir) ?? ()
+        let raw_rel = "takes/take-01/raw.wav"
+        st_make_syllables_wav("${pdir}/${raw_rel}", 48000u32)
+        let t0 = TakeMeta { id: "take-01", name: "Voice", kind: "vocal", status: "ready", raw: raw_rel }
+        let _ = change_project(dirs, p.id, .PutTake(t0)) catch { _ => { assert false; return } }
+        let tref = JbItemRef { project_id: p.id.clone(), item_id: "take-01" }
+        let _ = run_analyze(dirs, AnalyzeJob { project_id: p.id.clone(), take_id: "take-01", body: AnalyzeBody { mode: "melody" } }) catch { _ => { assert false; return } }
+        let (_, tw1) = mp_set_take_words(dirs, tref, "first calm phrase") catch { _ => { assert false; return } }
+        let old_p_rel = tw1.prosody.clone()
+        assert !old_p_rel.is_empty() && (std.sys.Fs.exists("${pdir}/${old_p_rel}") ?? false)
+
+        // Prepare and snapshot the sketch under the project lock, then pause before rendering.
+        let sjob = SketchJob {
+            project_id: p.id.clone(),
+            body: SketchBody { mood: "speech_drums", melody_take: "take-01", seed: 7u32 },
+        }
+        let (_, idea) = jb_prepare_sketch(dirs, sjob) catch { _ => { assert false; return } }
+        let snap = jb_sketch_snapshot(dirs, sjob, idea.id) catch { _ => { assert false; return } }
+        assert st_rt_lock_is_free("${pdir}/.lock")
+        let .Some(pm_snap) = snap.req.vocal_prosody else { assert false; return }
+        assert pm_snap.transcript == tw1.transcript
+        assert pm_snap.words.len() == 3
+        assert snap.req.vocal_prosody_path.is_empty()
+
+        // Baseline render from the same snapshot before the sidecar is retired.
+        let snap_before = jb_sketch_snapshot(dirs, sjob, idea.id) catch { _ => { assert false; return } }
+        let out_before = od_sketch_song(snap_before.req) catch { _ => { assert false; return } }
+
+        // Concurrent words edit commits and retires old_p_rel.
+        let (_, tw2) = mp_set_take_words(dirs, tref, "second bright lyric") catch { _ => { assert false; return } }
+        assert tw2.prosody != old_p_rel
+        assert !(std.sys.Fs.exists("${pdir}/${old_p_rel}") ?? true)
+
+        // Rendering the paused snapshot still retains the exact pre-edit prosody (bit-identical).
+        let out_after = od_sketch_song(snap.req) catch { _ => { assert false; return } }
+        assert out_after.summary == out_before.summary
+        assert out_after.mix.samples == out_before.mix.samples
+        assert out_after.stems.len() == out_before.stems.len()
+
+        // A subsequent snapshot observes the newly committed words, never the retired file.
+        let snap_new = jb_sketch_snapshot(dirs, sjob, idea.id) catch { _ => { assert false; return } }
+        let .Some(pm_new) = snap_new.req.vocal_prosody else { assert false; return }
+        assert pm_new.transcript == tw2.transcript
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}

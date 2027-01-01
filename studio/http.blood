@@ -1,0 +1,537 @@
+/// Non-blocking HTTP/1.1 connection state machine, `Poll` event loop, and server entry point.
+namespace sounds_studio
+
+priv fn hs_begin_resp(mut c: HsConn, resp: HpResponse, now: u64) needs { std.sys.Fs } {
+    c.outbox.clear()
+    c.drain_after = resp.drain_upload
+    match resp.body {
+        .Empty => {
+            hp_format_head(resp, mut c.outbox)
+            c.file_rem = 0
+        },
+        .Bytes(bs) => {
+            hp_format_head(resp, mut c.outbox)
+            c.outbox.push_bytes(bs.view_of())
+            c.file_rem = 0
+        },
+        .File { path: fp, start, len } => {
+            let opened: Option<std.os.Fd> = try {
+                .Some(std.sys.Fs.open(fp, .Read)?)
+            } catch { std.sys.IoError { .. } => .None }
+            match opened {
+                .Some(ffd) => {
+                    hp_format_head(resp, mut c.outbox)
+                    c.file_fd = std.os.into_raw(move ffd)
+                    c.file_off = start
+                    c.file_rem = len
+                },
+                .None => {
+                    let nf = hp_err_resp(404u16, "not_found", "file not found")
+                    hp_format_head(nf, mut c.outbox)
+                    if nf.body is .Bytes(nbs) { c.outbox.push_bytes(nbs.view_of()) }
+                    c.file_rem = 0
+                },
+            }
+        },
+    }
+    c.phase = .SendResp
+    c.last_ns = now
+}
+
+priv fn hs_refuse_early(mut c: HsConn, resp_in: HpResponse, now: u64) needs { std.sys.Fs } {
+    let r = resp_in
+    r.drain_upload = true
+    hs_begin_resp(mut c, r, now)
+}
+
+priv fn hs_finish_upload(
+    ctx: RoContext,
+    mut st: HsState,
+    mut c: HsConn,
+    now: u64,
+    ch: std.sync.Channel<JqJob>,
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if c.upload_fd >= 0 {
+        hs_close_file(c.upload_fd)
+        c.upload_fd = -1
+    }
+    if c.is_upload {
+        if st.active_uploads > 0u32 { st.active_uploads = st.active_uploads - 1u32 }
+        c.is_upload = false
+    }
+    let part = c.upload_path.clone()
+    c.upload_path = ""
+    let .Some(req) = c.req.clone() else {
+        std.sys.Fs.remove(part) ?? ()
+        hs_begin_resp(mut c, hp_http_err_resp(.BadRequest), now)
+        return
+    }
+    let resp = ro_handle_upload(ctx, req, part, ch, stats)
+    hs_begin_resp(mut c, resp, now)
+}
+
+priv fn hs_on_head_complete(
+    cfg: HsConfig,
+    ctx: RoContext,
+    mut st: HsState,
+    mut c: HsConn,
+    head_end: u64,
+    fd: i32,
+    now: u64,
+    ch: std.sync.Channel<JqJob>,
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let parsed: Result<HttpRequest, HttpError> = try {
+        .Ok(parse_request_head(c.inbox.view_range(0, head_end))?)
+    } catch { e => .Err(e) }
+    c.inbox.consume(head_end)
+    let req = match parsed {
+        .Ok(r) => r,
+        .Err(e) => {
+            hs_begin_resp(mut c, hp_http_err_resp(e), now)
+            return
+        },
+    }
+    if !host_allowed(req, cfg.port, cfg.allow_hosts.view_of()) {
+        hs_refuse_early(mut c, hp_err_resp(403u16, "forbidden", "Host or Origin not allowed"), now)
+        return
+    }
+    if req.method == "POST" && !req.has_content_length {
+        hs_begin_resp(mut c, hp_http_err_resp(.LengthRequired), now)
+        return
+    }
+    let want = req.content_length
+    let is_up = hp_is_upload_req(req)
+    if is_up {
+        let ct = hp_header(req, "content-type") ?? ""
+        if !hp_is_wav_content_type(ct) {
+            hs_refuse_early(mut c, hp_http_err_resp(.Unsupported), now)
+            return
+        }
+        if want > HP_MAX_WAV {
+            hs_refuse_early(mut c, hp_http_err_resp(.TooLarge), now)
+            return
+        }
+        if st.active_uploads >= HS_MAX_UPLOADS {
+            hs_refuse_early(mut c, hp_err_resp(503u16, "busy", "too many concurrent uploads"), now)
+            return
+        }
+        let up_dir = "${ctx.dirs.data}/.uploads"
+        std.sys.Fs.make_dir_all(up_dir) ?? ()
+        st.upload_seq = st.upload_seq + 1
+        let part = "${up_dir}/${fd}-${st.upload_seq}.part"
+        let opened: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(part, .Truncate)?)
+        } catch { std.sys.IoError { .. } => .None }
+        let .Some(ufd) = opened else {
+            hs_refuse_early(mut c, hp_err_resp(500u16, "write_failed", "cannot create upload temp file"), now)
+            return
+        }
+        c.upload_fd = std.os.into_raw(move ufd)
+        c.upload_path = part
+        c.upload_got = 0
+        c.upload_want = want
+        c.is_upload = true
+        st.active_uploads = st.active_uploads + 1u32
+        let have = std.num.min(c.inbox.len(), want)
+        if have > 0 {
+            if !hs_write_file_chunk(c.upload_fd, c.inbox.view_range(0, have)) {
+                hs_cleanup_conn(mut st, mut c)
+                hs_refuse_early(mut c, hp_err_resp(500u16, "write_failed", "failed writing upload"), now)
+                return
+            }
+            c.inbox.consume(have)
+            c.upload_got = have
+        }
+        let ec = req.expect_continue
+        c.req = .Some(req)
+        c.last_ns = now
+        if c.upload_got >= c.upload_want {
+            hs_finish_upload(ctx, mut st, mut c, now, ch, stats)
+        } else if ec {
+            c.outbox.clear()
+            c.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            c.phase = .SendContinue
+        } else {
+            c.phase = .ReadUpload
+        }
+        return
+    }
+
+    // Non-upload request (JSON or empty body).
+    if want > HP_MAX_JSON {
+        hs_refuse_early(mut c, hp_http_err_resp(.TooLarge), now)
+        return
+    }
+    let ec = req.expect_continue
+    c.upload_want = want
+    c.last_ns = now
+    if c.inbox.len() >= want {
+        let resp = ro_handle(ctx, req, c.inbox.view_range(0, want), ch, stats)
+        c.inbox.clear()
+        hs_begin_resp(mut c, resp, now)
+    } else if ec {
+        c.req = .Some(req)
+        c.outbox.clear()
+        c.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        c.phase = .SendContinue
+    } else {
+        c.req = .Some(req)
+        c.phase = .ReadBody
+    }
+}
+
+priv fn hs_flush_outbox(fd: i32, mut c: HsConn, now: u64) -> HsStep needs { std.sys.Net, std.os.Libc } {
+    let at: u64 = 0
+    while at < c.outbox.len() {
+        match hs_send(fd, c.outbox, at) {
+            .Moved(n) => {
+                if n == 0 { break }
+                at = at + n
+                c.last_ns = now
+            },
+            .Blocked => {
+                if at > 0 { c.outbox.consume(at) }
+                return .Blocked
+            },
+            _ => return .Failed,
+        }
+    }
+    if at > 0 { c.outbox.consume(at) }
+    .Moved(at)
+}
+
+/// Advances a connection in `SendResp`; returns `true` to keep open, `false` to close.
+priv fn hs_drive_send(mut poll: std.sys.Poller, fd: i32, mut c: HsConn, now: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let chunks: u64 = 0
+    loop {
+        if c.outbox.len() > 0 {
+            match hs_flush_outbox(fd, mut c, now) {
+                .Blocked => return hs_watch(mut poll, fd, std.sys.Interest.of(.Writable)),
+                .Failed => return false,
+                .Ended => return false,
+                .Moved(_) => (),
+            }
+        }
+        if c.file_rem == 0 {
+            if c.file_fd >= 0 {
+                hs_close_file(c.file_fd)
+                c.file_fd = -1
+            }
+            if c.drain_after {
+                c.phase = .Drain
+                c.drain_start_ns = now
+                c.drained = 0
+                c.inbox.clear()
+                return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable))
+            }
+            return false
+        }
+        if chunks >= HS_MAX_CHUNKS_PER_TURN {
+            return hs_watch(mut poll, fd, std.sys.Interest.of(.Writable))
+        }
+        let want = std.num.min(c.file_rem, HS_CHUNK)
+        let .Some(got) = hs_read_file_chunk(c.file_fd, c.file_off, want, mut c.outbox) else {
+            return false
+        }
+        if got == 0 { return false }
+        c.file_off = c.file_off + got
+        c.file_rem = c.file_rem - got
+        chunks = chunks + 1
+    }
+}
+
+priv fn hs_drive_conn(
+    cfg: HsConfig,
+    ctx: RoContext,
+    mut st: HsState,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    mut c: HsConn,
+    ev: std.sys.PollEvent,
+    now: u64,
+    ch: std.sync.Channel<JqJob>,
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if ev.error { return false }
+    if c.phase == .ReadHead {
+        if ev.readable || !ev.hangup {
+            match hs_recv(fd, mut c.inbox, 4096) {
+                .Moved(_) => {
+                    if hp_find_head_end(c.inbox.view_of()) is .Some(hend) {
+                        if hend > HP_MAX_HEAD {
+                            hs_begin_resp(mut c, hp_http_err_resp(.HeadTooLarge), now)
+                        } else {
+                            hs_on_head_complete(cfg, ctx, mut st, mut c, hend, fd, now, ch, stats)
+                        }
+                    } else if c.inbox.len() > HP_MAX_HEAD {
+                        hs_begin_resp(mut c, hp_http_err_resp(.HeadTooLarge), now)
+                    } else {
+                        return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable))
+                    }
+                },
+                .Blocked => return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable)),
+                _ => return false,
+            }
+        } else {
+            return false
+        }
+    }
+    if c.phase == .SendContinue {
+        match hs_flush_outbox(fd, mut c, now) {
+            .Blocked => return hs_watch(mut poll, fd, std.sys.Interest.of(.Writable)),
+            .Moved(_) => {
+                c.phase = if c.is_upload { .ReadUpload } else { .ReadBody }
+                return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable))
+            },
+            _ => return false,
+        }
+    }
+    if c.phase == .ReadBody {
+        let need = c.upload_want - std.num.min(c.inbox.len(), c.upload_want)
+        if need > 0 {
+            match hs_recv(fd, mut c.inbox, std.num.min(need, HS_CHUNK)) {
+                .Moved(_) => { c.last_ns = now },
+                .Blocked => return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable)),
+                _ => return false,
+            }
+        }
+        if c.inbox.len() >= c.upload_want {
+            let .Some(req) = c.req.clone() else { return false }
+            let resp = ro_handle(ctx, req, c.inbox.view_range(0, c.upload_want), ch, stats)
+            c.inbox.clear()
+            hs_begin_resp(mut c, resp, now)
+        } else {
+            return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable))
+        }
+    }
+    if c.phase == .ReadUpload {
+        let turns: u64 = 0
+        while c.upload_got < c.upload_want && turns < HS_MAX_CHUNKS_PER_TURN {
+            turns = turns + 1
+            let need = std.num.min(c.upload_want - c.upload_got, HS_CHUNK)
+            c.inbox.clear()
+            match hs_recv(fd, mut c.inbox, need) {
+                .Moved(_) => {
+                    c.last_ns = now
+                    let take = std.num.min(c.inbox.len(), c.upload_want - c.upload_got)
+                    if !hs_write_file_chunk(c.upload_fd, c.inbox.view_range(0, take)) {
+                        hs_cleanup_conn(mut st, mut c)
+                        hs_refuse_early(mut c, hp_err_resp(500u16, "write_failed", "failed writing upload"), now)
+                        break
+                    }
+                    c.upload_got = c.upload_got + take
+                    c.inbox.clear()
+                },
+                .Blocked => return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable)),
+                _ => return false,
+            }
+        }
+        if c.phase == .ReadUpload {
+            if c.upload_got >= c.upload_want {
+                hs_finish_upload(ctx, mut st, mut c, now, ch, stats)
+            } else {
+                return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable))
+            }
+        }
+    }
+    if c.phase == .SendResp {
+        // Do not abort on ev.hangup here: a peer that half-closed (SHUT_WR) after sending
+        // its request sets EV_EOF/EPOLLRDHUP with !writable; a truly dead peer fails in hs_send.
+        return hs_drive_send(mut poll, fd, mut c, now)
+    }
+    if c.phase == .Drain {
+        if now - c.drain_start_ns >= HS_DRAIN_TIMEOUT_NS || c.drained >= HS_DRAIN_MAX_BYTES {
+            return false
+        }
+        c.inbox.clear()
+        match hs_recv(fd, mut c.inbox, HS_CHUNK) {
+            .Moved(n) => {
+                c.drained = c.drained + n
+                c.inbox.clear()
+                if c.drained >= HS_DRAIN_MAX_BYTES { return false }
+                return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable))
+            },
+            .Blocked => return hs_watch(mut poll, fd, std.sys.Interest.of(.Readable)),
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn hs_accept_all(mut st: HsState, mut poll: std.sys.Poller, listener: i32, now: u64) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    while st.conns.len() < HS_MAX_CONNS {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        let fd = std.os.into_raw(move client)
+        if hs_watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+            let conn = HsConn {
+                phase: .ReadHead,
+                accepted_ns: now,
+                last_ns: now,
+                inbox: std.bytes.Bytes.with_capacity(4096),
+                outbox: std.bytes.Bytes.with_capacity(4096),
+            }
+            st.conns.insert(fd, move conn)
+        } else {
+            hs_close_sock(fd)
+        }
+    }
+}
+
+priv fn hs_sweep_timeouts(mut st: HsState, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let fds = st.conns.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let .Some(c) = st.conns.remove(fd) else { continue }
+        let expired = match c.phase {
+            .ReadHead => now >= c.accepted_ns && now - c.accepted_ns >= HS_HEAD_TIMEOUT_NS,
+            .Drain => now >= c.drain_start_ns && now - c.drain_start_ns >= HS_DRAIN_TIMEOUT_NS,
+            _ => now >= c.last_ns && now - c.last_ns >= HS_IDLE_TIMEOUT_NS,
+        }
+        if expired {
+            hs_drop_conn(mut st, mut poll, fd, move c)
+        } else {
+            st.conns.insert(fd, move c)
+        }
+    }
+}
+
+priv fn hs_sync_listener(mut st: HsState, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll } {
+    let want = st.conns.len() < HS_MAX_CONNS
+    if want && !st.listener_armed {
+        if hs_watch_tok(mut poll, listener, HS_LISTENER_TOK, std.sys.Interest.of(.Readable)) {
+            st.listener_armed = true
+        }
+    } else if !want && st.listener_armed {
+        std.sys.Poll.deregister(mut poll, listener) ?? ()
+        st.listener_armed = false
+    }
+}
+
+priv fn hs_event_loop(
+    cfg: HsConfig,
+    listener: i32,
+    ch: std.sync.Channel<JqJob>,
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+) -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let poll = std.sys.Poll.open() catch {
+        err => {
+            std.sys.Stdio.eprintln("sounds-studio: poll open failed: ${err.kind.message()}")
+            return 1u8
+        }
+    }
+    let ctx = RoContext {
+        dirs: StudioDirs { data: cfg.data_dir.clone(), asr: cfg.asr.clone() },
+        web_dir: cfg.web_dir.clone(),
+        start_ns: std.sys.Clock.now(),
+    }
+    let st = HsState { conns: Map.new() }
+    hs_sync_listener(mut st, mut poll, listener)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        hs_sync_listener(mut st, mut poll, listener)
+        let wait_ns = if st.conns.is_empty() { 1_000_000_000u64 } else { 100_000_000u64 }
+        ready.clear()
+        let ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
+            true
+        } catch {
+            err => match err.kind {
+                .Other(code) => code == std.os.EINTR,
+                .WouldBlock => true,
+                .TimedOut => true,
+                _ => false,
+            }
+        }
+        if !ok { break }
+        let now = std.sys.Clock.now()
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == HS_LISTENER_TOK {
+                hs_accept_all(mut st, mut poll, listener, now)
+            } else {
+                let fd = (ev.token.raw - 1).to_i32()
+                let .Some(c) = st.conns.remove(fd) else { continue }
+                let keep = hs_drive_conn(cfg, ctx, mut st, mut poll, fd, mut c, ev, now, ch, stats)
+                if keep {
+                    st.conns.insert(fd, move c)
+                } else {
+                    hs_drop_conn(mut st, mut poll, fd, move c)
+                }
+            }
+        }
+        hs_sweep_timeouts(mut st, mut poll, std.sys.Clock.now())
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    1u8
+}
+
+/// Starts the studio HTTP/1.1 server and its dedicated background DSP worker thread.
+priv fn hs_serve(cfg: HsConfig) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env,
+    std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks, std.os.Libc
+} {
+    std.sys.Process.ignore_sigpipe()
+    let dirs = StudioDirs { data: cfg.data_dir.clone(), asr: cfg.asr.clone() }
+    try {
+        mi_ensure_root(dirs)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(md_err_json(e))
+            return e.exit_code()
+        }
+    }
+    // Remove any leftover partial uploads from a prior crash and mark working jobs failed.
+    std.sys.Fs.remove_tree("${cfg.data_dir}/.uploads") ?? ()
+    std.sys.Fs.remove_tree("${cfg.data_dir}/.tmp/asr") ?? ()
+    let recovered = recover_interrupted(dirs)
+    if recovered > 0 {
+        std.sys.Stdio.eprintln("sounds-studio: recovered ${recovered} interrupted project(s)")
+    }
+
+    let addr = std.sys.SocketAddr.localhost(cfg.port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        err => {
+            std.sys.Stdio.eprintln(md_err_json(.WriteFailed { detail: "listen 127.0.0.1:${cfg.port}: ${err.kind.message()}" }))
+            return 1u8
+        }
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let raw_listener = std.os.into_raw(move listener)
+    if !nb_ok {
+        hs_close_sock(raw_listener)
+        std.sys.Stdio.eprintln(md_err_json(.WriteFailed { detail: "failed to set listener non-blocking" }))
+        return 1u8
+    }
+
+    std.sys.Stdio.eprintln("sounds-studio: listening on http://127.0.0.1:${cfg.port} (data=${cfg.data_dir}, web=${cfg.web_dir})")
+    let ch = std.sync.Channel.unbounded<JqJob>()
+    let stats = std.sync.Shared.new_mutex(JqStats {})
+    let worker_data = cfg.data_dir.clone()
+    let worker_asr = cfg.asr.clone()
+    let delay_raw = std.sys.Env.var_non_empty("SOUNDS_STUDIO_TEST_DELAY_MS") ?? "0"
+    let delay_parsed = std.num.parse_u64(delay_raw.trim()) ?? 0
+    let test_delay_ms = if delay_parsed <= 60_000 { delay_parsed } else { 60_000 }
+    let code = scope {
+        let worker = fork {
+            jq_worker_loop(worker_data, worker_asr, test_delay_ms, ch, stats)
+        }
+        let rc = hs_event_loop(cfg, raw_listener, ch, stats)
+        ch.close()
+        worker.join_ok()
+        rc
+    }
+    hs_close_sock(raw_listener)
+    stats.release_mutex()
+    ch.release()
+    code
+}

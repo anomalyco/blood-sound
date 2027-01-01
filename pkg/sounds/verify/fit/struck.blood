@@ -1,0 +1,754 @@
+/// Offline analysis of plucked strings. Finds the slightly stretched series of partials, follows the
+/// level and phase of each one through the note, and leaves the thump of finger and body to
+/// [[HitFit]]. [[StruckTable]] plays the result back.
+namespace sounds.verify
+priv const SF_N: u64 = 131072
+
+/// Limits of the analysis.
+@derive(Eq, Show)
+pub struct StruckFitSpec {
+    /// Pitch to look for, within 80 cents.
+    pub f0_hz: f64 = 110.0
+    pub partials: u64 = 48
+    pub hi_hz: f64 = 8000.0
+    /// Lowest bar/membrane mode searched as a multiple of `f0_hz` (e.g. 0.96 for bars, 0.62 for timpani).
+    pub lo_ratio: f64 = 0.96
+    /// Modes of a bar from [[StruckFit.modes_of]]; empty for a string.
+    pub at_hz: Vec<f64> = []
+    /// Key string pitch from the sustained 0.08-1.05 s average of tracked partials 1-4 instead of the early FFT.
+    pub sustain_key: bool = false
+    /// Damped modes for finger and body, and the noise underneath.
+    pub rest: HitFitSpec = HitFitSpec { modes: 24, hi_hz: 6000.0, white: 0.5, valley: 1.0, cycles: 2, t60_max_s: 0.8 }
+}
+
+/// Result of [[StruckFit.analyze]].
+pub struct StruckFit {
+    pub pitch_hz: f64
+    /// Frequency per partial, 0 where none rises above the noise.
+    pub hz: Vec<f64>
+    /// Phase at the onset in turns.
+    pub start: Vec<f32>
+    /// Level in dBFS, and turns gained on the nominal frequency until the next knot, at
+    /// `partial * STRUCK_KNOTS + knot`.
+    pub level_db: Vec<f32>
+    pub advance: Vec<f32>
+    pub rest: HitFit
+    pub loud_db: f64
+    pub onset: u64
+}
+
+/// Spectrum in dB over `span` seconds of `r` after `from_s`.
+priv fn sf_spectrum(plan: sounds.FftPlan, r: [f32], rate: sounds.SampleRate, from_s: f64, span: f64) -> Vec<f64> {
+    let re: Vec<f32> = Vec.filled(SF_N, 0.0)
+    let im: Vec<f32> = Vec.filled(SF_N, 0.0)
+    let at = rate.frames(from_s)
+    let m = std.num.min(rate.frames(span), std.num.min(SF_N, r.len() - std.num.min(r.len(), at)))
+    for i in 0..m { re[i] = (r[at + i].to_f64() * (0.5 - 0.5 * std.f64.cos(std.f64.TAU * (i.to_f64() + 0.5) / m.to_f64()))).to_f32() }
+    plan.exec(mut re, mut im)
+    let db: Vec<f64> = Vec.with_capacity(SF_N / 2)
+    let unit = 20.0 * std.f64.log10(4.0 / std.num.max(1u64, m).to_f64())
+    for i in 0..(SF_N / 2) { db.push(unit + 10.0 * std.f64.log10(re[i].to_f64() * re[i].to_f64() + im[i].to_f64() * im[i].to_f64() + 1.0e-12)) }
+    db
+}
+
+/// How far every bin of a spectrum rises above the mean within `width` Hz around it.
+priv fn sf_rise(db: [f64], rate: sounds.SampleRate, width: f64) -> Vec<f64> {
+    let half = db.len()
+    let sum: Vec<f64> = Vec.filled(half + 1, 0.0)
+    for i in 0..half { sum[i + 1] = sum[i] + db[i] }
+    // The mean of dB values hardly notices the partial in the middle of it.
+    let reach = std.num.max(8.0, 0.5 * width * SF_N.to_f64() / rate.hz()).to_u64()
+    let out: Vec<f64> = Vec.with_capacity(half)
+    for i in 0..half {
+        let a = if i > reach { i - reach } else { 0 }
+        let z = std.num.min(half, i + reach + 1)
+        out.push(db[i] - (sum[z] - sum[a]) / (z - a).to_f64())
+    }
+    out
+}
+
+priv fn sf_lines(plan: sounds.FftPlan, r: [f32], rate: sounds.SampleRate, from_s: f64, span: f64, f0: f64) -> Vec<f64> {
+    sf_rise(sf_spectrum(plan, r, rate, from_s, span).view_of(), rate, f0)
+}
+
+/// Position of the peak at bin `at` between the bins, in Hz.
+@inline
+priv fn sf_between(v: [f64], at: u64, bins: f64) -> f64 {
+    let bend = v[at - 1] - 2.0 * v[at] + v[at + 1]
+    (at.to_f64() + (if bend < -1.0e-9 { sounds.clamp_f64(0.5 * (v[at - 1] - v[at + 1]) / bend, -0.5, 0.5) } else { 0.0 })) / bins
+}
+
+/// Clamped lower-frequency ratio for bar/membrane mode search.
+@inline
+priv fn sf_lo_ratio(spec: StruckFitSpec) -> f64 {
+    if std.f64.is_finite(spec.lo_ratio) { sounds.clamp_f64(spec.lo_ratio, 0.2, 0.99) } else { 0.96 }
+}
+
+/// Loudest modes of a struck bar or membrane, lowest first. Bars, bells and membranes have no
+/// harmonic series, so the modes come from the damped-mode search, keeping sustained modes over
+/// short opposite-phase bloom-cancellation ghosts and deduplicating beating twins.
+pub fn StruckFit.modes_of(buf: sounds.AudioBuffer, spec: StruckFitSpec) -> Vec<f64> {
+    let rate = sounds.SampleRate.from_hz(buf.sample_rate) ?? sounds.SampleRate.studio()
+    let cap = std.num.min(sounds.STRUCK_PARTIALS, spec.partials)
+    let ceil_hz = 0.46 * rate.hz()
+    let lr = sf_lo_ratio(spec)
+    let s = spec.rest.clone()
+    s.modes = std.num.min(64u64, cap + 16)
+    s.lo_hz = std.num.max(20.0, lr * spec.f0_hz)
+    s.hi_hz = if std.f64.is_finite(spec.hi_hz) { std.num.min(spec.hi_hz, ceil_hz) } else { ceil_hz }
+    s.white = 0.7
+    s.valley = 0.0
+    s.t60_max_s = 30.0
+    let found = HitFit.analyze(buf, s).modes
+    let out: Vec<f64> = []
+    let out_t60: Vec<f64> = []
+    let out_amp: Vec<f64> = []
+    let min_gap = if lr < 0.9 { 10.0 } else { 15.0 }
+    let rel_gap = if lr < 0.9 { 0.025 } else { 0.03 }
+    // The search gives beating modes and attack-bloom cancellations as twins; tracking follows one.
+    for m in found {
+        if !(m.hz >= s.lo_hz && m.hz <= s.hi_hz && m.hz < ceil_hz) { continue }
+        if !(m.t60_s >= 0.035) { continue }
+        let amp = std.num.max(m.amp, m.amp_r)
+        let hit: Option<u64> = .None
+        for j in 0..out.len() {
+            let f = out[j]
+            let hi_f = std.num.max(f, m.hz)
+            let lo_t = std.num.min(m.t60_s, out_t60[j])
+            let hi_t = std.num.max(m.t60_s, out_t60[j])
+            let short_cap = if lr >= 0.9 { 0.24 } else { 0.20 }
+            let ratio_min = if lr >= 0.9 { 4.0 } else { 5.0 }
+            let ghost_pair = (lo_t < 0.12 && hi_t > 0.35) || (lo_t < short_cap && hi_t > 0.45 && hi_t > ratio_min * lo_t)
+            let near_f0 = lr >= 0.9 && std.num.min(f, m.hz) < 1.15 * spec.f0_hz
+            let ghost_rel = if near_f0 { 0.15 } else if lr >= 0.9 { 0.095 } else { 0.075 }
+            let tol = if ghost_pair { std.num.max(18.0, ghost_rel * hi_f) } else { std.num.max(min_gap, rel_gap * hi_f) }
+            if (f - m.hz).abs() < tol { hit = .Some(j); break }
+        }
+        if hit is .Some(j) {
+            // Prefer the sustained resonance over a short onset-cancellation twin.
+            if m.t60_s > 1.5 * out_t60[j] && amp >= 0.15 * out_amp[j] {
+                out[j] = m.hz; out_t60[j] = m.t60_s; out_amp[j] = amp
+            }
+        } else if out.len() < cap {
+            out.push(m.hz); out_t60.push(m.t60_s); out_amp.push(amp)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The given modes as they sound in `r`, 0 for those that do not stand out or collapse onto a
+/// stronger neighbor after snapping, and the surviving one nearest to the written pitch.
+priv fn sf_given(plan: sounds.FftPlan, r: [f32], rate: sounds.SampleRate, spec: StruckFitSpec) -> (Vec<f64>, f64) {
+    let bins = SF_N.to_f64() / rate.hz()
+    let ceil_hz = 0.46 * rate.hz()
+    let lr = sf_lo_ratio(spec)
+    let lo_hz = std.num.max(20.0, lr * spec.f0_hz)
+    let hi_hz = if std.f64.is_finite(spec.hi_hz) { std.num.min(spec.hi_hz, ceil_hz) } else { ceil_hz }
+    let cap = std.num.min(sounds.STRUCK_PARTIALS, spec.at_hz.len())
+    let head = sf_lines(plan, r, rate, 0.0, 0.09, 130.0)
+    let tail = sf_lines(plan, r, rate, 0.02, 0.6, std.num.max(40.0, spec.f0_hz))
+    let out: Vec<f64> = []
+    let score: Vec<f64> = []
+    for i in 0..cap {
+        let f = spec.at_hz[i]
+        if !(f >= lo_hz && f <= hi_hz && f < ceil_hz) { out.push(0.0); score.push(0.0); continue }
+        let reach = std.num.max(3.0, 0.012 * f * bins).to_u64()
+        let (y1, a1) = sf_top(tail.view_of(), f * bins, reach)
+        let (y0, a0) = sf_top(head.view_of(), f * bins, reach)
+        let (raw_hz, sc): (f64, f64) = if y1 > 12.0 {
+            (sf_between(tail.view_of(), a1, bins), y1 + 10.0)
+        } else if y0 > 9.0 {
+            (sf_between(head.view_of(), a0, bins), y0)
+        } else {
+            (0.0, 0.0)
+        }
+        if raw_hz >= lo_hz && raw_hz <= hi_hz && raw_hz < ceil_hz {
+            out.push(raw_hz); score.push(sc)
+        } else {
+            out.push(0.0); score.push(0.0)
+        }
+    }
+    // Post-snap dedup: two seeds within +/-1.2% can snap onto the same peak and create beating twins.
+    // Zero the weaker slot in place so velocity-layer slot indices stay aligned.
+    let min_gap = if lr < 0.9 { 8.0 } else { 12.0 }
+    for i in 0..cap {
+        if !(out[i] > 0.0) { continue }
+        for j in (i + 1)..cap {
+            if !(out[j] > 0.0) { continue }
+            let tol = std.num.max(min_gap, 0.022 * std.num.max(out[i], out[j]))
+            if (out[i] - out[j]).abs() < tol {
+                let keep_i = if (score[i] - score[j]).abs() > 1.0e-6 {
+                    score[i] > score[j]
+                } else {
+                    (out[i] - spec.at_hz[i]).abs() <= (out[j] - spec.at_hz[j]).abs()
+                }
+                if keep_i { out[j] = 0.0; score[j] = 0.0 } else { out[i] = 0.0; score[i] = 0.0; break }
+            }
+        }
+    }
+    let pitch = spec.f0_hz
+    let gap = 1.0e9
+    for i in 0..cap {
+        let hz = out[i]
+        if hz > 0.0 && (hz - spec.f0_hz).abs() < gap { gap = (hz - spec.f0_hz).abs(); pitch = hz }
+    }
+    (out, if gap < 0.06 * spec.f0_hz { pitch } else { spec.f0_hz })
+}
+
+/// Highest value of `v` within `reach` bins of `x`, and where it is.
+@inline
+priv fn sf_top(v: [f64], x: f64, reach: u64) -> (f64, u64) {
+    let c = std.f64.round(x).to_u64()
+    let lo = if c > reach + 1 { c - reach } else { 1 }
+    let hi = std.num.min(v.len() - 2, c + reach)
+    let at = std.num.min(lo, v.len() - 2)
+    for i in lo..=hi { if v[i] > v[at] { at = i } }
+    (v[at], at)
+}
+
+/// Frequencies of the partials of a stiff string near `spec.f0_hz`, lowest first, 0 for those that do
+/// not rise out of the gaps around them, and the pitch of the whole series.
+priv fn sf_series(plan: sounds.FftPlan, r: [f32], rate: sounds.SampleRate, spec: StruckFitSpec) -> (Vec<f64>, f64) {
+    let bins = SF_N.to_f64() / rate.hz()
+    let cap = std.num.min(sounds.STRUCK_PARTIALS, spec.partials)
+    let ceil_hz = 0.46 * rate.hz()
+    let hi_hz = if std.f64.is_finite(spec.hi_hz) { std.num.min(spec.hi_hz, ceil_hz) } else { ceil_hz }
+    // One look at the start for partials that die fast, a longer one after the pluck for all others.
+    let head = sf_lines(plan, r, rate, 0.0, sounds.clamp_f64(16.0 / spec.f0_hz, 0.06, 0.45), spec.f0_hz)
+    let long = sounds.clamp_f64(44.0 / spec.f0_hz, 0.20, 0.9)
+    let tail = sf_lines(plan, r, rate, 0.03, long, spec.f0_hz)
+    let near = std.num.max(1.0, 0.5 * bins / long).to_u64()
+    let best = -1.0
+    let f0 = spec.f0_hz
+    let b: f64 = 0.0
+    // Pitch in steps of 1.5 cents, stretch from none to a thick short string.
+    for i in 0..107 {
+        let f = spec.f0_hz * std.f64.pow(2.0, (i.to_f64() - 53.0) * 1.5 / 1200.0)
+        for j in 0..34 {
+            let s = if j == 0 { 0.0 } else { 4.0e-6 * std.f64.pow(1.22, (j - 1).to_f64()) }
+            let sum: f64 = 0.0
+            for k in 1..=std.num.min(40u64, cap) {
+                let kf = k.to_f64()
+                let hz = kf * f * std.f64.sqrt(1.0 + s * kf * kf)
+                if !(hz < ceil_hz) || hz > hi_hz { break }
+                let (y, _at) = sf_top(tail.view_of(), hz * bins, near)
+                sum += sounds.clamp_f64(y, 0.0, 34.0)
+            }
+            if sum > best { best = sum; f0 = f; b = s }
+        }
+    }
+    let out: Vec<f64> = []
+    for round in 0..2 {
+        out.clear()
+        // Weighted sums for the line (f / k)^2 = f0^2 + f0^2 b k^2.
+        let sw: f64 = 0.0
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sxx: f64 = 0.0
+        let sxy: f64 = 0.0
+        for k in 1..=cap {
+            let kf = k.to_f64()
+            let guess = kf * f0 * std.f64.sqrt(1.0 + b * kf * kf)
+            if !(guess < ceil_hz) || guess > hi_hz { break }
+            let reach = std.num.max(3.0, (if round == 0 { 0.10 } else { 0.07 }) * f0 * bins).to_u64()
+            let (y1, a1) = sf_top(tail.view_of(), guess * bins, reach)
+            let (y0, a0) = sf_top(head.view_of(), guess * bins, reach)
+            if !(y1 > 9.0) && !(y0 > 9.0) { out.push(0.0); continue }
+            let late = y1 > 9.0
+            let v = if late { tail.view_of() } else { head.view_of() }
+            let at = if late { a1 } else { a0 }
+            let hz = sf_between(v, at, bins)
+            if !(hz > 0.0 && hz < ceil_hz) { out.push(0.0); continue }
+            out.push(hz)
+            let w = sounds.clamp_f64(v[at], 0.0, 40.0) * std.f64.sqrt(kf)
+            let x = kf * kf
+            let y = (hz / kf) * (hz / kf)
+            sw += w; sx += w * x; sy += w * y; sxx += w * x * x; sxy += w * x * y
+        }
+        let det = sw * sxx - sx * sx
+        if det > 1.0e-6 * sw * sxx {
+            let a0 = (sy * sxx - sx * sxy) / det
+            let a1 = (sw * sxy - sx * sy) / det
+            if a0 > 0.0 { f0 = std.f64.sqrt(a0); b = sounds.clamp_f64(a1 / a0, 0.0, 0.004) }
+        }
+    }
+    (out, f0 * std.f64.sqrt(1.0 + b))
+}
+
+/// `sum(exp(i w n))` for `n` in `a..z`.
+@inline
+priv fn sf_sum(w: f64, a: f64, z: f64) -> (f64, f64) {
+    let h = std.f64.sin(0.5 * w)
+    let n = z - a
+    let m = if h.abs() < 1.0e-9 { n } else { std.f64.sin(0.5 * w * n) / h }
+    let (sn, cs) = std.f64.sin_cos(0.5 * w * (z + a - 1.0))
+    (m * cs, m * sn)
+}
+
+/// The same sum under a raised cosine of `span` samples that begins at `from`.
+@inline
+priv fn sf_hann(w: f64, a: f64, z: f64, from: f64, span: f64) -> (f64, f64) {
+    let t = std.f64.TAU / span
+    let (cr, ci) = sf_sum(w, a, z)
+    let (ur, ui) = sf_sum(w + t, a, z)
+    let (dr, di) = sf_sum(w - t, a, z)
+    let (sn, cs) = std.f64.sin_cos(t * from)
+    // -0.25 (e^{-i t from} up + e^{i t from} down)
+    (0.5 * cr - 0.25 * (ur * cs + ui * sn + dr * cs - di * sn), 0.5 * ci - 0.25 * (ui * cs - ur * sn + di * cs + dr * sn))
+}
+
+/// Complex amplitude of every partial around `mid` seconds, with all partials solved together: `x` is
+/// the sum of `re cos(w n) - im sin(w n)`.
+priv fn sf_frame(x: [f32], rate: sounds.SampleRate, hz: [f64], mid: f64, span_s: f64) -> Vec<f64> {
+    let sr = rate.hz()
+    let span = span_s * sr
+    let from = mid * sr - 0.5 * span
+    let a = std.num.max(0.0, std.f64.floor(from) + 1.0)
+    let z = std.num.min(x.len().to_f64(), std.f64.floor(from + span))
+    let m = hz.len()
+    let dim = 2 * m
+    let g: Vec<f64> = Vec.filled(dim * dim, 0.0)
+    let y: Vec<f64> = Vec.filled(dim, 0.0)
+    if z < a + 16.0 { return y }
+    for i in 0..m {
+        let wi = std.f64.TAU * hz[i] / sr
+        for j in 0..=i {
+            let wj = std.f64.TAU * hz[j] / sr
+            let (dr, di) = sf_hann(wi - wj, a, z, from, span)
+            let (pr, pi) = sf_hann(wi + wj, a, z, from, span)
+            // Basis: cos and -sin.
+            g[(2 * i) * dim + 2 * j] = 0.5 * (dr + pr)
+            g[(2 * i) * dim + 2 * j + 1] = -0.5 * (pi - di)
+            g[(2 * i + 1) * dim + 2 * j] = -0.5 * (pi + di)
+            g[(2 * i + 1) * dim + 2 * j + 1] = 0.5 * (dr - pr)
+        }
+        let (sn, cs) = std.f64.sin_cos(wi)
+        let (zi, zr) = std.f64.sin_cos(wi * a)
+        let pc: f64 = 0.0
+        let ps: f64 = 0.0
+        let t = std.f64.TAU / span
+        let (hs, hc) = std.f64.sin_cos(t)
+        let (vi, vr) = std.f64.sin_cos(t * (a - from))
+        for n in a.to_u64()..z.to_u64() {
+            let v = x[n].to_f64() * (0.5 - 0.5 * vr)
+            pc += v * zr
+            ps -= v * zi
+            let q = zr * cs - zi * sn
+            zi = zr * sn + zi * cs
+            zr = q
+            let r = vr * hc - vi * hs
+            vi = vr * hs + vi * hc
+            vr = r
+        }
+        y[2 * i] = pc
+        y[2 * i + 1] = ps
+    }
+    let load: f64 = 0.0
+    for i in 0..dim { load = std.num.max(load, g[i * dim + i]) }
+    for i in 0..dim { g[i * dim + i] = g[i * dim + i] * 1.002 + 1.0e-4 * load + 1.0e-12 }
+    hf_cholesky(mut g, mut y, dim)
+    y
+}
+
+/// Length of the look at knot `k`: at least `2.6` periods, and as long as the knots are apart.
+priv fn sf_span(k: u64, f0: f64) -> f64 {
+    let a = if k > 0 { sounds.struck_knot_s(k - 1) } else { 0.0 }
+    let z = sounds.struck_knot_s(k + 1)
+    sounds.clamp_f64(std.num.max(2.6 / f0, 0.9 * (z - a)), 0.012, 0.6)
+}
+
+/// Follows all partials. Fills level in dBFS, phase in turns since the onset and frequency of every
+/// `partial * STRUCK_KNOTS + knot`.
+priv fn sf_track(x: [f32], rate: sounds.SampleRate, hz: [f64], f0: f64, mut level: Vec<f64>, mut turn: Vec<f64>, mut freq: Vec<f64>) {
+    let end = x.len().to_f64() / rate.hz()
+    let f: Vec<f64> = hz.to_vec()
+    let m = hz.len()
+    for k in 0..sounds.STRUCK_KNOTS {
+        let span = sf_span(k, f0)
+        // Before the first full look there is nothing to compare with, so the earliest one stands in.
+        let mid = std.num.max(0.36 * span, sounds.struck_knot_s(k))
+        if mid + 0.3 * span > end { break }
+        // A hard pluck starts sharp and relaxes, all partials by the same ratio. Two looks side by side
+        // tell how far each one is off by now.
+        let rounds: u64 = if k < 2 { 1 } else { 3 }
+        for _ in 0..rounds {
+            let gap = 0.18 * span
+            let a = sf_frame(x, rate, f.view_of(), std.num.max(0.36 * span, mid - 0.5 * gap), span)
+            let b = sf_frame(x, rate, f.view_of(), std.num.max(0.36 * span, mid - 0.5 * gap) + gap, span)
+            let off: Vec<f64> = Vec.filled(m, 0.0)
+            let sum: f64 = 0.0
+            let wt: f64 = 1.0e-30
+            for p in 0..m {
+                let e = a[2 * p] * b[2 * p] + a[2 * p + 1] * b[2 * p + 1]
+                let q = a[2 * p] * b[2 * p + 1] - a[2 * p + 1] * b[2 * p]
+                off[p] = std.f64.atan2(q, e) / (std.f64.TAU * gap)
+                let w = std.f64.sqrt(std.f64.sqrt(e * e + q * q)) * f[p]
+                sum += w * off[p] / f[p]
+                wt += w
+            }
+            let all = sounds.clamp_f64(sum / wt, -0.004, 0.004)
+            for p in 0..m { f[p] = f[p] * (1.0 + all) + sounds.clamp_f64(off[p] - all * f[p], -0.35 / span, 0.35 / span) }
+        }
+        // None may leave its place in the series.
+        for p in 0..m { f[p] = sounds.clamp_f64(f[p], hz[p] - 0.02 * hz[p] - 0.4, hz[p] + 0.02 * hz[p] + 0.4) }
+        let y = sf_frame(x, rate, f.view_of(), mid, span)
+        for p in 0..m {
+            let i = p * sounds.STRUCK_KNOTS + k
+            let e = y[2 * p] * y[2 * p] + y[2 * p + 1] * y[2 * p + 1]
+            level[i] = 10.0 * std.f64.log10(std.num.max(1.0e-14, e))
+            turn[i] = std.f64.atan2(y[2 * p + 1], y[2 * p]) / std.f64.TAU + f[p] * sounds.struck_knot_s(k)
+            freq[i] = f[p]
+        }
+    }
+}
+
+@inline
+priv fn sf_wrap(turn: f64) -> f64 { turn - std.f64.floor(turn + 0.5) }
+
+/// Analyzes one plucked note, both channels as one.
+pub fn StruckFit.analyze(buf: sounds.AudioBuffer, spec: StruckFitSpec) -> StruckFit {
+    let rate = sounds.SampleRate.from_hz(buf.sample_rate) ?? sounds.SampleRate.studio()
+    let n = buf.frames()
+    let mono: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let mid = 0.5 * (buf.samples[i * 2] + buf.samples[i * 2 + 1])
+        mono[i] = if std.f32.is_finite(mid) { mid } else { 0.0 }
+    }
+    let onset = hf_onset(mono.view_of(), sounds.db_to_lin(spec.rest.gate_db.to_f32()))
+    let m = std.num.min(rate.frames(4.0), n - std.num.min(n, onset))
+    let x: Vec<f32> = mono[onset..(onset + m)].to_vec()
+    let plan = sounds.FftPlan.new(SF_N)
+    let (all, pitch_hz) = if spec.at_hz.is_empty() { sf_series(plan, x.view_of(), rate, spec) } else { sf_given(plan, x.view_of(), rate, spec) }
+    let live: Vec<f64> = []
+    let slot: Vec<u64> = []
+    for i in 0..all.len() { if all[i] > 0.0 { live.push(all[i]); slot.push(i) } }
+    let size = live.len() * sounds.STRUCK_KNOTS
+    let level: Vec<f64> = Vec.filled(size, -200.0)
+    let turn: Vec<f64> = Vec.filled(size, 0.0)
+    let freq: Vec<f64> = Vec.filled(size, 0.0)
+    sf_track(x.view_of(), rate, live.view_of(), pitch_hz, mut level, mut turn, mut freq)
+    let np = all.len()
+    let hz: Vec<f64> = Vec.filled(np, 0.0)
+    let start: Vec<f32> = Vec.filled(np, 0.0)
+    let level_db: Vec<f32> = Vec.filled(np * sounds.STRUCK_KNOTS, -140.0)
+    let advance: Vec<f32> = Vec.filled(np * sounds.STRUCK_KNOTS, 0.0)
+    for q in 0..live.len() {
+        let p = slot[q]
+        let at = q * sounds.STRUCK_KNOTS
+        // The nominal frequency is the one it has while it is loud.
+        let sum: f64 = 0.0
+        let wt: f64 = 1.0e-30
+        for k in 2..sounds.STRUCK_KNOTS {
+            if freq[at + k] <= 0.0 { continue }
+            let w = std.f64.pow(10.0, 0.05 * level[at + k]) * (sounds.struck_knot_s(k) - sounds.struck_knot_s(k - 1))
+            sum += w * freq[at + k]
+            wt += w
+        }
+        let base = if wt > 1.0e-29 { sum / wt } else { live[q] }
+        hz[p] = base
+        start[p] = sf_wrap(turn[at]).to_f32()
+        for k in 0..sounds.STRUCK_KNOTS {
+            let i = p * sounds.STRUCK_KNOTS + k
+            if freq[at + k] <= 0.0 && k > 1 {
+                // A recording that ends early goes on as it was.
+                level_db[i] = std.num.max(-140.0, level_db[i - 1] + std.num.min(-1.0, 1.3 * (level_db[i - 1] - level_db[i - 2])))
+                continue
+            }
+            level_db[i] = level[at + k].to_f32()
+            if k + 1 >= sounds.STRUCK_KNOTS || freq[at + k + 1] <= 0.0 { continue }
+            // Turns gained on the nominal frequency: the local frequencies tell how many, the phases
+            // exactly how much.
+            let dt = sounds.struck_knot_s(k + 1) - sounds.struck_knot_s(k)
+            let near = (0.5 * (freq[at + k] + freq[at + k + 1]) - base) * dt
+            advance[i] = (near + sf_wrap(turn[at + k + 1] - turn[at + k] - base * dt - near)).to_f32()
+        }
+    }
+    // Post-track dedup for bar/bell/membrane modes: sf_track lets each partial drift +/-2%, so two
+    // distinct seeds can still converge onto the same resonance. Keep the louder slot in place.
+    if !spec.at_hz.is_empty() {
+        let min_gap = if sf_lo_ratio(spec) < 0.9 { 10.0 } else { 12.0 }
+        let pks: Vec<f32> = Vec.filled(np, -200.0)
+        for p in 0..np {
+            if !(hz[p] > 0.0) { continue }
+            let pk: f32 = -200.0
+            for k in 0..sounds.STRUCK_KNOTS { pk = std.num.max(pk, level_db[p * sounds.STRUCK_KNOTS + k]) }
+            pks[p] = pk
+        }
+        for p in 0..np {
+            if !(hz[p] > 0.0) { continue }
+            for q in (p + 1)..np {
+                if !(hz[q] > 0.0) { continue }
+                let tol = std.num.max(min_gap, 0.022 * std.num.max(hz[p], hz[q]))
+                if (hz[p] - hz[q]).abs() < tol {
+                    if pks[p] >= pks[q] {
+                        hz[q] = 0.0
+                        for k in 0..sounds.STRUCK_KNOTS { level_db[q * sounds.STRUCK_KNOTS + k] = -140.0; advance[q * sounds.STRUCK_KNOTS + k] = 0.0 }
+                    } else {
+                        hz[p] = 0.0
+                        for k in 0..sounds.STRUCK_KNOTS { level_db[p * sounds.STRUCK_KNOTS + k] = -140.0; advance[p * sounds.STRUCK_KNOTS + k] = 0.0 }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let early: f64 = 0.0
+    let first = std.num.min(m, rate.frames(0.1))
+    for i in 0..first { early += x[i].to_f64() * x[i].to_f64() }
+    let loud_db = 10.0 * std.f64.log10(std.num.max(1.0e-14, early / std.num.max(1u64, first).to_f64()))
+    // Play the partials back and look at what they leave.
+    let played = sf_play(hz.view_of(), start.view_of(), level_db.view_of(), advance.view_of(), rate, m)
+    let left = sounds.AudioBuffer.silent(buf.sample_rate, m)
+    for i in 0..m {
+        let d = x[i] - played[i]
+        left.samples[i * 2] = d
+        left.samples[i * 2 + 1] = d
+    }
+    let key_hz = if spec.sustain_key && spec.at_hz.is_empty() {
+        sf_sustain_pitch(slot.view_of(), level.view_of(), freq.view_of(), pitch_hz)
+    } else {
+        pitch_hz
+    }
+    let s = spec.rest.clone()
+    s.f0_hz = if spec.at_hz.is_empty() { key_hz } else { 0.0 }
+    s.gate_db = -200.0
+    let rest = HitFit.analyze(left, s)
+    StruckFit { pitch_hz: key_hz, hz, start, level_db, advance, rest, loud_db, onset }
+}
+
+/// Amplitude-weighted sustained fundamental from tracked partials 1..=4 over 0.08..=1.05 s,
+/// avoiding sharp pluck-tension attack and high-partial stiffness bias in `sf_series`.
+priv fn sf_sustain_pitch(slot: [u64], level: [f64], freq: [f64], fallback: f64) -> f64 {
+    if !(fallback > 0.0) { return fallback }
+    let sum: f64 = 0.0
+    let wt: f64 = 0.0
+    for q in 0..slot.len() {
+        let p = slot[q]
+        if p >= 4 { continue }
+        let kf = (p + 1).to_f64()
+        let at = q * sounds.STRUCK_KNOTS
+        for k in 1..sounds.STRUCK_KNOTS {
+            let t = sounds.struck_knot_s(k)
+            if t < 0.08 || t > 1.05 { continue }
+            let lv = level[at + k]
+            if !std.f64.is_finite(lv) || lv <= -100.0 { continue }
+            let fk = freq[at + k]
+            if !std.f64.is_finite(fk) || !(fk > 0.0) { continue }
+            let est = fk / kf
+            if (1200.0 * std.f64.log2(est / fallback)).abs() > 60.0 { continue }
+            let dt = t - sounds.struck_knot_s(k - 1)
+            let w = std.f64.pow(10.0, 0.05 * lv) * dt / kf
+            sum += w * est
+            wt += w
+        }
+    }
+    if wt > 1.0e-12 { sum / wt } else { fallback }
+}
+
+/// Plays tracked partials exactly like the voice does.
+priv fn sf_play(hz: [f64], start: [f32], level_db: [f32], advance: [f32], rate: sounds.SampleRate, frames: u64) -> Vec<f32> {
+    sounds.StruckTable.render_partials(hz, start, level_db, advance, rate, frames)
+}
+
+priv fn sf_test_level(k: u64, t: f64) -> f64 {
+    let a = 0.2 / k.to_f64() * std.f64.exp(-t * (0.8 + 0.25 * k.to_f64()))
+    if k == 5 { a * (0.55 + 0.45 * std.f64.cos(std.f64.TAU * 1.4 * t)) } else { a }
+}
+
+test "verify.struck_fit: follows a partial that dies and comes back" {
+    let rate = sounds.SampleRate.studio()
+    let f0 = 98.4
+    let n = rate.frames(3.0)
+    let buf = sounds.AudioBuffer.silent(sounds.SR, n)
+    for i in 0..(n - 960) {
+        let t = i.to_f64() / rate.hz()
+        let y: f64 = 0.0
+        for k in 1..=12 {
+            let kf = k.to_f64()
+            y += sf_test_level(k, t) * std.f64.cos(std.f64.TAU * kf * f0 * std.f64.sqrt(1.0 + 2.0e-4 * kf * kf) * t + 0.7 * kf)
+        }
+        buf.samples[(i + 960) * 2] = y.to_f32()
+        buf.samples[(i + 960) * 2 + 1] = y.to_f32()
+    }
+    let f = StruckFit.analyze(buf, StruckFitSpec { f0_hz: 98.0, partials: 16, rest: HitFitSpec { modes: 4 } })
+    assert (1200.0 * std.f64.log2(f.pitch_hz / (f0 * std.f64.sqrt(1.0002)))).abs() < 2.0
+    for k in 1..=12 {
+        for q in 6..16 {
+            let want = 20.0 * std.f64.log10(sf_test_level(k, sounds.struck_knot_s(q)))
+            // At the bottom of a dip the look of a few periods sees some of the slopes.
+            assert (f.level_db[(k - 1) * sounds.STRUCK_KNOTS + q].to_f64() - want).abs() < (if k == 5 { 7.0 } else { 2.5 })
+        }
+    }
+    assert f.hz[13] == 0.0
+}
+
+test "verify.struck_fit: clamps partials and at_hz to STRUCK_PARTIALS and sanitizes non-finite input" {
+    let buf = sounds.AudioBuffer.silent(sounds.SR, 24000)
+    for i in 0..24000u64 {
+        let t = i.to_f64() / sounds.SR_F64
+        let y = 0.25 * std.f64.exp(-2.0 * t) * (std.f64.cos(std.f64.TAU * 55.0 * t) + 0.5 * std.f64.cos(std.f64.TAU * 110.0 * t))
+        buf.samples[i * 2] = y.to_f32()
+        buf.samples[i * 2 + 1] = y.to_f32()
+    }
+    buf.samples[32] = std.f32.NAN
+    buf.samples[101] = std.f32.INFINITY
+    let rest = HitFitSpec { modes: 0, cycles: 0 }
+    let fs = StruckFit.analyze(buf, StruckFitSpec { f0_hz: 55.0, partials: 80, hi_hz: 20000.0, rest: rest.clone() })
+    assert fs.hz.len() == sounds.STRUCK_PARTIALS
+    assert std.f64.is_finite(fs.pitch_hz) && std.f64.is_finite(fs.loud_db)
+    for h in fs.hz { assert std.f64.is_finite(h) && h < 0.46 * sounds.SR_F64 }
+    for v in fs.level_db { assert std.f32.is_finite(v) }
+    for v in fs.rest.noise_db { assert std.f32.is_finite(v) }
+
+    let at_hz: Vec<f64> = []
+    for k in 1..=70u64 { at_hz.push(55.0 * k.to_f64()) }
+    at_hz[60] = 23000.0
+    let fg = StruckFit.analyze(buf, StruckFitSpec { f0_hz: 55.0, partials: 80, at_hz, rest })
+    assert fg.hz.len() == sounds.STRUCK_PARTIALS && fg.hz[60] == 0.0
+    for h in fg.hz { assert std.f64.is_finite(h) && h < 0.46 * sounds.SR_F64 }
+}
+test "verify.struck_fit: lo_ratio gates sub-f0 modes and sf_given dedups snapped twins" {
+    let rate = sounds.SampleRate.studio()
+    let n = rate.frames(1.2)
+    let buf = sounds.AudioBuffer.silent(sounds.SR, n)
+    let f0 = 264.0
+    for i in 0..n {
+        let t = i.to_f64() / rate.hz()
+        let y = 0.30 * std.f64.exp(-1.5 * t) * std.f64.cos(std.f64.TAU * f0 * t)
+            + 0.18 * std.f64.exp(-2.0 * t) * std.f64.cos(std.f64.TAU * (0.68 * f0) * t)
+            + 0.12 * std.f64.exp(-3.0 * t) * std.f64.cos(std.f64.TAU * (4.0 * f0) * t)
+        buf.samples[i * 2] = y.to_f32()
+        buf.samples[i * 2 + 1] = y.to_f32()
+    }
+    let rest = HitFitSpec { modes: 0, cycles: 0 }
+    // Default lo_ratio (0.96) rejects 0.68*f0 and 0.94*f0; twin seeds near f0 and 4*f0 collapse to one each.
+    let seeds: Vec<f64> = [0.68 * f0, 0.94 * f0, 0.992 * f0, 1.006 * f0, 3.97 * f0, 4.02 * f0]
+    let bar = StruckFit.analyze(buf, StruckFitSpec { f0_hz: f0, partials: 8, hi_hz: 16000.0, at_hz: seeds.clone(), rest: rest.clone() })
+    assert bar.hz[0] == 0.0 && bar.hz[1] == 0.0
+    let live_f0: u64 = (if bar.hz[2] > 0.0 { 1u64 } else { 0u64 }) + (if bar.hz[3] > 0.0 { 1u64 } else { 0u64 })
+    let live_4f: u64 = (if bar.hz[4] > 0.0 { 1u64 } else { 0u64 }) + (if bar.hz[5] > 0.0 { 1u64 } else { 0u64 })
+    assert live_f0 == 1 && live_4f == 1
+    // Lower lo_ratio (0.62) preserves the 0.68*f0 kettle mode while keeping pitch_hz on f0.
+    let drum = StruckFit.analyze(buf, StruckFitSpec { f0_hz: f0, partials: 8, hi_hz: 16000.0, lo_ratio: 0.62, at_hz: seeds, rest })
+    assert (drum.hz[0] - 0.68 * f0).abs() < 2.0
+    assert (drum.pitch_hz - f0).abs() < 2.0
+}
+
+test "verify.struck_fit: sustain_key tracks settled pitch after sharp pluck attack" {
+    let rate = sounds.SampleRate.studio()
+    let n = rate.frames(1.4)
+    let buf = sounds.AudioBuffer.silent(sounds.SR, n)
+    let f0 = 265.0
+    let phase: f64 = 0.0
+    let dt = 1.0 / rate.hz()
+    for i in 0..n {
+        let t = i.to_f64() * dt
+        // +30 cents sharp pluck-tension transient settling over ~50 ms to f0.
+        let cents = 30.0 * std.f64.exp(-t / 0.05)
+        let inst = f0 * std.f64.pow(2.0, cents / 1200.0)
+        phase += std.f64.TAU * inst * dt
+        let env = 0.25 * std.f64.exp(-1.1 * t)
+        let y = env * (std.f64.cos(phase) + 0.6 * std.f64.cos(2.0 * phase) + 0.3 * std.f64.cos(3.0 * phase))
+        buf.samples[i * 2] = y.to_f32()
+        buf.samples[i * 2 + 1] = y.to_f32()
+    }
+    let rest = HitFitSpec { modes: 0, cycles: 0 }
+    let early = StruckFit.analyze(buf, StruckFitSpec { f0_hz: 261.63, partials: 8, hi_hz: 8000.0, rest: rest.clone() })
+    let settled = StruckFit.analyze(buf, StruckFitSpec { f0_hz: 261.63, partials: 8, hi_hz: 8000.0, sustain_key: true, rest })
+    let c_early = (1200.0 * std.f64.log2(early.pitch_hz / f0)).abs()
+    let c_settled = (1200.0 * std.f64.log2(settled.pitch_hz / f0)).abs()
+    assert c_settled < 2.0
+    assert c_settled < c_early
+
+    // Percussive attack (< 30 ms) followed by silence falls back cleanly to the early pitch,
+    // and non-finite or <= -100 dB sustain knots are ignored instead of poisoning the mean.
+    let burst = sounds.AudioBuffer.silent(sounds.SR, rate.frames(0.6))
+    for i in 0..rate.frames(0.025) {
+        let t = i.to_f64() * dt
+        let env = 0.3 * (1.0 - t / 0.025)
+        let y = env * std.f64.sin(std.f64.TAU * 440.0 * t)
+        burst.samples[i * 2] = y.to_f32()
+        burst.samples[i * 2 + 1] = y.to_f32()
+    }
+    let b_early = StruckFit.analyze(burst, StruckFitSpec { f0_hz: 440.0, partials: 4, hi_hz: 4000.0, rest: HitFitSpec { modes: 0, cycles: 0 } })
+    let b_sus = StruckFit.analyze(burst, StruckFitSpec { f0_hz: 440.0, partials: 4, hi_hz: 4000.0, sustain_key: true, rest: HitFitSpec { modes: 0, cycles: 0 } })
+    assert std.f64.is_finite(b_sus.pitch_hz)
+    assert (b_sus.pitch_hz - b_early.pitch_hz).abs() < 1.0e-9
+    // Knots 7..=15 span 0.105..1.004 s (inside the 0.08..=1.05 s sustain window).
+    let lv_bad: Vec<f64> = Vec.filled(sounds.STRUCK_KNOTS, -120.0)
+    let fq_bad: Vec<f64> = Vec.filled(sounds.STRUCK_KNOTS, 450.0)
+    lv_bad[7] = 0.0 / 0.0; lv_bad[8] = 1.0 / 0.0; lv_bad[9] = -1.0 / 0.0; lv_bad[10] = -100.0
+    lv_bad[11] = -10.0; fq_bad[11] = 0.0 / 0.0
+    lv_bad[12] = -10.0; fq_bad[12] = 1.0 / 0.0
+    lv_bad[13] = -10.0; fq_bad[13] = -450.0
+    assert sf_sustain_pitch([0u64], lv_bad.view_of(), fq_bad.view_of(), 440.0) == 440.0
+    lv_bad[14] = -12.0; fq_bad[14] = 446.0
+    assert (sf_sustain_pitch([0u64], lv_bad.view_of(), fq_bad.view_of(), 440.0) - 446.0).abs() < 1.0e-9
+}
+
+priv fn sf_has_mode_near(modes: [f64], target_hz: f64, tol_hz: f64) -> bool {
+    for h in modes { if (h - target_hz).abs() <= tol_hz { return true } }
+    false
+}
+
+test "verify.struck_fit: modes_of keeps genuine close modes and rejects short onset ghosts" {
+    let rate = sounds.SampleRate.studio()
+    let ln1000 = 6.907755278982137
+    let n = rate.frames(2.0)
+
+    // (a) Bar (lo_ratio 0.96): close sustained pair near f0 (500/530 Hz, 6% apart) and close upper
+    // pair with moderately different decays (1500 Hz t60=1.4 s vs 1590 Hz t60=0.38 s, 6% apart).
+    let close_bar = sounds.AudioBuffer.silent(sounds.SR, n)
+    for i in 0..n {
+        let t = i.to_f64() / rate.hz()
+        let y = 0.28 * std.f64.exp(-ln1000 * t / 1.6) * std.f64.cos(std.f64.TAU * 500.0 * t)
+            + 0.20 * std.f64.exp(-ln1000 * t / 1.2) * std.f64.cos(std.f64.TAU * 530.0 * t + 0.4)
+            + 0.20 * std.f64.exp(-ln1000 * t / 1.4) * std.f64.cos(std.f64.TAU * 1500.0 * t + 1.1)
+            + 0.16 * std.f64.exp(-ln1000 * t / 0.38) * std.f64.cos(std.f64.TAU * 1590.0 * t + 2.0)
+        close_bar.samples[i * 2] = y.to_f32()
+        close_bar.samples[i * 2 + 1] = y.to_f32()
+    }
+    let mb = StruckFit.modes_of(close_bar, StruckFitSpec { f0_hz: 500.0, partials: 8, hi_hz: 8000.0, lo_ratio: 0.96 })
+    assert sf_has_mode_near(mb.view_of(), 500.0, 2.0)
+    assert sf_has_mode_near(mb.view_of(), 530.0, 2.0)
+    assert sf_has_mode_near(mb.view_of(), 1500.0, 3.0)
+    assert sf_has_mode_near(mb.view_of(), 1590.0, 3.0)
+
+    // (a2) Membrane/tube (lo_ratio 0.62): close pair 188/200 Hz (6% apart, t60 0.50 vs 1.50 s) kept.
+    let close_mem = sounds.AudioBuffer.silent(sounds.SR, n)
+    for i in 0..n {
+        let t = i.to_f64() / rate.hz()
+        let y = 0.26 * std.f64.exp(-ln1000 * t / 1.5) * std.f64.cos(std.f64.TAU * 200.0 * t)
+            + 0.18 * std.f64.exp(-ln1000 * t / 0.50) * std.f64.cos(std.f64.TAU * 188.0 * t + 0.7)
+        close_mem.samples[i * 2] = y.to_f32()
+        close_mem.samples[i * 2 + 1] = y.to_f32()
+    }
+    let mm = StruckFit.modes_of(close_mem, StruckFitSpec { f0_hz: 200.0, partials: 8, hi_hz: 4000.0, lo_ratio: 0.62 })
+    assert sf_has_mode_near(mm.view_of(), 188.0, 2.0)
+    assert sf_has_mode_near(mm.view_of(), 200.0, 2.0)
+
+    // (b) Short opposite-phase onset-cancellation ghosts (louder at t=0 than the sustained modes)
+    // lose to the sustained resonance, both near f0 (540 Hz, t60=0.08 s) and at an upper partial
+    // (1600 Hz, t60=0.16 s), leaving all 4 slots for the real sustained resonances.
+    let ghost_bar = sounds.AudioBuffer.silent(sounds.SR, n)
+    for i in 0..n {
+        let t = i.to_f64() / rate.hz()
+        let y = 0.25 * std.f64.exp(-ln1000 * t / 1.6) * std.f64.cos(std.f64.TAU * 500.0 * t)
+            - 0.32 * std.f64.exp(-ln1000 * t / 0.08) * std.f64.cos(std.f64.TAU * 540.0 * t)
+            + 0.20 * std.f64.exp(-ln1000 * t / 1.4) * std.f64.cos(std.f64.TAU * 1500.0 * t)
+            - 0.22 * std.f64.exp(-ln1000 * t / 0.16) * std.f64.cos(std.f64.TAU * 1600.0 * t)
+            + 0.12 * std.f64.exp(-ln1000 * t / 1.0) * std.f64.cos(std.f64.TAU * 2800.0 * t + 0.5)
+            + 0.10 * std.f64.exp(-ln1000 * t / 0.9) * std.f64.cos(std.f64.TAU * 4100.0 * t + 1.2)
+        ghost_bar.samples[i * 2] = y.to_f32()
+        ghost_bar.samples[i * 2 + 1] = y.to_f32()
+    }
+    let mg = StruckFit.modes_of(ghost_bar, StruckFitSpec { f0_hz: 500.0, partials: 4, hi_hz: 8000.0, lo_ratio: 0.96 })
+    assert mg.len() == 4
+    assert sf_has_mode_near(mg.view_of(), 500.0, 2.0)
+    assert !sf_has_mode_near(mg.view_of(), 540.0, 8.0)
+    assert sf_has_mode_near(mg.view_of(), 1500.0, 3.0)
+    assert !sf_has_mode_near(mg.view_of(), 1600.0, 10.0)
+    assert sf_has_mode_near(mg.view_of(), 2800.0, 4.0)
+    assert sf_has_mode_near(mg.view_of(), 4100.0, 5.0)
+}

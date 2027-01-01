@@ -1,0 +1,675 @@
+/// Zero-allocation-per-eval acoustic fitting & evaluation metrics for short, unpitched, transient,
+/// and turbulent procedural foley / SFX (10 ms - 4.0 s, `caps: []`).
+///
+/// Unit mid-RMS normalized after onset/peak alignment (exact `0.0` on identical audio):
+/// - Multi-scale 48-band ERB log-power spectrogram (`N=64..1024` Transient/Impact, `256..2048` Whoosh)
+/// - Time-integrated & 3-phase (attack/body/tail) ERB spectral profiles + MFCC (`c1..c12`)
+/// - Fine log-RMS envelope (0.5 ms w/ +-1 ms best-shift; 5 ms Whoosh) + 3-band decay + T20/T40
+/// - Anti-ringing tonality: spectral flatness (dB) + narrow-bin median prominence (`N=512, 1024`,
+///   150-6000 Hz, extra one-sided penalty when `syn` is more peaky/ringy than `ref`)
+/// - 8-slice spectral centroid & bandwidth trajectory (octaves) + crest factor (dB)
+namespace sounds.verify
+pub const SFX_ERB_BANDS: u64 = 48
+pub const SFX_MFCC_COUNT: u64 = 12
+pub const SFX_TRAJ_BINS: u64 = 8
+pub const SFX_NUM_PLANS: u64 = 6
+priv const SM_FLOOR_DB: f32 = -50.0
+priv const SM_CEIL_DB: f32 = 20.0
+priv const SM_PREROLL: u64 = 48        // 1 ms at 48 kHz
+priv const SM_WHOOSH_SHIFT: i64 = 720  // +-15 ms at 48 kHz
+priv const SM_MAX_EVAL: u64 = 192000   // 4.0 s at 48 kHz
+priv const SM_LOG10_2: f32 = 0.30103
+
+/// Shared immutable 48 kHz (`SampleRate.studio()`) FFT plans (`64..2048`), packed 48-band ERB bin ranges, and DCT-II matrix.
+pub struct SfxPlans {
+    pub p64: sounds.FftPlan, pub p128: sounds.FftPlan, pub p256: sounds.FftPlan
+    pub p512: sounds.FftPlan, pub p1024: sounds.FftPlan, pub p2048: sounds.FftPlan
+    pub erb_lo: Vec<u64>, pub erb_hi: Vec<u64> // SFX_NUM_PLANS * 48
+    pub erb_log2_hz: Vec<f32>, pub dct: Vec<f32>
+}
+
+priv fn sm_plan_n(idx: u64) -> u64 {
+    match idx { 0 => 64, 1 => 128, 2 => 256, 3 => 512, 4 => 1024, _ => 2048 }
+}
+
+pub fn SfxPlans.new() -> SfxPlans {
+    let plan_ns: [u64; 6] = [64, 128, 256, 512, 1024, 2048]
+    let (erb_lo, erb_hi, erb_log2_hz) = dm_erb_bank(sounds.SR_F64, 28.0, 18500.0, SFX_ERB_BANDS, plan_ns)
+    let dct: Vec<f32> = Vec.filled(SFX_MFCC_COUNT * SFX_ERB_BANDS, 0.0)
+    let scale = std.f64.sqrt(2.0 / SFX_ERB_BANDS.to_f64())
+    for c in 0..SFX_MFCC_COUNT {
+        let kf = (c + 1).to_f64()
+        for b in 0..SFX_ERB_BANDS {
+            let ang = std.f64.PI * kf * (b.to_f64() + 0.5) / SFX_ERB_BANDS.to_f64()
+            dct[c * SFX_ERB_BANDS + b] = (scale * std.f64.cos(ang)).to_f32()
+        }
+    }
+    SfxPlans {
+        p64: sounds.FftPlan.new(64), p128: sounds.FftPlan.new(128), p256: sounds.FftPlan.new(256)
+        p512: sounds.FftPlan.new(512), p1024: sounds.FftPlan.new(1024), p2048: sounds.FftPlan.new(2048)
+        erb_lo, erb_hi, erb_log2_hz, dct
+    }
+}
+
+/// Precomputed 48-band ERB log-power spectrogram for one FFT scale of a reference clip.
+pub struct SfxErbScale {
+    pub scale_idx: u64, pub hop: u64, pub n_frames: u64, pub peak_pow: f32, pub log_pow: Vec<f32>
+}
+
+/// Precomputed reference features for one target SFX recording.
+pub struct SfxRefClip {
+    pub tag: str, pub split: str, pub kind: sounds.SfxKind, pub cue: sounds.SfxCue
+    pub eval_frames: u64, pub peak_frame: u64, pub crest_db: f32, pub floor_db: f32
+    pub scales: Vec<SfxErbScale>, pub prof_peak: f32
+    pub prof_db: Vec<f32>, pub mfcc: Vec<f32>
+    pub traj_cent: Vec<f32>, pub traj_bw: Vec<f32>, pub traj_w: Vec<f32>
+    pub env_hop: u64, pub env_n: u64
+    pub env_full: Vec<f32>, pub env_lo: Vec<f32>, pub env_mid: Vec<f32>, pub env_hi: Vec<f32>
+    pub t20_s: f32, pub t40_s: f32, pub flat_db: f32, pub prom_db: f32
+}
+
+/// Reusable scratch buffers for strictly zero-allocation `score_sfx_clip`.
+pub struct SfxScratch {
+    pub mono: Vec<f32>, pub re: Vec<f32>, pub im: Vec<f32>, pub pow_acc: Vec<f32>
+    pub erb_tmp: Vec<f32>, pub prof_pow: Vec<f32>, pub prof_db: Vec<f32>, pub mfcc: Vec<f32>
+    pub traj_pow: Vec<f32>, pub traj_cent: Vec<f32>, pub traj_bw: Vec<f32>, pub traj_w: Vec<f32>
+    pub env_full: Vec<f32>, pub env_lo: Vec<f32>, pub env_mid: Vec<f32>, pub env_hi: Vec<f32>
+    pub env_sq: Vec<f32>
+}
+
+pub fn SfxScratch.new(max_frames: u64) -> SfxScratch {
+    let mf = if max_frames < 4096 { 4096 } else { max_frames }
+    let ne = mf / 24 + 4
+    SfxScratch {
+        mono: Vec.filled(mf, 0.0), re: Vec.filled(2048, 0.0), im: Vec.filled(2048, 0.0)
+        pow_acc: Vec.filled(1025, 0.0), erb_tmp: Vec.filled(SFX_ERB_BANDS, 0.0)
+        prof_pow: Vec.filled(4 * SFX_ERB_BANDS, 0.0), prof_db: Vec.filled(4 * SFX_ERB_BANDS, 0.0)
+        mfcc: Vec.filled(4 * SFX_MFCC_COUNT, 0.0)
+        traj_pow: Vec.filled(SFX_TRAJ_BINS * SFX_ERB_BANDS, 0.0)
+        traj_cent: Vec.filled(SFX_TRAJ_BINS, 0.0), traj_bw: Vec.filled(SFX_TRAJ_BINS, 0.0)
+        traj_w: Vec.filled(SFX_TRAJ_BINS, 0.0), env_full: Vec.filled(ne, 0.0)
+        env_lo: Vec.filled(ne, 0.0), env_mid: Vec.filled(ne, 0.0)
+        env_hi: Vec.filled(ne, 0.0), env_sq: Vec.filled(ne, 0.0)
+    }
+}
+
+/// Per-clip SFX metric breakdown (lower is better; `0.0` for identical audio).
+pub struct SfxScore {
+    pub total: f32, pub erb_ms_db: f32, pub prof_db: f32, pub mfcc_err: f32
+    pub env_db: f32, pub band_env_db: f32, pub decay_oct: f32
+    pub flat_err_db: f32, pub prom_err_db: f32, pub cent_oct: f32, pub bw_oct: f32
+    pub crest_err_db: f32, pub flat_ref_db: f32, pub flat_syn_db: f32
+    pub prom_ref_db: f32, pub prom_syn_db: f32, pub t20_ref_ms: f32, pub t20_syn_ms: f32
+    pub nan_count: u64
+}
+
+/// Aggregate dataset SFX metric breakdown across clips (and optional multi-seed averaging).
+pub struct SfxDatasetScore {
+    pub count: u64, pub seeds: u64, pub total: f32, pub erb_ms_db: f32
+    pub prof_db: f32, pub mfcc_err: f32, pub env_db: f32, pub band_env_db: f32
+    pub decay_oct: f32, pub flat_err_db: f32, pub prom_err_db: f32
+    pub cent_oct: f32, pub bw_oct: f32, pub crest_err_db: f32, pub nan_count: u64
+}
+
+priv fn sm_pow_db(ratio: f32, floor_db: f32, ceil_db: f32) -> f32 {
+    if !(ratio > 1.0e-7) { return floor_db }
+    sounds.clamp_f32(10.0 * SM_LOG10_2 * sounds.fast_log2_pos(ratio), floor_db, ceil_db)
+}
+
+priv fn sm_find_whoosh_peak(samples: [f32], frames: u64) -> u64 {
+    let hop: u64 = 240; let best_sq: f64 = -1.0; let best_f: u64 = 0; let pos: u64 = 0
+    while pos < frames {
+        let end = std.num.min(pos + hop, frames)
+        let sq: f64 = 0.0
+        for i in pos..end {
+            let m = 0.5 * (samples[i * 2] + samples[i * 2 + 1])
+            if std.f32.is_finite(m) { let d = m.to_f64(); sq += d * d }
+        }
+        if sq > best_sq { best_sq = sq; best_f = pos + (end - pos) / 2 }
+        pos += hop
+    }
+    best_f
+}
+
+/// Extracts aligned, unit-RMS mid-channel mono into `dst[0..eval_frames]`.
+priv fn sm_extract_mono(
+    samples: [f32], in_frames: u64, kind: sounds.SfxKind, eval_frames: u64,
+    ref_peak_frame: u64, is_ref: bool, mut dst: Vec<f32>,
+) -> (bool, f32, u64, u64) {
+    let avail = std.num.min(samples.len() / 2, in_frames)
+    let n = std.num.min(eval_frames, dst.len())
+    let nans: u64 = 0; let pk: f32 = 0.0
+    for i in 0..avail {
+        let l = samples[i * 2]; let r = samples[i * 2 + 1]
+        if !std.f32.is_finite(l) || !std.f32.is_finite(r) { nans += 1 }
+        else { let am = std.f32.abs(0.5 * (l + r)); if am > pk { pk = am } }
+    }
+    if !(pk > 1.0e-7) || n == 0 {
+        for i in 0..n { dst[i] = 0.0 }
+        return (false, 0.0, 0, nans)
+    }
+    let src_off: i64 = 0; let pk_frame: u64 = SM_PREROLL
+    if kind is .Whoosh {
+        pk_frame = sm_find_whoosh_peak(samples, avail)
+        if !is_ref {
+            let raw = pk_frame.to_i64() - ref_peak_frame.to_i64()
+            src_off = std.num.clamp(raw, -SM_WHOOSH_SHIFT, SM_WHOOSH_SHIFT)
+        }
+    } else {
+        let thr = pk * 0.03; let onset: u64 = 0
+        for i in 0..avail {
+            let l = samples[i * 2]; let r = samples[i * 2 + 1]
+            if std.f32.is_finite(l) && std.f32.is_finite(r) && std.f32.abs(0.5 * (l + r)) >= thr {
+                onset = i; break
+            }
+        }
+        src_off = onset.to_i64() - SM_PREROLL.to_i64()
+    }
+    let sq: f64 = 0.0; let dpk: f32 = 0.0; let avail_i = avail.to_i64()
+    for i in 0..n {
+        let si = i.to_i64() + src_off
+        let v: f32 = if si >= 0 && si < avail_i {
+            let u = si.to_u64(); let l = samples[u * 2]; let r = samples[u * 2 + 1]
+            if std.f32.is_finite(l) && std.f32.is_finite(r) { 0.5 * (l + r) } else { 0.0 }
+        } else { 0.0 }
+        dst[i] = v
+        let av = std.f32.abs(v); if av > dpk { dpk = av }
+        let d = v.to_f64(); sq += d * d
+    }
+    let rms = std.f64.sqrt(sq / n.to_f64())
+    if !(rms > 1.0e-8) { return (false, 0.0, pk_frame, nans) }
+    let inv = (1.0 / rms).to_f32()
+    for i in 0..n { dst[i] *= inv }
+    let cr = dpk.to_f64() / rms
+    let crest_db = if cr > 1.0 { (20.0 * std.f64.log10(cr)).to_f32() } else { 0.0 }
+    (true, crest_db, pk_frame, nans)
+}
+
+priv fn sm_run_fft(plan: sounds.FftPlan, mono: [f32], frames: u64, start: u64, mut re: Vec<f32>, mut im: Vec<f32>) {
+    for i in 0..plan.n {
+        let idx = start + i
+        re[i] = if idx < frames { mono[idx] * plan.win[i] } else { 0.0 }
+        im[i] = 0.0
+    }
+    plan.exec(mut re, mut im)
+}
+
+priv fn sm_erb_frame(
+    plans: SfxPlans, scale_idx: u64, mono: [f32], frames: u64, start: u64,
+    mut re: Vec<f32>, mut im: Vec<f32>, mut out_erb: Vec<f32>,
+) {
+    match scale_idx {
+        0 => sm_run_fft(plans.p64, mono, frames, start, mut re, mut im)
+        1 => sm_run_fft(plans.p128, mono, frames, start, mut re, mut im)
+        2 => sm_run_fft(plans.p256, mono, frames, start, mut re, mut im)
+        3 => sm_run_fft(plans.p512, mono, frames, start, mut re, mut im)
+        4 => sm_run_fft(plans.p1024, mono, frames, start, mut re, mut im)
+        _ => sm_run_fft(plans.p2048, mono, frames, start, mut re, mut im)
+    }
+    let n = sm_plan_n(scale_idx); let inv_n2 = 1.0 / (n.to_f32() * n.to_f32())
+    let base = scale_idx * SFX_ERB_BANDS
+    for b in 0..SFX_ERB_BANDS {
+        let lo = plans.erb_lo[base + b]; let hi = plans.erb_hi[base + b]; let acc: f64 = 0.0
+        for k in lo..hi { let rv = re[k]; let iv = im[k]; acc += (rv * rv + iv * iv).to_f64() }
+        out_erb[b] = (acc / (hi - lo).to_f64()).to_f32() * inv_n2
+    }
+}
+
+priv fn sm_build_erb_scale(
+    plans: SfxPlans, kind: sounds.SfxKind, scale_idx: u64, mono: [f32], frames: u64,
+    floor_db: f32, mut scr: SfxScratch,
+) -> SfxErbScale {
+    let n = sm_plan_n(scale_idx)
+    let span = if !(kind is .Whoosh) && scale_idx <= 1 && frames > 9600 { 9600 } else { frames }
+    let hop = std.num.max(n / 2, span / 80)
+    let nf = std.num.min(if span <= hop { 1u64 } else { (span + hop - 1) / hop }, 96u64)
+    let log_pow: Vec<f32> = Vec.filled(nf * SFX_ERB_BANDS, 0.0)
+    let pk: f32 = 1.0e-18
+    for fi in 0..nf {
+        sm_erb_frame(plans, scale_idx, mono, frames, fi * hop, mut scr.re, mut scr.im, mut scr.erb_tmp)
+        let off = fi * SFX_ERB_BANDS
+        for b in 0..SFX_ERB_BANDS {
+            let p = scr.erb_tmp[b]; log_pow[off + b] = p; if p > pk { pk = p }
+        }
+    }
+    let inv_pk = 1.0 / pk
+    for elem in mut log_pow { elem = sm_pow_db(elem * inv_pk, floor_db, SM_CEIL_DB) }
+    SfxErbScale { scale_idx, hop, n_frames: nf, peak_pow: pk, log_pow }
+}
+
+/// Computes 4-phase ERB profiles (all/attack/body/tail), MFCC `c1..c12`, and 8-slice centroid/BW.
+priv fn sm_compute_profiles(
+    plans: SfxPlans, kind: sounds.SfxKind, peak_pos: f32, frames: u64,
+    ref_peak: f32, floor_db: f32, mut scr: SfxScratch,
+) -> f32 {
+    for i in 0..(4 * SFX_ERB_BANDS) { scr.prof_pow[i] = 0.0 }
+    for i in 0..(SFX_TRAJ_BINS * SFX_ERB_BANDS) { scr.traj_pow[i] = 0.0 }
+    let sidx: u64 = if kind is .Whoosh { 4 } else { 3 }
+    let hop = std.num.max(if kind is .Whoosh { 256u64 } else { 128u64 }, frames / 64)
+    let nf = if frames <= hop { 1 } else { (frames + hop - 1) / hop }
+    let (p1, p2) = if kind is .Whoosh {
+        let pp = sounds.clamp_f32(peak_pos, 0.1, 0.9).to_f64()
+        let a = (frames.to_f64() * pp * 0.7).to_u64()
+        let b = (frames.to_f64() * (pp + 0.3 * (1.0 - pp))).to_u64()
+        (a, if b > a { b } else { a + 1 })
+    } else {
+        let a = std.num.max(1u64, std.num.min(480u64, frames / 5))
+        let b = std.num.min(2160u64, (frames * 55) / 100)
+        (a, if b > a { b } else { a + 1 })
+    }
+    let cnt: [u64; 4] = [0; 4]
+    let f_den = std.num.max(frames, 1u64)
+    for fi in 0..nf {
+        let st = fi * hop
+        sm_erb_frame(plans, sidx, scr.mono.view_of(), frames, st, mut scr.re, mut scr.im, mut scr.erb_tmp)
+        let ph: u64 = if st < p1 { 1 } else if st < p2 { 2 } else { 3 }
+        let tb = std.num.min((st * SFX_TRAJ_BINS) / f_den, SFX_TRAJ_BINS - 1)
+        cnt[0] += 1; cnt[ph] += 1
+        let po = ph * SFX_ERB_BANDS; let to = tb * SFX_ERB_BANDS
+        for b in 0..SFX_ERB_BANDS {
+            let p = scr.erb_tmp[b]
+            scr.prof_pow[b] += p; scr.prof_pow[po + b] += p; scr.traj_pow[to + b] += p
+        }
+    }
+    for ph in 0..4 {
+        let inv = 1.0 / (if cnt[ph] > 0 { cnt[ph].to_f32() } else { 1.0 })
+        let off = ph * SFX_ERB_BANDS
+        for b in 0..SFX_ERB_BANDS { scr.prof_pow[off + b] *= inv }
+    }
+    let own_pk: f32 = 1.0e-18
+    for b in 0..SFX_ERB_BANDS { if scr.prof_pow[b] > own_pk { own_pk = scr.prof_pow[b] } }
+    let inv_norm = 1.0 / (if ref_peak > 0.0 { ref_peak } else { own_pk })
+    let inv_own = 1.0 / own_pk
+    for ph in 0..4 {
+        let off = ph * SFX_ERB_BANDS
+        for b in 0..SFX_ERB_BANDS {
+            scr.prof_db[off + b] = sm_pow_db(scr.prof_pow[off + b] * inv_norm, floor_db, SM_CEIL_DB)
+            scr.erb_tmp[b] = sm_pow_db(scr.prof_pow[off + b] * inv_own, floor_db, SM_CEIL_DB)
+        }
+        let mo = ph * SFX_MFCC_COUNT
+        for c in 0..SFX_MFCC_COUNT {
+            let acc: f64 = 0.0; let d_off = c * SFX_ERB_BANDS
+            for b in 0..SFX_ERB_BANDS { acc += (plans.dct[d_off + b] * scr.erb_tmp[b]).to_f64() }
+            scr.mfcc[mo + c] = acc.to_f32()
+        }
+    }
+    let tot_e: f64 = 0.0
+    for tb in 0..SFX_TRAJ_BINS {
+        let to = tb * SFX_ERB_BANDS; let sw: f64 = 0.0; let sc: f64 = 0.0
+        for b in 0..SFX_ERB_BANDS {
+            let w = scr.traj_pow[to + b].to_f64()
+            sw += w; sc += w * plans.erb_log2_hz[b].to_f64()
+        }
+        if sw > 1.0e-18 {
+            let mu = sc / sw; let sv: f64 = 0.0
+            for b in 0..SFX_ERB_BANDS {
+                let d = plans.erb_log2_hz[b].to_f64() - mu
+                sv += scr.traj_pow[to + b].to_f64() * d * d
+            }
+            scr.traj_cent[tb] = mu.to_f32(); scr.traj_bw[tb] = std.f64.sqrt(sv / sw).to_f32()
+            scr.traj_w[tb] = sw.to_f32(); tot_e += sw
+        } else {
+            scr.traj_cent[tb] = 10.0; scr.traj_bw[tb] = 0.0; scr.traj_w[tb] = 0.0
+        }
+    }
+    if tot_e > 1.0e-18 {
+        let inv_e = (1.0 / tot_e).to_f32()
+        for tb in 0..SFX_TRAJ_BINS { scr.traj_w[tb] *= inv_e }
+    }
+    own_pk
+}
+
+/// Computes fine log-RMS + 3-band (<400, 400-2500, >2500 Hz) envelopes and Schroeder T20/T40.
+priv fn sm_compute_envelopes(kind: sounds.SfxKind, frames: u64, mut scr: SfxScratch) -> (u64, u64, f32, f32) {
+    let hop: u64 = if kind is .Whoosh { 240 } else { 24 }
+    let ne = std.num.min(if frames < hop { 1u64 } else { frames / hop }, scr.env_full.len())
+    let lp_lo = sounds.OnePole {}; lp_lo.set_lp(400.0)
+    let lp_mid = sounds.OnePole {}; lp_mid.set_lp(2500.0)
+    let pk_sq: f64 = 1.0e-18; let pk_b: u64 = 0
+    for b in 0..ne {
+        let s0 = b * hop; let s1 = std.num.min(s0 + hop, frames)
+        let sf: f64 = 0.0; let sl: f64 = 0.0; let sm: f64 = 0.0; let sh: f64 = 0.0
+        for i in s0..s1 {
+            let x = scr.mono[i]; let lo = lp_lo.step(x); let rem = x - lo
+            let mid = lp_mid.step(rem); let hi = rem - mid
+            sf += x.to_f64() * x.to_f64(); sl += lo.to_f64() * lo.to_f64()
+            sm += mid.to_f64() * mid.to_f64(); sh += hi.to_f64() * hi.to_f64()
+        }
+        let inv = 1.0 / std.num.max(s1 - s0, 1u64).to_f64(); let mf = sf * inv
+        scr.env_sq[b] = mf.to_f32(); scr.env_full[b] = mf.to_f32()
+        scr.env_lo[b] = (sl * inv).to_f32(); scr.env_mid[b] = (sm * inv).to_f32()
+        scr.env_hi[b] = (sh * inv).to_f32()
+        if mf > pk_sq { pk_sq = mf; pk_b = b }
+    }
+    let inv_pk = (1.0 / pk_sq).to_f32()
+    for b in 0..ne {
+        scr.env_full[b] = sm_pow_db(scr.env_full[b] * inv_pk, SM_FLOOR_DB, 0.0)
+        scr.env_lo[b] = sm_pow_db(scr.env_lo[b] * inv_pk, SM_FLOOR_DB, 0.0)
+        scr.env_mid[b] = sm_pow_db(scr.env_mid[b] * inv_pk, SM_FLOOR_DB, 0.0)
+        scr.env_hi[b] = sm_pow_db(scr.env_hi[b] * inv_pk, SM_FLOOR_DB, 0.0)
+    }
+    let tail_e: f64 = 0.0
+    for b in pk_b..ne { tail_e += scr.env_sq[b].to_f64() }
+    if !(tail_e > 1.0e-18) { return (hop, ne, 0.0, 0.0) }
+    let dt = hop.to_f64() / sounds.SR_F64
+    let t20 = ((ne - pk_b).to_f64() * dt).to_f32(); let t40 = t20
+    let rem_e = tail_e; let got20 = false; let got40 = false
+    for b in pk_b..ne {
+        let frac = rem_e / tail_e; let el = ((b - pk_b).to_f64() * dt).to_f32()
+        if !got20 && frac <= 0.01 { t20 = el; got20 = true }
+        if !got40 && frac <= 0.0001 { t40 = el; got40 = true; break }
+        rem_e -= scr.env_sq[b].to_f64(); if rem_e < 0.0 { rem_e = 0.0 }
+    }
+    (hop, ne, t20, t40)
+}
+
+priv fn sm_median13(mut buf: [f32; 13], len: u64) -> f32 {
+    for i in 1..len {
+        let key = buf[i]; let j = i
+        while j > 0 && buf[j - 1] > key { buf[j] = buf[j - 1]; j -= 1 }
+        buf[j] = key
+    }
+    buf[len / 2]
+}
+
+/// Computes `(flatness_db, max_prominence_db)` across 150-6000 Hz on the body/tail for one FFT size.
+priv fn sm_tonality_one(plan: sounds.FftPlan, kind: sounds.SfxKind, frames: u64, mut scr: SfxScratch) -> (f32, f32) {
+    let n = plan.n; let half = n / 2
+    let (s0, s1) = if kind is .Whoosh {
+        let a = (frames * 15) / 100; let b = (frames * 85) / 100
+        if b > a + 64 { (a, b) } else { (0u64, frames) }
+    } else {
+        let a = std.num.min(144u64, (frames * 15) / 100)
+        if frames > a + 64 { (a, frames) } else { (0u64, frames) }
+    }
+    let span = s1 - s0; let hop = std.num.max(n / 2, span / 16)
+    let nf = std.num.min(if span <= hop { 1u64 } else { (span + hop - 1) / hop }, 16u64)
+    for k in 0..=half { scr.pow_acc[k] = 0.0 }
+    for fi in 0..nf {
+        sm_run_fft(plan, scr.mono.view_of(), s1, s0 + fi * hop, mut scr.re, mut scr.im)
+        for k in 0..=half { let rv = scr.re[k]; let iv = scr.im[k]; scr.pow_acc[k] += rv * rv + iv * iv }
+    }
+    let bin_hz = sounds.SR_F64 / n.to_f64()
+    let b_lo = std.num.max(1u64, (150.0 / bin_hz + 0.5).to_u64())
+    let b_hi = std.num.min(half - 1, (6000.0 / bin_hz).to_u64())
+    if b_hi <= b_lo + 2 { return (0.0, 0.0) }
+    let max_p: f64 = 0.0
+    for k in b_lo..=b_hi { let p = scr.pow_acc[k].to_f64(); if p > max_p { max_p = p } }
+    if !(max_p > 1.0e-18) { return (0.0, 0.0) }
+    let floor_p = max_p * 1.0e-6; let sum_p: f64 = 0.0; let sum_log: f64 = 0.0
+    let cnt = (b_hi - b_lo + 1).to_f64()
+    for k in b_lo..=b_hi {
+        let p = std.num.max(scr.pow_acc[k].to_f64(), floor_p)
+        sum_p += p; sum_log += std.f64.log10(p)
+    }
+    let flat_db = sounds.clamp_f64(10.0 * (sum_log / cnt - std.f64.log10(sum_p / cnt)), -60.0, 0.0).to_f32()
+    let gate_p = max_p * 1.0e-3; let max_prom: f32 = 0.0; let win: [f32; 13] = [0.0; 13]
+    for k in b_lo..=b_hi {
+        let pk = scr.pow_acc[k].to_f64()
+        if pk <= gate_p { continue }
+        let w0 = if k > 6 { k - 6 } else { 1 }; let w1 = std.num.min(half, k + 6); let wl: u64 = 0
+        for j in w0..=w1 { win[wl] = std.num.max(scr.pow_acc[j].to_f64(), floor_p).to_f32(); wl += 1 }
+        let med = sm_median13(mut win, wl).to_f64()
+        if med > 0.0 {
+            let pr = sounds.clamp_f64(10.0 * std.f64.log10(pk / med), 0.0, 60.0).to_f32()
+            if pr > max_prom { max_prom = pr }
+        }
+    }
+    (flat_db, max_prom)
+}
+
+priv fn sm_tonality(plans: SfxPlans, kind: sounds.SfxKind, frames: u64, mut scr: SfxScratch) -> (f32, f32) {
+    let (f5, p5) = sm_tonality_one(plans.p512, kind, frames, mut scr)
+    let (f10, p10) = sm_tonality_one(plans.p1024, kind, frames, mut scr)
+    (0.5 * (f5 + f10), 0.5 * (p5 + p10))
+}
+
+priv fn sm_copy_slice(src: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { out[i] = src[i] }
+    out
+}
+
+/// Builds a precomputed `SfxRefClip` from a stereo `AudioBuffer`. Non-48 kHz inputs are resampled
+/// to `SampleRate.studio()` (48 kHz) via `sounds.resample_buffer`; 48 kHz inputs are used as-is.
+pub fn SfxRefClip.from_buffer(
+    plans: SfxPlans, tag: str, split: str, kind: sounds.SfxKind, cue: sounds.SfxCue, buf: sounds.AudioBuffer,
+) -> SfxRefClip {
+    if buf.sample_rate != 0u32 && buf.sample_rate != sounds.SR {
+        let rs = sounds.resample_buffer(buf, sounds.SampleRate.studio())
+        return SfxRefClip.from_buffer(plans, tag, split, kind, cue, rs)
+    }
+    let raw_f = buf.frames()
+    let ef = std.num.clamp(raw_f, 240u64, SM_MAX_EVAL)
+    let scr = SfxScratch.new(ef)
+    let (_ok, crest_db, pk_f, _nans) = sm_extract_mono(buf.samples.view_of(), raw_f, kind, ef, 0, true, mut scr.mono)
+    let floor_db = SM_FLOOR_DB; let scales: Vec<SfxErbScale> = []
+    let s_lo: u64 = if kind is .Whoosh { 2 } else { 0 }
+    let s_hi: u64 = if kind is .Whoosh { 5 } else { 4 }
+    let mono_copy = sm_copy_slice(scr.mono.view_of(), ef)
+    for s in s_lo..=s_hi {
+        scales.push(sm_build_erb_scale(plans, kind, s, mono_copy.view_of(), ef, floor_db, mut scr))
+    }
+    let prof_peak = sm_compute_profiles(plans, kind, cue.peak_pos, ef, 0.0, floor_db, mut scr)
+    let (env_hop, env_n, t20_s, t40_s) = sm_compute_envelopes(kind, ef, mut scr)
+    let (flat_db, prom_db) = sm_tonality(plans, kind, ef, mut scr)
+    SfxRefClip {
+        tag: tag.clone(), split: split.clone(), kind, cue, eval_frames: ef, peak_frame: pk_f
+        crest_db, floor_db, scales, prof_peak
+        prof_db: sm_copy_slice(scr.prof_db.view_of(), 4 * SFX_ERB_BANDS)
+        mfcc: sm_copy_slice(scr.mfcc.view_of(), 4 * SFX_MFCC_COUNT)
+        traj_cent: sm_copy_slice(scr.traj_cent.view_of(), SFX_TRAJ_BINS)
+        traj_bw: sm_copy_slice(scr.traj_bw.view_of(), SFX_TRAJ_BINS)
+        traj_w: sm_copy_slice(scr.traj_w.view_of(), SFX_TRAJ_BINS)
+        env_hop, env_n
+        env_full: sm_copy_slice(scr.env_full.view_of(), env_n)
+        env_lo: sm_copy_slice(scr.env_lo.view_of(), env_n)
+        env_mid: sm_copy_slice(scr.env_mid.view_of(), env_n)
+        env_hi: sm_copy_slice(scr.env_hi.view_of(), env_n)
+        t20_s, t40_s, flat_db, prom_db
+    }
+}
+
+priv fn sm_env_l1(r: [f32], s: [f32], n: u64, shift: i64) -> f32 {
+    if n == 0 { return 0.0 }
+    let ni = n.to_i64(); let acc: f64 = 0.0
+    for i in 0..n {
+        let j = i.to_i64() + shift
+        let sv = if j >= 0 && j < ni { s[j.to_u64()] } else { SM_FLOOR_DB }
+        acc += std.f64.abs((sv - r[i]).to_f64())
+    }
+    (acc / n.to_f64()).to_f32()
+}
+
+/// Scores interleaved stereo `syn_samples` against `rc`. Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn score_sfx_clip(
+    plans: SfxPlans, rc: SfxRefClip, syn_samples: [f32], syn_frames: u64, mut scr: SfxScratch,
+) -> SfxScore {
+    let ef = std.num.min(rc.eval_frames, scr.mono.len())
+    let (ok, crest_syn, _pk, nans) = sm_extract_mono(
+        syn_samples, syn_frames, rc.kind, ef, rc.peak_frame, false, mut scr.mono,
+    )
+    if !ok {
+        return SfxScore {
+            total: 50.0 + (if nans > 0 { 100.0 } else { 0.0 }), erb_ms_db: 50.0, prof_db: 50.0
+            mfcc_err: 20.0, env_db: 50.0, band_env_db: 50.0, decay_oct: 6.0, flat_err_db: 30.0
+            prom_err_db: 30.0, cent_oct: 4.0, bw_oct: 4.0, crest_err_db: rc.crest_db
+            flat_ref_db: rc.flat_db, flat_syn_db: 0.0, prom_ref_db: rc.prom_db, prom_syn_db: 0.0
+            t20_ref_ms: rc.t20_s * 1000.0, t20_syn_ms: 0.0, nan_count: nans
+        }
+    }
+    let ms_sum: f64 = 0.0; let ns = rc.scales.len()
+    for si in 0..ns {
+        let sc = rc.scales[si]; let inv_pk = 1.0 / sc.peak_pow; let acc: f64 = 0.0
+        for fi in 0..sc.n_frames {
+            sm_erb_frame(plans, sc.scale_idx, scr.mono.view_of(), ef, fi * sc.hop, mut scr.re, mut scr.im, mut scr.erb_tmp)
+            let off = fi * SFX_ERB_BANDS
+            for b in 0..SFX_ERB_BANDS {
+                let sd = sm_pow_db(scr.erb_tmp[b] * inv_pk, rc.floor_db, SM_CEIL_DB)
+                acc += std.f64.abs((sd - sc.log_pow[off + b]).to_f64())
+            }
+        }
+        ms_sum += acc / (sc.n_frames * SFX_ERB_BANDS).to_f64()
+    }
+    let erb_ms_db = if ns > 0 { (ms_sum / ns.to_f64()).to_f32() } else { 0.0 }
+    let _ = sm_compute_profiles(plans, rc.kind, rc.cue.peak_pos, ef, rc.prof_peak, rc.floor_db, mut scr)
+    let p_acc: f64 = 0.0; let m_acc: f64 = 0.0
+    for i in 0..(4 * SFX_ERB_BANDS) { p_acc += std.f64.abs((scr.prof_db[i] - rc.prof_db[i]).to_f64()) }
+    for i in 0..(4 * SFX_MFCC_COUNT) { m_acc += std.f64.abs((scr.mfcc[i] - rc.mfcc[i]).to_f64()) }
+    let prof_db = (p_acc / (4 * SFX_ERB_BANDS).to_f64()).to_f32()
+    let mfcc_err = (m_acc / (4 * SFX_MFCC_COUNT).to_f64()).to_f32()
+
+    let c_acc: f64 = 0.0; let bw_acc: f64 = 0.0; let w_sum: f64 = 0.0
+    for tb in 0..SFX_TRAJ_BINS {
+        let w = (0.5 * (rc.traj_w[tb] + scr.traj_w[tb])).to_f64()
+        if w > 1.0e-6 {
+            c_acc += w * std.f64.abs((scr.traj_cent[tb] - rc.traj_cent[tb]).to_f64())
+            bw_acc += w * std.f64.abs((scr.traj_bw[tb] - rc.traj_bw[tb]).to_f64())
+            w_sum += w
+        }
+    }
+    let cent_oct = if w_sum > 0.0 { (c_acc / w_sum).to_f32() } else { 0.0 }
+    let bw_oct = if w_sum > 0.0 { (bw_acc / w_sum).to_f32() } else { 0.0 }
+
+    let (_eh, ne_s, t20_s, t40_s) = sm_compute_envelopes(rc.kind, ef, mut scr)
+    let ne = std.num.min(rc.env_n, ne_s); let best_shift: i64 = 0
+    let env_db = sm_env_l1(rc.env_full.view_of(), scr.env_full.view_of(), ne, 0)
+    if !(rc.kind is .Whoosh) {
+        let shifts: [i64; 4] = [-2, -1, 1, 2]
+        for sh in shifts {
+            let d = sm_env_l1(rc.env_full.view_of(), scr.env_full.view_of(), ne, sh)
+            if d < env_db { env_db = d; best_shift = sh }
+        }
+    }
+    let band_env_db = (sm_env_l1(rc.env_lo.view_of(), scr.env_lo.view_of(), ne, best_shift)
+        + sm_env_l1(rc.env_mid.view_of(), scr.env_mid.view_of(), ne, best_shift)
+        + sm_env_l1(rc.env_hi.view_of(), scr.env_hi.view_of(), ne, best_shift)) / 3.0
+    let d20 = std.f64.abs(std.f64.log2((t20_s.to_f64() + 0.002) / (rc.t20_s.to_f64() + 0.002)))
+    let d40 = std.f64.abs(std.f64.log2((t40_s.to_f64() + 0.004) / (rc.t40_s.to_f64() + 0.004)))
+    let decay_oct = (0.5 * (d20 + d40)).to_f32()
+
+    let (flat_syn, prom_syn) = sm_tonality(plans, rc.kind, ef, mut scr)
+    let flat_err_db = std.f32.abs(flat_syn - rc.flat_db)
+    let pd = prom_syn - rc.prom_db
+    let prom_err_db = std.f32.abs(pd) + (if pd > 0.0 { 1.5 * pd } else { 0.0 })
+    let crest_err_db = std.f32.abs(crest_syn - rc.crest_db)
+    let total = 0.10 * erb_ms_db + 0.06 * prof_db + 0.05 * mfcc_err + 0.06 * env_db
+        + 0.06 * band_env_db + 0.45 * decay_oct + 0.05 * flat_err_db + 0.04 * prom_err_db
+        + 0.40 * cent_oct + 0.30 * bw_oct + 0.04 * crest_err_db
+        + (if nans > 0 { 100.0 } else { 0.0 })
+    SfxScore {
+        total, erb_ms_db, prof_db, mfcc_err, env_db, band_env_db, decay_oct
+        flat_err_db, prom_err_db, cent_oct, bw_oct, crest_err_db
+        flat_ref_db: rc.flat_db, flat_syn_db: flat_syn, prom_ref_db: rc.prom_db, prom_syn_db: prom_syn
+        t20_ref_ms: rc.t20_s * 1000.0, t20_syn_ms: t20_s * 1000.0, nan_count: nans
+    }
+}
+
+/// Evaluates `m` across `refs`, averaging `n_seeds` deterministic seeds per clip.
+pub fn score_sfx_dataset_with<M: sounds.FoleyModel>(
+    plans: SfxPlans, refs: [SfxRefClip], mut m: M, seed: u64, n_seeds: u64,
+    mut render_buf: Vec<f32>, mut scr: SfxScratch,
+) -> SfxDatasetScore {
+    let n = refs.len(); let ns = if n_seeds == 0 { 1 } else { n_seeds }
+    if n == 0 {
+        return SfxDatasetScore {
+            count: 0, seeds: ns, total: 0.0, erb_ms_db: 0.0, prof_db: 0.0, mfcc_err: 0.0
+            env_db: 0.0, band_env_db: 0.0, decay_oct: 0.0, flat_err_db: 0.0, prom_err_db: 0.0
+            cent_oct: 0.0, bw_oct: 0.0, crest_err_db: 0.0, nan_count: 0
+        }
+    }
+    let st: f64 = 0.0; let se: f64 = 0.0; let sp: f64 = 0.0; let sm: f64 = 0.0
+    let sv: f64 = 0.0; let sb: f64 = 0.0; let sd: f64 = 0.0; let sf: f64 = 0.0
+    let sr: f64 = 0.0; let sc: f64 = 0.0; let sw: f64 = 0.0; let sk: f64 = 0.0
+    let nans: u64 = 0; let max_rf = render_buf.len() / 2
+    for i in 0..n {
+        let rc = refs[i]; let use_f = std.num.min(rc.eval_frames + 192, max_rf)
+        for si in 0..ns {
+            let cue = rc.cue; cue.frame = 0; cue.seed_tag = (i * 17 + si + 1).to_u32()
+            sounds.render_sfx_cue_into(mut m, cue, use_f, sounds.hash_event_seed(seed, i.to_u32(), si.to_u32()), mut render_buf)
+            let cs = score_sfx_clip(plans, rc, render_buf.view_of(), use_f, mut scr)
+            st += cs.total.to_f64(); se += cs.erb_ms_db.to_f64(); sp += cs.prof_db.to_f64()
+            sm += cs.mfcc_err.to_f64(); sv += cs.env_db.to_f64(); sb += cs.band_env_db.to_f64()
+            sd += cs.decay_oct.to_f64(); sf += cs.flat_err_db.to_f64(); sr += cs.prom_err_db.to_f64()
+            sc += cs.cent_oct.to_f64(); sw += cs.bw_oct.to_f64(); sk += cs.crest_err_db.to_f64()
+            nans += cs.nan_count
+        }
+    }
+    let inv = 1.0 / (n * ns).to_f64()
+    SfxDatasetScore {
+        count: n, seeds: ns, total: (st * inv).to_f32(), erb_ms_db: (se * inv).to_f32()
+        prof_db: (sp * inv).to_f32(), mfcc_err: (sm * inv).to_f32(), env_db: (sv * inv).to_f32()
+        band_env_db: (sb * inv).to_f32(), decay_oct: (sd * inv).to_f32()
+        flat_err_db: (sf * inv).to_f32(), prom_err_db: (sr * inv).to_f32()
+        cent_oct: (sc * inv).to_f32(), bw_oct: (sw * inv).to_f32()
+        crest_err_db: (sk * inv).to_f32(), nan_count: nans
+    }
+}
+
+pub fn SfxDatasetScore.to_json(d: SfxDatasetScore) -> str {
+    let s = "{\"count\":${d.count},\"seeds\":${d.seeds},\"total\":${sounds.fmt_fixed(d.total, 4u32)},"
+    s.push("\"erb_ms_db\":${sounds.fmt_fixed(d.erb_ms_db, 3u32)},\"prof_db\":${sounds.fmt_fixed(d.prof_db, 3u32)},")
+    s.push("\"mfcc_err\":${sounds.fmt_fixed(d.mfcc_err, 3u32)},\"env_db\":${sounds.fmt_fixed(d.env_db, 3u32)},")
+    s.push("\"band_env_db\":${sounds.fmt_fixed(d.band_env_db, 3u32)},\"decay_oct\":${sounds.fmt_fixed(d.decay_oct, 4u32)},")
+    s.push("\"flat_err_db\":${sounds.fmt_fixed(d.flat_err_db, 3u32)},\"prom_err_db\":${sounds.fmt_fixed(d.prom_err_db, 3u32)},")
+    s.push("\"cent_oct\":${sounds.fmt_fixed(d.cent_oct, 4u32)},\"bw_oct\":${sounds.fmt_fixed(d.bw_oct, 4u32)},")
+    s.push("\"crest_err_db\":${sounds.fmt_fixed(d.crest_err_db, 3u32)},\"nan_count\":${d.nan_count}}")
+    s
+}
+
+test "verify.sfx_metrics: exact self-score 0, crushes NaiveFoleyBaseline, zero-alloc" {
+    let plans = SfxPlans.new(); let frames: u64 = 4800
+    let ref_b = sounds.AudioBuffer.silent(sounds.SR, frames); let sib_b = sounds.AudioBuffer.silent(sounds.SR, frames)
+    let r1: u64 = 101; let r2: u64 = 202
+    let f1 = sounds.CytomicSvf.new(1800.0, 0.7); let f2 = sounds.CytomicSvf.new(1800.0, 0.7)
+    for i in 48..frames {
+        let env = sounds.fast_exp(-((i - 48).to_f32() / sounds.SR_F32) / 0.008)
+        let x1 = f1.step(.BandPass, sounds.rng_bipolar(mut r1)) * env * 0.5
+        let x2 = f2.step(.BandPass, sounds.rng_bipolar(mut r2)) * env * 0.5
+        ref_b.samples[i * 2] = x1; ref_b.samples[i * 2 + 1] = x1
+        sib_b.samples[i * 2] = x2; sib_b.samples[i * 2 + 1] = x2
+    }
+    let cue = sounds.SfxCue { variant: 0, vel: 0.8 }
+    let rc = SfxRefClip.from_buffer(plans, "burst", "train", .Transient, cue, ref_b)
+    let scr = SfxScratch.new(frames + 256)
+    let s_self = score_sfx_clip(plans, rc, ref_b.samples.view_of(), frames, mut scr)
+    assert s_self.total == 0.0
+
+    let tb = sounds.NaiveFoleyBaseline.new(); let tbuf: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    sounds.render_sfx_cue_into(mut tb, cue, frames, 7, mut tbuf)
+    let a0 = std.perf.heap_allocs()
+    let s_sib = score_sfx_clip(plans, rc, sib_b.samples.view_of(), frames, mut scr)
+    let s_naive = score_sfx_clip(plans, rc, tbuf.view_of(), frames, mut scr)
+    assert std.perf.heap_allocs() - a0 == 0
+    assert s_naive.total > s_sib.total * 3.0
+    assert s_naive.prom_syn_db > s_sib.prom_syn_db + 15.0
+}
+test "verify.sfx_metrics: SfxRefClip.from_buffer resamples 44.1 kHz and 96 kHz inputs accurately" {
+    let plans = SfxPlans.new()
+    let mk: fn(u32) -> sounds.AudioBuffer = { sr =>
+        let n = (0.12 * sr.to_f64()).to_u64()
+        let b = sounds.AudioBuffer.silent(sr, n)
+        let on = (0.005 * sr.to_f64()).to_u64()
+        for i in on..n {
+            let t = (i - on).to_f64() / sr.to_f64()
+            let env = std.f64.exp(-t / 0.025)
+            let v = (0.4 * env * (std.f64.sin(std.f64.TAU * 900.0 * t) + 0.5 * std.f64.sin(std.f64.TAU * 2300.0 * t))).to_f32()
+            b.samples[i * 2] = v
+            b.samples[i * 2 + 1] = v
+        }
+        b
+    }
+    let b48 = mk(48000u32)
+    let b44 = mk(44100u32)
+    let b96 = mk(96000u32)
+    let cue = sounds.SfxCue { variant: 0, vel: 0.8 }
+    let rc44 = SfxRefClip.from_buffer(plans, "s44", "train", .Transient, cue, b44)
+    let rc96 = SfxRefClip.from_buffer(plans, "s96", "train", .Transient, cue, b96)
+    let scr = SfxScratch.new(b48.frames() + 512)
+    let s44 = score_sfx_clip(plans, rc44, b48.samples.view_of(), b48.frames(), mut scr)
+    let s96 = score_sfx_clip(plans, rc96, b48.samples.view_of(), b48.frames(), mut scr)
+    assert s44.total < 0.8 && s96.total < 0.8
+    assert (rc44.eval_frames.to_i64() - b48.frames().to_i64()).abs() <= 2
+    assert (rc96.eval_frames.to_i64() - b48.frames().to_i64()).abs() <= 2
+}

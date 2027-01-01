@@ -1,0 +1,516 @@
+/// Unit tests for `sounds_studio`: HTTP parsing, security, JSON wire format, locking,
+/// interrupt recovery, WAV header validation, and blinded RX A/B voting.
+namespace sounds_studio
+
+priv fn st_parse_head(s: str) -> Result<HttpRequest, HttpError> {
+    let bs = std.bytes.of_str(s)
+    try { .Ok(parse_request_head(bs.view_of())?) } catch { e => .Err(e) }
+}
+
+priv fn st_parse_range(s: str, total: u64) -> Result<ByteRange, HttpError> {
+    try { .Ok(parse_range(s, total)?) } catch { e => .Err(e) }
+}
+
+priv fn st_media(s: str) -> Result<str, HttpError> {
+    try { .Ok(media_path(s)?) } catch { e => .Err(e) }
+}
+
+priv fn st_make_tone_wav(file_path: str, sr: u32, frames: u64, amp: f32) needs { std.sys.Fs } {
+    let buf = sounds.AudioBuffer.silent(sr, frames)
+    for i in 0..frames {
+        let phase = (i % 100).to_f32() / 100.0
+        let v = (phase * 2.0 - 1.0) * amp
+        buf.samples[i * 2] = v
+        buf.samples[i * 2 + 1] = v
+    }
+    let bs = sounds.encode_wav_mono_i24(buf)
+    std.sys.Fs.write_atomic(file_path, bs.view_of()) ?? ()
+}
+
+test "http parse_request_head basics and rejections" {
+    let r = st_parse_head("POST /api/projects/p1/takes?name=Verse%20hum&kind=hum&tag=a+b HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nContent-Length: 42\r\nExpect: 100-continue\r\n\r\n")
+    let .Ok(req) = r else { assert false; return }
+    assert req.method == "POST"
+    assert req.path == "/api/projects/p1/takes"
+    assert req.content_length == 42
+    assert req.has_content_length
+    assert req.expect_continue
+    assert (hp_query(req, "name") ?? "") == "Verse hum"
+    assert (hp_query(req, "tag") ?? "") == "a b"
+
+    // Duplicate Content-Length and Transfer-Encoding refused.
+    assert st_parse_head("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n") is .Err(.BadRequest)
+    assert st_parse_head("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n") is .Err(.BadRequest)
+    // Missing Host in HTTP/1.1 refused.
+    assert st_parse_head("GET / HTTP/1.1\r\n\r\n") is .Err(.BadRequest)
+    // Duplicate Host refused.
+    assert st_parse_head("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") is .Err(.BadRequest)
+    // Duplicate CSRF-evidence headers refused (case-insensitive).
+    assert st_parse_head("POST / HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\norigin: https://evil.example\r\n\r\n") is .Err(.BadRequest)
+    assert st_parse_head("POST / HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: same-origin\r\nsec-fetch-site: cross-site\r\n\r\n") is .Err(.BadRequest)
+    assert st_parse_head("POST / HTTP/1.1\r\nHost: localhost\r\nX-Sounds-Studio: 1\r\nx-sounds-studio: 1\r\n\r\n") is .Err(.BadRequest)
+    // Oversized head refused with HeadTooLarge.
+    let big = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: "
+    for _ in 0..17000 { big.push_byte('a') }
+    big.push("\r\n\r\n")
+    assert st_parse_head(big) is .Err(.HeadTooLarge)
+}
+
+test "http parse_range" {
+    let .Ok(r1) = st_parse_range("bytes=0-99", 500) else { assert false; return }
+    assert r1 == ByteRange { start: 0, len: 100, partial: true }
+    let .Ok(r2) = st_parse_range("bytes=100-", 500) else { assert false; return }
+    assert r2 == ByteRange { start: 100, len: 400, partial: true }
+    let .Ok(r3) = st_parse_range("bytes=-100", 500) else { assert false; return }
+    assert r3 == ByteRange { start: 400, len: 100, partial: true }
+    let .Ok(r4) = st_parse_range("bytes=-999", 500) else { assert false; return }
+    assert r4 == ByteRange { start: 0, len: 500, partial: true }
+    let .Ok(r5) = st_parse_range("bytes=0-10, 20-30", 500) else { assert false; return }
+    assert r5 == ByteRange { start: 0, len: 500, partial: false }
+    let .Ok(r6) = st_parse_range("bytes=450-999", 500) else { assert false; return }
+    assert r6 == ByteRange { start: 450, len: 50, partial: true }
+
+    assert st_parse_range("bytes=500-510", 500) is .Err(.BadRange)
+    assert st_parse_range("bytes=200-100", 500) is .Err(.BadRange)
+    assert st_parse_range("bytes=-0", 500) is .Err(.BadRange)
+    assert st_parse_range("bytes=0-0", 0) is .Err(.BadRange)
+    assert st_parse_range("items=0-1", 500) is .Err(.BadRange)
+}
+
+test "http media_path sanitization" {
+    assert st_media("takes/take-01/raw.wav") is .Ok(_)
+    assert st_media("patches/desk-tap.patch.blood") is .Ok(_)
+    assert st_media("patches/desk-tap.png") is .Ok(_)
+    assert st_media("takes/take-01/prosody.json") is .Ok(_)
+    assert st_media("ideas/idea-01/stems/chords.peaks.json") is .Ok(_)
+    assert st_media("ideas/idea-01/stems/drums.notes.json") is .Ok(_)
+    assert st_media("takes%2Ftake-01%2Fraw.wav") is .Ok(_)
+
+    assert st_media("../secret.wav") is .Err(.Forbidden)
+    assert st_media("takes/../raw.wav") is .Err(.Forbidden)
+    assert st_media("%2e%2e%2fsecret.wav") is .Err(.Forbidden)
+    assert st_media("%252e%252e/secret.wav") is .Err(.Forbidden)
+    assert st_media("takes/a%00.wav") is .Err(.Forbidden)
+    assert st_media(".lock/x.wav") is .Err(.Forbidden)
+    assert st_media("manifest.json") is .Err(.Forbidden)
+    assert st_media("sub/manifest.json") is .Err(.Forbidden)
+    assert st_media("project.json") is .Err(.Forbidden)
+    assert st_media("inbox.jsonl") is .Err(.Forbidden)
+    assert st_media("takes/take-01/raw.exe") is .Err(.Forbidden)
+    assert st_media("a/b/c/d/e/f/g.wav") is .Err(.Forbidden)
+    assert st_media("/takes/raw.wav") is .Err(.Forbidden)
+}
+
+test "http host_allowed and origin checks" {
+    let allowed: Vec<str> = ["studio.example.test:8533"]
+    let av = allowed.view_of()
+
+    let .Ok(g1) = st_parse_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n") else { assert false; return }
+    assert host_allowed(g1, 8533u16, av)
+    let .Ok(g2) = st_parse_head("GET /api/health HTTP/1.1\r\nHost: LOCALHOST:8533\r\n\r\n") else { assert false; return }
+    assert host_allowed(g2, 8533u16, av)
+    let .Ok(g3) = st_parse_head("GET /api/health HTTP/1.1\r\nHost: evil.example\r\n\r\n") else { assert false; return }
+    assert !host_allowed(g3, 8533u16, av)
+    let .Ok(g4) = st_parse_head("GET /api/health HTTP/1.1\r\nHost: STUDIO.EXAMPLE.TEST:8533\r\n\r\n") else { assert false; return }
+    assert host_allowed(g4, 8533u16, av)
+
+    // POST with reverse-proxied HTTPS Origin matching --allow-host
+    let .Ok(p1) = st_parse_head("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nOrigin: https://studio.example.test:8533\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 2\r\n\r\n") else { assert false; return }
+    assert host_allowed(p1, 8533u16, av)
+
+    // POST with foreign Origin or cross-site Sec-Fetch-Site refused
+    let .Ok(p2) = st_parse_head("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n") else { assert false; return }
+    assert !host_allowed(p2, 8533u16, av)
+    let .Ok(p3) = st_parse_head("DELETE /api/projects/a/takes/take-01 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nSec-Fetch-Site: cross-site\r\n\r\n") else { assert false; return }
+    assert !host_allowed(p3, 8533u16, av)
+}
+
+test "model ids, letters, and json round-trip" {
+    assert md_valid_project_id("porch-song")
+    assert !md_valid_project_id("-bad")
+    assert !md_valid_project_id("bad_under")
+    assert !md_valid_project_id("Bad")
+    assert md_valid_item_id("take_01-a")
+    assert md_slugify("  Porch Song!! 2026 ", "p") == "porch-song-2026"
+    assert md_slugify("!!!", "project") == "project"
+    assert md_idea_letter(1u32) == "A"
+    assert md_idea_letter(26u32) == "Z"
+    assert md_idea_letter(27u32) == "AA"
+    assert md_idea_letter(28u32) == "AB"
+
+    // InboxEvent literal "type" wire key
+    let ev = InboxEvent { seq: 31, ms: 1798309011000, kind: "take_ready", project_id: "porch-song", take_id: "take-01", text: "hi \"there\"" }
+    let wire = md_encode_inbox(ev)
+    assert wire.contains("\"type\":\"take_ready\"")
+    assert !wire.contains("\"kind\":")
+    let dec = md_decode_inbox(wire) ?? InboxEvent {}
+    assert dec == ev
+    let direct_wire = std.json.encode(ev)
+    assert direct_wire == wire
+    let direct_dec = std.json.decode<InboxEvent>(direct_wire) catch { std.json.Bad { .. } => { assert false; return } }
+    assert direct_dec == ev
+    let sparse_ev = md_decode_inbox("{\"seq\":7,\"extra\":[1,2]}") catch { std.json.Bad { .. } => { assert false; return } }
+    assert sparse_ev.seq == 7 && sparse_ev.kind == "note" && sparse_ev.project_id == ""
+
+    // Legacy ProjectFile missing next_take/next_idea/next_mod/next_note
+    let pf_raw = "{\"id\":\"old-proj\",\"title\":\"Old\"}"
+    let pf = std.json.decode<ProjectFile>(pf_raw) catch { std.json.Bad { .. } => { assert false; return } }
+    assert pf.id == "old-proj"
+    assert pf.next_take == 1u32 && pf.next_idea == 1u32 && pf.next_mod == 1u32 && pf.next_note == 1u32
+
+    // Legacy RxAbManifest missing last_reveal
+    let rm_raw = "{\"id\":\"s0\",\"label\":\"Legacy\"}"
+    let rm = std.json.decode<RxAbManifest>(rm_raw) catch { std.json.Bad { .. } => { assert false; return } }
+    assert rm.id == "s0" && rm.last_reveal is .None
+
+    // RxAbSetView last_reveal null vs populated
+    let sv0 = RxAbSetView { id: "s1", label: "S1", round: 1u32, dur_s: 2.0, votes: 0, clips: [], last_reveal: .None }
+    let j0 = std.json.encode(sv0)
+    assert j0.contains("\"last_reveal\":null")
+    let rev = RxAbReveal {
+        round: 1u32,
+        reveal: [RxAbRevealRow { token: "k3m9", engine: "blood_institute", score: 5u32, mean_score: 5.0 }],
+        diff_png: "/media/_rx-ab/s1/diff.png",
+        metrics: [],
+        removed: [],
+    }
+    let sv1 = RxAbSetView { id: "s1", label: "S1", round: 2u32, dur_s: 2.0, votes: 1, clips: [], last_reveal: .Some(rev) }
+    let j1 = std.json.encode(sv1)
+    let sv1_back = std.json.decode<RxAbSetView>(j1) ?? sv0.clone()
+    assert sv1_back.round == 2u32
+    assert sv1_back.last_reveal is .Some(_)
+
+    // Request body parsing handles {} defaults and ignores unknown fields
+    let empty_bs = std.bytes.of_str("{\"unknown_field\":123}")
+    let ab = ro_parse_analyze(empty_bs.view_of()) ?? AnalyzeBody { mode: "bad" }
+    assert ab.mode == "auto"
+    assert ab.known_bpm == 0.0
+    let sb = ro_parse_sketch(empty_bs.view_of()) ?? SketchBody { mood: "bad" }
+    assert sb.mood == "intimate"
+    assert sb.seed == 1u32
+}
+
+test "change_project locking, stale lock, monotonic ids, and recover_interrupted" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-test-proj-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        let dirs = StudioDirs { data: root.clone() }
+
+        let p = jb_create_project(dirs, JbCreateProject { title: "Porch Song" }) catch { _ => { assert false; return } }
+        assert p.id == "porch-song"
+        let p2 = jb_create_project(dirs, JbCreateProject { title: "Porch Song" }) catch { _ => { assert false; return } }
+        assert p2.id == "porch-song-2"
+
+        // A live lock with an old mtime (>10 s) is never stolen; releasing it lets writers proceed.
+        let lock_path = "${root}/projects/porch-song/.lock"
+        let held = mi_lock_dir_for(lock_path, 50u64) catch { _ => { assert false; return } }
+        let old_ts = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 20_000_000_000 }
+        std.sys.Fs.set_times(lock_path, .Omit, .At { value: old_ts }) ?? ()
+        let blocked: bool = try {
+            let l2 = mi_lock_dir_for(lock_path, 30u64)?
+            mi_unlock_dir(move l2)
+            false
+        } catch {
+            e => e is .Locked(_),
+        }
+        assert blocked
+        mi_unlock_dir(move held)
+
+        let t1 = TakeMeta {
+            id: "take-01", name: "T1", status: "working",
+            mods: [ModMeta { id: "mod-01", preset: "tune_natural", status: "working" }],
+        }
+        let after_t = change_project(dirs, "porch-song", .PutTake(t1)) catch { _ => { assert false; return } }
+        assert after_t.rev == 2
+        let probe = mi_lock_dir_for(lock_path, 0u64) catch { _ => { assert false; return } }
+        mi_unlock_dir(move probe)
+
+        let i1 = IdeaMeta { id: "idea-01", letter: "A", name: "Intimate", status: "working" }
+        let _ = change_project(dirs, "porch-song", .PutIdea(i1)) catch { _ => { assert false; return } }
+        let pm1 = PatchMeta { id: "tap", name: "Tap", take_id: "take-01", status: "working" }
+        let before_rec = change_project(dirs, "porch-song", .PutPatch(pm1)) catch { _ => { assert false; return } }
+
+        // Stale if_rev produces Conflict.
+        let meta_res: Result<ProjectFile, StudioError> = try {
+            .Ok(change_project(dirs, "porch-song", .SetMeta(MetaBody { if_rev: 1, title: "X", bpm: 100.0, beats_per_bar: 4u32, swing_pct: 50.0, key_root: 0u32, key_scale: "major" }))?)
+        } catch { e => .Err(e) }
+        assert meta_res is .Err(.Conflict(_))
+
+        // recover_interrupted marks all 4 working items failed/"interrupted" and bumps rev.
+        let n_rec = recover_interrupted(dirs)
+        assert n_rec == 1
+        let rec = load_project(dirs, "porch-song") catch { _ => { assert false; return } }
+        assert rec.rev == before_rec.rev + 1
+        assert rec.takes[0].status == "failed" && rec.takes[0].error == "interrupted"
+        assert rec.takes[0].mods[0].status == "failed" && rec.takes[0].mods[0].error == "interrupted"
+        assert rec.ideas[0].status == "failed" && rec.ideas[0].error == "interrupted"
+        assert rec.patches[0].status == "failed" && rec.patches[0].error == "interrupted"
+
+        // Deleting idea-01 keeps next_idea == 2 (never reuses A).
+        let after_del = change_project(dirs, "porch-song", .DropIdea("idea-01")) catch { _ => { assert false; return } }
+        assert after_del.next_idea == 2u32
+        assert md_idea_letter(after_del.next_idea) == "B"
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+test "rx_ab blinding, vote, reveal, and token rotation" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-test-rx-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all("${root}/in") ?? ()
+        let dirs = StudioDirs { data: root.clone() }
+        let w_raw = "${root}/in/raw.wav"
+        let w_rx = "${root}/in/rx.wav"
+        let w_soft = "${root}/in/soft.wav"
+        st_make_tone_wav(w_raw, 48000u32, 24000, 0.2)
+        st_make_tone_wav(w_rx, 48000u32, 24000, 0.25)
+        st_make_tone_wav(w_soft, 48000u32, 24000, 0.22)
+
+        let man = rx_ab_init(dirs, RxInitReq {
+            set_id: "desk-1", label: "Desk", raw_path: w_raw, rx_path: w_rx, rx_soft_path: w_soft,
+        }) catch { _ => { assert false; return } }
+        assert man.clips.len() == 5
+        assert !rx_ab_can_reveal(dirs, "desk-1")
+
+        let v0 = rx_ab_view(dirs)
+        let v0_json = std.json.encode(v0)
+        assert !v0_json.contains("rx_institute")
+        assert !v0_json.contains("blood_institute")
+        assert !v0_json.contains("rx_soft")
+        assert !v0_json.contains("blood_soft")
+        assert !v0_json.contains("\"raw\"")
+        assert !man.gen.is_empty() && !v0_json.contains(man.gen)
+        assert v0.sets[0].last_reveal is .None
+
+        let old_toks: Vec<str> = []
+        let scores: Vec<RxAbScore> = []
+        for i in 0..5 {
+            let tok = v0.sets[0].clips[i].token.clone()
+            old_toks.push(tok.clone())
+            scores.push(RxAbScore { token: tok, score: (i + 1).to_u32() })
+        }
+        let rev = rx_ab_vote(dirs, RxAbVote { set_id: "desk-1", round: 1u32, comment: "ok", scores: scores.clone() }) catch {
+            _ => { assert false; return }
+        }
+        assert rev.round == 1u32
+        assert rev.reveal.len() == 5
+        assert rx_ab_can_reveal(dirs, "desk-1")
+
+        // Voting again for round 1 returns Conflict (409).
+        let dup: Result<RxAbReveal, StudioError> = try {
+            .Ok(rx_ab_vote(dirs, RxAbVote { set_id: "desk-1", round: 1u32, comment: "", scores })?)
+        } catch { e => .Err(e) }
+        assert dup is .Err(.Conflict(_))
+
+        // Round 2 has 5 fresh tokens, none matching round 1, and last_reveal only names round 1 tokens.
+        let v1 = rx_ab_view(dirs)
+        assert v1.sets[0].round == 2u32
+        assert v1.sets[0].votes == 1
+        assert v1.sets[0].last_reveal is .Some(_)
+        let desk_gdir = rx_gen_dir("${root}/rx-ab/desk-1", man.gen) catch { _ => { assert false; return } }
+        for i in 0..5 {
+            let nt = v1.sets[0].clips[i].token.clone()
+            assert nt.len() == 4
+            assert std.sys.Fs.exists("${desk_gdir}/${nt}.wav") ?? false
+            for j in 0..5 {
+                assert nt != old_toks[j]
+            }
+        }
+        for j in 0..5 {
+            assert !(std.sys.Fs.exists("${desk_gdir}/${old_toks[j]}.wav") ?? true)
+        }
+
+        // WAV header validation also rejects text and 8 kHz.
+        let bad_txt = "${root}/in/bad.txt"
+        std.sys.write_text(bad_txt, "not a wav file at all, definitely longer than 44 bytes of plain text!") ?? ()
+        let r_txt: Result<OmWavInfo, StudioError> = try { .Ok(om_inspect_wav_file(bad_txt)?) } catch { e => .Err(e) }
+        assert r_txt is .Err(.BadAudio(_))
+        let w_8k = "${root}/in/8k.wav"
+        st_make_tone_wav(w_8k, 8000u32, 800, 0.2)
+        let r_8k: Result<OmWavInfo, StudioError> = try { .Ok(om_inspect_wav_file(w_8k)?) } catch { e => .Err(e) }
+        assert r_8k is .Err(.BadAudio(_))
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+priv fn st_make_syllables_wav(file_path: str, sr: u32) needs { std.sys.Fs } {
+    let frames = (sr.to_u64() * 12) / 10
+    let buf = sounds.AudioBuffer.silent(sr, frames)
+    let sr_f = sr.to_f64()
+    for i in 0..frames {
+        let t = i.to_f64() / sr_f
+        let env: f32 = if (t >= 0.10 && t <= 0.28) || (t >= 0.40 && t <= 0.58) || (t >= 0.72 && t <= 0.92) {
+            0.35
+        } else {
+            0.0
+        }
+        if env > 0.0 {
+            let ph = (t * 180.0) - std.f64.floor(t * 180.0)
+            let v = (ph.to_f32() * 2.0 - 1.0) * env
+            buf.samples[i * 2] = v
+            buf.samples[i * 2 + 1] = v
+        }
+    }
+    let bs = sounds.encode_wav_mono_i24(buf)
+    std.sys.Fs.write_atomic(file_path, bs.view_of()) ?? ()
+}
+
+test "catalog counts, legacy json defaults, and sketch parsing" {
+    let cat = jb_build_catalog()
+    assert cat.moods.len() == 11
+    assert cat.drum_kits.len() == sounds.drum_kit_styles_all().len()
+    assert cat.drum_pieces.len() == sounds.drum_pieces_all().len()
+    assert cat.instruments.len() == sounds.all_instrument_entries().len()
+    assert !cat.instruments[0].blurb.is_empty() && !cat.instruments[0].cell.is_empty()
+
+    // Legacy TakeMeta without prosody/transcript
+    let tm_raw = "{\"id\":\"take-01\",\"name\":\"Old\",\"kind\":\"vocal\",\"status\":\"ready\"}"
+    let tm = std.json.decode<TakeMeta>(tm_raw) catch { _ => { assert false; return } }
+    assert tm.id == "take-01"
+    assert tm.prosody == ""
+    assert tm.transcript == ""
+
+    // Legacy NotesFile without hits
+    let nf_raw = "{\"notes\":[{\"at_s\":0.5,\"dur_s\":0.25,\"midi\":60.0}]}"
+    let nf = std.json.decode<NotesFile>(nf_raw) catch { _ => { assert false; return } }
+    assert nf.notes.len() == 1
+    assert nf.hits.is_empty()
+
+    // Legacy SketchBody without drum_kit/follow
+    let sb_raw = "{\"mood\":\"jazz\",\"melody_take\":\"take-01\",\"seed\":7}"
+    let sb_dec = std.json.decode<SketchBody>(sb_raw) catch { _ => { assert false; return } }
+    assert sb_dec.drum_kit == ""
+    assert sb_dec.follow == -1.0
+
+    // ro_parse_sketch: omitted follow -> -1.0, explicit 0.0 -> 0.0, drum_kit preserved
+    let b0 = std.bytes.of_str("{\"mood\":\"speech_drums\",\"melody_take\":\"take-01\"}")
+    let s0 = ro_parse_sketch(b0.view_of()) catch { _ => { assert false; return } }
+    assert s0.drum_kit == ""
+    assert s0.follow == -1.0
+
+    let b1 = std.bytes.of_str("{\"mood\":\"speech_pocket\",\"melody_take\":\"take-01\",\"drum_kit\":\"punchy_funk\",\"follow\":0.0}")
+    let s1 = ro_parse_sketch(b1.view_of()) catch { _ => { assert false; return } }
+    assert s1.drum_kit == "punchy_funk"
+    assert s1.follow == 0.0
+
+    // ro_parse_analyze retranscribe
+    let ba = std.bytes.of_str("{\"mode\":\"melody\",\"retranscribe\":true}")
+    let a1 = ro_parse_analyze(ba.view_of()) catch { _ => { assert false; return } }
+    assert a1.retranscribe
+}
+
+test "run_analyze prosody, bogus asr fallback, idempotent words, sketch validation, and add-idea plan" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-test-st-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        let dirs = StudioDirs {
+            data: root.clone(),
+            asr: AsrConfig { bin: "/nonexistent/asr", model: "/nonexistent/m", timeout_s: 5u32 },
+        }
+        let p = jb_create_project(dirs, JbCreateProject { title: "Speech Test" }) catch { _ => { assert false; return } }
+        let pdir = mi_project_dir(dirs, p.id)
+        std.sys.Fs.make_dir_all("${pdir}/takes/take-01") ?? ()
+        let raw_rel = "takes/take-01/raw.wav"
+        st_make_syllables_wav("${pdir}/${raw_rel}", 48000u32)
+
+        // Write a legacy project.json without prosody/transcript on TakeMeta and reload via load_project.
+        let t_init = TakeMeta { id: "take-01", name: "Voice", kind: "vocal", status: "ready", raw: raw_rel }
+        let _ = change_project(dirs, p.id, .PutTake(t_init)) catch { _ => { assert false; return } }
+        let pj_path = "${pdir}/project.json"
+        let pj_txt = std.sys.Fs.read_text(pj_path) catch { _ => { assert false; return } }
+        let pj_legacy = pj_txt.replace(",\"prosody\":\"\"", "").replace(",\"transcript\":\"\"", "")
+        assert !pj_legacy.contains("\"prosody\"")
+        std.sys.write_text(pj_path, pj_legacy) ?? ()
+        let reloaded = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        assert reloaded.takes.len() == 1
+        assert reloaded.takes[0].prosody == ""
+
+        // run_analyze with bogus ASR succeeds gracefully, writes prosody.json with empty words.
+        let _ = run_analyze(dirs, AnalyzeJob {
+            project_id: p.id.clone(), take_id: "take-01", body: AnalyzeBody { mode: "auto" },
+        }) catch { _ => { assert false; return } }
+        let after_a = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        let .Some(ta) = jb_find_take(after_a, "take-01") else { assert false; return }
+        assert ta.prosody.starts_with("takes/take-01/prosody-") && ta.prosody.ends_with(".json")
+        assert ta.analysis.starts_with("takes/take-01/analysis-") && ta.analysis.ends_with(".json")
+        let .Some(pf0) = mp_load_prosody_file("${pdir}/${ta.prosody}") else { assert false; return }
+        assert pf0.words.is_empty()
+        assert !pf0.syllables.is_empty()
+
+        // mp_set_take_words rejects empty text and is idempotent across repeated calls.
+        let r_ref = JbItemRef { project_id: p.id.clone(), item_id: "take-01" }
+        let bad_w: Result<(u64, TakeMeta), StudioError> = try {
+            .Ok(mp_set_take_words(dirs, r_ref, "   ")?)
+        } catch { e => .Err(e) }
+        assert bad_w is .Err(.BadInput(_))
+
+        let (_, tw1) = mp_set_take_words(dirs, JbItemRef { project_id: p.id.clone(), item_id: "take-01" }, "the bright drum") catch {
+            _ => { assert false; return }
+        }
+        assert !tw1.transcript.is_empty()
+        let .Some(pf1) = mp_load_prosody_file("${pdir}/${tw1.prosody}") else { assert false; return }
+        assert pf1.words_source == "user"
+
+        let (_, tw2) = mp_set_take_words(dirs, JbItemRef { project_id: p.id.clone(), item_id: "take-01" }, "the bright drum") catch {
+            _ => { assert false; return }
+        }
+        let .Some(pf2) = mp_load_prosody_file("${pdir}/${tw2.prosody}") else { assert false; return }
+        assert pf1.syllables.len() == pf2.syllables.len()
+        for i in 0..pf1.syllables.len() {
+            assert pf1.syllables[i].stress == pf2.syllables[i].stress
+            assert pf1.syllables[i].stress_tier == pf2.syllables[i].stress_tier
+            assert pf1.syllables[i].base_stress == pf2.syllables[i].base_stress
+        }
+
+        // Re-analyze preserves user-edited words unless retranscribe is true.
+        let _ = run_analyze(dirs, AnalyzeJob {
+            project_id: p.id.clone(), take_id: "take-01", body: AnalyzeBody { mode: "melody" },
+        }) catch { _ => { assert false; return } }
+        let after_a2 = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        let .Some(ta2) = jb_find_take(after_a2, "take-01") else { assert false; return }
+        let .Some(pf3) = mp_load_prosody_file("${pdir}/${ta2.prosody}") else { assert false; return }
+        assert pf3.words_source == "user"
+        assert pf3.transcript == pf1.transcript
+
+        // jb_prepare_sketch rejects unknown drum_kit and speech_drums without melody_take.
+        let bad_kit: Result<(u64, IdeaMeta), StudioError> = try {
+            .Ok(jb_prepare_sketch(dirs, SketchJob {
+                project_id: p.id.clone(),
+                body: SketchBody { mood: "intimate", melody_take: "take-01", drum_kit: "no_such_kit" },
+            })?)
+        } catch { e => .Err(e) }
+        assert bad_kit is .Err(.BadInput(_))
+
+        let bad_speech: Result<(u64, IdeaMeta), StudioError> = try {
+            .Ok(jb_prepare_sketch(dirs, SketchJob {
+                project_id: p.id.clone(),
+                body: SketchBody { mood: "speech_drums", beat_take: "take-01" },
+            })?)
+        } catch { e => .Err(e) }
+        assert bad_speech is .Err(.BadInput(_))
+
+        // om_add_idea_from_dir accepts plan.json + AddIdeaTrack.notes.
+        let src_dir = "${root}/idea_in"
+        std.sys.Fs.make_dir_all("${src_dir}/stems") ?? ()
+        st_make_tone_wav("${src_dir}/stems/drums.wav", 48000u32, 4800, 0.15)
+        std.sys.write_text("${src_dir}/stems/custom_hits.json", "{\"notes\":[],\"hits\":[{\"at_s\":0.1,\"piece\":\"kick\",\"lane\":0,\"vel\":0.9}]}") ?? ()
+        std.sys.write_text("${src_dir}/plan.json", "{\"version\":1}") ?? ()
+        std.sys.write_text("${src_dir}/idea.json", "{\"name\":\"Plan Idea\",\"tracks\":[{\"id\":\"drums\",\"file\":\"drums.wav\",\"role\":\"drums\",\"label\":\"Drums\",\"notes\":\"custom_hits.json\"}]}") ?? ()
+        let added = om_add_idea_from_dir(dirs, OmAddIdeaReq { project_id: p.id.clone(), from_dir: src_dir, parent: "" }) catch {
+            _ => { assert false; return }
+        }
+        assert added.source == "ideas/${added.id}/plan.json"
+        assert std.sys.Fs.exists("${pdir}/${added.source}") ?? false
+        assert added.tracks.len() == 1
+        assert added.tracks[0].notes == "ideas/${added.id}/stems/drums.notes.json"
+        let copied_notes = std.sys.Fs.read_text("${pdir}/${added.tracks[0].notes}") catch { _ => { assert false; return } }
+        let dec_notes = std.json.decode<NotesFile>(copied_notes) catch { _ => { assert false; return } }
+        assert dec_notes.hits.len() == 1
+        assert dec_notes.hits[0].piece == "kick"
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}

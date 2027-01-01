@@ -1,0 +1,755 @@
+/// Offline analysis of struck sounds. A recorded hit is split into damped sine modes with exact
+/// onset phase, found one at a time by matching pursuit and then solved together, and into a noise
+/// field described by its level in third-octave bands at a few moments after the strike.
+/// [[HitTable]] plays the result back.
+namespace sounds.verify
+priv const HF_N: u64 = 131072
+/// Window for telling partials from noise, 170 ms at 48 kHz.
+priv const HF_SHORT: u64 = 8192
+priv const HF_LONG: u64 = 32768
+priv const HF_DECAYS: [f64; 10] = [0.006, 0.014, 0.035, 0.08, 0.18, 0.42, 1.0, 2.4, 6.0, 14.0]
+priv const HF_LN1000: f64 = 6.907755278982137
+
+/// One damped sine: `amp * exp(-6.9 t / t60) * cos(2 pi hz t + phase)` from the onset on, with its own
+/// level and phase on the right channel.
+@derive(Copy, Eq, Show)
+pub struct HitMode {
+    pub hz: f64 = 0.0
+    pub t60_s: f64 = 0.0
+    pub amp: f64 = 0.0
+    pub phase: f64 = 0.0
+    pub amp_r: f64 = 0.0
+    pub phase_r: f64 = 0.0
+}
+
+/// Limits of the mode search.
+@derive(Eq, Show)
+pub struct HitFitSpec {
+    pub modes: u64 = 32
+    pub lo_hz: f64 = 28.0
+    pub hi_hz: f64 = 5000.0
+    /// Knot times in ms are `knot_ms * 2^(k - 1)`, and 0 for the first.
+    pub knot_ms: f64 = 2.5
+    /// Weight of high partials in the search, as a power of frequency. 0 for skins, 2 for bronze.
+    pub lift: f64 = 0.0
+    /// How far the search looks past the level of a partial: 0 takes the strongest ones, 1 those that
+    /// stand out most from their own third of an octave.
+    pub white: f64 = 0.0
+    /// How far the noise takes its level from the gaps between partials, 0 to 1. Good for hats and
+    /// rides; skins have no gaps and in a crash the partials lie too close.
+    pub valley: f64 = 0.0
+    /// Passes that re-settle every mode against all others.
+    pub cycles: u64 = 3
+    /// The hit starts where it first comes within this many dB of its peak.
+    pub gate_db: f64 = -40.0
+    /// Pitch of a string in Hz, 0 for drums. Tells how far apart the gaps lie that show the noise.
+    pub f0_hz: f64 = 0.0
+    /// Longest decay time allowed.
+    pub t60_max_s: f64 = 30.0
+    /// Minimum spacing between picked modes in Hz (set both `min_gap_hz` and `min_gap_rel` to `0.0` to disable dedup).
+    pub min_gap_hz: f64 = 2.2
+    /// Minimum relative spacing between picked modes (`max(min_gap_hz, min_gap_rel * hz)`).
+    pub min_gap_rel: f64 = 0.001
+}
+
+/// Result of [[HitFit.analyze]].
+pub struct HitFit {
+    pub modes: Vec<HitMode>
+    /// Noise level of band `b` at knot `k` in dB, at `b * HIT_KNOTS + k`.
+    pub noise_db: Vec<f32>
+    /// Correlation of the left and right noise per band, and the left level over the right in dB.
+    pub icc: Vec<f32>
+    pub balance_db: Vec<f32>
+    /// Mean level of the first 100 ms in dBFS.
+    pub loud_db: f64
+    /// Share of the energy that the modes explain, 0 to 1.
+    pub tonal: f64
+    pub onset: u64
+}
+
+/// Time of knot `k` in seconds.
+pub fn hit_knot_s(spec: HitFitSpec, k: u64) -> f64 { if k == 0 { 0.0 } else { 0.001 * spec.knot_ms * std.f64.pow(2.0, (k - 1).to_f64()) } }
+
+/// First sample where the hit rises above `gate` times its peak.
+priv fn hf_onset(x: [f32], gate: f32) -> u64 {
+    let peak: f32 = 0.0
+    for i in 0..x.len() { peak = std.num.max(peak, x[i].abs()) }
+    let at: u64 = 0
+    while at < x.len() && x[at].abs() < gate * peak { at += 1 }
+    if at > 0 { at - 1 } else { 0 }
+}
+
+/// `sum(exp(-s n) exp(i w n))` for `n` in `0..m`.
+@inline
+priv fn hf_geo(s: f64, w: f64, m: f64) -> (f64, f64) {
+    let r = std.f64.exp(-s)
+    let (sn, cs) = std.f64.sin_cos(w)
+    let dr = 1.0 - r * cs
+    let di = -r * sn
+    let q = std.f64.exp(-s * m)
+    let (sm, cm) = std.f64.sin_cos(w * m)
+    let nr = 1.0 - q * cm
+    let ni = -q * sm
+    let d = std.num.max(1.0e-300, dr * dr + di * di)
+    ((nr * dr + ni * di) / d, (ni * dr - nr * di) / d)
+}
+
+/// Best cosine and sine amplitudes given the two projections, and the energy they explain.
+@inline
+priv fn hf_solve(cc: f64, ss: f64, cs: f64, pc: f64, ps: f64) -> (f64, f64, f64) {
+    let det = cc * ss - cs * cs
+    if !(det > 1.0e-9 * cc * ss) || !(cc > 0.0) { return (0.0, 0.0, 0.0) }
+    let a = (pc * ss - ps * cs) / det
+    let b = (ps * cc - pc * cs) / det
+    (a, b, a * pc + b * ps)
+}
+
+/// Projects `r` on a damped pair and returns `(energy, a, b)`.
+priv fn hf_project(r: [f32], w: f64, s: f64) -> (f64, f64, f64) {
+    let m = std.num.min(r.len(), (5.0 / s).to_u64() + 32)
+    let rad = std.f64.exp(-s)
+    let (sn, cs) = std.f64.sin_cos(w)
+    let tr = rad * cs
+    let ti = rad * sn
+    let zr: f64 = 1.0
+    let zi: f64 = 0.0
+    let pc: f64 = 0.0
+    let ps: f64 = 0.0
+    for i in 0..m {
+        let x = r[i].to_f64()
+        pc += x * zr
+        ps += x * zi
+        let q = zr * tr - zi * ti
+        zi = zr * ti + zi * tr
+        zr = q
+    }
+    let (e, _z) = hf_geo(2.0 * s, 0.0, m.to_f64())
+    let (c2, s2) = hf_geo(2.0 * s, 2.0 * w, m.to_f64())
+    let (a, b, en) = hf_solve(0.5 * (e + c2), 0.5 * (e - c2), 0.5 * s2, pc, ps)
+    (en, a, b)
+}
+
+/// Low partials of a drum carry most energy but not most of what is heard. `lift` is the extra weight
+/// of high partials as a power of frequency.
+@inline
+priv fn hf_ear(hz: f64, lift: f64) -> f64 {
+    let low = sounds.clamp_f64(hz / 160.0, 0.3, 1.0)
+    if lift > 0.0 && hz > 160.0 { std.f64.pow(hz / 160.0, lift) } else { low }
+}
+
+/// Search weight of every bin for the hit `x`.
+priv fn hf_weights(plan: sounds.FftPlan, x: [f32], rate: sounds.SampleRate, spec: HitFitSpec, mut re: Vec<f32>, mut im: Vec<f32>) -> Vec<f64> {
+    let half = HF_N / 2
+    let out: Vec<f64> = Vec.filled(half, 1.0)
+    if spec.white > 0.0 {
+        for i in 0..HF_N { re[i] = if i < x.len() { x[i] } else { 0.0 }; im[i] = 0.0 }
+        plan.exec(mut re, mut im)
+        let sum: Vec<f64> = Vec.filled(half + 1, 0.0)
+        for k in 0..half { sum[k + 1] = sum[k] + re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+        let top: f64 = 1.0e-20
+        for k in 0..half {
+            let lo = (k.to_f64() * 0.8909).to_u64()
+            let hi = std.num.min(half, (k.to_f64() * 1.1225).to_u64() + 1)
+            out[k] = (sum[hi] - sum[lo]) / (hi - lo).to_f64()
+            top = std.num.max(top, out[k])
+        }
+        // Anything 60 dB down stays unimportant.
+        for k in 0..half { out[k] = std.f64.pow(std.num.max(1.0e-6, out[k] / top), -spec.white) }
+    }
+    for k in 0..half { out[k] = out[k] * hf_ear(k.to_f64() * rate.hz() / HF_N.to_f64(), spec.lift) }
+    out
+}
+
+/// A candidate mode.
+@derive(Copy)
+priv struct HfPick { w: f64, s: f64, e: f64 }
+
+/// Scans every bin and decay time for the damped pair that explains most of `r`, weighted by `ear`.
+priv fn hf_scan(plan: sounds.FftPlan, r: [f32], rate: sounds.SampleRate, spec: HitFitSpec, ear: [f64], mut re: Vec<f32>, mut im: Vec<f32>) -> HfPick {
+    let sr = rate.hz()
+    let n = HF_N
+    let nf = n.to_f64()
+    let k0 = std.num.max(2u64, (std.num.max(0.0, spec.lo_hz) * nf / sr).to_u64())
+    let k_ny = std.num.min(n / 2 - 2, (0.459999 * nf).to_u64())
+    let k1 = std.num.min(k_ny, (std.num.max(0.0, spec.hi_hz) * nf / sr).to_u64())
+    let best = HfPick { w: 0.0, s: 1.0, e: 0.0 }
+    let d: u64 = 0
+    while d < 10 {
+        let sa = HF_LN1000 / (HF_DECAYS[d] * sr)
+        let sb = HF_LN1000 / (HF_DECAYS[d + 1] * sr)
+        let ra = std.f64.exp(-sa)
+        let rb = std.f64.exp(-sb)
+        let ga: f64 = 1.0
+        let gb: f64 = 1.0
+        for i in 0..n {
+            if i < r.len() {
+                re[i] = (r[i].to_f64() * ga).to_f32()
+                im[i] = (r[i].to_f64() * gb).to_f32()
+                ga *= ra
+                gb *= rb
+            } else { re[i] = 0.0; im[i] = 0.0 }
+        }
+        plan.exec(mut re, mut im)
+        for q in 0..2 {
+            let s = if q == 0 { sa } else { sb }
+            let rad2 = std.f64.exp(-2.0 * s)
+            let tail = std.f64.exp(-2.0 * s * nf)
+            let e = (1.0 - tail) / (1.0 - rad2)
+            for k in k0..=k1 {
+                if ear[k] <= 0.0 { continue }
+                let ar = re[k].to_f64()
+                let ai = im[k].to_f64()
+                let br = re[n - k].to_f64()
+                let bi = im[n - k].to_f64()
+                // Two real signals share one transform.
+                let (yr, yi) = if q == 0 { (0.5 * (ar + br), 0.5 * (ai - bi)) } else { (0.5 * (ai + bi), 0.5 * (br - ar)) }
+                let (sn, cs) = std.f64.sin_cos(4.0 * std.f64.PI * k.to_f64() / nf)
+                let dr = 1.0 - rad2 * cs
+                let di = -rad2 * sn
+                let g = (1.0 - tail) / (dr * dr + di * di)
+                let (_a, _b, en) = hf_solve(0.5 * (e + g * dr), 0.5 * (e - g * dr), -0.5 * g * di, yr, -yi)
+                let score = en * ear[k]
+                if score > best.e { best = HfPick { w: std.f64.TAU * k.to_f64() / nf, s, e: score } }
+            }
+        }
+        d += 2
+    }
+    best
+}
+
+/// Climbs from `p` to the exact frequency and decay, starting with steps of `reach` line widths.
+priv fn hf_refine(r: [f32], p: HfPick, reach: f64, w_lo: f64, w_hi: f64, s_lo: f64, s_hi: f64) -> HfPick {
+    let w = sounds.clamp_f64(p.w, w_lo, w_hi)
+    let s0 = sounds.clamp_f64(p.s, s_lo, s_hi)
+    let l = std.f64.ln(s0)
+    let dw = std.num.max(std.f64.TAU / HF_N.to_f64(), s0) * reach
+    let dl = 0.8 * reach
+    let (e, _a, _b) = hf_project(r, w, s0)
+    for _ in 0..26 {
+        let moved = false
+        for q in 0..4 {
+            let cw = if q == 0 { w + dw } else if q == 1 { w - dw } else { w }
+            let cl = if q == 2 { l + dl } else if q == 3 { l - dl } else { l }
+            let cs = std.f64.exp(cl)
+            // From 1.5 ms up, and inside the allowed pitch and Nyquist bounds.
+            if !(cw >= w_lo && cw <= w_hi) || !(cs >= s_lo && cs <= s_hi) { continue }
+            let (ce, _x, _y) = hf_project(r, cw, cs)
+            if ce > e { e = ce; w = cw; l = cl; moved = true }
+        }
+        if !moved { dw *= 0.45; dl *= 0.5 }
+        if dl < 0.004 { break }
+    }
+    HfPick { w, s: std.f64.exp(l), e }
+}
+
+priv fn hf_subtract(mut r: Vec<f32>, w: f64, s: f64, a: f64, b: f64) {
+    let rad = std.f64.exp(-s)
+    let (sn, cs) = std.f64.sin_cos(w)
+    let tr = rad * cs
+    let ti = rad * sn
+    let zr: f64 = 1.0
+    let zi: f64 = 0.0
+    let m = std.num.min(r.len(), (18.0 / s).to_u64() + 32)
+    for i in 0..m {
+        r[i] = (r[i].to_f64() - a * zr - b * zi).to_f32()
+        let q = zr * tr - zi * ti
+        zi = zr * ti + zi * tr
+        zr = q
+    }
+}
+
+/// Solves `g y = y` in place for a symmetric positive matrix of which the lower half is filled in.
+priv fn hf_cholesky(mut g: Vec<f64>, mut y: Vec<f64>, dim: u64) {
+    for i in 0..dim {
+        for j in 0..=i {
+            let s = g[i * dim + j]
+            for k in 0..j { s -= g[i * dim + k] * g[j * dim + k] }
+            if i == j { g[i * dim + i] = std.f64.sqrt(std.num.max(1.0e-12, s)) } else { g[i * dim + j] = s / g[j * dim + j] }
+        }
+    }
+    for i in 0..dim {
+        let s = y[i]
+        for k in 0..i { s -= g[i * dim + k] * y[k] }
+        y[i] = s / g[i * dim + i]
+    }
+    let i = dim
+    while i > 0 {
+        i -= 1
+        let s = y[i]
+        for k in (i + 1)..dim { s -= g[k * dim + i] * y[k] }
+        y[i] = s / g[i * dim + i]
+    }
+}
+
+/// Solves all amplitudes together: neighboring damped modes overlap, so one-by-one values are biased.
+priv fn hf_joint(x: [f32], picks: [HfPick]) -> Vec<f64> {
+    let m = picks.len()
+    let dim = 2 * m
+    let g: Vec<f64> = Vec.filled(dim * dim, 0.0)
+    let y: Vec<f64> = Vec.filled(dim, 0.0)
+    let nf = x.len().to_f64()
+    for i in 0..m {
+        for j in 0..=i {
+            let s = picks[i].s + picks[j].s
+            let (dr, di) = hf_geo(s, picks[i].w - picks[j].w, nf)
+            let (pr, pi) = hf_geo(s, picks[i].w + picks[j].w, nf)
+            let v = [0.5 * (dr + pr), 0.5 * (pi - di), 0.5 * (pi + di), 0.5 * (dr - pr)]
+            // Rows: cosine then sine of mode i against cosine then sine of mode j.
+            g[(2 * i) * dim + 2 * j] = v[0]
+            g[(2 * i) * dim + 2 * j + 1] = v[1]
+            g[(2 * i + 1) * dim + 2 * j] = v[2]
+            g[(2 * i + 1) * dim + 2 * j + 1] = v[3]
+        }
+        let rad = std.f64.exp(-picks[i].s)
+        let (sn, cs) = std.f64.sin_cos(picks[i].w)
+        let zr: f64 = 1.0
+        let zi: f64 = 0.0
+        let pc: f64 = 0.0
+        let ps: f64 = 0.0
+        for n in 0..std.num.min(x.len(), (9.0 / picks[i].s).to_u64() + 32) {
+            pc += x[n].to_f64() * zr
+            ps += x[n].to_f64() * zi
+            let q = rad * (zr * cs - zi * sn)
+            zi = rad * (zr * sn + zi * cs)
+            zr = q
+        }
+        y[2 * i] = pc
+        y[2 * i + 1] = ps
+    }
+    // A small ridge keeps twin modes from canceling at huge amplitudes.
+    for i in 0..dim { g[i * dim + i] = g[i * dim + i] * 1.004 + 1.0e-9 }
+    hf_cholesky(mut g, mut y, dim)
+    y
+}
+
+/// Power response of one noise band at `hz`: two cascaded band-pass stages with unit peak. The digital
+/// filters squeeze everything below half the sample rate, which matters in the top octave.
+priv fn hf_band_gain(b: u64, hz: f64, rate: sounds.SampleRate) -> f64 {
+    let x = std.f64.tan(std.f64.PI * hz / rate.hz()) / std.f64.tan(std.f64.PI * std.num.min(0.47, sounds.hit_band_hz(b) / rate.hz()))
+    let q = sounds.hit_band_q(b, rate)
+    let d = q * (x - 1.0 / x)
+    let one = 1.0 / (1.0 + d * d)
+    one * one
+}
+
+/// Mean band power near every knot for one channel: `HIT_BANDS x HIT_KNOTS`.
+priv fn hf_band_power(x: [f32], rate: sounds.SampleRate, spec: HitFitSpec) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(sounds.HIT_BANDS * sounds.HIT_KNOTS, 0.0)
+    let sum: Vec<f64> = Vec.filled(x.len() + 1, 0.0)
+    for b in 0..sounds.HIT_BANDS {
+        let fc = sounds.hit_band_hz(b)
+        if fc >= 0.47 * rate.hz() { continue }
+        let p = sounds.RateSvf.new()
+        let q = sounds.RateSvf.new()
+        let bq = sounds.hit_band_q(b, rate).to_f32()
+        p.set(rate, fc.to_f32(), bq)
+        q.set(rate, fc.to_f32(), bq)
+        let k2 = 1.0 / (bq * bq)
+        for i in 0..x.len() {
+            let first = p.step_bp(x[i])
+            let y = q.step_bp(first) * k2
+            sum[i + 1] = sum[i] + y.to_f64() * y.to_f64()
+        }
+        // The filters answer late; look where the energy of the moment comes out.
+        let lag = 4.0 * bq.to_f64() / (std.f64.TAU * fc)
+        for k in 0..sounds.HIT_KNOTS {
+            let t = hit_knot_s(spec, k)
+            let half = std.num.max(std.num.max(0.0008, 0.6 * lag), 0.14 * t)
+            let a = std.num.max(0.0, t + lag - half) * rate.hz()
+            let z = (t + lag + half) * rate.hz()
+            let i0 = std.num.min(x.len(), a.to_u64())
+            let i1 = std.num.min(x.len(), z.to_u64())
+            if i1 > i0 + 4 { out[b * sounds.HIT_KNOTS + k] = (sum[i1] - sum[i0]) / (i1 - i0).to_f64() }
+        }
+    }
+    out
+}
+
+/// Gains in dB that make white noise through the overlapping bands produce the powers `p`.
+priv fn hf_band_gains(p: [f64], rate: sounds.SampleRate) -> Vec<f32> {
+    let active: u64 = 0
+    while active < sounds.HIT_BANDS && sounds.hit_band_hz(active) < 0.47 * rate.hz() { active += 1 }
+    let out: Vec<f32> = Vec.filled(sounds.HIT_BANDS * sounds.HIT_KNOTS, -140.0)
+    if active == 0 { return out }
+    let mat: Vec<f64> = Vec.filled(sounds.HIT_BANDS * sounds.HIT_BANDS, 0.0)
+    let ny = 0.5 * rate.hz()
+    let steps: u64 = 2400
+    for i in 0..steps {
+        let hz = 20.0 * std.f64.pow(ny / 20.0, (i.to_f64() + 0.5) / steps.to_f64())
+        let dw = hz * std.f64.ln(ny / 20.0) / steps.to_f64() / sounds.HIT_REF_NYQUIST_HZ
+        for b in 0..active {
+            let h = hf_band_gain(b, hz, rate)
+            if h < 1.0e-9 { continue }
+            for c in 0..active { mat[b * sounds.HIT_BANDS + c] = mat[b * sounds.HIT_BANDS + c] + h * hf_band_gain(c, hz, rate) * dw }
+        }
+    }
+    let g: Vec<f64> = Vec.filled(active, 0.0)
+    for k in 0..sounds.HIT_KNOTS {
+        for b in 0..active { g[b] = std.num.max(1.0e-16, p[b * sounds.HIT_KNOTS + k] / std.num.max(1.0e-30, mat[b * sounds.HIT_BANDS + b])) }
+        // A few passes undo the overlap; more would only chase the randomness of one take.
+        for _ in 0..6 {
+            let next: Vec<f64> = Vec.filled(active, 0.0)
+            let norm: Vec<f64> = Vec.filled(active, 0.0)
+            for b in 0..active {
+                let want = std.num.max(1.0e-16, p[b * sounds.HIT_KNOTS + k])
+                let have: f64 = 1.0e-18
+                for c in 0..active { have += mat[b * sounds.HIT_BANDS + c] * g[c] }
+                for c in 0..active {
+                    // Relative weights, so quiet bands count as much as loud ones.
+                    let a = mat[b * sounds.HIT_BANDS + c] / have
+                    next[c] = next[c] + a * want / have
+                    norm[c] = norm[c] + a
+                }
+            }
+            for c in 0..active { g[c] = std.num.max(1.0e-16, g[c] * std.f64.pow(next[c] / std.num.max(1.0e-30, norm[c]), 0.7)) }
+        }
+        for b in 0..active {
+            let a = std.f64.ln(g[if b > 0 { b - 1 } else { b }])
+            let c = std.f64.ln(g[std.num.min(active - 1, b + 1)])
+            out[b * sounds.HIT_KNOTS + k] = (4.342944819 * (0.25 * a + 0.5 * std.f64.ln(g[b]) + 0.25 * c)).to_f32()
+        }
+    }
+    out
+}
+
+/// Correlation and level ratio of the channels per band over the first 400 ms.
+priv fn hf_image(l: [f32], r: [f32], rate: sounds.SampleRate) -> (Vec<f32>, Vec<f32>) {
+    let out: Vec<f32> = Vec.filled(sounds.HIT_BANDS, 1.0)
+    let bal: Vec<f32> = Vec.filled(sounds.HIT_BANDS, 0.0)
+    let n = std.num.min(l.len(), rate.frames(0.4))
+    for b in 0..sounds.HIT_BANDS {
+        let fc = sounds.hit_band_hz(b)
+        if fc >= 0.47 * rate.hz() { continue }
+        let f: [sounds.RateSvf; 4] = [sounds.RateSvf.new(); 4]
+        for i in 0..4 { f[i].set(rate, fc.to_f32(), sounds.hit_band_q(b, rate).to_f32()) }
+        let ll: f64 = 1.0e-20
+        let rr: f64 = 1.0e-20
+        let lr: f64 = 0.0
+        for i in 0..n {
+            let l1 = f[0].step_bp(l[i])
+            let a = f[1].step_bp(l1).to_f64()
+            let r1 = f[2].step_bp(r[i])
+            let c = f[3].step_bp(r1).to_f64()
+            ll += a * a
+            rr += c * c
+            lr += a * c
+        }
+        out[b] = sounds.clamp_f64(lr / std.f64.sqrt(ll * rr), -1.0, 1.0).to_f32()
+        bal[b] = sounds.clamp_f64(10.0 * std.f64.log10(ll / rr), -40.0, 40.0).to_f32()
+    }
+    (out, bal)
+}
+
+/// Power of both channels in every band, once as the mean and once from the quiet bins between the
+/// partials, over the length of `plan` from `from_s` on. Bands with too few bins to tell give 0.
+priv fn hf_valleys(plan: sounds.FftPlan, l: [f32], r: [f32], rate: sounds.SampleRate, from_s: f64) -> (Vec<f64>, Vec<f64>) {
+    let n = plan.n
+    // Never past the end, where the cut would look like a click.
+    let at = std.num.min(rate.frames(from_s), l.len() - std.num.min(l.len(), n))
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { if at + i < l.len() { re[i] = l[at + i] * plan.win[i]; im[i] = r[at + i] * plan.win[i] } }
+    plan.exec(mut re, mut im)
+    let mean: Vec<f64> = Vec.filled(sounds.HIT_BANDS, 0.0)
+    let low: Vec<f64> = Vec.filled(sounds.HIT_BANDS, 0.0)
+    for b in 0..sounds.HIT_BANDS {
+        let k0 = (sounds.hit_band_hz(b) * 0.8909 * n.to_f64() / rate.hz()).to_u64()
+        let k1 = std.num.min(n / 2, (sounds.hit_band_hz(b) * 1.1225 * n.to_f64() / rate.hz()).to_u64())
+        if k1 < k0 + 12 { continue }
+        let p: Vec<f64> = []
+        for k in k0..k1 {
+            // Both channels share one transform: the power of the pair is the mean over +k and -k.
+            let e = 0.5 * (re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() + re[n - k].to_f64() * re[n - k].to_f64() + im[n - k].to_f64() * im[n - k].to_f64())
+            p.push(e)
+            mean[b] = mean[b] + e / (k1 - k0).to_f64()
+        }
+        p.sort()
+        // For plain noise in two channels a third of all bins lie below 0.55 of the mean.
+        low[b] = std.num.min(mean[b], p[p.len() / 3] / 0.55)
+    }
+    (mean, low)
+}
+
+priv fn hf_gap_hz(spec: HitFitSpec, hz: f64) -> f64 {
+    let g0 = if std.f64.is_finite(spec.min_gap_hz) && spec.min_gap_hz > 0.0 { std.num.min(spec.min_gap_hz, 1.0e5) } else { 0.0 }
+    let hf = if std.f64.is_finite(hz) && hz > 0.0 { std.num.min(hz, 1.0e6) } else { 0.0 }
+    let gr = if std.f64.is_finite(spec.min_gap_rel) && spec.min_gap_rel > 0.0 { std.num.min(spec.min_gap_rel, 1.0) * hf } else { 0.0 }
+    std.num.max(g0, gr)
+}
+
+priv fn hf_too_close(picks: [HfPick], hz: f64, sr: f64, spec: HitFitSpec, skip: u64) -> bool {
+    let gap = hf_gap_hz(spec, hz)
+    if gap <= 0.0 { return false }
+    for i in 0..picks.len() {
+        if i == skip { continue }
+        let phz = picks[i].w * sr / std.f64.TAU
+        if (phz - hz).abs() < std.num.max(gap, hf_gap_hz(spec, phz)) { return true }
+    }
+    false
+}
+
+priv fn hf_mask_gap(mut ear: Vec<f64>, hz: f64, sr: f64, spec: HitFitSpec) {
+    let gap = hf_gap_hz(spec, hz)
+    if gap <= 0.0 || ear.is_empty() || !std.f64.is_finite(hz) || !std.f64.is_finite(sr) || sr <= 0.0 { return }
+    let nf = HF_N.to_f64()
+    let last = ear.len() - 1
+    let last_f = last.to_f64()
+    let kc = sounds.clamp_f64(std.f64.round(hz * nf / sr), 0.0, last_f).to_u64()
+    let rad = sounds.clamp_f64(std.f64.ceil(gap * nf / sr), 1.0, std.num.max(1.0, last_f)).to_u64()
+    let lo = if kc > rad { kc - rad } else { 0u64 }
+    let hi = if rad >= last - kc { last } else { kc + rad }
+    for k in lo..=hi { ear[k] = 0.0 }
+}
+
+/// Analyzes one recorded hit. Modes are searched in the louder channel, so their onset stays sharp,
+/// and then measured in both.
+pub fn HitFit.analyze(buf: sounds.AudioBuffer, spec: HitFitSpec) -> HitFit {
+    let rate = sounds.SampleRate.from_hz(buf.sample_rate) ?? sounds.SampleRate.studio()
+    let n = buf.frames()
+    let l: Vec<f32> = Vec.filled(n, 0.0)
+    let r: Vec<f32> = Vec.filled(n, 0.0)
+    let el: f64 = 0.0
+    let er: f64 = 0.0
+    for i in 0..n {
+        let a = buf.samples[i * 2]
+        let b = buf.samples[i * 2 + 1]
+        l[i] = if std.f32.is_finite(a) { a } else { 0.0 }
+        r[i] = if std.f32.is_finite(b) { b } else { 0.0 }
+        el += l[i].to_f64() * l[i].to_f64()
+        er += r[i].to_f64() * r[i].to_f64()
+    }
+    let loudest: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { loudest[i] = std.num.max(l[i].abs(), r[i].abs()) }
+    let onset = hf_onset(loudest.view_of(), sounds.db_to_lin(spec.gate_db.to_f32()))
+    let m = std.num.min(HF_N, n - std.num.min(n, onset))
+    let xl: Vec<f32> = Vec.filled(m, 0.0)
+    let xr: Vec<f32> = Vec.filled(m, 0.0)
+    for i in 0..m { xl[i] = l[onset + i]; xr[i] = r[onset + i] }
+    let res = if er > el { xr.clone() } else { xl.clone() }
+    let plan = sounds.FftPlan.new(HF_N)
+    let re: Vec<f32> = Vec.filled(HF_N, 0.0)
+    let im: Vec<f32> = Vec.filled(HF_N, 0.0)
+    let picks: Vec<HfPick> = []
+    let amps: Vec<(f64, f64)> = []
+    let w_lo = std.f64.TAU * 0.8 * std.num.max(0.0, spec.lo_hz) / rate.hz()
+    let w_hi = std.f64.TAU * std.num.min(0.459999 * rate.hz(), std.num.max(spec.lo_hz, 1.2 * spec.hi_hz)) / rate.hz()
+    let s_lo = HF_LN1000 / (std.num.max(0.01, spec.t60_max_s) * rate.hz())
+    let s_hi = HF_LN1000 / (0.0015 * rate.hz())
+    let ear = hf_weights(plan, res.view_of(), rate, spec, mut re, mut im)
+    let sr_hz = rate.hz()
+    let want_modes = std.num.min(spec.modes, 1024u64)
+    let max_tries = want_modes * 4 + 16
+    let tries: u64 = 0
+    while picks.len() < want_modes && tries < max_tries {
+        tries += 1
+        let p = hf_scan(plan, res.view_of(), rate, spec, ear.view_of(), mut re, mut im)
+        if !(p.e > 0.0) { break }
+        let q = hf_refine(res.view_of(), HfPick { w: p.w, s: sounds.clamp_f64(p.s, s_lo, s_hi), e: p.e }, 0.5, w_lo, w_hi, s_lo, s_hi)
+        let q_hz = q.w * sr_hz / std.f64.TAU
+        if hf_too_close(picks.view_of(), q_hz, sr_hz, spec, picks.len()) {
+            hf_mask_gap(mut ear, p.w * sr_hz / std.f64.TAU, sr_hz, spec)
+            continue
+        }
+        let (_e, a, b) = hf_project(res.view_of(), q.w, q.s)
+        hf_subtract(mut res, q.w, q.s, a, b)
+        hf_mask_gap(mut ear, q_hz, sr_hz, spec)
+        picks.push(q)
+        amps.push((a, b))
+    }
+    // Neighboring modes blur each other when picked one by one: lift each out, settle it, put it back.
+    for _ in 0..spec.cycles {
+        for i in 0..picks.len() {
+            let (a, b) = amps[i]
+            hf_subtract(mut res, picks[i].w, picks[i].s, -a, -b)
+            let q = hf_refine(res.view_of(), picks[i], 0.12, w_lo, w_hi, s_lo, s_hi)
+            let kept = if hf_too_close(picks.view_of(), q.w * sr_hz / std.f64.TAU, sr_hz, spec, i) { picks[i] } else { q }
+            let (_e, c, d) = hf_project(res.view_of(), kept.w, kept.s)
+            hf_subtract(mut res, kept.w, kept.s, c, d)
+            picks[i] = kept
+            amps[i] = (c, d)
+        }
+    }
+    // Both channels share the modes and differ in how strongly and when each arrives.
+    let sl = if picks.is_empty() { [] } else { hf_joint(xl.view_of(), picks.view_of()) }
+    let sr = if picks.is_empty() { [] } else { hf_joint(xr.view_of(), picks.view_of()) }
+    let rl = xl.clone()
+    let rr = xr.clone()
+    let modes: Vec<HitMode> = []
+    for i in 0..picks.len() {
+        let (a, b) = (sl[2 * i], sl[2 * i + 1])
+        let (c, d) = (sr[2 * i], sr[2 * i + 1])
+        hf_subtract(mut rl, picks[i].w, picks[i].s, a, b)
+        hf_subtract(mut rr, picks[i].w, picks[i].s, c, d)
+        modes.push(HitMode {
+            hz: picks[i].w * rate.hz() / std.f64.TAU, t60_s: HF_LN1000 / (picks[i].s * rate.hz()),
+            amp: std.f64.sqrt(a * a + b * b), phase: std.f64.atan2(-b, a),
+            amp_r: std.f64.sqrt(c * c + d * d), phase_r: std.f64.atan2(-d, c),
+        })
+    }
+    let e0: f64 = 1.0e-20
+    let e1: f64 = 0.0
+    let early: f64 = 0.0
+    let first = std.num.min(m, rate.frames(0.1))
+    for i in 0..m {
+        let e = 0.5 * (xl[i].to_f64() * xl[i].to_f64() + xr[i].to_f64() * xr[i].to_f64())
+        e0 += e
+        e1 += 0.5 * (rl[i].to_f64() * rl[i].to_f64() + rr[i].to_f64() * rr[i].to_f64())
+        if i < first { early += e }
+    }
+    let power = hf_band_power(rl.view_of(), rate, spec)
+    let other = hf_band_power(rr.view_of(), rate, spec)
+    for i in 0..power.len() { power[i] = 0.5 * (power[i] + other[i]) }
+    let pitch_hz = spec.f0_hz
+    if (spec.modes > 0 || pitch_hz > 0.0) && spec.valley > 0.0 {
+        // Partials that got no mode are still in the rest. Played as noise they would fill the gaps
+        // between the others, so the noise takes its level from the gaps.
+        let short = sounds.FftPlan.new(HF_SHORT)
+        // Low notes need a longer look to find the gaps between their first partials.
+        let long = sounds.FftPlan.new(HF_LONG)
+        let (mean_0, low_0) = hf_valleys(long, rl.view_of(), rr.view_of(), rate, 0.02)
+        for k in 2..sounds.HIT_KNOTS {
+            let t = hit_knot_s(spec, k)
+            let late = pitch_hz > 0.0 && t > 0.3
+            let (mean, low) = if late { hf_valleys(long, rl.view_of(), rr.view_of(), rate, t - 0.3) } else { hf_valleys(short, rl.view_of(), rr.view_of(), rate, std.num.max(0.01, t - 0.085)) }
+            let sure = spec.valley * sounds.clamp_f64(t / 0.02, 0.0, 1.0)
+            for b in 0..sounds.HIT_BANDS {
+                let share = if low[b] > 0.0 && !(pitch_hz > 0.0 && !late && sounds.hit_band_hz(b) < 5.0 * pitch_hz) { low[b] / mean[b] }
+                    else if pitch_hz > 0.0 && low_0[b] > 0.0 { low_0[b] / mean_0[b] } else { 1.0 }
+                power[b * sounds.HIT_KNOTS + k] = power[b * sounds.HIT_KNOTS + k] * std.f64.pow(share, sure)
+            }
+        }
+    }
+    if spec.modes > 0 && spec.valley > 0.0 && pitch_hz <= 0.0 {
+        // The other partials make up for the energy.
+        let short = sounds.FftPlan.new(HF_SHORT)
+        let (all, _q) = hf_valleys(short, xl.view_of(), xr.view_of(), rate, 0.015)
+        let (rest, low) = hf_valleys(short, rl.view_of(), rr.view_of(), rate, 0.015)
+        for i in 0..modes.len() {
+            let b = std.num.min(sounds.HIT_BANDS - 1, std.f64.round(3.0 * std.f64.log2(std.num.max(100.0, modes[i].hz) / 100.0)).to_u64())
+            if !(low[b] > 0.0) { continue }
+            let left = rest[b] * std.f64.pow(low[b] / rest[b], spec.valley)
+            let up = std.f64.sqrt(sounds.clamp_f64((all[b] - left) / std.num.max(1.0e-3 * all[b], all[b] - rest[b]), 1.0, 2.0))
+            modes[i].amp = modes[i].amp * up
+            modes[i].amp_r = modes[i].amp_r * up
+        }
+    }
+    let noise_db = hf_band_gains(power.view_of(), rate)
+    let (icc, balance_db) = hf_image(rl.view_of(), rr.view_of(), rate)
+    HitFit {
+        modes, noise_db, icc, balance_db, onset, tonal: sounds.clamp_f64(1.0 - e1 / e0, 0.0, 1.0),
+        loud_db: 10.0 * std.f64.log10(std.num.max(1.0e-14, early / std.num.max(1u64, first).to_f64())),
+    }
+}
+
+test "verify.hit_fit: recovers damped modes with phase and the level of a decaying hiss" {
+    let buf = sounds.AudioBuffer.silent(sounds.SR, 72000)
+    let want: [HitMode; 3] = [
+        HitMode { hz: 81.3, t60_s: 0.35, amp: 0.40, phase: 0.6 },
+        HitMode { hz: 97.0, t60_s: 0.12, amp: 0.25, phase: -1.1 },
+        HitMode { hz: 1530.0, t60_s: 0.9, amp: 0.05, phase: 2.0 },
+    ]
+    let seed: u64 = 7
+    let hp = sounds.RateSvf.new()
+    hp.set(.studio(), 6400.0, 3.1)
+    for i in 0..60000 {
+        let t = i.to_f64() / sounds.SR_F64
+        let y: f64 = 0.0
+        for w in want { y += w.amp * std.f64.exp(-HF_LN1000 * t / w.t60_s) * std.f64.cos(std.f64.TAU * w.hz * t + w.phase) }
+        y += 0.05 * std.f64.exp(-HF_LN1000 * t / 0.4) * hp.step_bp(sounds.rng_bipolar(mut seed)).to_f64()
+        buf.samples[(i + 4800) * 2] = y.to_f32()
+        buf.samples[(i + 4800) * 2 + 1] = y.to_f32()
+    }
+    let f = HitFit.analyze(buf, HitFitSpec { modes: 3, hi_hz: 4000.0, cycles: 8 })
+    assert f.tonal > 0.95
+    for w in want {
+        let hit = false
+        for m in f.modes {
+            if (m.hz - w.hz).abs() < 0.6 && (m.amp / w.amp - 1.0).abs() < 0.12 && std.f64.ln(m.t60_s / w.t60_s).abs() < 0.12 { hit = true }
+        }
+        assert hit
+    }
+    // Hiss sits in the 6.4 kHz band and falls about 24 dB between 160 and 320 ms.
+    let b = 18 * sounds.HIT_KNOTS
+    assert (f.noise_db[b + 7] - f.noise_db[b + 8] - 24.0).abs() < 5.0
+    assert f.noise_db[b + 3] > f.noise_db[6 * sounds.HIT_KNOTS + 3] + 20.0
+}
+
+priv fn hf_test_flat_gains(rate: sounds.SampleRate) -> Vec<f32> {
+    let p: Vec<f64> = Vec.filled(sounds.HIT_BANDS * sounds.HIT_KNOTS, 0.0)
+    let ny = 0.5 * rate.hz()
+    let steps: u64 = 1200
+    for i in 0..steps {
+        let hz = 20.0 * std.f64.pow(ny / 20.0, (i.to_f64() + 0.5) / steps.to_f64())
+        let dw = hz * std.f64.ln(ny / 20.0) / steps.to_f64() / sounds.HIT_REF_NYQUIST_HZ
+        for b in 0..sounds.HIT_BANDS {
+            if sounds.hit_band_hz(b) < 0.47 * rate.hz() {
+                p[b * sounds.HIT_KNOTS] = p[b * sounds.HIT_KNOTS] + 1.0e-3 * hf_band_gain(b, hz, rate) * dw
+            }
+        }
+    }
+    hf_band_gains(p.view_of(), rate)
+}
+
+test "verify.hit_fit: rate-invariant band gains, 8 kHz Nyquist bound, and non-finite input" {
+    let r96 = sounds.SampleRate.from_hz(96000u32) ?? sounds.SampleRate.studio()
+    let r8 = sounds.SampleRate.from_hz(8000u32) ?? sounds.SampleRate.studio()
+    let g44 = hf_test_flat_gains(sounds.SampleRate.cd())
+    let g48 = hf_test_flat_gains(sounds.SampleRate.studio())
+    let g96 = hf_test_flat_gains(r96)
+    let g8 = hf_test_flat_gains(r8)
+    let b10 = 10 * sounds.HIT_KNOTS
+    assert (g44[b10] - g48[b10]).abs() < 0.1
+    assert (g96[b10] - g48[b10]).abs() < 0.1
+    assert (g8[b10] - g48[b10]).abs() < 0.2
+    assert (g8[15 * sounds.HIT_KNOTS] - g48[15 * sounds.HIT_KNOTS]).abs() < 4.0
+    for b in 16..sounds.HIT_BANDS { assert g8[b * sounds.HIT_KNOTS] == -140.0 }
+
+    let buf = sounds.AudioBuffer.silent(8000u32, 4000)
+    for i in 0..3000u64 {
+        let t = i.to_f64() / 8000.0
+        let y = 0.3 * std.f64.exp(-HF_LN1000 * t / 0.08) * std.f64.cos(std.f64.TAU * 3650.0 * t)
+            + 0.3 * std.f64.exp(-HF_LN1000 * t / 0.006) * std.f64.cos(std.f64.TAU * 3900.0 * t)
+            + 0.2 * std.f64.exp(-HF_LN1000 * t / 0.006) * std.f64.cos(std.f64.TAU * 600.0 * t)
+        buf.samples[i * 2] = y.to_f32()
+        buf.samples[i * 2 + 1] = y.to_f32()
+    }
+    buf.samples[12] = std.f32.NAN
+    buf.samples[55] = std.f32.INFINITY
+    let f = HitFit.analyze(buf, HitFitSpec { modes: 3, hi_hz: 5000.0, valley: 0.5, cycles: 1 })
+    assert !f.modes.is_empty() && std.f64.is_finite(f.loud_db) && std.f64.is_finite(f.tonal)
+    for m in f.modes {
+        assert std.f64.is_finite(m.hz) && m.hz < 0.46 * 8000.0
+        assert std.f64.is_finite(m.t60_s) && m.t60_s >= 0.0014
+        assert std.f64.is_finite(m.amp) && std.f64.is_finite(m.amp_r)
+    }
+    for v in f.noise_db { assert std.f32.is_finite(v) }
+    for v in f.icc { assert std.f32.is_finite(v) }
+    for v in f.balance_db { assert std.f32.is_finite(v) }
+}
+
+test "verify.hit_fit: enforces minimum mode spacing (dedup)" {
+    let buf = sounds.AudioBuffer.silent(sounds.SR, 48000)
+    for i in 0..48000u64 {
+        let t = i.to_f64() / sounds.SR_F64
+        // Slightly beating 4000 Hz pair (0.5 Hz apart) plus a distinct 1200 Hz mode.
+        let y = 0.25 * std.f64.exp(-HF_LN1000 * t / 1.2) * std.f64.cos(std.f64.TAU * 4000.0 * t)
+            + 0.20 * std.f64.exp(-HF_LN1000 * t / 1.1) * std.f64.cos(std.f64.TAU * 4000.5 * t + 0.4)
+            + 0.18 * std.f64.exp(-HF_LN1000 * t / 0.8) * std.f64.cos(std.f64.TAU * 1200.0 * t)
+        buf.samples[i * 2] = y.to_f32()
+        buf.samples[i * 2 + 1] = y.to_f32()
+    }
+    let f = HitFit.analyze(buf, HitFitSpec { modes: 6, lo_hz: 200.0, hi_hz: 6000.0, cycles: 2 })
+    assert f.modes.len() >= 2
+    let has_1200 = false; let has_4000 = false
+    for m in f.modes {
+        if (m.hz - 1200.0).abs() < 3.0 { has_1200 = true }
+        if (m.hz - 4000.25).abs() < 3.0 { has_4000 = true }
+    }
+    assert has_1200 && has_4000
+    for i in 0..f.modes.len() {
+        for j in (i + 1)..f.modes.len() {
+            let gap = std.num.max(2.2, 0.001 * std.num.max(f.modes[i].hz, f.modes[j].hz))
+            assert (f.modes[i].hz - f.modes[j].hz).abs() >= gap - 1.0e-6
+        }
+    }
+}

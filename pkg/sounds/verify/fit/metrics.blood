@@ -1,0 +1,653 @@
+/// Envelope, partial/inharmonicity estimation, `RefClip` builder, and locked composite
+/// `score_clip` / `score_dataset_with` evaluation metrics (`namespace sounds.verify`, `caps: []`).
+namespace sounds.verify
+/// Computes 1 ms attack envelope (50 bins, dB rel to attack peak) and 25 ms full/lo/hi decay
+/// envelopes (dB rel to full-band peak, floored at `-45 dB`), plus linear-regression slopes (dB/s).
+priv fn fm_compute_envelopes(
+    mono: [f32],
+    frames: u64,
+    split_hz: f32,
+    mut atk: Vec<f32>,
+    mut ef: Vec<f32>,
+    mut el: Vec<f32>,
+    mut eh: Vec<f32>,
+) -> (u64, f32, f32, bool) {
+    let atk_pk: f32 = 1.0e-9
+    for b in 0..FIT_ATK_BINS {
+        let s0 = b * FIT_ATK_HOP
+        let s1 = if s0 + FIT_ATK_HOP <= frames { s0 + FIT_ATK_HOP } else { frames }
+        let sq: f64 = 0.0
+        if s1 > s0 {
+            for i in s0..s1 {
+                let x = mono[i].to_f64()
+                sq = sq + x * x
+            }
+        }
+        let r = if s1 > s0 { std.f64.sqrt(sq / (s1 - s0).to_f64()).to_f32() } else { 0.0 }
+        atk[b] = r
+        if r > atk_pk { atk_pk = r }
+    }
+    for b in 0..FIT_ATK_BINS {
+        let rel = atk[b] / atk_pk
+        atk[b] = if rel > 0.0056 { sounds.clamp_f32(20.0 * sounds.fast_log2_pos(rel) * 0.30103, -45.0, 0.0) } else { -45.0 }
+    }
+
+    let n_env = frames / FIT_ENV_HOP
+    let lp = sounds.OnePole {}
+    lp.set_lp(split_hz)
+    let pk: f32 = 1.0e-9
+    for b in 0..n_env {
+        let s0 = b * FIT_ENV_HOP
+        let sf: f64 = 0.0
+        let sl: f64 = 0.0
+        let sh: f64 = 0.0
+        for i in s0..(s0 + FIT_ENV_HOP) {
+            let x = mono[i]
+            let lo = lp.step(x)
+            let hi = x - lo
+            sf = sf + x.to_f64() * x.to_f64()
+            sl = sl + lo.to_f64() * lo.to_f64()
+            sh = sh + hi.to_f64() * hi.to_f64()
+        }
+        let inv = 1.0 / FIT_ENV_HOP.to_f64()
+        let rf = std.f64.sqrt(sf * inv).to_f32()
+        ef[b] = rf
+        el[b] = std.f64.sqrt(sl * inv).to_f32()
+        eh[b] = std.f64.sqrt(sh * inv).to_f32()
+        if rf > pk { pk = rf }
+    }
+    let inv_pk = 1.0 / pk
+    for b in 0..n_env {
+        ef[b] = sounds.clamp_f32(20.0 * sounds.fast_log2_pos(ef[b] * inv_pk) * 0.30103, FIT_ENV_FLOOR_DB, 0.0)
+        el[b] = sounds.clamp_f32(20.0 * sounds.fast_log2_pos(el[b] * inv_pk) * 0.30103, FIT_ENV_FLOOR_DB, 0.0)
+        eh[b] = sounds.clamp_f32(20.0 * sounds.fast_log2_pos(eh[b] * inv_pk) * 0.30103, FIT_ENV_FLOOR_DB, 0.0)
+    }
+    let p_end = if n_env > 18 { 18 } else { n_env } // 0.025..0.45 s
+    let p_slope = fm_slope_db_per_s(ef.view_of(), 1, p_end)
+    let a_end = if n_env > 2 { n_env - 1 } else { n_env }
+    let has_after = a_end >= 34 && ef[18] > -32.0 // >= 0.85 s and still cleanly above noise floor
+    let a_slope = if has_after { fm_slope_db_per_s(ef.view_of(), 18, a_end) } else { 0.0 }
+    (n_env, p_slope, a_slope, has_after)
+}
+
+priv fn fm_slope_db_per_s(env_db: [f32], b0: u64, b1: u64) -> f32 {
+    if b1 <= b0 + 2 { return 0.0 }
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxx: f64 = 0.0
+    let sxy: f64 = 0.0
+    let cnt: u64 = 0
+    for b in b0..b1 {
+        let y = env_db[b].to_f64()
+        // Stop regression once deep into the floor so tail silence doesn't flatten the slope.
+        if y > -42.0 {
+            let x = b.to_f64() * 0.025
+            sx = sx + x; sy = sy + y; sxx = sxx + x * x; sxy = sxy + x * y
+            cnt += 1
+        }
+    }
+    if cnt < 3 { return -60.0 }
+    let nf = cnt.to_f64()
+    let den = nf * sxx - sx * sx
+    if den.abs() < 1.0e-12 { return 0.0 }
+    sounds.clamp_f64((nf * sxy - sx * sy) / den, -160.0, 20.0).to_f32()
+}
+
+/// Parabolic log-magnitude peak interpolation around bin `k` of `mag` (16384-pt FFT).
+priv fn fm_find_peak_hz(mag: [f32], lo_hz: f64, hi_hz: f64) -> (f64, f32) {
+    let bin_hz = sounds.SR_F64 / FIT_PARTIAL_FFT_N.to_f64()
+    let max_b = FIT_PARTIAL_FFT_N / 2 - 1
+    let b0_raw = (lo_hz / bin_hz).to_u64()
+    let b1_raw = (hi_hz / bin_hz + 1.0).to_u64()
+    let b0 = if b0_raw < 1 { 1 } else if b0_raw > max_b { max_b } else { b0_raw }
+    let b1 = if b1_raw <= b0 { b0 + 1 } else if b1_raw > max_b { max_b } else { b1_raw }
+    let best_b = b0
+    let best_m: f32 = -1.0
+    for b in b0..=b1 {
+        if mag[b] > best_m { best_m = mag[b]; best_b = b }
+    }
+    if best_b == 0 || best_b >= max_b || !(best_m > 1.0e-9) {
+        return (best_b.to_f64() * bin_hz, 0.0)
+    }
+    let y0 = std.f64.ln((mag[best_b - 1] + 1.0e-12).to_f64())
+    let y1 = std.f64.ln((mag[best_b] + 1.0e-12).to_f64())
+    let y2 = std.f64.ln((mag[best_b + 1] + 1.0e-12).to_f64())
+    let den = y0 - 2.0 * y1 + y2
+    let delta = if den < -1.0e-9 { sounds.clamp_f64(0.5 * (y0 - y2) / den, -0.5, 0.5) } else { 0.0 }
+    ((best_b.to_f64() + delta) * bin_hz, best_m)
+}
+
+priv fn fm_fill_16k_mag(plan: sounds.FftPlan, mono: [f32], frames: u64, mut re: Vec<f32>, mut im: Vec<f32>, mut mag: Vec<f32>) {
+    let n = FIT_PARTIAL_FFT_N
+    // Start 20 ms after onset to avoid broadband hammer thump masking low partials.
+    let off: u64 = if frames > 4800 { 960 } else { 0 }
+    let avail = if frames > off { frames - off } else { 0 }
+    let take = if avail > n { n } else { avail }
+    for i in 0..take {
+        re[i] = mono[off + i] * plan.win[i]
+        im[i] = 0.0
+    }
+    for i in take..n {
+        re[i] = 0.0
+        im[i] = 0.0
+    }
+    plan.exec(mut re, mut im)
+    for b in 0..=(n / 2) {
+        let rv = re[b]
+        let iv = im[b]
+        mag[b] = std.f32.sqrt(rv * rv + iv * iv)
+    }
+}
+
+/// Estimates `(f0_hz, B)` from a 16384-pt spectrum via coarse-to-fine grid search over `log10(B)`
+/// for `StiffString`, or direct fundamental lookup for `Cantilever`.
+priv fn fm_estimate_f0_b(mag: [f32], midi: u8, mode: HarmonicMode) -> (f64, f64) {
+    let f_et = 440.0 * std.f64.pow(2.0, (midi.to_f64() - 69.0) / 12.0)
+    // Search +-65 cents around ET (covers Railsback stretch on A0 and C8).
+    let (f1, m1) = fm_find_peak_hz(mag, f_et * 0.962, f_et * 1.039)
+    let f0_init = if m1 > 1.0e-6 { f1 } else { f_et }
+    if mode is .Cantilever {
+        return (f0_init, 0.0)
+    }
+    // Coarse grid over log10(B) in [-5.2, -1.5] (6e-6 .. 0.032) maximizing summed partial log-energy.
+    // On very low bass notes (A0..C2), f1 can be weaker than f2/f3, so also refine f0 slightly.
+    let best_score: f64 = -1.0e18
+    let best_b: f64 = 0.0002
+    let best_f0: f64 = f0_init
+    let max_n: u64 = if f_et < 120.0 { 16 } else if f_et < 500.0 { 12 } else { 8 }
+    let g_pk: f32 = 1.0e-9
+    for b in 1..(FIT_PARTIAL_FFT_N / 2) {
+        if mag[b] > g_pk { g_pk = mag[b] }
+    }
+    let f0_base = if f_et < 90.0 || m1 < g_pk * 0.12 {
+        let (f2, m2) = fm_find_peak_hz(mag, f_et * 1.94, f_et * 2.06)
+        let (f3, m3) = fm_find_peak_hz(mag, f_et * 2.91, f_et * 3.09)
+        if m3 > m2 && m3 > m1 * 1.5 { f3 / 3.0 }
+        else if m2 > m1 { f2 * 0.5 }
+        else { f0_init }
+    } else {
+        f0_init
+    }
+    let bin_hz = sounds.SR_F64 / FIT_PARTIAL_FFT_N.to_f64()
+    for bi in 0..38 {
+        let lb = -5.2 + bi.to_f64() * 0.1
+        let bv = std.f64.pow(10.0, lb)
+        let f0_c = f0_base / std.f64.sqrt(1.0 + bv)
+        let sc: f64 = 0.0
+        for k in 1..=max_n {
+            let fk = sounds.inharmonic_hz(f0_c, k, bv)
+            if fk < 14000.0 {
+                let bk = (fk / bin_hz + 0.5).to_u64()
+                if bk >= 1 && bk + 1 < FIT_PARTIAL_FFT_N / 2 {
+                    let m = mag[bk]
+                    let ml = mag[bk - 1]
+                    let mr = mag[bk + 1]
+                    let mp = if ml > m { if ml > mr { ml } else { mr } } else { if m > mr { m } else { mr } }
+                    let rel = (mp / g_pk).to_f64()
+                    if rel > 0.004 {
+                        sc = sc + (std.f64.ln(rel) + 5.6)
+                    }
+                }
+            }
+        }
+        if sc > best_score {
+            best_score = sc
+            best_b = bv
+            best_f0 = f0_c
+        }
+    }
+    // Two-pass weighted least-squares refinement of (f0, B): (f_n/n)^2 = f0^2 + f0^2*B*n^2.
+    let cur_f0 = best_f0
+    let cur_b = best_b
+    for pass in 0..2 {
+        let sw: f64 = 0.0; let sx: f64 = 0.0; let sy: f64 = 0.0; let sxx: f64 = 0.0; let sxy: f64 = 0.0
+        let used: u64 = 0
+        let frac_tol = if pass == 0 { 0.010 } else { 0.006 }
+        let max_tol = f_et * 0.28
+        for k in 1..=max_n {
+            let pred = sounds.inharmonic_hz(cur_f0, k, cur_b)
+            if pred < 14000.0 {
+                let t0 = if pred * frac_tol > 4.5 { pred * frac_tol } else { 4.5 }
+                let tol = if t0 > max_tol && max_tol > 4.5 { max_tol } else { t0 }
+                let (pk_hz, pk_m) = fm_find_peak_hz(mag, pred - tol, pred + tol)
+                let rel = (pk_m / g_pk).to_f64()
+                let min_rel = if pass == 0 { 0.02 } else { 0.025 }
+                if rel > min_rel {
+                    let nf = k.to_f64()
+                    let x = nf * nf
+                    let ratio = pk_hz / nf
+                    let y = ratio * ratio
+                    let w = rel * (if k >= 2 { 1.0 } else { 0.35 })
+                    sw = sw + w; sx = sx + w * x; sy = sy + w * y
+                    sxx = sxx + w * x * x; sxy = sxy + w * x * y
+                    used += 1
+                }
+            }
+        }
+        if used >= 3 {
+            let den = sw * sxx - sx * sx
+            if den > 1.0e-9 {
+                let slope = (sw * sxy - sx * sy) / den
+                let inter = (sy - slope * sx) / sw
+                if inter > f_et * f_et * 0.90 && inter < f_et * f_et * 1.10 {
+                    cur_b = sounds.clamp_f64(slope / inter, 1.0e-6, 0.04)
+                    cur_f0 = std.f64.sqrt(inter)
+                }
+            }
+        }
+    }
+    (cur_f0, cur_b)
+}
+
+/// Builds a precomputed `RefClip` from a stereo `AudioBuffer`. Non-48 kHz inputs are resampled
+/// to `SampleRate.studio()` (48 kHz) via `sounds.resample_buffer`; 48 kHz inputs are used as-is.
+pub fn RefClip.from_buffer(
+    plans: FitPlans,
+    tag: str,
+    split: str,
+    midi: u8,
+    vel: f32,
+    is_stereo: bool,
+    mode: HarmonicMode,
+    buf: sounds.AudioBuffer,
+) -> RefClip {
+    if buf.sample_rate != 0u32 && buf.sample_rate != sounds.SR {
+        let rs = sounds.resample_buffer(buf, sounds.SampleRate.studio())
+        return RefClip.from_buffer(plans, tag, split, midi, vel, is_stereo, mode, rs)
+    }
+    let in_f = buf.frames()
+    let max_f = if in_f > 144000 { 144000 } else { in_f }
+    let scr = FitScratch.new(max_f)
+    let (raw_rms_db, sm, _, _) = fm_prepare_mono(buf.samples.view_of(), in_f, max_f, mut scr.mono)
+    let f_et = if midi > 0 { 440.0 * std.f64.pow(2.0, (midi.to_f64() - 69.0) / 12.0) } else { 400.0 }
+    let split_hz = sounds.clamp_f32((f_et * 3.5).to_f32(), 450.0, 5000.0)
+
+    // Trim long dead-silence tails on short treble notes (keep +0.45 s past last -42 dB frame).
+    let (n_env0, _, _, _) = fm_compute_envelopes(
+        scr.mono.view_of(), max_f, split_hz, mut scr.atk, mut scr.env_full, mut scr.env_lo, mut scr.env_hi,
+    )
+    let last_act: u64 = 0
+    for b in 0..n_env0 {
+        if scr.env_full[b] > -42.0 { last_act = b }
+    }
+    let want_f = (last_act + 19) * FIT_ENV_HOP
+    let min_f: u64 = if max_f < 16800 { max_f } else { 16800 } // 0.35 s min
+    let eval_f = if want_f < min_f { min_f } else if want_f > max_f { max_f } else { want_f }
+    // Re-normalize on the trimmed eval_f window so RMS matches cleanly.
+    let (_, sm2, _, _) = fm_prepare_mono(buf.samples.view_of(), in_f, eval_f, mut scr.mono)
+    let (n_env, p_slope, a_slope, has_after) = fm_compute_envelopes(
+        scr.mono.view_of(), eval_f, split_hz, mut scr.atk, mut scr.env_full, mut scr.env_lo, mut scr.env_hi,
+    )
+
+    let mv = scr.mono.view_of()
+    let s256 = fm_build_stft(plans.p256, mv, eval_f, fm_scale_hop(256, false), mut scr.re, mut scr.im)
+    let s512 = fm_build_stft(plans.p512, mv, eval_f, fm_scale_hop(512, false), mut scr.re, mut scr.im)
+    let s1024 = fm_build_stft(plans.p1024, mv, eval_f, fm_scale_hop(1024, false), mut scr.re, mut scr.im)
+    let s2048 = fm_build_stft(plans.p2048, mv, eval_f, fm_scale_hop(2048, false), mut scr.re, mut scr.im)
+    let s4096 = fm_build_stft(plans.p4096, mv, eval_f, fm_scale_hop(4096, false), mut scr.re, mut scr.im)
+
+    let erb_db: Vec<f32> = Vec.filled(s2048.n_frames * FIT_ERB_BANDS, -50.0)
+    let (erb_pk, cent_hz) = fm_compute_erb_and_centroid(plans, s2048, mut erb_db)
+
+    let partials: Vec<PartialPeak> = []
+    let f0_out: f32 = 0.0
+    let b_out: f32 = 0.0
+    if !(mode is .Unpitched) && midi > 0 && eval_f >= 2048 {
+        fm_fill_16k_mag(plans.p16k, mv, eval_f, mut scr.re, mut scr.im, mut scr.mag16k)
+        let (f0_e, b_e) = fm_estimate_f0_b(scr.mag16k.view_of(), midi, mode)
+        f0_out = f0_e.to_f32()
+        b_out = b_e.to_f32()
+        let max_k: u64 = if mode is .Cantilever { 8 } else { FIT_MAX_PARTIALS }
+        let raw_hz: [f64; 16] = [0.0; 16]
+        let raw_m: [f32; 16] = [0.0; 16]
+        let pk_m: f32 = 1.0e-9
+        for k in 1..=max_k {
+            let pred = if mode is .StiffString { sounds.inharmonic_hz(f0_e, k, b_e) } else { f0_e * k.to_f64() }
+            if pred < 14000.0 {
+                let tol = if pred * 0.014 > 9.0 { pred * 0.014 } else { 9.0 }
+                let (phz, pm) = fm_find_peak_hz(scr.mag16k.view_of(), pred - tol, pred + tol)
+                raw_hz[k - 1] = phz
+                raw_m[k - 1] = pm
+                if pm > pk_m { pk_m = pm }
+            }
+        }
+        for k in 1..=max_k {
+            let pm = raw_m[k - 1]
+            let rel = pm / pk_m
+            if rel > 0.008 { // above -42 dB of strongest partial
+                let rdb = (20.0 * std.f64.log10(rel.to_f64())).to_f32()
+                let w = sounds.clamp_f32((rdb + 44.0) / 44.0, 0.05, 1.0)
+                partials.push(PartialPeak { order: k.to_u32(), hz: raw_hz[k - 1].to_f32(), rel_db: rdb, weight: w })
+            }
+        }
+    }
+
+    let atk_db: Vec<f32> = Vec.with_capacity(FIT_ATK_BINS)
+    for i in 0..FIT_ATK_BINS { atk_db.push(scr.atk[i]) }
+    let ef_db: Vec<f32> = Vec.with_capacity(n_env)
+    let el_db: Vec<f32> = Vec.with_capacity(n_env)
+    let eh_db: Vec<f32> = Vec.with_capacity(n_env)
+    for i in 0..n_env {
+        ef_db.push(scr.env_full[i])
+        el_db.push(scr.env_lo[i])
+        eh_db.push(scr.env_hi[i])
+    }
+    let atk_sf = if s256.n_frames > 19 { 19 } else { s256.n_frames } // ~50 ms at hop=128
+    let erb_nf = s2048.n_frames
+    let sm_use = if eval_f == max_f { sm } else { sm2 }
+    RefClip {
+        tag: tag.clone(), split: split.clone(), midi, vel, is_stereo, mode
+        eval_frames: eval_f, raw_rms_db, side_mid_ratio: sm_use, centroid_hz: cent_hz
+        f0_hz: f0_out, b_inharm: b_out, partials
+        s256, s512, s1024, s2048, s4096
+        atk_stft_frames: atk_sf, erb_frames: erb_nf, erb_peak: erb_pk, erb_db
+        atk_db, env_full_db: ef_db, env_lo_db: el_db, env_hi_db: eh_db
+        prompt_slope: p_slope, after_slope: a_slope, has_after, split_hz
+    }
+}
+
+/// Scores interleaved stereo `syn_samples` (`syn_frames` frames) against `rc` with zero heap allocs.
+/// `fast = true` skips `N=512` and `N=1024` and uses stride 2 on tails for rapid inner-loop fitting;
+/// official evaluation MUST pass `fast = false`.
+@budget(max_heap_allocs: 0)
+pub fn score_clip(
+    plans: FitPlans,
+    rc: RefClip,
+    syn_samples: [f32],
+    syn_frames: u64,
+    fast: bool,
+    mut scr: FitScratch,
+) -> ClipScore {
+    let ef = rc.eval_frames
+    let (_, sm_syn, bad, silent) = fm_prepare_mono(syn_samples, syn_frames, ef, mut scr.mono)
+    if bad > 0 || silent {
+        return ClipScore {
+            total: 25.0, stft_sc: 2.0, stft_log: 6.0, erb_log: 5.0
+            partial_cents: 50.0, partial_db: 30.0, inharm_log_err: 2.0
+            b_ref: rc.b_inharm, b_syn: 0.0, f0_ref_hz: rc.f0_hz, f0_syn_hz: 0.0
+            attack_err: 5.0, decay_env_db: 30.0, prompt_slope_err: 60.0, after_slope_err: 30.0
+            centroid_ref_hz: rc.centroid_hz, centroid_syn_hz: 0.0, stereo_err: 1.0, nan_count: bad
+        }
+    }
+    let mv = scr.mono.view_of()
+    let stride: u64 = if fast { 2 } else { 1 }
+    let (sc256, lg256, atk_stft) = fm_compare_stft(plans.p256, rc.s256, mv, if fast { 3 } else { 1 }, rc.atk_stft_frames, mut scr.re, mut scr.im)
+    let (sc2048, lg2048, erb_log, cent_syn) = fm_compare_2048_erb(plans, rc, mv, stride, mut scr.re, mut scr.im)
+    let (sc4096, lg4096, _) = fm_compare_stft(plans.p4096, rc.s4096, mv, stride, 0, mut scr.re, mut scr.im)
+    let (stft_sc, stft_log) = if fast {
+        ((sc256 + sc2048 + sc4096) / 3.0, (lg256 + lg2048 + lg4096) / 3.0)
+    } else {
+        let (sc512, lg512, _) = fm_compare_stft(plans.p512, rc.s512, mv, 1, 0, mut scr.re, mut scr.im)
+        let (sc1024, lg1024, _) = fm_compare_stft(plans.p1024, rc.s1024, mv, 1, 0, mut scr.re, mut scr.im)
+        let mut_n: f32 = if rc.s4096.n_frames > 0 { 5.0 } else { 4.0 }
+        ((sc256 + sc512 + sc1024 + sc2048 + sc4096) / mut_n, (lg256 + lg512 + lg1024 + lg2048 + lg4096) / mut_n)
+    }
+
+    let (n_env, p_sl, a_sl, _) = fm_compute_envelopes(
+        mv, ef, rc.split_hz, mut scr.atk, mut scr.env_full, mut scr.env_lo, mut scr.env_hi,
+    )
+    let atk_env_sum: f64 = 0.0
+    for b in 0..FIT_ATK_BINS {
+        atk_env_sum = atk_env_sum + (scr.atk[b] - rc.atk_db[b]).abs().to_f64()
+    }
+    let atk_env = (atk_env_sum / (FIT_ATK_BINS.to_f64() * 10.0)).to_f32()
+    let attack_err = 0.5 * atk_env + 0.5 * atk_stft
+
+    let ne = if n_env < rc.env_full_db.len() { n_env } else { rc.env_full_db.len() }
+    let env_sum: f64 = 0.0
+    for b in 0..ne {
+        let df = (scr.env_full[b] - rc.env_full_db[b]).abs().to_f64()
+        let dl = (scr.env_lo[b] - rc.env_lo_db[b]).abs().to_f64()
+        let dh = (scr.env_hi[b] - rc.env_hi_db[b]).abs().to_f64()
+        env_sum = env_sum + 0.5 * df + 0.25 * dl + 0.25 * dh
+    }
+    let decay_env_db = if ne > 0 { (env_sum / ne.to_f64()).to_f32() } else { 0.0 }
+    let prompt_err = (p_sl - rc.prompt_slope).abs()
+    let after_err = if rc.has_after { (a_sl - rc.after_slope).abs() } else { 0.0 }
+
+    let p_cents: f32 = 0.0
+    let p_db: f32 = 0.0
+    let inh_err: f32 = 0.0
+    let b_syn: f32 = 0.0
+    let f0_syn: f32 = 0.0
+    if !(rc.mode is .Unpitched) && rc.partials.len() > 0 {
+        fm_fill_16k_mag(plans.p16k, mv, ef, mut scr.re, mut scr.im, mut scr.mag16k)
+        let (f0_s, b_s) = fm_estimate_f0_b(scr.mag16k.view_of(), rc.midi, rc.mode)
+        f0_syn = f0_s.to_f32()
+        b_syn = b_s.to_f32()
+        if rc.mode is .StiffString && rc.partials.len() >= 3 {
+            let lr = std.f64.log10(rc.b_inharm.to_f64() + 1.0e-6)
+            let ls = std.f64.log10(b_s + 1.0e-6)
+            inh_err = sounds.clamp_f64((ls - lr).abs(), 0.0, 3.0).to_f32()
+        }
+        // Find strongest matched partial on synth to compare relative partial amplitudes.
+        let syn_pk: f32 = 1.0e-9
+        let found_hz: [f64; 16] = [0.0; 16]
+        let found_m: [f32; 16] = [0.0; 16]
+        let np = rc.partials.len()
+        for i in 0..np {
+            let pp = rc.partials[i]
+            let rhz = pp.hz.to_f64()
+            // Search +-55 cents around reference partial (so mismatch caps at 50 cents).
+            let (shz, sm) = fm_find_peak_hz(scr.mag16k.view_of(), rhz * 0.9687, rhz * 1.0323)
+            found_hz[i] = shz
+            found_m[i] = sm
+            if sm > syn_pk { syn_pk = sm }
+        }
+        let cw_sum: f64 = 0.0
+        let dw_sum: f64 = 0.0
+        let w_sum: f64 = 0.0
+        for i in 0..np {
+            let pp = rc.partials[i]
+            let w = pp.weight.to_f64()
+            let rel = found_m[i] / syn_pk
+            let sdb = if rel > 0.001 { (20.0 * std.f64.log10(rel.to_f64())).to_f32() } else { -60.0 }
+            let cents = if rel > 0.003 {
+                sounds.clamp_f64((1200.0 * std.f64.log2(found_hz[i] / pp.hz.to_f64())).abs(), 0.0, 50.0)
+            } else {
+                50.0
+            }
+            cw_sum = cw_sum + w * cents
+            dw_sum = dw_sum + w * sounds.clamp_f32((sdb - pp.rel_db).abs(), 0.0, 36.0).to_f64()
+            w_sum = w_sum + w
+        }
+        if w_sum > 1.0e-9 {
+            p_cents = (cw_sum / w_sum).to_f32()
+            p_db = (dw_sum / w_sum).to_f32()
+        }
+    }
+
+    let stereo_err = if rc.is_stereo { (sm_syn - rc.side_mid_ratio).abs() } else { 0.0 }
+    let total = 1.0 * stft_sc
+        + 3.0 * stft_log
+        + 1.2 * erb_log
+        + 0.35 * (p_cents / 10.0)
+        + 0.25 * (p_db / 6.0)
+        + 0.30 * inh_err
+        + 0.45 * attack_err
+        + 0.40 * (decay_env_db / 6.0)
+        + 0.15 * sounds.clamp_f32(prompt_err / 15.0, 0.0, 3.0)
+        + 0.15 * sounds.clamp_f32(after_err / 8.0, 0.0, 3.0)
+        + 0.10 * stereo_err
+
+    ClipScore {
+        total, stft_sc, stft_log, erb_log
+        partial_cents: p_cents, partial_db: p_db, inharm_log_err: inh_err
+        b_ref: rc.b_inharm, b_syn, f0_ref_hz: rc.f0_hz, f0_syn_hz: f0_syn
+        attack_err, decay_env_db, prompt_slope_err: prompt_err, after_slope_err: after_err
+        centroid_ref_hz: rc.centroid_hz, centroid_syn_hz: cent_syn
+        stereo_err, nan_count: bad
+    }
+}
+
+/// Evaluates `inst` on every clip in `refs` (reusing `render_buf` and `scr`), returning the
+/// aggregate `DatasetScore` including `pp` vs. `ff` spectral-centroid brightness ratio error.
+pub fn score_dataset_with<I: sounds.KeyedInstrument>(
+    plans: FitPlans,
+    refs: [RefClip],
+    mut inst: I,
+    fast: bool,
+    seed: u64,
+    mut render_buf: Vec<f32>,
+    mut scr: FitScratch,
+) -> DatasetScore {
+    let n = refs.len()
+    if n == 0 {
+        return DatasetScore {
+            count: 0, total: 0.0, stft_sc: 0.0, stft_log: 0.0, erb_log: 0.0
+            partial_cents: 0.0, partial_db: 0.0, inharm_log_err: 0.0
+            attack_err: 0.0, decay_env_db: 0.0, prompt_slope_err: 0.0, after_slope_err: 0.0
+            stereo_err: 0.0, dyn_centroid_oct_err: 0.0, dyn_ratio_ref: 1.0, dyn_ratio_syn: 1.0
+            dyn_pairs: 0, nan_count: 0
+        }
+    }
+    let s_tot: f64 = 0.0; let s_sc: f64 = 0.0; let s_lg: f64 = 0.0; let s_er: f64 = 0.0
+    let s_pc: f64 = 0.0; let s_pd: f64 = 0.0; let s_in: f64 = 0.0; let s_at: f64 = 0.0
+    let s_de: f64 = 0.0; let s_ps: f64 = 0.0; let s_as: f64 = 0.0; let s_st: f64 = 0.0
+    let nans: u64 = 0
+    let lo_vel: [f32; 128] = [2.0; 128]
+    let hi_vel: [f32; 128] = [-1.0; 128]
+    let lo_cr: [f32; 128] = [0.0; 128]
+    let hi_cr: [f32; 128] = [0.0; 128]
+    let lo_cs: [f32; 128] = [0.0; 128]
+    let hi_cs: [f32; 128] = [0.0; 128]
+
+    for i in 0..n {
+        let rc = refs[i]
+        let rf = rc.eval_frames + 192 // small margin for onset alignment
+        let max_rf = render_buf.len() / 2
+        let use_f = if rf > max_rf { max_rf } else { rf }
+        sounds.render_single_note_into(mut inst, rc.midi, rc.vel, use_f + 64, use_f, seed ^ rc.midi.to_u64(), mut render_buf)
+        let cs = score_clip(plans, rc, render_buf.view_of(), use_f, fast, mut scr)
+        s_tot = s_tot + cs.total.to_f64()
+        s_sc = s_sc + cs.stft_sc.to_f64()
+        s_lg = s_lg + cs.stft_log.to_f64()
+        s_er = s_er + cs.erb_log.to_f64()
+        s_pc = s_pc + cs.partial_cents.to_f64()
+        s_pd = s_pd + cs.partial_db.to_f64()
+        s_in = s_in + cs.inharm_log_err.to_f64()
+        s_at = s_at + cs.attack_err.to_f64()
+        s_de = s_de + cs.decay_env_db.to_f64()
+        s_ps = s_ps + cs.prompt_slope_err.to_f64()
+        s_as = s_as + cs.after_slope_err.to_f64()
+        s_st = s_st + cs.stereo_err.to_f64()
+        nans += cs.nan_count
+        if rc.midi > 0 && rc.midi < 128 {
+            let m = rc.midi.to_u64()
+            if rc.vel < lo_vel[m] { lo_vel[m] = rc.vel; lo_cr[m] = cs.centroid_ref_hz; lo_cs[m] = cs.centroid_syn_hz }
+            if rc.vel > hi_vel[m] { hi_vel[m] = rc.vel; hi_cr[m] = cs.centroid_ref_hz; hi_cs[m] = cs.centroid_syn_hz }
+        }
+    }
+    let dyn_err_sum: f64 = 0.0
+    let lr_sum: f64 = 0.0
+    let ls_sum: f64 = 0.0
+    let pairs: u64 = 0
+    for m in 1..128 {
+        if hi_vel[m] - lo_vel[m] >= 0.25 && lo_cr[m] > 20.0 && hi_cr[m] > 20.0 {
+            let rr = (hi_cr[m] / lo_cr[m]).to_f64()
+            let rs = if lo_cs[m] > 20.0 && hi_cs[m] > 20.0 { (hi_cs[m] / lo_cs[m]).to_f64() } else { 1.0 }
+            let lrr = std.f64.log2(rr)
+            let lrs = std.f64.log2(rs)
+            dyn_err_sum = dyn_err_sum + (lrs - lrr).abs()
+            lr_sum = lr_sum + lrr
+            ls_sum = ls_sum + lrs
+            pairs += 1
+        }
+    }
+    let dyn_err = if pairs > 0 { (dyn_err_sum / pairs.to_f64()).to_f32() } else { 0.0 }
+    let dr_ref = if pairs > 0 { std.f64.pow(2.0, lr_sum / pairs.to_f64()).to_f32() } else { 1.0 }
+    let dr_syn = if pairs > 0 { std.f64.pow(2.0, ls_sum / pairs.to_f64()).to_f32() } else { 1.0 }
+    let inv = 1.0 / n.to_f64()
+    let mean_tot = (s_tot * inv).to_f32() + 0.50 * dyn_err
+    DatasetScore {
+        count: n, total: mean_tot
+        stft_sc: (s_sc * inv).to_f32(), stft_log: (s_lg * inv).to_f32(), erb_log: (s_er * inv).to_f32()
+        partial_cents: (s_pc * inv).to_f32(), partial_db: (s_pd * inv).to_f32()
+        inharm_log_err: (s_in * inv).to_f32(), attack_err: (s_at * inv).to_f32()
+        decay_env_db: (s_de * inv).to_f32(), prompt_slope_err: (s_ps * inv).to_f32()
+        after_slope_err: (s_as * inv).to_f32(), stereo_err: (s_st * inv).to_f32()
+        dyn_centroid_oct_err: dyn_err, dyn_ratio_ref: dr_ref, dyn_ratio_syn: dr_syn
+        dyn_pairs: pairs, nan_count: nans
+    }
+}
+
+pub fn DatasetScore.to_json(d: DatasetScore) -> str {
+    let s = "{"
+    s.push("\"count\":${d.count},")
+    s.push("\"total\":${sounds.fmt_fixed(d.total, 4u32)},")
+    s.push("\"stft_sc\":${sounds.fmt_fixed(d.stft_sc, 4u32)},")
+    s.push("\"stft_log\":${sounds.fmt_fixed(d.stft_log, 4u32)},")
+    s.push("\"erb_log\":${sounds.fmt_fixed(d.erb_log, 4u32)},")
+    s.push("\"partial_cents\":${sounds.fmt_fixed(d.partial_cents, 3u32)},")
+    s.push("\"partial_db\":${sounds.fmt_fixed(d.partial_db, 3u32)},")
+    s.push("\"inharm_log_err\":${sounds.fmt_fixed(d.inharm_log_err, 4u32)},")
+    s.push("\"attack_err\":${sounds.fmt_fixed(d.attack_err, 4u32)},")
+    s.push("\"decay_env_db\":${sounds.fmt_fixed(d.decay_env_db, 3u32)},")
+    s.push("\"prompt_slope_err\":${sounds.fmt_fixed(d.prompt_slope_err, 3u32)},")
+    s.push("\"after_slope_err\":${sounds.fmt_fixed(d.after_slope_err, 3u32)},")
+    s.push("\"stereo_err\":${sounds.fmt_fixed(d.stereo_err, 4u32)},")
+    s.push("\"dyn_centroid_oct_err\":${sounds.fmt_fixed(d.dyn_centroid_oct_err, 4u32)},")
+    s.push("\"dyn_ratio_ref\":${sounds.fmt_fixed(d.dyn_ratio_ref, 3u32)},")
+    s.push("\"dyn_ratio_syn\":${sounds.fmt_fixed(d.dyn_ratio_syn, 3u32)},")
+    s.push("\"dyn_pairs\":${d.dyn_pairs},")
+    s.push("\"nan_count\":${d.nan_count}}")
+    s
+}
+
+test "verify.fit_metrics: self-score is ~0, shifted/inharmonic note is penalized, zero-alloc" {
+    let plans = FitPlans.new()
+    let frames: u64 = 24000
+    let a = sounds.AudioBuffer.silent(sounds.SR, frames)
+    let b = sounds.AudioBuffer.silent(sounds.SR, frames)
+    let f0: f64 = 261.6256
+    let b_true: f64 = 0.0004
+    for i in 0..frames {
+        let t = i.to_f64() / sounds.SR_F64
+        let sa: f64 = 0.0
+        let sb: f64 = 0.0
+        for k in 1..=6 {
+            let amp = 0.25 / k.to_f64() * std.f64.exp(-t * (1.2 + 0.5 * k.to_f64()))
+            sa = sa + amp * std.f64.sin(std.f64.TAU * sounds.inharmonic_hz(f0, k, b_true) * t)
+            sb = sb + amp * std.f64.sin(std.f64.TAU * (f0 * k.to_f64()) * t)
+        }
+        a.samples[i * 2] = sa.to_f32(); a.samples[i * 2 + 1] = sa.to_f32()
+        b.samples[i * 2] = sb.to_f32(); b.samples[i * 2 + 1] = sb.to_f32()
+    }
+    let rc = RefClip.from_buffer(plans, "C4", "train", 60, 0.6, false, .StiffString, a)
+    assert (rc.b_inharm - 0.0004).abs() < 0.0001
+    let scr = FitScratch.new(frames)
+    let s_self = score_clip(plans, rc, a.samples.view_of(), frames, false, mut scr)
+    let a0 = std.perf.heap_allocs()
+    let s_harm = score_clip(plans, rc, b.samples.view_of(), frames, false, mut scr)
+    assert std.perf.heap_allocs() - a0 == 0
+    assert s_self.total < 0.02
+    assert s_harm.total > s_self.total + 0.3
+}
+
+test "verify.fit_metrics: RefClip.from_buffer resamples 44.1 kHz and 96 kHz inputs accurately" {
+    let plans = FitPlans.new()
+    let mk: fn(u32) -> sounds.AudioBuffer = { sr =>
+        let n = (0.5 * sr.to_f64()).to_u64()
+        let b = sounds.AudioBuffer.silent(sr, n)
+        for i in 0..n {
+            let t = i.to_f64() / sr.to_f64()
+            let env = std.f64.exp(-t * 2.0)
+            let v = (0.3 * env * (std.f64.sin(std.f64.TAU * 440.0 * t) + 0.4 * std.f64.sin(std.f64.TAU * 880.0 * t))).to_f32()
+            b.samples[i * 2] = v
+            b.samples[i * 2 + 1] = v
+        }
+        b
+    }
+    let b48 = mk(48000u32)
+    let b44 = mk(44100u32)
+    let b96 = mk(96000u32)
+    let rc48 = RefClip.from_buffer(plans, "A4_48", "train", 69, 0.6, false, .StiffString, b48)
+    let rc44 = RefClip.from_buffer(plans, "A4_44", "train", 69, 0.6, false, .StiffString, b44)
+    let rc96 = RefClip.from_buffer(plans, "A4_96", "train", 69, 0.6, false, .StiffString, b96)
+    assert (rc44.f0_hz - rc48.f0_hz).abs() < 1.0
+    assert (rc96.f0_hz - rc48.f0_hz).abs() < 1.0
+    let scr = FitScratch.new(b48.frames() + 256)
+    let s44 = score_clip(plans, rc44, b48.samples.view_of(), b48.frames(), false, mut scr)
+    let s96 = score_clip(plans, rc96, b48.samples.view_of(), b48.frames(), false, mut scr)
+    assert s44.total < 0.25 && s96.total < 0.25
+}

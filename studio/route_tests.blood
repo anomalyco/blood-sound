@@ -1,0 +1,617 @@
+/// Route dispatch, HTTP hardening, static/media headers, upload limits, blind A/B gating,
+/// durability ordering, missing-clean fallback, and bounded job-queue tests for `sounds_studio`.
+namespace sounds_studio
+
+priv fn st_rt_resp_hdr(resp: HpResponse, name: str) -> Option<str> {
+    for i in 0..resp.extra_headers.len() {
+        if std.text.eq_ignore_ascii_case(resp.extra_headers[i].name, name) {
+            return .Some(resp.extra_headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn st_rt_run_head(
+    cfg: HsConfig,
+    ctx: RoContext,
+    mut st: HsState,
+    raw: str,
+    ch: std.sync.Channel<JqJob>,
+    stats: view std.sync.Shared<std.sync.Mutex<JqStats>>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let inbox = std.bytes.Bytes.with_capacity(raw.len())
+    inbox.push_str(raw)
+    let hend = hp_find_head_end(inbox.view_of()) ?? raw.len()
+    let c = HsConn {
+        inbox,
+        outbox: std.bytes.Bytes.new(),
+    }
+    hs_on_head_complete(cfg, ctx, mut st, mut c, hend, 99, 1000, ch, stats)
+    if c.file_fd >= 0 { hs_close_file(c.file_fd); c.file_fd = -1 }
+    if c.upload_fd >= 0 { hs_cleanup_conn(mut st, mut c) }
+    c.outbox.into_str_lossy()
+}
+
+priv fn st_rt_req(raw: str) -> HttpRequest {
+    let .Ok(r) = st_parse_head(raw) else {
+        assert false
+        return HttpRequest { method: "GET", path: "/", query: [], headers: [], content_length: 0 }
+    }
+    r
+}
+
+test "studio.routes: mutating origin and Sec-Fetch-Site enforcement" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-rt-orig-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all("${root}/web") ?? ()
+        let allowed: Vec<str> = ["studio.example.test:8533"]
+        let cfg = HsConfig { data_dir: root.clone(), web_dir: "${root}/web", port: 8533u16, allow_hosts: allowed.clone() }
+        let ctx = RoContext { dirs: StudioDirs { data: root.clone() }, web_dir: "${root}/web", start_ns: 0 }
+        let st = HsState { conns: Map.new() }
+        let ch = std.sync.Channel.unbounded<JqJob>()
+        let stats = std.sync.Shared.new_mutex(JqStats {})
+
+        // Missing Origin / Sec-Fetch-Site / X-Sounds-Studio rejected on POST, DELETE, PUT, PATCH.
+        let r_post = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nContent-Length: 2\r\n\r\n{}", ch, stats)
+        assert r_post.starts_with("HTTP/1.1 403 ")
+        let r_del = st_rt_run_head(cfg, ctx, mut st, "DELETE /api/projects/p1/takes/t1 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n", ch, stats)
+        assert r_del.starts_with("HTTP/1.1 403 ")
+        let r_put = st_rt_run_head(cfg, ctx, mut st, "PUT /api/projects/p1 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n", ch, stats)
+        assert r_put.starts_with("HTTP/1.1 403 ")
+        let r_patch = st_rt_run_head(cfg, ctx, mut st, "PATCH /api/projects/p1 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n", ch, stats)
+        assert r_patch.starts_with("HTTP/1.1 403 ")
+
+        // Sec-Fetch-Site: none alone is not positive same-origin evidence.
+        let r_none = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nSec-Fetch-Site: none\r\nContent-Length: 2\r\n\r\n{}", ch, stats)
+        assert r_none.starts_with("HTTP/1.1 403 ")
+
+        // Cross-site Origin, cross-site Sec-Fetch-Site, and same-site Sec-Fetch-Site rejected even with X-Sounds-Studio: 1.
+        let r_bad_orig = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nOrigin: https://evil.example\r\nX-Sounds-Studio: 1\r\nContent-Length: 2\r\n\r\n{}", ch, stats)
+        assert r_bad_orig.starts_with("HTTP/1.1 403 ")
+        let r_xsite = st_rt_run_head(cfg, ctx, mut st, "DELETE /api/projects/p1/takes/t1 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nSec-Fetch-Site: cross-site\r\nX-Sounds-Studio: 1\r\n\r\n", ch, stats)
+        assert r_xsite.starts_with("HTTP/1.1 403 ")
+        let r_ssite = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nSec-Fetch-Site: same-site\r\nX-Sounds-Studio: 1\r\nContent-Length: 2\r\n\r\n{}", ch, stats)
+        assert r_ssite.starts_with("HTTP/1.1 403 ")
+
+        // Valid http://127.0.0.1, https://<allow-host>, http://<allow-host>, Sec-Fetch-Site: same-origin, and X-Sounds-Studio: 1 accepted.
+        let av = allowed.view_of()
+        assert host_allowed(st_rt_req("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nOrigin: http://127.0.0.1:8533\r\n\r\n"), 8533u16, av)
+        assert host_allowed(st_rt_req("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nOrigin: https://studio.example.test:8533\r\n\r\n"), 8533u16, av)
+        assert host_allowed(st_rt_req("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nOrigin: http://studio.example.test:8533\r\n\r\n"), 8533u16, av)
+        assert host_allowed(st_rt_req("DELETE /api/projects/p1/takes/t1 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nSec-Fetch-Site: same-origin\r\n\r\n"), 8533u16, av)
+        assert host_allowed(st_rt_req("POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nX-Sounds-Studio: 1\r\n\r\n"), 8533u16, av)
+
+        // Duplicate CSRF-evidence headers are rejected with 400 before routing.
+        let r_dup_o = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nOrigin: http://127.0.0.1:8533\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}", ch, stats)
+        assert r_dup_o.starts_with("HTTP/1.1 400 ")
+        let r_dup_s = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 2\r\n\r\n{}", ch, stats)
+        assert r_dup_s.starts_with("HTTP/1.1 400 ")
+        let r_dup_x = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nX-Sounds-Studio: 1\r\nX-Sounds-Studio: 0\r\nContent-Length: 2\r\n\r\n{}", ch, stats)
+        assert r_dup_x.starts_with("HTTP/1.1 400 ")
+
+        // End-to-end POST via hs_on_head_complete with valid Origin succeeds (201).
+        let body = "{\"title\":\"Demo\",\"id\":\"demo\"}"
+        let r_ok = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nOrigin: https://studio.example.test:8533\r\nContent-Length: ${body.len()}\r\n\r\n${body}", ch, stats)
+        assert r_ok.starts_with("HTTP/1.1 201 ")
+
+        ch.close()
+        stats.release_mutex()
+        ch.release()
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+test "studio.routes: dispatch, static CSP, HEAD, Range, ETag, and upload limits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-rt-http-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all("${root}/web/fonts") ?? ()
+        std.sys.Fs.make_dir_all("${root}/web/js") ?? ()
+        std.sys.Fs.make_dir_all("${root}/web/js/sub") ?? ()
+        let html = "<!doctype html><title>Studio</title>"
+        std.sys.write_text("${root}/web/index.html", html) ?? ()
+        std.sys.write_text("${root}/web/styles.css", "body{margin:0}") ?? ()
+        std.sys.write_text("${root}/web/js/app.js", "export const ok = true;") ?? ()
+        std.sys.write_text("${root}/web/js/.hidden.js", "secret") ?? ()
+        std.sys.write_text("${root}/web/js/sub/a.js", "nested") ?? ()
+        std.sys.write_text("${root}/web/js/note.txt", "plain") ?? ()
+        std.sys.write_text("${root}/outside.js", "outside") ?? ()
+        std.sys.write_text("${root}/web/fonts/openmono-cond-500.woff2", "wOF2") ?? ()
+        let dirs = StudioDirs { data: root.clone() }
+        let ctx = RoContext { dirs: dirs.clone(), web_dir: "${root}/web", start_ns: 0 }
+        let cfg = HsConfig { data_dir: root.clone(), web_dir: "${root}/web", port: 8533u16 }
+        let st = HsState { conns: Map.new() }
+        let ch = std.sync.Channel.unbounded<JqJob>()
+        let stats = std.sync.Shared.new_mutex(JqStats {})
+        let empty: [u8; 0] = []
+
+        // Static HTML serves strict CSP (no unsafe-inline); HEAD omits body while keeping Content-Length.
+        let s_get = ro_handle(ctx, st_rt_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert s_get.status == 200u16 && s_get.content_length == html.len()
+        assert s_get.content_type == "text/html; charset=utf-8"
+        let csp = st_rt_resp_hdr(s_get, "Content-Security-Policy") ?? ""
+        assert csp == HP_CSP && !csp.contains("unsafe-inline")
+        assert csp.contains("script-src 'self';") && csp.contains("style-src 'self';")
+        let s_head = ro_handle(ctx, st_rt_req("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert s_head.status == 200u16 && s_head.content_length == html.len() && (s_head.body is .Empty)
+        let c_ok = ro_handle(ctx, st_rt_req("GET /styles.css HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert c_ok.status == 200u16 && c_ok.content_type == "text/css; charset=utf-8"
+        let j_ok = ro_handle(ctx, st_rt_req("GET /js/app.js HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert j_ok.status == 200u16 && j_ok.content_type == "text/javascript; charset=utf-8"
+        let bad_js: Vec<str> = ["/js/missing.js", "/js/../index.html", "/js/..%2findex.html", "/js/.hidden.js", "/js/sub/a.js", "/js/a..b.js", "/js/note.txt"]
+        for bi in 0..bad_js.len() {
+            let jr = ro_handle(ctx, st_rt_req("GET ${bad_js[bi]} HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+            assert jr.status == 404u16
+        }
+        // Symlinks inside web/js (or a symlinked web/js directory) are rejected with 403.
+        let ln1 = std.sys.command("ln")
+        std.sys.arg(mut ln1, "-s")
+        std.sys.arg(mut ln1, "${root}/outside.js")
+        std.sys.arg(mut ln1, "${root}/web/js/escape.js")
+        let _ = std.sys.Process.run_status(ln1) catch { _ => { assert false; return } }
+        let j_sym = ro_handle(ctx, st_rt_req("GET /js/escape.js HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert j_sym.status == 403u16
+        std.sys.Fs.make_dir_all("${root}/web2") ?? ()
+        let ln2 = std.sys.command("ln")
+        std.sys.arg(mut ln2, "-s")
+        std.sys.arg(mut ln2, "${root}/web/js")
+        std.sys.arg(mut ln2, "${root}/web2/js")
+        let _ = std.sys.Process.run_status(ln2) catch { _ => { assert false; return } }
+        let ctx2 = RoContext { dirs: dirs.clone(), web_dir: "${root}/web2", start_ns: 0 }
+        let j_dsym = ro_handle(ctx2, st_rt_req("GET /js/app.js HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert j_dsym.status == 403u16
+        let f_ok = ro_handle(ctx, st_rt_req("GET /fonts/openmono-cond-500.woff2 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert f_ok.status == 200u16 && f_ok.content_type == "font/woff2"
+        let f_miss = ro_handle(ctx, st_rt_req("GET /fonts/missing.woff2 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert f_miss.status == 404u16
+        let f_trav = ro_handle(ctx, st_rt_req("GET /fonts/../index.html HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert f_trav.status == 404u16
+
+        // API dispatch basics.
+        assert ro_handle(ctx, st_rt_req("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+        assert ro_handle(ctx, st_rt_req("POST /api/health HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 405u16
+        assert ro_handle(ctx, st_rt_req("GET /api/catalog HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+        assert ro_handle(ctx, st_rt_req("GET /api/nope HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 404u16
+
+        let p = jb_create_project(dirs, JbCreateProject { title: "Song", id: "song-1" }) catch { _ => { assert false; return } }
+        let pdir = mi_project_dir(dirs, p.id)
+        std.sys.Fs.make_dir_all("${pdir}/takes/take-01") ?? ()
+        let wav_path = "${pdir}/takes/take-01/raw.wav"
+        st_make_tone_wav(wav_path, 48000u32, 480, 0.2)
+        let wav_len = (std.sys.Fs.lstat(wav_path) catch { _ => { assert false; return } }).len
+
+        assert ro_handle(ctx, st_rt_req("GET /api/projects/song-1 HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+        assert ro_handle(ctx, st_rt_req("GET /api/projects/song-1/rev HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+
+        // Media ETag / 304, HEAD, Range 206, Range 416, and forbidden project.json.
+        let m_get = ro_handle(ctx, st_rt_req("GET /media/song-1/takes/take-01/raw.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert m_get.status == 200u16 && m_get.content_length == wav_len
+        let .Some(etag) = st_rt_resp_hdr(m_get, "ETag") else { assert false; return }
+        let m_304 = ro_handle(ctx, st_rt_req("GET /media/song-1/takes/take-01/raw.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nIf-None-Match: ${etag}\r\n\r\n"), empty, ch, stats)
+        assert m_304.status == 304u16 && (m_304.body is .Empty)
+        let m_head = ro_handle(ctx, st_rt_req("HEAD /media/song-1/takes/take-01/raw.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert m_head.status == 200u16 && m_head.content_length == wav_len && (m_head.body is .Empty)
+        let m_206 = ro_handle(ctx, st_rt_req("GET /media/song-1/takes/take-01/raw.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nRange: bytes=0-99\r\n\r\n"), empty, ch, stats)
+        assert m_206.status == 206u16 && m_206.content_length == 100
+        assert (st_rt_resp_hdr(m_206, "Content-Range") ?? "") == "bytes 0-99/${wav_len}"
+        let m_416 = ro_handle(ctx, st_rt_req("GET /media/song-1/takes/take-01/raw.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nRange: bytes=999999-1000000\r\n\r\n"), empty, ch, stats)
+        assert m_416.status == 416u16
+        assert (st_rt_resp_hdr(m_416, "Content-Range") ?? "") == "bytes */${wav_len}"
+        let m_forb = ro_handle(ctx, st_rt_req("GET /media/song-1/project.json HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert m_forb.status == 403u16
+
+        // Upload & JSON size, Content-Type, Content-Length, and concurrency limits.
+        let r_411 = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects/song-1/takes HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nX-Sounds-Studio: 1\r\nContent-Type: audio/wav\r\n\r\n", ch, stats)
+        assert r_411.starts_with("HTTP/1.1 411 ")
+        let r_415 = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects/song-1/takes HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nX-Sounds-Studio: 1\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\n", ch, stats)
+        assert r_415.starts_with("HTTP/1.1 415 ")
+        let r_wav_big = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects/song-1/takes HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nX-Sounds-Studio: 1\r\nContent-Type: audio/wav\r\nContent-Length: ${HP_MAX_WAV + 1}\r\n\r\n", ch, stats)
+        assert r_wav_big.starts_with("HTTP/1.1 413 ")
+        let r_json_big = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nX-Sounds-Studio: 1\r\nContent-Length: ${HP_MAX_JSON + 1}\r\n\r\n", ch, stats)
+        assert r_json_big.starts_with("HTTP/1.1 413 ")
+        st.active_uploads = HS_MAX_UPLOADS
+        let r_up_503 = st_rt_run_head(cfg, ctx, mut st, "POST /api/projects/song-1/takes HTTP/1.1\r\nHost: 127.0.0.1:8533\r\nX-Sounds-Studio: 1\r\nContent-Type: audio/wav\r\nContent-Length: 100\r\n\r\n", ch, stats)
+        assert r_up_503.starts_with("HTTP/1.1 503 ") && r_up_503.contains("Retry-After: 2")
+
+        ch.close()
+        stats.release_mutex()
+        ch.release()
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+test "studio.routes: blind rx-ab reveal gating, stale removed cleanup, and vote rollback" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-rt-rx-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all("${root}/in") ?? ()
+        std.sys.Fs.make_dir_all("${root}/rx-ab/s1/removed") ?? ()
+        let stale = "${root}/rx-ab/s1/removed/stale-old.wav"
+        std.sys.write_text(stale, "stale") ?? ()
+        let w_raw = "${root}/in/raw.wav"
+        let w_rx = "${root}/in/rx.wav"
+        let w_soft = "${root}/in/soft.wav"
+        st_make_tone_wav(w_raw, 48000u32, 12000, 0.2)
+        st_make_tone_wav(w_rx, 48000u32, 12000, 0.22)
+        st_make_tone_wav(w_soft, 48000u32, 12000, 0.21)
+
+        let dirs = StudioDirs { data: root.clone() }
+        let man = rx_ab_init(dirs, RxInitReq {
+            set_id: "s1", label: "S1", raw_path: w_raw, rx_path: w_rx, rx_soft_path: w_soft,
+        }) catch { _ => { assert false; return } }
+        // Stale removed/ file cleared on init.
+        assert !(std.sys.Fs.exists(stale) ?? false)
+
+        let ctx = RoContext { dirs: dirs.clone(), web_dir: root.clone(), start_ns: 0 }
+        let ch = std.sync.Channel.unbounded<JqJob>()
+        let stats = std.sync.Shared.new_mutex(JqStats {})
+        let empty: [u8; 0] = []
+
+        // Before vote: diff.png and removed/ (including uppercase) are 403; blind clip is 200 without ETag.
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/s1/diff.png HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 403u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/s1/DIFF.PNG HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 403u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/s1/removed/blood_institute-clicks.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 403u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/s1/REMOVED/blood_institute-clicks.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 403u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/s1/${man.gen}/diff.png HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 403u16
+        let bclip = ro_handle(ctx, st_rt_req("GET /media/_rx-ab/s1/${man.clips[0].token}.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats)
+        assert bclip.status == 200u16 && st_rt_resp_hdr(bclip, "ETag").is_none()
+
+        // Vote via router unlocks diff.png and removed/.
+        let scores: Vec<RxAbScore> = []
+        for i in 0..man.clips.len() {
+            scores.push(RxAbScore { token: man.clips[i].token.clone(), score: 3u32 })
+        }
+        let vbody = std.bytes.of_str(std.json.encode(RxAbVote { set_id: "s1", round: 1u32, comment: "ok", scores }))
+        let vr = ro_handle(ctx, st_rt_req("POST /api/rx-ab/vote HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), vbody.view_of(), ch, stats)
+        assert vr.status == 200u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/s1/diff.png HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+        assert ro_handle(ctx, st_rt_req("GET /media/_rx-ab/s1/removed/blood_institute-clicks.wav HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), empty, ch, stats).status == 200u16
+
+        // Deterministic rollback check: pick a fixed seed and delete the LAST clip in staged
+        // new-token order so 4 real staged writes complete before the 5th read fails.
+        let v2 = rx_ab_view(dirs)
+        let r2_toks: Vec<str> = []
+        let r2_scores: Vec<RxAbScore> = []
+        for i in 0..5 {
+            let tk = v2.sets[0].clips[i].token.clone()
+            r2_toks.push(tk.clone())
+            r2_scores.push(RxAbScore { token: tk, score: 4u32 })
+        }
+        let vote_seed = 42u64
+        let planned_new = rx_fresh_tokens(5, r2_toks.view_of(), vote_seed)
+        let planned_order: Vec<u64> = [0, 1, 2, 3, 4]
+        planned_order.sort_by_key({ idx => planned_new[idx].clone() })
+        let victim_idx = planned_order[4]
+        let s1_dir = "${root}/rx-ab/s1"
+        let s1_gdir = rx_gen_dir(s1_dir, man.gen) catch { _ => { assert false; return } }
+        std.sys.Fs.remove("${s1_gdir}/${r2_toks[victim_idx]}.wav") ?? ()
+        let before_entries = st_rt_list_names(s1_gdir)
+        let before_man = std.sys.Fs.read("${s1_dir}/manifest.json") ?? []
+        let bad_vote: Result<RxAbReveal, StudioError> = try {
+            .Ok(rx_ab_vote_seeded(dirs, RxAbVote { set_id: "s1", round: 2u32, comment: "", scores: r2_scores }, .Some(vote_seed))?)
+        } catch { e => .Err(e) }
+        assert bad_vote is .Err(.WriteFailed(_))
+        let v2_after = rx_ab_view(dirs)
+        assert v2_after.sets[0].round == 2u32
+        assert st_rt_list_names(s1_gdir) == before_entries
+        assert (std.sys.Fs.read("${s1_dir}/manifest.json") ?? []) == before_man
+        assert st_rt_lock_is_free("${root}/rx-ab/.lock-s1")
+
+        ch.close()
+        stats.release_mutex()
+        ch.release()
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+test "studio.routes: words write ordering, run_sketch missing-clean fallback, and queue-full 503" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-rt-dur-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        let dirs = StudioDirs { data: root.clone() }
+        let p = jb_create_project(dirs, JbCreateProject { title: "Dur", id: "dur-1" }) catch { _ => { assert false; return } }
+        let pdir = mi_project_dir(dirs, p.id)
+        std.sys.Fs.make_dir_all("${pdir}/takes/take-01") ?? ()
+        let raw_rel = "takes/take-01/raw.wav"
+        st_make_syllables_wav("${pdir}/${raw_rel}", 48000u32)
+
+        // Take points to a non-existent clean WAV: helper and run_sketch must fall back to raw.wav.
+        let t0 = TakeMeta {
+            id: "take-01", name: "Voice", kind: "vocal", status: "ready",
+            raw: raw_rel.clone(), clean: "takes/take-01/clean/missing.wav",
+        }
+        let p1 = change_project(dirs, p.id, .PutTake(t0.clone())) catch { _ => { assert false; return } }
+        let (rel, used_clean) = jb_take_audio_rel(pdir, t0)
+        assert rel == raw_rel && !used_clean
+
+        // mp_set_take_words_at: if project.json commit is blocked by a directory, rev is not bumped
+        // and the newly staged immutable prosody sidecar is removed.
+        let p_block = "${pdir}/blocked-commit"
+        std.sys.Fs.make_dir_all(p_block) ?? ()
+        let rev_before = p1.rev
+        let take_entries_before = st_rt_list_names("${pdir}/takes/take-01")
+        let w_err: Result<(u64, TakeMeta), StudioError> = try {
+            .Ok(mp_set_take_words_at(dirs, JbItemRef { project_id: p.id.clone(), item_id: "take-01" }, "hello world", .AllowExtract, p_block)?)
+        } catch { e => .Err(e) }
+        assert w_err is .Err(_)
+        let p_after_err = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        assert p_after_err.rev == rev_before
+        assert st_rt_list_names("${pdir}/takes/take-01") == take_entries_before
+        std.sys.Fs.remove_tree(p_block) ?? ()
+
+        // run_sketch succeeds using raw.wav when mt.clean is missing on disk.
+        let idea = run_sketch(dirs, SketchJob {
+            project_id: p.id.clone(),
+            body: SketchBody { mood: "melody_double", melody_take: "take-01", seed: 1u32 },
+        }) catch { _ => { assert false; return } }
+        assert idea.status == "ready"
+
+        // Queue-full 503 across all bounded endpoints without bumping project.rev.
+        let ctx = RoContext { dirs: dirs.clone(), web_dir: root.clone(), start_ns: 0 }
+        let ch = std.sync.Channel.unbounded<JqJob>()
+        let stats = std.sync.Shared.new_mutex(JqStats { running: 1u32, waiting: JQ_MAX_WAITING })
+        let rev_q = (load_project(dirs, p.id) catch { _ => { assert false; return } }).rev
+        let sk_b = std.bytes.of_str("{\"mood\":\"intimate\"}")
+        let cl_b = std.bytes.of_str("{\"preset\":\"singing_clean\"}")
+        let md_b = std.bytes.of_str("{\"preset\":\"whisper\"}")
+        let an_b = std.bytes.of_str("{\"mode\":\"auto\"}")
+        let mt_b = std.bytes.of_str("{\"name\":\"tap\"}")
+        assert ro_handle(ctx, st_rt_req("POST /api/projects/dur-1/sketch HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), sk_b.view_of(), ch, stats).status == 503u16
+        assert ro_handle(ctx, st_rt_req("POST /api/projects/dur-1/takes/take-01/clean HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), cl_b.view_of(), ch, stats).status == 503u16
+        assert ro_handle(ctx, st_rt_req("POST /api/projects/dur-1/takes/take-01/mod HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), md_b.view_of(), ch, stats).status == 503u16
+        assert ro_handle(ctx, st_rt_req("POST /api/projects/dur-1/takes/take-01/analyze HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), an_b.view_of(), ch, stats).status == 503u16
+        assert ro_handle(ctx, st_rt_req("POST /api/projects/dur-1/takes/take-01/match HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), mt_b.view_of(), ch, stats).status == 503u16
+        assert (load_project(dirs, p.id) catch { _ => { assert false; return } }).rev == rev_q
+        assert jq_snapshot(stats).waiting == JQ_MAX_WAITING
+
+        // Failed validation releases the reserved bounded slot; valid request consumes it.
+        stats.with_mutex({ mut s => { s.waiting = JQ_MAX_WAITING - 1u32 } })
+        let bad_cl = std.bytes.of_str("{\"preset\":\"no_such_preset\"}")
+        assert ro_handle(ctx, st_rt_req("POST /api/projects/dur-1/takes/take-01/clean HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), bad_cl.view_of(), ch, stats).status == 400u16
+        assert jq_snapshot(stats).waiting == JQ_MAX_WAITING - 1u32
+        assert ro_handle(ctx, st_rt_req("POST /api/projects/dur-1/takes/take-01/clean HTTP/1.1\r\nHost: 127.0.0.1:8533\r\n\r\n"), cl_b.view_of(), ch, stats).status == 202u16
+        assert jq_snapshot(stats).waiting == JQ_MAX_WAITING
+
+        ch.close()
+        stats.release_mutex()
+        ch.release()
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+priv fn st_rt_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let out: Vec<str> = []
+    for i in 0..entries.len() { out.push(entries[i].name.clone()) }
+    out.sort()
+    out
+}
+
+priv fn st_rt_lock_is_free(lock_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let r: Result<(), StudioError> = try {
+        let l = mi_lock_dir_for(lock_path, 0u64)?
+        mi_unlock_dir(move l)
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    r is .Ok(())
+}
+
+priv fn st_rt_snapshot_walk(base: str, prefix: str, mut out: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } {
+    let dir = if prefix.is_empty() { base.clone() } else { "${base}/${prefix}" }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for i in 0..entries.len() { names.push(entries[i].name.clone()) }
+    names.sort()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let rel = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+        let abs = "${base}/${rel}"
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs)?) } catch { std.sys.IoError { .. } => .None }
+        let is_dir = match st_opt {
+            .Some(st) => st.kind == .Dir,
+            .None => false,
+        }
+        if is_dir {
+            out.push(("${rel}/", []))
+            st_rt_snapshot_walk(base, rel, mut out)
+        } else {
+            out.push((rel, std.sys.Fs.read(abs) ?? []))
+        }
+    }
+}
+
+priv fn st_rt_snapshot_set(sdir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Vec<u8>)> = []
+    st_rt_snapshot_walk(sdir, "", mut out)
+    out
+}
+
+test "studio.routes: rx_ab_init atomic reinit preserves prior set on failure and cleans old files" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-rt-rxre-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all("${root}/in") ?? ()
+        let w_raw = "${root}/in/raw.wav"
+        let w_rx = "${root}/in/rx.wav"
+        let w_soft = "${root}/in/soft.wav"
+        let w_clk = "${root}/in/clicks.wav"
+        st_make_tone_wav(w_raw, 48000u32, 12000, 0.2)
+        st_make_tone_wav(w_rx, 48000u32, 12000, 0.22)
+        st_make_tone_wav(w_soft, 48000u32, 12000, 0.21)
+        st_make_tone_wav(w_clk, 48000u32, 12000, 0.05)
+
+        let dirs = StudioDirs { data: root.clone() }
+        let m1 = rx_ab_init(dirs, RxInitReq {
+            set_id: "s1", label: "Gen1", raw_path: w_raw.clone(), rx_path: w_rx.clone(),
+            rx_soft_path: w_soft.clone(), rx_clicks_path: w_clk.clone(),
+        }) catch { _ => { assert false; return } }
+        let scores: Vec<RxAbScore> = []
+        for i in 0..m1.clips.len() {
+            scores.push(RxAbScore { token: m1.clips[i].token.clone(), score: 4u32 })
+        }
+        let _ = rx_ab_vote(dirs, RxAbVote { set_id: "s1", round: 1u32, comment: "keep", scores }) catch {
+            _ => { assert false; return }
+        }
+        let sdir = "${root}/rx-ab/s1"
+        let snap = st_rt_snapshot_set(sdir)
+        let man_before = rx_load_manifest(dirs, "s1") catch { _ => { assert false; return } }
+        assert man_before.round == 2u32 && man_before.gen.starts_with("g-")
+        let g1_dir = rx_gen_dir(sdir, man_before.gen) catch { _ => { assert false; return } }
+        assert std.sys.Fs.exists("${g1_dir}/removed/rx_institute-clicks.wav") ?? false
+        let lock_s1 = "${root}/rx-ab/.lock-s1"
+
+        // 1. Retry same ID with invalid optional rx_clicks_path: every prior file byte-identical.
+        let bad_opt: Result<RxAbManifest, StudioError> = try {
+            .Ok(rx_ab_init(dirs, RxInitReq {
+                set_id: "s1", label: "BadOpt", raw_path: w_raw.clone(), rx_path: w_rx.clone(),
+                rx_soft_path: w_soft.clone(), rx_clicks_path: "${root}/in/missing-clicks.wav",
+            })?)
+        } catch { e => .Err(e) }
+        assert bad_opt is .Err(.BadAudio(_))
+        assert st_rt_snapshot_set(sdir) == snap
+        assert st_rt_list_names("${root}/rx-ab") == [".lock-s1", "s1"]
+        assert st_rt_lock_is_free(lock_s1)
+
+        // 2. Retry with injected late manifest write failure (target is an existing directory):
+        //    newly staged g-<nonce> dir is removed and prior set is byte-identical.
+        let blocked_man = "${root}/blocked-manifest"
+        std.sys.Fs.make_dir_all(blocked_man) ?? ()
+        let bad_late: Result<RxAbManifest, StudioError> = try {
+            .Ok(rx_ab_init_with_manifest(dirs, RxInitReq {
+                set_id: "s1", label: "BadLate", raw_path: w_raw.clone(), rx_path: w_rx.clone(),
+                rx_soft_path: w_soft.clone(),
+            }, blocked_man)?)
+        } catch { e => .Err(e) }
+        assert bad_late is .Err(.WriteFailed(_))
+        assert st_rt_snapshot_set(sdir) == snap
+        assert st_rt_list_names("${root}/rx-ab") == [".lock-s1", "s1"]
+        assert st_rt_lock_is_free(lock_s1)
+
+        // 3. Manifest write colliding with existing generation directory inside sdir also cleans up.
+        let bad_collide: Result<RxAbManifest, StudioError> = try {
+            .Ok(rx_ab_init_with_manifest(dirs, RxInitReq {
+                set_id: "s1", label: "BadCollide", raw_path: w_raw.clone(), rx_path: w_rx.clone(),
+                rx_soft_path: w_soft.clone(),
+            }, g1_dir)?)
+        } catch { e => .Err(e) }
+        assert bad_collide is .Err(.WriteFailed(_))
+        assert st_rt_snapshot_set(sdir) == snap
+        assert st_rt_list_names("${root}/rx-ab") == [".lock-s1", "s1"]
+        assert st_rt_lock_is_free(lock_s1)
+
+        // 4. Successful reinit (without optional clicks) leaves ONLY manifest.json and the new
+        //    generation dir, excludes prior tokens, and cleans any legacy stale stage dir.
+        std.sys.Fs.make_dir_all("${root}/rx-ab/.s1.stage-stale") ?? ()
+        let m2 = rx_ab_init(dirs, RxInitReq {
+            set_id: "s1", label: "Gen2", raw_path: w_raw, rx_path: w_rx, rx_soft_path: w_soft,
+        }) catch { _ => { assert false; return } }
+        assert m2.round == 1u32 && m2.label == "Gen2" && m2.votes.is_empty()
+        assert m2.gen.starts_with("g-") && m2.gen != man_before.gen
+        for i in 0..m2.clips.len() {
+            for j in 0..man_before.clips.len() {
+                assert m2.clips[i].token != man_before.clips[j].token
+            }
+        }
+        let expect_sdir: Vec<str> = [m2.gen.clone(), "manifest.json"]
+        expect_sdir.sort()
+        assert st_rt_list_names(sdir) == expect_sdir
+        let g2_dir = rx_gen_dir(sdir, m2.gen) catch { _ => { assert false; return } }
+        let expect_top: Vec<str> = ["diff.png", "removed"]
+        for i in 0..m2.clips.len() { expect_top.push("${m2.clips[i].token}.wav") }
+        expect_top.sort()
+        assert st_rt_list_names(g2_dir) == expect_top
+        let expect_rem: Vec<str> = []
+        for i in 0..m2.removed.len() {
+            let f = m2.removed[i].file.clone()
+            let kv = f.split_once("/") catch { std.NotFound {} => std.text.Pair { before: "", after: f } }
+            expect_rem.push(kv.after)
+        }
+        expect_rem.sort()
+        assert st_rt_list_names("${g2_dir}/removed") == expect_rem
+        assert !(std.sys.Fs.exists("${g2_dir}/removed/rx_institute-clicks.wav") ?? false)
+        assert st_rt_list_names("${root}/rx-ab") == [".lock-s1", "s1"]
+        let view = rx_ab_view(dirs)
+        assert view.sets.len() == 1 && view.sets[0].id == "s1" && view.sets[0].round == 1u32
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}
+
+test "studio.routes: coordinated transcript and prosody publication and rollback" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.temp_dir()}/sounds-studio-rt-pros-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.remove_tree(root) ?? ()
+        let dirs = StudioDirs { data: root.clone() }
+        let p = jb_create_project(dirs, JbCreateProject { title: "Pros", id: "pros-1" }) catch { _ => { assert false; return } }
+        let pdir = mi_project_dir(dirs, p.id)
+        std.sys.Fs.make_dir_all("${pdir}/takes/take-01") ?? ()
+        let raw_rel = "takes/take-01/raw.wav"
+        st_make_syllables_wav("${pdir}/${raw_rel}", 48000u32)
+        let t0 = TakeMeta { id: "take-01", name: "Voice", kind: "vocal", status: "ready", raw: raw_rel }
+        let _ = change_project(dirs, p.id, .PutTake(t0)) catch { _ => { assert false; return } }
+        let tref = JbItemRef { project_id: p.id.clone(), item_id: "take-01" }
+        let pj_abs = mi_project_json_path(dirs, p.id)
+        let tdir = "${pdir}/takes/take-01"
+
+        // 1. Sequential independent edits (CLI AllowExtract, HTTP CachedOnly, and run_analyze)
+        //    publish distinct immutable sidecars, retire the prior one, and keep project.json in sync.
+        let (rev1, t1) = mp_set_take_words(dirs, tref, "the bright drum") catch { _ => { assert false; return } }
+        let .Some(pf1) = mp_load_prosody_file("${pdir}/${t1.prosody}") else { assert false; return }
+        assert t1.transcript == pf1.transcript && pf1.words.len() == 3
+
+        let (rev2, t2) = mp_set_take_words_mode(dirs, tref, "soft warm rain falls", .CachedOnly) catch { _ => { assert false; return } }
+        assert rev2 > rev1 && t2.prosody != t1.prosody
+        assert !(std.sys.Fs.exists("${pdir}/${t1.prosody}") ?? true)
+        let .Some(pf2) = mp_load_prosody_file("${pdir}/${t2.prosody}") else { assert false; return }
+        assert t2.transcript == pf2.transcript && pf2.words.len() == 4
+
+        let _ = run_analyze(dirs, AnalyzeJob { project_id: p.id.clone(), take_id: "take-01", body: AnalyzeBody { mode: "auto" } }) catch {
+            _ => { assert false; return }
+        }
+        let pa = load_project(dirs, p.id) catch { _ => { assert false; return } }
+        let p_abs = "${pdir}/${pa.takes[0].prosody}"
+        assert pa.takes[0].prosody != t2.prosody
+        assert !(std.sys.Fs.exists("${pdir}/${t2.prosody}") ?? true)
+        let .Some(pfa) = mp_load_prosody_file(p_abs) else { assert false; return }
+        assert pa.takes[0].transcript == t2.transcript && pfa.transcript == t2.transcript
+
+        // 2. Failed project.json write removes only the newly staged sidecar and leaves
+        //    project.json, the live prosody file, and the take dir listing untouched.
+        let pj_before = std.sys.Fs.read(pj_abs) ?? []
+        let pr_before = std.sys.Fs.read(p_abs) ?? []
+        let td_before = st_rt_list_names(tdir)
+        let bad_commit_dir = "${pdir}/blocked-project-json"
+        std.sys.Fs.make_dir_all(bad_commit_dir) ?? ()
+        let fail_commit: Result<(u64, TakeMeta), StudioError> = try {
+            .Ok(mp_set_take_words_at(dirs, tref, "never committed words", .CachedOnly, bad_commit_dir)?)
+        } catch { e => .Err(e) }
+        assert fail_commit is .Err(.WriteFailed(_))
+        assert (std.sys.Fs.read(pj_abs) ?? []) == pj_before
+        assert (std.sys.Fs.read(p_abs) ?? []) == pr_before
+        assert st_rt_list_names(tdir) == td_before
+        assert st_rt_lock_is_free("${pdir}/.lock")
+
+        // 3. Non-NotFound read error on existing prosody sidecar (directory with sentinel inside)
+        //    fails with WriteFailed in both modes without deleting or clobbering it.
+        std.sys.Fs.remove(p_abs) ?? ()
+        std.sys.Fs.make_dir_all(p_abs) ?? ()
+        let sentinel = "${p_abs}/keep.txt"
+        std.sys.write_text(sentinel, "keep") ?? ()
+        let err_cached: Result<(u64, TakeMeta), StudioError> = try {
+            .Ok(mp_set_take_words_mode(dirs, tref, "should fail", .CachedOnly)?)
+        } catch { e => .Err(e) }
+        assert err_cached is .Err(.WriteFailed(_))
+        let err_extract: Result<(u64, TakeMeta), StudioError> = try {
+            .Ok(mp_set_take_words_mode(dirs, tref, "should fail", .AllowExtract)?)
+        } catch { e => .Err(e) }
+        assert err_extract is .Err(.WriteFailed(_))
+        assert (std.sys.Fs.read_text(sentinel) ?? "") == "keep"
+        assert (std.sys.Fs.read(pj_abs) ?? []) == pj_before
+        assert st_rt_lock_is_free("${pdir}/.lock")
+
+        std.sys.Fs.remove_tree(root) ?? ()
+    }
+}

@@ -1,0 +1,175 @@
+/// Non-blocking `std.sys.Net` + `std.sys.Poll` HTTP/1.1 server on `127.0.0.1:<port>`.
+/// One request per connection (`Connection: close`), up to 32 open connections and 2 active WAV
+/// uploads, 10 s header deadline, 30 s body/response idle timeout, 64 KiB file streaming,
+/// `Expect: 100-continue`, and early-refusal drain (250 ms / 1 MiB).
+namespace sounds_studio
+
+priv const HS_LISTENER_TOK: u64 = 9_223_372_036_854_775_808u64
+priv const HS_MAX_CONNS: u64 = 32
+priv const HS_MAX_UPLOADS: u32 = 2u32
+priv const HS_HEAD_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const HS_IDLE_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const HS_DRAIN_TIMEOUT_NS: u64 = 250_000_000u64
+priv const HS_DRAIN_MAX_BYTES: u64 = 1_048_576u64
+priv const HS_CHUNK: u64 = 65_536u64
+priv const HS_MAX_CHUNKS_PER_TURN: u64 = 4
+
+/// Server configuration passed to `hs_serve`.
+priv struct HsConfig {
+    data_dir: str
+    web_dir: str
+    port: u16 = 8533u16
+    allow_hosts: Vec<str> = []
+    asr: AsrConfig = AsrConfig {}
+}
+
+@derive(Copy, Eq)
+priv enum HsPhase {
+    ReadHead
+    SendContinue
+    ReadBody
+    ReadUpload
+    SendResp
+    Drain
+}
+
+@derive(Copy, Eq)
+priv enum HsStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv struct HsConn {
+    phase: HsPhase = .ReadHead
+    accepted_ns: u64 = 0
+    last_ns: u64 = 0
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    req: Option<HttpRequest> = .None
+    is_upload: bool = false
+    upload_fd: i32 = -1
+    upload_path: str = ""
+    upload_got: u64 = 0
+    upload_want: u64 = 0
+    file_fd: i32 = -1
+    file_off: u64 = 0
+    file_rem: u64 = 0
+    drain_after: bool = false
+    drain_start_ns: u64 = 0
+    drained: u64 = 0
+}
+
+priv struct HsState {
+    conns: Map<i32, HsConn>
+    active_uploads: u32 = 0u32
+    upload_seq: u64 = 0
+    listener_armed: bool = false
+}
+
+priv fn hs_step_of(err: std.sys.IoError) -> HsStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn hs_watch_tok(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn hs_watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    hs_watch_tok(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn hs_close_sock(fd: i32) needs { std.sys.Net, std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn hs_close_file(raw: i32) needs { std.sys.Fs, std.os.Libc } {
+    if raw >= 0 {
+        let f = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move f)
+    }
+}
+
+priv fn hs_recv(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> HsStep needs { std.sys.Net, std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let got: HsStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max_bytes)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => hs_step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn hs_send(fd: i32, tx: std.bytes.Bytes, from: u64) -> HsStep needs { std.sys.Net, std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let put: HsStep = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => hs_step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn hs_write_file_chunk(raw_fd: i32, bytes: [u8]) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if bytes.len() == 0 { return true }
+    let f = std.os.from_raw(raw_fd)
+    let ok = try {
+        std.sys.Fs.write_all(f, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn hs_read_file_chunk(raw_fd: i32, off: u64, want: u64, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs, std.os.Libc } {
+    let f = std.os.from_raw(raw_fd)
+    let got: Option<u64> = try {
+        .Some(std.sys.Fs.read_at(f, off, want, mut into)?)
+    } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn hs_cleanup_conn(mut st: HsState, mut c: HsConn) needs { std.sys.Fs, std.os.Libc } {
+    if c.upload_fd >= 0 {
+        hs_close_file(c.upload_fd)
+        c.upload_fd = -1
+    }
+    if !c.upload_path.is_empty() {
+        std.sys.Fs.remove(c.upload_path) ?? ()
+        c.upload_path = ""
+    }
+    if c.is_upload {
+        if st.active_uploads > 0u32 { st.active_uploads = st.active_uploads - 1u32 }
+        c.is_upload = false
+    }
+    if c.file_fd >= 0 {
+        hs_close_file(c.file_fd)
+        c.file_fd = -1
+    }
+}
+
+priv fn hs_drop_conn(mut st: HsState, mut poll: std.sys.Poller, fd: i32, move c: HsConn) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let cc = move c
+    hs_cleanup_conn(mut st, mut cc)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    hs_close_sock(fd)
+}

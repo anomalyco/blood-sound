@@ -1,0 +1,314 @@
+/// Bridge from the `Score` DSL to composable physical-modeling `Patch` instruments (`Engine` / `Stream`).
+/// Tracks are stored on `Score`, deep-cloned per bounce so `bounce`, `bounce_raw`, and `bounce_loop`
+/// remain repeatable and deterministic, and mixed pre-master into `render_studio_frames`.
+namespace sounds
+
+priv const SP_CHUNK: u64 = 512
+priv const SP_SEED_BASE: u64 = 20261226
+priv const SP_SEED_TRACK: u32 = 91u32
+
+/// Placement, trim, stereo balance, and deterministic seed for a `Score` patch track.
+@derive(Copy, Eq, Show)
+pub struct PlaySpec {
+    /// Track start offset in seconds (`<= 0` or non-finite clamps to `0.0`).
+    pub at_s: f64 = 0.0
+    /// Linear output trim in decibels applied before summing into the pre-master mix.
+    pub gain_db: f32 = 0.0
+    /// Stereo balance in `[-1.0, 1.0]` (`0.0` leaves both channels at exact unity `1.0`).
+    pub pan: f32 = 0.0
+    /// Explicit stream seed (`0` derives a deterministic seed from the track index).
+    pub seed: u64 = 0
+}
+
+/// One scheduled composable `Patch` performance attached to a `Score`.
+priv struct PatchTrack {
+    pub patch: Patch
+    pub timeline: Timeline
+    pub spec: PlaySpec = PlaySpec {}
+}
+
+/// Schedules a composable `Patch` playing `tl` from `t = 0.0 s` at unity gain and center balance.
+pub fn Score.play(mut sc: Score, move patch: Patch, move tl: Timeline) {
+    sc.play_with(move patch, move tl, PlaySpec {})
+}
+
+/// Schedules a composable `Patch` playing `tl` with explicit `PlaySpec` placement, gain, pan, and seed.
+pub fn Score.play_with(mut sc: Score, move patch: Patch, move tl: Timeline, spec: PlaySpec) {
+    sc.patches.push(PatchTrack { patch: move patch, timeline: move tl, spec })
+}
+
+/// Schedules a composable `Patch` playing `tl` starting on 1-based `bar` (matching `Score.drums`).
+pub fn Score.play_bar(mut sc: Score, move patch: Patch, move tl: Timeline, bar: u32, gain_db: f32) {
+    let at_ns = if bar > 1u32 { sc.groove.grid.bars_ns(bar - 1u32) } else { 0 }
+    let at_s = smx_ns_to_sec(at_ns)
+    sc.play_with(move patch, move tl, PlaySpec { at_s, gain_db })
+}
+
+/// Returns the number of composable `Patch` tracks attached to `sc`.
+@inline
+pub fn Score.patch_count(sc: Score) -> u64 {
+    sc.patches.len()
+}
+
+priv fn sp_clone_mode_table(t: ModeTable) -> ModeTable {
+    let built = ModeTable.from_modes(t.base_hz(), t.material(), t.modes_view()) catch {
+        ModeError { .. } => ModeTable.empty_unit()
+    }
+    built.with_mass(t.mass_kg())
+}
+
+priv fn sp_clone_body(b: BodySpec) -> BodySpec {
+    BodySpec {
+        table: sp_clone_mode_table(b.table)
+        direct: b.direct
+        body_gain: b.body_gain
+        strings: b.strings
+        early: b.early
+        mics: b.mics
+        enabled: b.enabled
+    }
+}
+
+priv fn sp_clone_chain(c: ChainSpec) -> ChainSpec {
+    let out = ChainSpec.new()
+    let sv = c.stages.view_of()
+    for i in 0..sv.len() {
+        out.stages.push(StageSpec {
+            name: sv[i].name.clone()
+            fx: sv[i].fx
+            mix: sv[i].mix
+            law: sv[i].law
+            bypass: sv[i].bypass
+        })
+    }
+    out
+}
+
+priv fn sp_clone_patch(p: Patch) -> Patch {
+    Patch {
+        name: p.name.clone()
+        class_key: p.class_key.clone()
+        exciter: p.exciter
+        resonator: p.resonator.clone_spec()
+        pickup: p.pickup
+        body: sp_clone_body(p.body)
+        plan: p.plan
+        steal: p.steal
+        chain: sp_clone_chain(p.chain)
+        gain_db: p.gain_db
+        tuning_hz: p.tuning_hz
+        var_cents: p.var_cents
+        var_db: p.var_db
+        undamped_from: p.undamped_from
+        lift_hz: p.lift_hz
+        routes: p.routes.clone()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_render_track_into(
+    mut stream: Stream<Engine>,
+    events: [Event],
+    mut l_buf: Vec<f32>,
+    mut r_buf: Vec<f32>,
+    mut samples: Vec<f32>,
+    start_frame: u64,
+    rem_frames: u64,
+    gl: f32,
+    gr: f32,
+) {
+    let cursor: u64 = 0
+    let pos: u64 = 0
+    while pos < rem_frames {
+        let left = rem_frames - pos
+        let take = if left > SP_CHUNK { SP_CHUNK } else { left }
+        let lv = l_buf.items.slice_mut(0, take)
+        let rv = r_buf.items.slice_mut(0, take)
+        stream.process_from(events, mut cursor, mut lv, mut rv)
+        smx_sum_planar_into(mut samples, start_frame + pos, l_buf.view_of(), r_buf.view_of(), take, gl, gr)
+        pos += take
+    }
+}
+
+/// Renders and additively mixes all `sc.patches` tracks into interleaved stereo `raw`.
+/// Returns immediately with zero allocations when `sc.patches` is empty.
+priv fn sp_mix_patch_tracks(sc: Score, mut raw: AudioBuffer, total_frames: u64) {
+    if sc.patches.is_empty() || total_frames == 0 { return }
+    let rate = voice_rate(raw)
+    let dst_frames = std.num.min(total_frames, raw.frames())
+    if dst_frames == 0 { return }
+    let bpm = sc.groove.grid.bpm.to_f32()
+    let l_buf: Vec<f32> = Vec.filled(SP_CHUNK, 0.0)
+    let r_buf: Vec<f32> = Vec.filled(SP_CHUNK, 0.0)
+    let tracks = sc.patches.view_of()
+
+    for i in 0..tracks.len() {
+        let spec = tracks[i].spec
+        let start_frame = smx_frames_s(rate, spec.at_s)
+        if start_frame >= dst_frames { continue }
+        let g = smx_gain_db_lin(spec.gain_db)
+        let (gl, gr) = smx_pan_gains(.Balance, g, spec.pan)
+        if gl == 0.0 && gr == 0.0 { continue }
+        let rem_frames = dst_frames - start_frame
+        let seed = if spec.seed != 0 {
+            spec.seed
+        } else {
+            hash_event_seed(SP_SEED_BASE, SP_SEED_TRACK, i.to_u32())
+        }
+        let eng = Engine.new(sp_clone_patch(tracks[i].patch))
+        let sspec = StreamSpec { rate, taps: .Off, seed, trace_s: 0.0 }
+        let stream = Stream.open(move eng, sspec) catch {
+            RateError { .. } => continue
+        }
+        stream.set_bpm(bpm)
+        let evs = tracks[i].timeline.to_events(rate)
+        sp_render_track_into(
+            mut stream,
+            evs.view_of(),
+            mut l_buf,
+            mut r_buf,
+            mut raw.samples,
+            start_frame,
+            rem_frames,
+            gl,
+            gr,
+        )
+    }
+}
+
+priv fn sp_test_bass_patch() -> Patch {
+    let chain = ChainSpec.new()
+    chain.then(.Comp(CompSpec { thresh_db: -4.0, ratio: 2.6, attack_ms: 18.0, release_ms: 140.0 }))
+    chain.blend(.Room(RoomSpec { t60_s: 0.7 }), 0.18, .DryUnity)
+    Patch {
+        name: "test_bass"
+        class_key: "sounds.test.bass"
+        exciter: .Pluck(PluckSpec { place: 0.21, flesh: 0.82, pull_n: 9.0, noise: 0.10, damp_ms: 4.0 })
+        resonator: .String(StringSpec { z: 1.7, stiff: 0.6, t60_s: 5.2, bright: 0.34 })
+        pickup: .Bridge
+        body: BodySpec.hollow(Material.spruce(), 61.0, 104.0)
+        plan: .Strings(StringSet.bass())
+        chain
+        gain_db: -12.0
+        var_cents: 1.0
+    }
+}
+
+priv fn sp_test_vibe_patch() -> Patch {
+    let ratios: [f32; 4] = [1.0, 3.98, 10.6, 18.9]
+    let bar = ModeTable.bar(Material.aluminum(), 220.0, ratios)
+    let chain = ChainSpec.new()
+    chain.then(.Tremolo(TremoloSpec { hz: 5.2, depth: 0.48, spread: 0.35 }))
+    chain.blend(.Room(RoomSpec { t60_s: 1.2, damp: 0.45 }), 0.22, .DryUnity)
+    Patch {
+        name: "test_vibe"
+        class_key: "sounds.test.vibe"
+        exciter: .Mallet(MalletSpec {
+            place: 0.34, mass_kg: 0.012, f_1mm_n: 95.0, exp: 2.2,
+            damp: 0.10, speed_max: 3.4, noise: 0.03, key_scale: 0.35,
+        })
+        resonator: .Modes(move bar)
+        pickup: .Tube(TubeSpec { gain_db: 7.0 })
+        body: BodySpec.none()
+        plan: .Keys(8u32)
+        chain
+        gain_db: -22.0
+        var_cents: 0.6
+    }
+}
+
+test "score.play: drums + play + play_with + play_bar masters to target and repeats bit-identically" {
+    let g = Groove.straight(120.0)
+    let sc = Score.new(g, Key.d_minor(), g.grid.bars_ns(2u32))
+    let kit_r = Rack.braun_kit()
+    sc.drums(kit_r, .Kick, 1u32, 2u32, "x...x...x...x...", "9...8...9...8...")
+    sc.drums(kit_r, .ClosedHat, 1u32, 2u32, "x.x.x.x.x.x.x.x.", "7464746474647464")
+
+    let tl_bass = Timeline.new()
+    tl_bass.note(0.0, 0.45, 38u8, 0.85)
+    tl_bass.note(0.5, 0.45, 41u8, 0.78)
+    tl_bass.note(1.0, 0.45, 45u8, 0.82)
+    tl_bass.note(1.5, 0.45, 43u8, 0.75)
+    tl_bass.note(2.0, 0.45, 38u8, 0.85)
+    tl_bass.note(2.5, 0.45, 41u8, 0.78)
+    tl_bass.note(3.0, 0.45, 45u8, 0.82)
+    tl_bass.note(3.5, 0.40, 40u8, 0.75)
+    sc.play(sp_test_bass_patch(), move tl_bass)
+
+    let tl_vibe = Timeline.new()
+    tl_vibe.note(0.0, 0.8, 62u8, 0.75)
+    tl_vibe.note(0.5, 0.8, 65u8, 0.70)
+    tl_vibe.note(1.0, 0.9, 69u8, 0.72)
+    sc.play_with(sp_test_vibe_patch(), move tl_vibe, PlaySpec { at_s: 0.25, gain_db: -3.0, pan: 0.4 })
+
+    let tl_bar2 = Timeline.new()
+    tl_bar2.note(0.0, 0.9, 62u8, 0.78)
+    tl_bar2.note(0.75, 0.8, 69u8, 0.72)
+    sc.play_bar(sp_test_vibe_patch(), move tl_bar2, 2u32, -4.0)
+
+    assert sc.patch_count() == 3
+
+    let out1 = sc.bounce(KitBank.empty())
+    let st = measure_lufs(out1.samples.view_of(), SR)
+    assert (st.integrated_lufs + 16.5).abs() <= 0.35
+    assert st.true_peak_dbtp <= -1.95 && st.clipped_samples == 0
+
+    let out2 = sc.bounce(KitBank.empty())
+    assert out1.samples.len() == out2.samples.len()
+    let same = true
+    for i in 0..out1.samples.len() {
+        if std.f32.to_bits(out1.samples[i]) != std.f32.to_bits(out2.samples[i]) {
+            same = false
+            break
+        }
+    }
+    assert same
+}
+
+test "score.play: bounce_raw honors at_s silence offset and hard-right pan balance" {
+    let g = Groove.straight(120.0)
+    let sc = Score.new(g, Key.d_minor(), 1_000_000_000)
+    let tl = Timeline.new()
+    tl.note(0.0, 0.5, 62u8, 0.85)
+    sc.play_with(sp_test_vibe_patch(), move tl, PlaySpec { at_s: 0.2, gain_db: 0.0, pan: 1.0 })
+
+    let raw = sc.bounce_raw(KitBank.empty())
+    let start_frame = SampleRate.studio().frames(0.2)
+    assert start_frame == 9600
+
+    let pre_silent = true
+    for f in 0..start_frame {
+        if raw.samples[f * 2] != 0.0 || raw.samples[f * 2 + 1] != 0.0 {
+            pre_silent = false
+            break
+        }
+    }
+    assert pre_silent
+
+    let max_l: f32 = 0.0
+    let max_r: f32 = 0.0
+    for f in start_frame..raw.frames() {
+        let al = raw.samples[f * 2].abs()
+        let ar = raw.samples[f * 2 + 1].abs()
+        if al > max_l { max_l = al }
+        if ar > max_r { max_r = ar }
+    }
+    assert max_l == 0.0
+    assert max_r > 1.0e-3
+}
+
+test "score.play: bounce_loop folds ringing patch tail cleanly onto the loop head" {
+    let g = Groove.straight(120.0)
+    let grid = g.grid
+    let sc = Score.new(g, Key.d_minor(), grid.bars_ns(1u32))
+    let tl = Timeline.new()
+    tl.note(0.4, 0.8, 50u8, 0.75)
+    tl.note(1.4, 1.2, 57u8, 0.80)
+    sc.play(sp_test_vibe_patch(), move tl)
+
+    let lp = sc.bounce_loop(KitBank.empty(), LoopSpec.bars(grid, 1u32, 1u32))
+    assert lp.frames() == 96_000
+    let head_amp = lp.samples[0].abs() + lp.samples[1].abs()
+    assert head_amp > 0.0
+    assert lp.seam_delta() < 0.015
+}

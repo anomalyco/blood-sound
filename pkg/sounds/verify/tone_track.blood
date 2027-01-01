@@ -1,0 +1,438 @@
+/// Pitch-synchronous decomposition of one played note: tracked fundamental, complex amplitude of
+/// every partial, and the residual that no partial explains (`namespace sounds.verify`, `caps: []`).
+///
+/// The analysis window spans a whole number of periods, so a Hann window puts an exact null on every
+/// neighboring harmonic. Broadband hiss therefore lands in the residual instead of being mistaken
+/// for harmonic energy, which is the blind spot of a band-energy comparison.
+namespace sounds.verify
+/// Largest number of partials a [[ToneTrack]] can follow.
+pub const TONE_MAX_PARTIALS: u64 = 160
+priv const TK_LANES: u64 = 4
+priv const TK_MAX_CENTS: f64 = 180.0
+
+/// Analysis settings for [[ToneTrack.analyze]].
+@derive(Copy, Eq, Show)
+pub struct ToneSpec {
+    pub f0_hz: f32
+    pub partials: u32 = 48u32
+    /// Stiff-string inharmonicity `B` (`0.0` for a strictly harmonic tone).
+    pub stiff: f32 = 0.0
+    /// Analysis window length in periods of `f0_hz`.
+    pub periods: f32 = 3.0
+    pub hop_ms: f32 = 5.0
+    pub track_pitch: bool = true
+}
+
+/// Harmonic analysis of one note. Partial `k` (from 1) of frame `i` is `re[i * n_part + k - 1]`.
+pub struct ToneTrack {
+    pub rate: sounds.SampleRate
+    pub hop: u64
+    pub frames: u64
+    pub n_part: u64
+    pub stiff: f64
+    pub onset: u64
+    pub f0_hz: Vec<f32>
+    pub re: Vec<f32>
+    pub im: Vec<f32>
+    pub mono: Vec<f32>
+    pub residual: Vec<f32>
+    priv phase: Vec<f64>
+}
+
+/// Frequency ratio of partial `k` to the fundamental of a string with inharmonicity `stiff`.
+@inline
+pub fn tone_partial_ratio(k: u64, stiff: f64) -> f64 {
+    let kf = k.to_f64()
+    if !(stiff > 0.0) || !std.f64.is_finite(stiff) { return kf }
+    kf * std.f64.sqrt((1.0 + stiff * kf * kf) / (1.0 + stiff))
+}
+
+@inline
+priv fn tk_frac(x: f64) -> f64 { x - std.f64.floor(x) }
+
+priv fn tk_mono(buf: sounds.AudioBuffer) -> Vec<f32> {
+    let n = buf.frames()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let m = 0.5 * (buf.samples[i * 2] + buf.samples[i * 2 + 1])
+        out[i] = if std.f32.is_finite(m) { m } else { 0.0 }
+    }
+    out
+}
+
+/// Short-time RMS of `x` in consecutive blocks of `hop` samples.
+pub fn tone_block_rms(x: [f32], hop: u64) -> Vec<f32> {
+    let h = std.num.max(1u64, hop)
+    let n = x.len() / h
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for b in 0..n {
+        let s: f64 = 0.0
+        for i in (b * h)..((b + 1) * h) { s += x[i].to_f64() * x[i].to_f64() }
+        out[b] = std.f64.sqrt(s / h.to_f64()).to_f32()
+    }
+    out
+}
+
+/// Sample index where the note really starts: the last crossing of `-26 dB` below the loudest
+/// 2.5 ms block before that block, walked back while the level keeps falling.
+pub fn tone_onset(x: [f32], rate: sounds.SampleRate) -> u64 {
+    let hop = std.num.max(8u64, rate.frames(0.0025))
+    let env = tone_block_rms(x, hop)
+    let n = env.len()
+    if n < 4 { return 0 }
+    let look = std.num.min(n, rate.frames(1.2) / hop)
+    let pk: f32 = 0.0
+    let at: u64 = 0
+    for i in 0..look { if env[i] > pk { pk = env[i]; at = i } }
+    if !(pk > 1.0e-7) { return 0 }
+    let gate = pk * 0.05
+    let i = at
+    let quiet: u64 = 0
+    let start = at
+    while i > 0 {
+        i -= 1
+        if env[i] >= gate { start = i; quiet = 0 } else {
+            quiet += 1
+            if quiet >= 6 { break }
+        }
+    }
+    while start > 0 && env[start - 1] < env[start] && env[start - 1] > pk * 0.012 { start -= 1 }
+    start * hop
+}
+
+/// Heterodynes one window centered on sample `c` against `n_part` partials (SIMD over partials).
+@budget(max_heap_allocs: 0)
+priv fn tk_frame(
+    mono: [f32], win: [f32], c: u64, cyc0: f64, f: f64, stiff: f64, n_part: u64, active: u64,
+    mut xw: Vec<f32>, mut re: Vec<f32>, mut im: Vec<f32>, at: u64, scale: f32,
+) {
+    let len = win.len()
+    let half = len / 2
+    let n = mono.len()
+    for m in 0..len {
+        let idx = c + m
+        xw[m] = if idx >= half && idx - half < n { mono[idx - half] * win[m] } else { 0.0 }
+    }
+    let g: u64 = 0
+    while g < n_part {
+        let sr: [f32; 4] = [0.0; 4]
+        let si: [f32; 4] = [0.0; 4]
+        let wr: [f32; 4] = [0.0; 4]
+        let wi: [f32; 4] = [0.0; 4]
+        for l in 0..TK_LANES {
+            if g + l >= active { continue }
+            let rho = tone_partial_ratio(g + l + 1, stiff)
+            let a0 = std.f64.TAU * tk_frac(rho * (cyc0 - f * half.to_f64()))
+            let w0 = std.f64.TAU * tk_frac(rho * f)
+            sr[l] = std.f64.cos(a0).to_f32()
+            si[l] = -std.f64.sin(a0).to_f32()
+            wr[l] = std.f64.cos(w0).to_f32()
+            wi[l] = -std.f64.sin(w0).to_f32()
+        }
+        let pr = std.simd.f32x4.from_array(sr)
+        let pi = std.simd.f32x4.from_array(si)
+        let vr = std.simd.f32x4.from_array(wr)
+        let vi = std.simd.f32x4.from_array(wi)
+        let ar = std.simd.f32x4.splat(0.0)
+        let ai = std.simd.f32x4.splat(0.0)
+        for m in 0..len {
+            let x = std.simd.f32x4.splat(xw[m])
+            ar = std.simd.f32x4.fma(x, pr, ar)
+            ai = std.simd.f32x4.fma(x, pi, ai)
+            let nr = pr * vr - pi * vi
+            pi = pr * vi + pi * vr
+            pr = nr
+        }
+        let k = std.simd.f32x4.splat(scale)
+        let oa = std.simd.f32x4.to_array(ar * k)
+        let ob = std.simd.f32x4.to_array(ai * k)
+        for l in 0..TK_LANES {
+            if g + l < active {
+                re[at + g + l] = oa[l]
+                im[at + g + l] = ob[l]
+            } else {
+                re[at + g + l] = 0.0
+                im[at + g + l] = 0.0
+            }
+        }
+        g += TK_LANES
+    }
+}
+
+priv fn tk_window(rate: sounds.SampleRate, f0: f64, periods: f64) -> (Vec<f32>, f32) {
+    let raw = std.f64.round(periods * rate.hz() / f0 * 0.5).to_u64() * 2
+    let len = std.num.max(64u64, std.num.min(16384u64, raw))
+    let win: Vec<f32> = Vec.filled(len, 0.0)
+    let sum: f64 = 0.0
+    for i in 0..len {
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / len.to_f64())
+        win[i] = w.to_f32()
+        sum += w
+    }
+    (win, (2.0 / sum).to_f32())
+}
+
+priv fn tk_accumulate_phase(f0: [f32], hop: u64, sr: f64, mut out: Vec<f64>) {
+    let c: f64 = 0.0
+    for i in 0..f0.len() {
+        if i > 0 { c += 0.5 * (f0[i - 1] + f0[i]).to_f64() * hop.to_f64() / sr }
+        out[i] = c
+    }
+}
+
+/// One refinement pass: the phase advance of partials `1..=used` between frames corrects `f0`.
+priv fn tk_refine(
+    mono: [f32], win: [f32], scale: f32, rate: sounds.SampleRate, hop: u64, nominal: f64, stiff: f64,
+    used: u64, gate: [bool], mut f0: Vec<f32>, mut phase: Vec<f64>, mut xw: Vec<f32>,
+) {
+    let n = f0.len()
+    let np = (used + 3) / 4 * 4
+    let re: Vec<f32> = Vec.filled(n * np, 0.0)
+    let im: Vec<f32> = Vec.filled(n * np, 0.0)
+    let sr = rate.hz()
+    tk_accumulate_phase(f0.view_of(), hop, sr, mut phase)
+    for i in 0..n {
+        if !gate[i] { continue }
+        tk_frame(mono, win, i * hop, phase[i], f0[i].to_f64() / sr, stiff, np, used, mut xw, mut re, mut im, i * np, scale)
+    }
+    let dev: Vec<f32> = Vec.filled(n, 0.0)
+    let ok: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if i + 1 >= n || !gate[i] || !gate[i + 1] { continue }
+        let num: f64 = 0.0
+        let den: f64 = 0.0
+        for k in 0..used {
+            let ar = re[i * np + k].to_f64(); let ai = im[i * np + k].to_f64()
+            let br = re[(i + 1) * np + k].to_f64(); let bi = im[(i + 1) * np + k].to_f64()
+            let cr = br * ar + bi * ai
+            let ci = bi * ar - br * ai
+            let mag = std.f64.sqrt(cr * cr + ci * ci)
+            if !(mag > 1.0e-16) { continue }
+            let rho = tone_partial_ratio(k + 1, stiff)
+            let d = std.f64.atan2(ci, cr) / (std.f64.TAU * hop.to_f64()) * sr / rho
+            let w = mag * rho * rho
+            num += w * d
+            den += w
+        }
+        if den > 0.0 { dev[i] = (num / den).to_f32(); ok[i] = true }
+    }
+    let lo = nominal * std.f64.pow(2.0, -TK_MAX_CENTS / 1200.0)
+    let hi = nominal * std.f64.pow(2.0, TK_MAX_CENTS / 1200.0)
+    let next: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let s: f64 = 0.0
+        let c: f64 = 0.0
+        if ok[i] { s += dev[i].to_f64(); c += 1.0 }
+        if i > 0 && ok[i - 1] { s += dev[i - 1].to_f64(); c += 1.0 }
+        let base = f0[i].to_f64()
+        next[i] = sounds.clamp_f64(if c > 0.0 { base + s / c } else { base }, lo, hi).to_f32()
+    }
+    // Median of three rejects single-frame phase slips; ungated frames copy the nearest good value.
+    for i in 0..n {
+        let a = next[if i > 0 { i - 1 } else { 0 }]
+        let b = next[i]
+        let c = next[if i + 1 < n { i + 1 } else { n - 1 }]
+        f0[i] = std.num.max(std.num.min(a, b), std.num.min(std.num.max(a, b), c))
+    }
+    let last = -1i64
+    for i in 0..n {
+        if gate[i] {
+            if last < 0 { for j in 0..i { f0[j] = f0[i] } }
+            last = i.to_i64()
+        } else if last >= 0 { f0[i] = f0[last.to_u64()] }
+    }
+}
+
+/// Subtracts the interpolated partial sum from `mono`, leaving noise, transients and room.
+priv fn tk_residual(t: ToneTrack) -> Vec<f32> {
+    let n = t.mono.len()
+    let out = t.mono.clone()
+    let sr = t.rate.hz()
+    let hop = t.hop
+    let inv = 1.0 / hop.to_f32()
+    for i in 0..(t.frames - 1) {
+        let base = i * hop
+        let end = std.num.min(n, base + hop)
+        if base >= end { break }
+        let f = t.f0_hz[i].to_f64() / sr
+        let df = (t.f0_hz[i + 1].to_f64() / sr - f) / hop.to_f64()
+        let g: u64 = 0
+        while g < t.n_part {
+            let p0: [f32; 4] = [0.0; 4]; let p1: [f32; 4] = [0.0; 4]
+            let w0: [f32; 4] = [0.0; 4]; let w1: [f32; 4] = [0.0; 4]
+            let u0: [f32; 4] = [0.0; 4]; let u1: [f32; 4] = [0.0; 4]
+            for l in 0..TK_LANES {
+                let rho = tone_partial_ratio(g + l + 1, t.stiff)
+                let a = std.f64.TAU * tk_frac(rho * t.phase[i])
+                let b = std.f64.TAU * tk_frac(rho * (f + 0.5 * df))
+                let c = std.f64.TAU * rho * df
+                p0[l] = std.f64.cos(a).to_f32(); p1[l] = std.f64.sin(a).to_f32()
+                w0[l] = std.f64.cos(b).to_f32(); w1[l] = std.f64.sin(b).to_f32()
+                u0[l] = std.f64.cos(c).to_f32(); u1[l] = std.f64.sin(c).to_f32()
+            }
+            let pr = std.simd.f32x4.from_array(p0); let pi = std.simd.f32x4.from_array(p1)
+            let wr = std.simd.f32x4.from_array(w0); let wi = std.simd.f32x4.from_array(w1)
+            let ur = std.simd.f32x4.from_array(u0); let ui = std.simd.f32x4.from_array(u1)
+            let ar = std.simd.f32x4.load_slice(t.re.view_of(), i * t.n_part + g)
+            let ai = std.simd.f32x4.load_slice(t.im.view_of(), i * t.n_part + g)
+            let k = std.simd.f32x4.splat(inv)
+            let dr = (std.simd.f32x4.load_slice(t.re.view_of(), (i + 1) * t.n_part + g) - ar) * k
+            let di = (std.simd.f32x4.load_slice(t.im.view_of(), (i + 1) * t.n_part + g) - ai) * k
+            for m in base..end {
+                out[m] -= std.simd.f32x4.reduce_add(ar * pr - ai * pi)
+                let nr = pr * wr - pi * wi
+                pi = pr * wi + pi * wr
+                pr = nr
+                let vr = wr * ur - wi * ui
+                wi = wr * ui + wi * ur
+                wr = vr
+                ar = ar + dr
+                ai = ai + di
+            }
+            g += TK_LANES
+        }
+    }
+    out
+}
+
+/// Analyzes the mid channel of `buf` around `spec.f0_hz` (use a measured fundamental, not the key name).
+pub fn ToneTrack.analyze(buf: sounds.AudioBuffer, spec: ToneSpec) -> ToneTrack {
+    let rate = sounds.SampleRate.from_hz(buf.sample_rate) catch { sounds.RateError { .. } => sounds.SampleRate.studio() }
+    let sr = rate.hz()
+    let mono = tk_mono(buf)
+    let nominal = sounds.clamp_f64(spec.f0_hz.to_f64(), 16.0, 0.2 * sr)
+    let hop = std.num.max(16u64, rate.frames_ms(sounds.clamp_f32(spec.hop_ms, 0.5, 50.0)))
+    let frames = mono.len() / hop + 1
+    let stiff = if std.f32.is_finite(spec.stiff) { std.num.max(0.0, spec.stiff.to_f64()) } else { 0.0 }
+    let want = std.num.max(4u64, std.num.min(TONE_MAX_PARTIALS, spec.partials.to_u64()))
+    let top: u64 = 0
+    while top < want && tone_partial_ratio(top + 1, stiff) * nominal < 0.44 * sr { top += 1 }
+    let n_part = (std.num.max(4u64, top) + 3) / 4 * 4
+    let (win, scale) = tk_window(rate, nominal, sounds.clamp_f32(spec.periods, 2.0, 16.0).to_f64())
+    let xw: Vec<f32> = Vec.filled(win.len(), 0.0)
+    let f0: Vec<f32> = Vec.filled(frames, nominal.to_f32())
+    let phase: Vec<f64> = Vec.filled(frames, 0.0)
+    let env = tone_block_rms(mono.view_of(), hop)
+    let pk: f32 = 0.0
+    for e in env { if e > pk { pk = e } }
+    let gate: Vec<bool> = Vec.filled(frames, false)
+    for i in 0..frames {
+        let e = if env.is_empty() { 0.0 } else { env[std.num.min(i, env.len() - 1)] }
+        gate[i] = e > pk * 0.022 && pk > 1.0e-7
+    }
+    if spec.track_pitch && top > 0 {
+        for pass in 0..4 {
+            let used: u64 = if pass == 0 { 2 } else if pass == 1 { 4 } else { 10 }
+            tk_refine(mono.view_of(), win.view_of(), scale, rate, hop, nominal, stiff, std.num.min(used, top), gate.view_of(), mut f0, mut phase, mut xw)
+        }
+    }
+    tk_accumulate_phase(f0.view_of(), hop, sr, mut phase)
+    let re: Vec<f32> = Vec.filled(frames * n_part, 0.0)
+    let im: Vec<f32> = Vec.filled(frames * n_part, 0.0)
+    for i in 0..frames {
+        tk_frame(mono.view_of(), win.view_of(), i * hop, phase[i], f0[i].to_f64() / sr, stiff, n_part, top, mut xw, mut re, mut im, i * n_part, scale)
+    }
+    let onset = tone_onset(mono.view_of(), rate)
+    let t = ToneTrack { rate, hop, frames, n_part, stiff, onset, f0_hz: f0, re, im, mono, residual: [], phase }
+    t.residual = tk_residual(t)
+    t
+}
+
+/// Linear amplitude of partial `k` (from 1) in frame `i`.
+@inline
+pub fn ToneTrack.amp(t: ToneTrack, i: u64, k: u64) -> f32 {
+    if k < 1 || k > t.n_part || i >= t.frames { return 0.0 }
+    let a = t.re[i * t.n_part + k - 1]
+    let b = t.im[i * t.n_part + k - 1]
+    std.f32.sqrt(a * a + b * b)
+}
+
+/// Mean power (`amplitude^2 / 2`) of partial `k` over frames `a..b`.
+pub fn ToneTrack.power(t: ToneTrack, k: u64, a: u64, b: u64) -> f64 {
+    let hi = std.num.min(b, t.frames)
+    if k < 1 || k > t.n_part || a >= hi { return 0.0 }
+    let s: f64 = 0.0
+    for i in a..hi {
+        let x = t.re[i * t.n_part + k - 1].to_f64()
+        let y = t.im[i * t.n_part + k - 1].to_f64()
+        s += x * x + y * y
+    }
+    0.5 * s / (hi - a).to_f64()
+}
+
+/// Analysis frame nearest to `seconds` after the note onset, clamped to the track.
+pub fn ToneTrack.frame_at(t: ToneTrack, seconds: f64) -> u64 {
+    let s = t.onset.to_f64() + seconds * t.rate.hz()
+    let i = if s > 0.0 { std.f64.round(s / t.hop.to_f64()).to_u64() } else { 0 }
+    std.num.min(i, t.frames - 1)
+}
+
+test "verify.tone_track: resolves harmonics, vibrato and noise" {
+    let n: u64 = 48000
+    let buf = sounds.AudioBuffer.silent(sounds.SR, n)
+    let seed: u64 = 9
+    let ph: f64 = 0.0
+    for i in 0..n {
+        let t = i.to_f64() / sounds.SR_F64
+        ph += 220.0 * std.f64.pow(2.0, 12.0 * std.f64.sin(std.f64.TAU * 5.0 * t) / 1200.0) / sounds.SR_F64
+        let s: f64 = 0.0
+        for k in 1..=12 {
+            s += 0.2 / k.to_f64() * std.f64.cos(std.f64.TAU * tk_frac(k.to_f64() * ph) + 0.3 * k.to_f64())
+        }
+        let v = s.to_f32() + 0.002 * sounds.rng_bipolar(mut seed)
+        buf.samples[i * 2] = v
+        buf.samples[i * 2 + 1] = v
+    }
+    let t = ToneTrack.analyze(buf, ToneSpec { f0_hz: 220.0, partials: 24u32 })
+    let a = t.frame_at(0.2)
+    let b = t.frame_at(0.8)
+    for k in 1..=12 {
+        let want = 20.0 * std.f64.log10(0.2 / k.to_f64())
+        let got = 10.0 * std.f64.log10(2.0 * t.power(k, a, b))
+        assert (got - want).abs() < 0.35
+    }
+    let hi: f32 = 0.0
+    let lo: f32 = 1.0e9
+    for i in a..b { hi = std.num.max(hi, t.f0_hz[i]); lo = std.num.min(lo, t.f0_hz[i]) }
+    let depth = 1200.0 * std.f64.log2((hi / lo).to_f64())
+    assert depth > 20.0 && depth < 26.0
+    // White noise at -58.8 dB RMS must stay in the residual instead of the partials.
+    let r = tone_block_rms(t.residual.view_of()[9600..38400], 28800)
+    let db = 20.0 * std.f64.log10(r[0].to_f64())
+    assert db > -63.0 && db < -56.0
+}
+
+test "verify.tone_track: zeroes padded SIMD lanes above Nyquist and guards stiff/amp" {
+    let b48 = sounds.AudioBuffer.silent(48000u32, 12000)
+    for i in 0..12000u64 {
+        let t = i.to_f64() / 48000.0
+        let s: f64 = 0.0
+        for k in 1..=5u64 { s += (0.2 / k.to_f64()) * std.f64.cos(std.f64.TAU * 4000.0 * k.to_f64() * t) }
+        b48.samples[i * 2] = s.to_f32()
+        b48.samples[i * 2 + 1] = s.to_f32()
+    }
+    let t48 = ToneTrack.analyze(b48, ToneSpec { f0_hz: 4000.0, partials: 12u32 })
+    assert t48.n_part == 8
+    for i in 0..t48.frames {
+        for k in 6..=8u64 { assert t48.amp(i, k) == 0.0 }
+    }
+    assert t48.amp(0, 0) == 0.0 && t48.amp(0, 9) == 0.0 && t48.amp(t48.frames, 1) == 0.0
+    let r48 = tone_block_rms(t48.residual.view_of()[2400..9600], 7200)
+    assert r48[0] < 0.01
+
+    let b8 = sounds.AudioBuffer.silent(8000u32, 2000)
+    for i in 0..2000u64 {
+        let t = i.to_f64() / 8000.0
+        let s = 0.2 * std.f64.cos(std.f64.TAU * 1600.0 * t) + 0.1 * std.f64.cos(std.f64.TAU * 3200.0 * t)
+        b8.samples[i * 2] = s.to_f32()
+        b8.samples[i * 2 + 1] = s.to_f32()
+    }
+    let t8 = ToneTrack.analyze(b8, ToneSpec { f0_hz: 1600.0, partials: 12u32, stiff: std.f32.INFINITY })
+    assert t8.stiff == 0.0 && t8.n_part == 4
+    for i in 0..t8.frames {
+        assert std.f32.is_finite(t8.f0_hz[i])
+        assert t8.amp(i, 3) == 0.0 && t8.amp(i, 4) == 0.0
+    }
+    let r8 = tone_block_rms(t8.residual.view_of()[400..1600], 1200)
+    assert r8[0] < 0.02
+}

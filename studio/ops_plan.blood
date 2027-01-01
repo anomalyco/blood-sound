@@ -1,0 +1,499 @@
+/// Zero-recompile JSON arrangement renderer (`plan.json` -> `add-idea`-ready stem directory).
+/// Intentionally omits `std.sys.Env` from all `needs` rows so it can run inside `fork`ed workers.
+namespace sounds_studio
+
+priv const OP_CEIL_MAX_DBTP: f32 = -1.08
+priv const OP_NO_REL_LUFS: f32 = -999.0
+priv const OP_NO_PEAK_REL: f32 = 999.0
+priv const OP_AUTO_TUNE: f32 = 999.0
+priv const OP_ALIGN_TOL_MS: f32 = 35.0
+
+/// Lightweight header read from `plan.json` before resolving the vocal take path.
+@derive(Eq, Show)
+pub struct OpPlanHeader { pub name: str, pub vocal_take: str, pub vocal_source: str }
+
+/// Request passed to [[op_render_plan]].
+pub struct OpPlanReq {
+    pub plan_path: str, pub out_dir: str, pub vocal_path: str = "", pub vocal_take_id: str = "",
+    pub vocal_at_s: f64 = 0.0, pub prosody: Option<sounds.ProsodyMap> = .None,
+    pub sheet_path: str = "", pub zoom_start_s: f64 = 0.0, pub zoom_end_s: f64 = 0.0,
+}
+
+/// Summary metrics emitted after rendering a `plan.json` arrangement.
+@derive(std.Json, Eq, Show)
+pub struct OpPlanReport {
+    pub name: str, pub out_dir: str, pub dur_s: f64, pub stems: u32, pub total_hits: u32, pub total_notes: u32,
+    pub lufs: f32, pub true_peak_dbtp: f32, pub crest_db: f32, pub stereo_corr: f32, pub clicks: u64,
+    pub render_ms: u64, pub tuning_cents: f32, pub matched_hits: u32, pub stressed_total: u32,
+    pub stressed_covered: u32, pub median_err_ms: f32, pub p90_err_ms: f32, pub mean_signed_ms: f32,
+    pub sheet_path: str = "",
+}
+
+@derive(std.Json, Eq)
+priv struct OpNoteHit { at_s: f64, piece: str, lane: u32, vel: f32 }
+
+@derive(std.Json, Eq)
+priv struct OpNotesFile { notes: Vec<AnalysisNote>, hits: Vec<OpNoteHit> }
+
+@derive(std.Json, Eq)
+priv struct OpIdeaTrack { id: str, file: str, role: str, label: str, instrument: str, take_id: str, notes: str }
+
+@derive(std.Json, Eq)
+priv struct OpIdeaFile {
+    name: str, summary: str, source_takes: Vec<str>, bpm: f32,
+    key_root: u32, key_scale: str, tuning_cents: f32, tracks: Vec<OpIdeaTrack>,
+}
+
+@derive(Copy, Eq)
+priv enum OpTrackKind { Drums, Synth }
+
+@derive(Copy, Eq)
+priv enum OpVocalMode { Absent, Present }
+
+@derive(Copy)
+priv struct OpLevelSpec {
+    rel_lufs_db: f32, peak_rel_db: f32, gain_db: f32,
+    duck_db: f32, duck_attack_ms: f32, duck_release_ms: f32, raw_mode: bool,
+}
+
+@derive(Copy)
+priv struct OpRefLevel { lufs: f32, peak_db: f32 }
+
+@derive(Copy)
+priv struct OpRenderContext {
+    rate: sounds.SampleRate, dur_s: f64, total_frames: u64,
+    tuning_cents: f32, bpm: f32, seed: u64, ref_lvl: OpRefLevel,
+}
+
+priv struct OpTrack {
+    id: str, kind: OpTrackKind, role: str, label: str,
+    kit_spec: sounds.DrumKitSpec, instrument: str,
+    warm: f32, grit: f32, bright: f32, room: f32, level: OpLevelSpec,
+    hits: Vec<sounds.DrumHit>, notes: Vec<sounds.SynthNote>, sustain: Vec<sounds.PedalEvent>,
+}
+
+priv struct OpPlan {
+    name: str, summary: str, vocal_take: str, vocal_gain_db: f32,
+    tail_s: f64, dur_s: f64, target_lufs: f32, ceiling_dbtp: f32,
+    bpm: f32, key_root: u32, key_scale: str, tuning_cents: f32, seed: u64,
+    tracks: Vec<OpTrack>,
+}
+
+priv struct OpStemOut {
+    id: str, role: str, label: str, instrument: str, take_id: str,
+    audio: sounds.AudioBuffer, notes: OpNotesFile,
+}
+
+@inline priv fn op_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) { lo } else if x < lo { lo } else if x > hi { hi } else { x }
+}
+@inline priv fn op_fin_f64(x: f64, fb: f64) -> f64 { if std.f64.is_finite(x) { x } else { fb } }
+@inline priv fn op_fin_f32(x: f32, fb: f32) -> f32 { if std.f32.is_finite(x) { x } else { fb } }
+
+priv fn op_read_text(file_path: str) -> str needs { std.sys.Fs } fails { StudioError } {
+    std.sys.Fs.read_text(file_path) catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .NotFound { fail .NotFound { detail: "plan '${p}' not found" } }
+            fail .BadInput { detail: "cannot read '${p}': ${kind.message()}" }
+        }
+        std.Malformed { .. } => fail .BadInput { detail: "plan '${file_path}' is not valid UTF-8" }
+    }
+}
+
+priv fn op_peak_lin(buf: sounds.AudioBuffer) -> f32 {
+    let pk: f32 = 0.0; let s = buf.samples.view_of()
+    for i in 0..s.len() {
+        let a = if s[i] < 0.0 { -s[i] } else { s[i] }
+        if std.f32.is_finite(a) && a > pk { pk = a }
+    }
+    pk
+}
+
+priv fn op_scale_buf(mut buf: sounds.AudioBuffer, gain: f32) {
+    if !std.f32.is_finite(gain) || gain == 1.0 { return }
+    for i in 0..buf.samples.len() { buf.samples[i] = buf.samples[i] * gain }
+}
+
+priv fn op_fit_frames(move buf: sounds.AudioBuffer, sr: u32, total_frames: u64) -> sounds.AudioBuffer {
+    if buf.sample_rate == sr && buf.frames() == total_frames { return buf }
+    let out = sounds.AudioBuffer.silent(sr, total_frames)
+    let copy_n = if buf.frames() < total_frames { buf.frames() * 2 } else { total_frames * 2 }
+    for i in 0..copy_n { out.samples[i] = buf.samples[i] }
+    out
+}
+
+priv fn op_role_default_lufs(role: str) -> f32 {
+    if role == "drums" { -4.5 } else if role == "bass" { -7.0 }
+    else if role == "melody" { -9.5 } else if role == "texture" { -14.0 } else { -8.0 }
+}
+
+priv fn op_place_vocal(raw: sounds.AudioBuffer, at_s: f64, total_frames: u64, gain_db: f32) -> sounds.AudioBuffer {
+    let sr = raw.sample_rate; let out = sounds.AudioBuffer.silent(sr, total_frames)
+    let gain = sounds.db_to_lin(op_clamp_f32(gain_db, -60.0, 24.0))
+    let off = std.f64.round(op_fin_f64(at_s, 0.0) * sr.to_f64()).to_i64()
+    let src_start: u64 = if off < 0 { (-off).to_u64() } else { 0 }
+    let dst_start: u64 = if off > 0 { off.to_u64() } else { 0 }
+    if src_start >= raw.frames() || dst_start >= total_frames { return out }
+    let av_s = raw.frames() - src_start; let av_d = total_frames - dst_start
+    let n = if av_s < av_d { av_s } else { av_d }
+    for i in 0..n {
+        let si = (src_start + i) * 2; let di = (dst_start + i) * 2
+        out.samples[di] = raw.samples[si] * gain; out.samples[di + 1] = raw.samples[si + 1] * gain
+    }
+    out
+}
+
+priv fn op_level_track(mut buf: sounds.AudioBuffer, role: str, lvl: OpLevelSpec, ref_lvl: OpRefLevel) {
+    if !lvl.raw_mode {
+        let has_rel = std.f32.is_finite(lvl.rel_lufs_db) && lvl.rel_lufs_db > -200.0
+        let has_pk = std.f32.is_finite(lvl.peak_rel_db) && lvl.peak_rel_db < 500.0
+        let pk = op_peak_lin(buf)
+        if pk > 1.0e-7 {
+            if has_pk && !has_rel {
+                let delta = op_clamp_f32((ref_lvl.peak_db + lvl.peak_rel_db) - sounds.lin_to_db(pk.to_f64()), -60.0, 24.0)
+                op_scale_buf(mut buf, sounds.db_to_lin(delta))
+            } else {
+                let rel = if has_rel { lvl.rel_lufs_db } else { op_role_default_lufs(role) }
+                let st = sounds.measure_lufs(buf.samples.view_of(), buf.sample_rate)
+                if std.f32.is_finite(st.integrated_lufs) && st.integrated_lufs > -90.0 {
+                    op_scale_buf(mut buf, sounds.db_to_lin(op_clamp_f32((ref_lvl.lufs + rel) - st.integrated_lufs, -60.0, 24.0)))
+                }
+                if has_pk {
+                    let pk2 = op_peak_lin(buf)
+                    if pk2 > 1.0e-7 {
+                        let pk2_db = sounds.lin_to_db(pk2.to_f64()); let cap_db = ref_lvl.peak_db + lvl.peak_rel_db
+                        if pk2_db > cap_db { op_scale_buf(mut buf, sounds.db_to_lin(cap_db - pk2_db)) }
+                    }
+                }
+            }
+        }
+    }
+    if std.f32.is_finite(lvl.gain_db) && lvl.gain_db != 0.0 {
+        op_scale_buf(mut buf, sounds.db_to_lin(op_clamp_f32(lvl.gain_db, -60.0, 24.0)))
+    }
+}
+
+priv fn op_render_track(tr: OpTrack, idx: u64, ctx: OpRenderContext, vocal_opt: Option<sounds.AudioBuffer>) -> OpStemOut fails { StudioError } {
+    let raw = if tr.kind == .Drums {
+        sounds.render_drum_kit(tr.hits.view_of(), ctx.dur_s, ctx.rate, tr.kit_spec)
+    } else {
+        let spec = sounds.SynthRenderSpec {
+            rate: ctx.rate, tuning_cents: ctx.tuning_cents,
+            bpm: if ctx.bpm > 0.0 { ctx.bpm } else { 120.0 }, seed: ctx.seed ^ ((idx + 1) * 7919),
+            warm: op_clamp_f32(tr.warm, 0.0, 1.0), grit: op_clamp_f32(tr.grit, 0.0, 1.0),
+            bright: op_clamp_f32(tr.bright, 0.0, 1.0), room: op_clamp_f32(tr.room, 0.0, 1.0),
+        }
+        sounds.render_instrument_notes(tr.instrument, tr.notes.view_of(), tr.sustain.view_of(), ctx.dur_s, spec) catch {
+            sounds.SoundError { detail } => fail .BadInput { detail: "track '${tr.id}': ${detail}" }
+        }
+    }
+    let buf = op_fit_frames(move raw, ctx.rate.hz_u32(), ctx.total_frames)
+    // Level-match before ducking so rel_lufs_db does not boost a ducked stem back up on dense vocals.
+    op_level_track(mut buf, tr.role, tr.level, ctx.ref_lvl)
+    if tr.level.duck_db < 0.0 {
+        if vocal_opt is .Some(voc) {
+            let ds = sounds.DuckSpec { duck_db: tr.level.duck_db, attack_ms: tr.level.duck_attack_ms, release_ms: tr.level.duck_release_ms }
+            buf = sounds.duck_under_vocal(buf, voc, ds)
+        }
+    }
+    let jnotes: Vec<AnalysisNote> = []
+    for i in 0..tr.notes.len() {
+        let n = tr.notes[i]
+        jnotes.push(AnalysisNote { at_s: n.at_s, dur_s: n.dur_s, midi: n.midi, cents: n.cents, vel: n.vel, conf: 1.0 })
+    }
+    let jhits: Vec<OpNoteHit> = []
+    for i in 0..tr.hits.len() {
+        let h = tr.hits[i]
+        jhits.push(OpNoteHit { at_s: h.at_s, piece: h.piece.name(), lane: h.piece.lane().to_u32(), vel: h.vel })
+    }
+    OpStemOut {
+        id: tr.id.clone(), role: tr.role.clone(), label: tr.label.clone(),
+        instrument: tr.instrument.clone(), take_id: "", audio: buf, notes: OpNotesFile { notes: jnotes, hits: jhits },
+    }
+}
+
+priv const OP_MAX_DUR_S: f64 = 600.0
+priv const OP_MAX_TAIL_S: f64 = 30.0
+
+priv fn op_plan_duration(plan: OpPlan, voc_end_s: f64) -> f64 fails { StudioError } {
+    if !std.f64.is_finite(plan.dur_s) || plan.dur_s < 0.0 || plan.dur_s > OP_MAX_DUR_S {
+        fail .BadInput { detail: "plan.json field 'dur_s' must be 0..600 seconds" }
+    }
+    if !std.f64.is_finite(plan.tail_s) || plan.tail_s < 0.0 || plan.tail_s > OP_MAX_TAIL_S {
+        fail .BadInput { detail: "plan.json field 'tail_s' must be 0..30 seconds" }
+    }
+    if plan.dur_s > 0.0 { return if plan.dur_s >= 0.5 { plan.dur_s } else { 0.5 } }
+    let max_t = if std.f64.is_finite(voc_end_s) && voc_end_s > 0.0 { voc_end_s } else { 0.0 }
+    for i in 0..plan.tracks.len() {
+        let tr = plan.tracks[i]
+        for h in 0..tr.hits.len() {
+            let t = tr.hits[h].at_s
+            if !std.f64.is_finite(t) || t > OP_MAX_DUR_S {
+                fail .BadInput { detail: "track '${tr.id}' hit at_s exceeds 600 seconds" }
+            }
+            if t > max_t { max_t = t }
+        }
+        for n in 0..tr.notes.len() {
+            let e = tr.notes[n].at_s + tr.notes[n].dur_s
+            if !std.f64.is_finite(e) || e > OP_MAX_DUR_S {
+                fail .BadInput { detail: "track '${tr.id}' note end exceeds 600 seconds" }
+            }
+            if e > max_t { max_t = e }
+        }
+    }
+    let total = max_t + plan.tail_s
+    if total > OP_MAX_DUR_S {
+        fail .BadInput { detail: "plan total duration exceeds 600 seconds" }
+    }
+    if total > 0.5 { total } else { 0.5 }
+}
+
+priv fn op_ensure_parent(file_path: str) needs { std.sys.Fs } fails { StudioError } {
+    let parent = std.path.parent(file_path) catch { NotFound { .. } => return }
+    if !parent.is_empty() { mi_ensure_dir(parent)? }
+}
+
+/// Reads `name`, `vocal_take`, and `vocal_source` from a `plan.json` file without rendering.
+pub fn op_read_plan_header(plan_path: str) -> OpPlanHeader needs { std.sys.Fs } fails { StudioError } {
+    let raw = op_read_text(plan_path)?
+    let bs = std.bytes.of_str(raw)
+    let c = op_root_obj(bs.view_of())?
+    let res: Result<OpPlanHeader, std.json.Bad> = try {
+        let vs = op_str_opt(c, "vocal_source")? ?? "clean"
+        .Ok(OpPlanHeader {
+            name: (op_str_opt(c, "name")? ?? "").trim(),
+            vocal_take: op_str_opt(c, "vocal_take")? ?? "",
+            vocal_source: if vs.is_empty() { "clean" } else { vs },
+        })
+    } catch { b => .Err(b) }
+    match res { .Ok(h) => h, .Err(b) => fail .BadInput { detail: "invalid plan.json header: ${b.format()}" } }
+}
+
+/// Renders a JSON-authored `plan.json` arrangement into an `add-idea`-ready directory.
+pub fn op_render_plan(req: OpPlanReq) -> OpPlanReport needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    let t0 = std.sys.Clock.now()
+    let has_vocal = !req.vocal_path.is_empty()
+    let raw_plan = op_read_text(req.plan_path)?
+    let plan = op_parse_plan(raw_plan, if has_vocal { .Present } else { .Absent })?
+    let rate = sounds.SampleRate.studio(); let sr = rate.hz_u32()
+
+    let raw_voc_opt: Option<sounds.AudioBuffer> = if has_vocal {
+        let vb = sounds.io.read_wav(req.vocal_path) catch {
+            sounds.SoundError { detail } => fail .BadAudio { detail: "vocal '${req.vocal_path}': ${detail}" }
+        }
+        .Some(if vb.sample_rate != sr { sounds.resample_buffer(vb, rate) } else { vb })
+    } else { .None }
+    let voc_end_s = match raw_voc_opt {
+        .Some(vb) => { let e = op_fin_f64(req.vocal_at_s, 0.0) + vb.frames().to_f64() / rate.hz(); if e > 0.0 { e } else { 0.0 } }
+        .None => 0.0,
+    }
+    let tf_raw = rate.frames(op_plan_duration(plan, voc_end_s)?)
+    let total_frames = if tf_raw > 0 { tf_raw } else { 1 }
+    let dur_s = total_frames.to_f64() / rate.hz()
+
+    let vocal_opt: Option<sounds.AudioBuffer> = match raw_voc_opt {
+        .Some(vb) => .Some(op_place_vocal(vb, req.vocal_at_s, total_frames, plan.vocal_gain_db)),
+        .None => .None,
+    }
+    let ref_lvl = match vocal_opt {
+        .Some(vs) => {
+            let st = sounds.measure_lufs(vs.samples.view_of(), sr)
+            let lufs = if std.f32.is_finite(st.integrated_lufs) && st.integrated_lufs > -70.0 { st.integrated_lufs } else { -18.0 }
+            let pk = op_peak_lin(vs)
+            OpRefLevel { lufs, peak_db: sounds.lin_to_db((if pk > 1.0e-5 { pk } else { 0.65 }).to_f64()) }
+        }
+        .None => OpRefLevel { lufs: -18.0, peak_db: sounds.lin_to_db(0.65) },
+    }
+
+    let want_sheet = !req.sheet_path.is_empty()
+    let has_pm = false; let pm = sounds.ProsodyMap.empty(); let pitch_track = sounds.PitchTrack.empty(sr, 256u32)
+    if req.prosody is .Some(pm_in) {
+        pm = pm_in.clone(); sounds.shift_prosody(mut pm, req.vocal_at_s); has_pm = true
+        if want_sheet {
+            if vocal_opt is .Some(vs) {
+                let mono = sounds.voice_mono_input(vs)
+                pitch_track = sounds.track_pitch(mono.view_of(), rate, sounds.PitchSpec {})
+            }
+        }
+    } else if want_sheet {
+        if vocal_opt is .Some(vs) {
+            let mono = sounds.voice_mono_input(vs)
+            pitch_track = sounds.track_pitch(mono.view_of(), rate, sounds.PitchSpec {})
+            pm = sounds.extract_prosody(mono.view_of(), rate, pitch_track, sounds.ProsodySpec {})
+            has_pm = true
+        }
+    }
+    let raw_tune = if plan.tuning_cents >= 500.0 { if has_pm { pm.tuning_cents } else { 0.0 } } else { plan.tuning_cents }
+    let tuning_cents = op_clamp_f32(raw_tune, -100.0, 100.0)
+
+    let stems: Vec<OpStemOut> = []
+    let take_id = if !req.vocal_take_id.is_empty() { req.vocal_take_id.clone() } else { plan.vocal_take.clone() }
+    if vocal_opt is .Some(vs) {
+        stems.push(OpStemOut {
+            id: "vocal", role: "vocal", label: "Vocal", instrument: "vocal",
+            take_id: take_id.clone(), audio: vs.clone(), notes: OpNotesFile { notes: [], hits: [] },
+        })
+    }
+
+    let ctx = OpRenderContext { rate, dur_s, total_frames, tuning_cents, bpm: plan.bpm, seed: plan.seed, ref_lvl }
+    let sheet_hits: Vec<sounds.verify.SheetHit> = []; let chord_notes: Vec<sounds.SungNote> = []
+    let total_hits: u32 = 0u32; let total_notes: u32 = 0u32
+    for i in 0..plan.tracks.len() {
+        let tr = plan.tracks[i]
+        for h in 0..tr.hits.len() {
+            let dh = tr.hits[h]
+            sheet_hits.push(sounds.verify.SheetHit { at_s: dh.at_s, vel: dh.vel, lane: dh.piece.lane(), label: dh.piece.name() })
+        }
+        if tr.role == "chords" {
+            for n in 0..tr.notes.len() {
+                let sn = tr.notes[n]
+                chord_notes.push(sounds.SungNote { at_s: sn.at_s, dur_s: sn.dur_s, midi: sn.midi, cents: sn.cents, vel: sn.vel, conf: 1.0 })
+            }
+        }
+        total_hits += tr.hits.len().to_u32(); total_notes += tr.notes.len().to_u32()
+        stems.push(op_render_track(tr, i, ctx, vocal_opt)?)
+    }
+
+    let mix = sounds.AudioBuffer.silent(sr, total_frames)
+    for i in 0..stems.len() {
+        for si in 0..mix.samples.len() { mix.samples[si] = mix.samples[si] + stems[i].audio.samples[si] }
+    }
+    let mst = sounds.measure_lufs(mix.samples.view_of(), sr)
+    let ceil_db = if std.f32.is_finite(plan.ceiling_dbtp) && plan.ceiling_dbtp < OP_CEIL_MAX_DBTP { plan.ceiling_dbtp } else { OP_CEIL_MAX_DBTP }
+    if std.f32.is_finite(mst.true_peak_dbtp) && mst.true_peak_dbtp > -100.0 {
+        let g_tp = ceil_db - mst.true_peak_dbtp
+        let g_lufs = if std.f32.is_finite(mst.integrated_lufs) && mst.integrated_lufs > -90.0 {
+            op_fin_f32(plan.target_lufs, -16.0) - mst.integrated_lufs
+        } else { g_tp }
+        let g_lin = sounds.db_to_lin(op_clamp_f32(if g_lufs < g_tp { g_lufs } else { g_tp }, -120.0, 24.0))
+        let max_sp: f32 = 0.0
+        for i in 0..stems.len() {
+            for si in 0..stems[i].audio.samples.len() {
+                let a = stems[i].audio.samples[si].abs()
+                if a > max_sp { max_sp = a }
+            }
+        }
+        if max_sp * g_lin > 0.99 && max_sp > 1.0e-9 { g_lin = 0.99 / max_sp }
+        for i in 0..stems.len() { op_scale_buf(mut stems[i].audio, g_lin) }
+        op_scale_buf(mut mix, g_lin)
+    }
+
+    let stems_dir = "${req.out_dir}/stems"
+    mi_ensure_dir(stems_dir)?
+    let idea_tracks: Vec<OpIdeaTrack> = []
+    for i in 0..stems.len() {
+        let sid = stems[i].id.clone(); let wav_name = "${sid}.wav"; let notes_name = "${sid}.notes.json"
+        let wav_bytes = sounds.encode_wav_i24(stems[i].audio)
+        mi_write_bytes_atomic("${stems_dir}/${wav_name}", wav_bytes.view_of())?
+        mi_write_text_atomic("${stems_dir}/${notes_name}", std.json.encode(stems[i].notes))?
+        idea_tracks.push(OpIdeaTrack {
+            id: sid, file: wav_name, role: stems[i].role.clone(), label: stems[i].label.clone(),
+            instrument: stems[i].instrument.clone(), take_id: stems[i].take_id.clone(), notes: notes_name,
+        })
+    }
+    let source_takes: Vec<str> = []
+    if !take_id.is_empty() { source_takes.push(take_id) }
+    let idea = OpIdeaFile {
+        name: plan.name.clone(), summary: plan.summary.clone(), source_takes, bpm: plan.bpm,
+        key_root: plan.key_root, key_scale: plan.key_scale.clone(), tuning_cents, tracks: idea_tracks,
+    }
+    mi_write_text_atomic("${req.out_dir}/plan.json", raw_plan)?
+    mi_write_text_atomic("${req.out_dir}/idea.json", std.json.encode(idea))?
+
+    let out_sheet = ""
+    if want_sheet && (has_vocal || has_pm) {
+        op_ensure_parent(req.sheet_path)?
+        let sbuf = match vocal_opt { .Some(vs) => vs, .None => mix }
+        let sspec = sounds.verify.ProsodySheetSpec { title: plan.name.clone(), subtitle: plan.summary.clone(), start_s: req.zoom_start_s, end_s: req.zoom_end_s }
+        let png = sounds.verify.render_prosody_sheet(sbuf, pm, pitch_track, sheet_hits.view_of(), chord_notes.view_of(), sspec).to_png()
+        mi_write_bytes_atomic(req.sheet_path, png.view_of())?
+        out_sheet = req.sheet_path.clone()
+    }
+
+    let align = if !pm.syllables.is_empty() {
+        sounds.verify.measure_prosody_alignment(pm, sheet_hits.view_of(), OP_ALIGN_TOL_MS)
+    } else {
+        sounds.verify.AlignmentReport { matched_hits: 0u32, total_hits: sheet_hits.len().to_u32(), stressed_total: 0u32, stressed_covered: 0u32, median_err_ms: 0.0, p90_err_ms: 0.0, mean_signed_ms: 0.0 }
+    }
+    let qa = sounds.verify.analyze_qa(mix, op_fin_f32(plan.target_lufs, -16.0), 0.5, -1.0)
+    OpPlanReport {
+        name: plan.name, out_dir: req.out_dir.clone(), dur_s, stems: stems.len().to_u32(), total_hits, total_notes,
+        lufs: qa.integrated_lufs, true_peak_dbtp: qa.true_peak_dbtp, crest_db: qa.crest_factor_db,
+        stereo_corr: qa.stereo_correlation, clicks: qa.click_count,
+        render_ms: (std.sys.Clock.now() - t0) / 1_000_000u64, tuning_cents,
+        matched_hits: align.matched_hits, stressed_total: align.stressed_total, stressed_covered: align.stressed_covered,
+        median_err_ms: align.median_err_ms, p90_err_ms: align.p90_err_ms, mean_signed_ms: align.mean_signed_ms,
+        sheet_path: out_sheet,
+    }
+}
+
+test "op_render_plan renders multi-stem directory, sheet, and rejects bad inputs" {
+    provide { std.sys.Host } {
+        let tmp = "${std.sys.temp_dir()}/sounds-studio-test-plan-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(tmp) ?? ()
+        let sr = sounds.SampleRate.studio().hz_u32()
+        let vframes: u64 = 24000
+        let vbuf = sounds.AudioBuffer.silent(sr, vframes)
+        for i in 0..vframes {
+            let t = i.to_f64() / sr.to_f64()
+            let env = if t > 0.08 && t < 0.42 { 0.35 } else { 0.0 }
+            let s = (std.f64.sin(t * 220.0 * 6.283185307179586) * env).to_f32()
+            vbuf.samples[i * 2] = s; vbuf.samples[i * 2 + 1] = s
+        }
+        let vpath = "${tmp}/vocal.wav"
+        std.sys.Fs.write_atomic(vpath, sounds.encode_wav_mono_i24(vbuf).view_of()) ?? ()
+
+        let plan_json = "{\"name\":\"Test Pocket\",\"_note\":\"ignored\",\"summary\":\"unit\",\"vocal_take\":\"take-01\",\"vocal_source\":\"clean\",\"dur_s\":1.2,\"target_lufs\":-16.0,\"key_root\":4,\"key_scale\":\"minor\",\"tracks\":[{\"id\":\"drums\",\"kind\":\"drums\",\"role\":\"drums\",\"kit\":\"studio_tight\",\"hits\":[{\"at_s\":0.1,\"piece\":\"kick\",\"vel\":0.9},{\"at_s\":0.35,\"piece\":\"rimshot\",\"vel\":0.85,\"flam_ms\":14.0}],\"rolls\":[{\"start_s\":0.6,\"piece\":\"snare\",\"count\":3,\"span_s\":0.18,\"vel_start\":0.25,\"vel_end\":0.65}]},{\"id\":\"keys\",\"kind\":\"synth\",\"role\":\"chords\",\"instrument\":\"wurlitzer_200\",\"duck_db\":-3.0,\"chords\":[{\"at_s\":0.1,\"dur_s\":0.7,\"midis\":[52,55,59],\"vel\":0.75,\"strum_ms\":10.0}],\"sustain\":[{\"at_s\":0.08,\"to\":1.0},{\"at_s\":0.85,\"to\":0.0}]},{\"id\":\"sub\",\"kind\":\"synth\",\"role\":\"bass\",\"instrument\":\"analog_sub\",\"notes\":[{\"at_s\":0.1,\"dur_s\":0.5,\"midi\":40.0,\"vel\":0.8}]},{\"id\":\"boom\",\"kind\":\"synth\",\"role\":\"texture\",\"instrument\":\"cinema_boom\",\"peak_rel_db\":-4.0,\"notes\":[{\"at_s\":0.12,\"dur_s\":0.8,\"midi\":31.0,\"vel\":0.9}]}]}"
+        let ppath = "${tmp}/plan.json"
+        std.sys.Fs.write_atomic(ppath, std.bytes.of_str(plan_json).view_of()) ?? ()
+
+        let hdr_r: Result<OpPlanHeader, StudioError> = try { .Ok(op_read_plan_header(ppath)?) } catch { e => .Err(e) }
+        let .Ok(hdr) = hdr_r else { std.sys.Fs.remove_tree(tmp) ?? (); assert false; return }
+        assert hdr.name == "Test Pocket" && hdr.vocal_take == "take-01" && hdr.vocal_source == "clean"
+
+        let out_dir = "${tmp}/out"; let sheet = "${tmp}/sheet.png"
+        let rep_r: Result<OpPlanReport, StudioError> = try {
+            .Ok(op_render_plan(OpPlanReq { plan_path: ppath, out_dir: out_dir.clone(), vocal_path: vpath, vocal_take_id: "take-01", sheet_path: sheet.clone(), zoom_start_s: 0.0, zoom_end_s: 1.0 })?)
+        } catch { e => .Err(e) }
+        let .Ok(rep) = rep_r else { std.sys.Fs.remove_tree(tmp) ?? (); assert false; return }
+        assert rep.stems == 5u32 && rep.total_hits == 5u32 && rep.total_notes == 5u32 && rep.sheet_path == sheet
+        assert (std.sys.Fs.exists("${out_dir}/idea.json") ?? false)
+        assert (std.sys.Fs.read_text("${out_dir}/plan.json") ?? "") == plan_json
+
+        let ids: [str; 5] = ["vocal", "drums", "keys", "sub", "boom"]
+        let want_frames: u64 = 0; let sum = sounds.AudioBuffer.silent(sr, 0)
+        for i in 0..5 {
+            let sid = ids[i]
+            let b_r: Result<sounds.AudioBuffer, sounds.SoundError> = try { .Ok(sounds.io.read_wav("${out_dir}/stems/${sid}.wav")?) } catch { e => .Err(e) }
+            let .Ok(b) = b_r else { std.sys.Fs.remove_tree(tmp) ?? (); assert false; return }
+            assert b.sample_rate == sr && b.frames() > 0
+            if i == 0 { want_frames = b.frames(); sum = sounds.AudioBuffer.silent(sr, want_frames) } else { assert b.frames() == want_frames }
+            for si in 0..b.samples.len() { assert std.f32.is_finite(b.samples[si]); sum.samples[si] = sum.samples[si] + b.samples[si] }
+            let nt = std.sys.Fs.read_text("${out_dir}/stems/${sid}.notes.json") ?? ""
+            assert nt.contains("\"notes\"") && nt.contains("\"hits\"")
+        }
+        assert sounds.measure_lufs(sum.samples.view_of(), sr).true_peak_dbtp <= -1.0
+
+        let png = std.sys.Fs.read(sheet) ?? []
+        assert png.len() > 24 && png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+        let pw = (png[16].to_u32() << 24) | (png[17].to_u32() << 16) | (png[18].to_u32() << 8) | png[19].to_u32()
+        let ph = (png[20].to_u32() << 24) | (png[21].to_u32() << 16) | (png[22].to_u32() << 8) | png[23].to_u32()
+        assert pw == 1440u32 && ph == 900u32
+
+        let bads: [str; 6] = [
+            "{\"name\":\"B\",\"tracks\":[{\"id\":\"x\",\"kind\":\"synth\",\"instrument\":\"nope_synth\"}]}",
+            "{\"name\":\"B\",\"tracks\":[{\"id\":\"d\",\"kind\":\"drums\",\"hits\":[{\"at_s\":0.1,\"piece\":\"nope_piece\"}]}]}",
+            "{\"name\":\"B\",\"tracks\":[{\"id\":\"d\",\"kind\":\"drums\"},{\"id\":\"d\",\"kind\":\"drums\"}]}",
+            "{\"name\":\"B\",\"tracks\":[{\"id\":\"d\",\"kind\":\"drums\",\"role\":\"nope_role\"}]}",
+            "{\"name\":\"B\",\"dur_s\":1000000,\"tracks\":[{\"id\":\"d\",\"kind\":\"drums\"}]}",
+            "{\"name\":\"B\",\"key_root\":4294967296,\"tracks\":[{\"id\":\"d\",\"kind\":\"drums\"}]}",
+        ]
+        for bi in 0..6 {
+            let bp = "${tmp}/bad_${bi}.json"
+            std.sys.Fs.write_atomic(bp, std.bytes.of_str(bads[bi]).view_of()) ?? ()
+            let br: Result<OpPlanReport, StudioError> = try { .Ok(op_render_plan(OpPlanReq { plan_path: bp, out_dir: "${tmp}/bo_${bi}" })?) } catch { e => .Err(e) }
+            assert br is .Err(.BadInput(_))
+        }
+        std.sys.Fs.remove_tree(tmp) ?? ()
+    }
+}

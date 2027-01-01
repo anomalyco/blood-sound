@@ -1,0 +1,625 @@
+/// Reference-anchored symmetric HNR/residual analysis (down to C1 = 32.7 Hz across all supported
+/// sample rates and mixed-register phrases) and phase-tracked pitch-synchronous HF noise modulation.
+namespace sounds.verify
+pub const EAR_HNR_BANDS: u64 = 5
+priv const EZ_RES_EDGES: [f64; 11] = [150.0, 300.0, 600.0, 1000.0, 1600.0, 2500.0, 4000.0, 6300.0, 10000.0, 14000.0, 18000.0]
+priv const EZ_HNR_EDGES: [f64; 6] = [150.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+priv const EZ_FLOOR_DB: f64 = -72.0
+priv const EZ_LN2: f64 = 0.6931471805599453
+priv const EZ_EPS: f64 = 1.0e-18
+
+/// Canonical labels for the 5 per-band HNR entries (`150-1k` .. `8-16k`).
+pub fn ear_hnr_band_labels() -> Vec<str> { ["150-1k", "1-2k", "2-4k", "4-8k", "8-16k"] }
+
+@derive(Copy)
+priv struct EzHnrSingle {
+    has_pitch: bool, f0_hz: f64, voiced_frac: f64, hnr_db: f64, hf_hnr_db: f64, res_mean_db: f64,
+    pitch_sync: f64, psync_valid: bool,
+}
+
+priv struct EzHnrPair {
+    has_pitch: bool, ref_f0_hz: f64, hnr_coverage: f64, voicing_err: f64,
+    atk_err_db: f64, sus_err_db: f64, hnr_err_db: f64, res_bias_db: f64,
+    ref_hnr_db: f64, syn_hnr_db: f64,
+    band_ref_db: Vec<f64>, band_syn_db: Vec<f64>, band_delta_db: Vec<f64>, band_ok: Vec<bool>,
+    hf_hnr_valid: bool, hf_hnr_err_db: f64, hf_hiss_excess_db: f64,
+    ref_psync: f64, syn_psync: f64, ref_psync_valid: bool, syn_psync_valid: bool, psync_err: f64,
+}
+
+priv struct EzPlanCache {
+    plans: Vec<sounds.FftPlan>
+}
+
+priv fn ez_plan_idx(mut cache: EzPlanCache, n: u64) -> u64 {
+    for i in 0..cache.plans.len() {
+        if cache.plans[i].n == n { return i }
+    }
+    let idx = cache.plans.len()
+    cache.plans.push(sounds.FftPlan.new(n))
+    idx
+}
+
+priv fn ez_bh4(i: u64, n: u64) -> f64 {
+    let a = std.f64.TAU * i.to_f64() / std.num.max(1u64, n).to_f64()
+    0.35875 - 0.48829 * std.f64.cos(a) + 0.14128 * std.f64.cos(2.0 * a) - 0.01168 * std.f64.cos(3.0 * a)
+}
+
+/// 16-tap Blackman-windowed sinc interpolation (caller ensures `8 <= pos < x.len() - 9`).
+priv fn ez_sinc16(x: [f32], pos: f64) -> f64 {
+    let i0 = std.f64.floor(pos).to_i64()
+    let frac = pos - i0.to_f64()
+    if frac < 1.0e-9 { return x[i0.to_u64()].to_f64() }
+    if frac > 1.0 - 1.0e-9 { return x[(i0 + 1).to_u64()].to_f64() }
+    let acc: f64 = 0.0
+    for m in 0..16 {
+        let k = m.to_i64() - 7
+        let d = frac - k.to_f64()
+        let pd = std.f64.PI * d
+        let sc = std.f64.sin(pd) / pd
+        let u = (d + 8.0) / 16.0
+        let w = 0.42 - 0.5 * std.f64.cos(std.f64.TAU * u) + 0.08 * std.f64.cos(2.0 * std.f64.TAU * u)
+        acc += x[(i0 + k).to_u64()].to_f64() * sc * w
+    }
+    acc
+}
+
+/// Normalized correlation and optimal scalar gain of `x[a..b]` against `x[a-lag..b-lag]`.
+priv fn ez_lag_corr(x: [f32], a: u64, b: u64, lag: f64) -> (f64, f64) {
+    let sxx: f64 = 0.0; let syy: f64 = 0.0; let sxy: f64 = 0.0
+    for i in a..b {
+        let u = x[i].to_f64()
+        let v = ez_sinc16(x, i.to_f64() - lag)
+        sxx += u * u; syy += v * v; sxy += u * v
+    }
+    if sxx < 1.0e-18 || syy < 1.0e-18 { return (0.0, 0.0) }
+    (sxy / std.f64.sqrt(sxx * syy), sounds.clamp_f64(sxy / syy, 0.0, 1.5))
+}
+
+/// Refines 1-period lag around `t0` (`±1.5%`) to sub-0.002-sample precision on `x[a..b]`.
+priv fn ez_refine_lag(x: [f32], a: u64, b: u64, t0: f64) -> (f64, f64, f64) {
+    let span = std.num.max(0.5, 0.015 * t0)
+    let lo_b = t0 - span; let hi_b = t0 + span
+    let steps: u64 = std.num.clamp(std.f64.ceil(2.0 * span / 0.35).to_u64(), 6u64, 32u64)
+    let best_t = t0; let best_c: f64 = -2.0
+    for si in 0..=steps {
+        let tl = lo_b + (hi_b - lo_b) * si.to_f64() / steps.to_f64()
+        let (c, _) = ez_lag_corr(x, a, b, tl)
+        if c > best_c { best_c = c; best_t = tl }
+    }
+    if best_c < 0.25 { return (t0, best_c, 0.0) }
+    let step = (hi_b - lo_b) / steps.to_f64()
+    let l = std.num.max(lo_b, best_t - step); let r = std.num.min(hi_b, best_t + step)
+    let gr = 0.6180339887498949
+    let c1 = r - gr * (r - l); let c2 = l + gr * (r - l)
+    let (f1, _) = ez_lag_corr(x, a, b, c1); let (f2, _) = ez_lag_corr(x, a, b, c2)
+    for _ in 0..16 {
+        if f1 < f2 {
+            l = c1; c1 = c2; f1 = f2; c2 = l + gr * (r - l)
+            let (nf, _) = ez_lag_corr(x, a, b, c2); f2 = nf
+        } else {
+            r = c2; c2 = c1; f2 = f1; c1 = r - gr * (r - l)
+            let (nf, _) = ez_lag_corr(x, a, b, c1); f1 = nf
+        }
+    }
+    let tm = 0.5 * (l + r)
+    let (cm, alpha) = ez_lag_corr(x, a, b, tm)
+    (tm, cm, if cm > 0.25 { alpha } else { 0.0 })
+}
+
+priv fn ez_psync_hp(x: [f32], n: u64, rate: sounds.SampleRate, hi_hz: f64) -> Vec<f32> {
+    let h1 = sounds.RateBiquad.highpass(rate, 2000.0, 0.707); let h2 = sounds.RateBiquad.highpass(rate, 2000.0, 0.707)
+    let l1 = sounds.RateBiquad.lowpass(rate, hi_hz.to_f32(), 0.707); let l2 = sounds.RateBiquad.lowpass(rate, hi_hz.to_f32(), 0.707)
+    let hp: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { hp.push(l2.step(l1.step(h2.step(h1.step(x[i]))))) }
+    hp
+}
+
+/// Evaluates pitch-synchronous HF residual-noise modulation depth on one `[pos, pos + wlen)` window.
+/// Returns `.None` when the window is too short, noise-free (`<= -45 dB` vs HF or `<= -55 dB` vs full),
+/// or dominated by `2*T`-periodic harmonic leakage.
+priv fn ez_psync_win(x: [f32], hp: [f32], n: u64, sr: f64, pos: u64, wlen: u64, f0c: f64, pt: sounds.PitchTrack) -> Option<f64> {
+    if f0c < 40.0 || f0c > 1200.0 { return .None }
+    let t0c = sr / f0c
+    let pad = std.f64.ceil(2.2 * t0c).to_u64() + 12
+    let a = std.num.max(pos, pad)
+    let b = if n > 12 { std.num.min(n - 12, pos + wlen) } else { 0 }
+    let per = std.num.max(24u64, std.f64.round(t0c).to_u64())
+    if b <= a + 4 * per { return .None }
+    // Estimate optimal lag & gain once per full period (centered at ki + 0.5) and interpolate.
+    let nk = (b - a) / per
+    if nk < 4 { return .None }
+    let b_use = a + nk * per
+    let lags: Vec<f64> = Vec.with_capacity(nk)
+    let alphas: Vec<f64> = Vec.with_capacity(nk)
+    for ki in 0..nk {
+        let ka = a + ki * per; let kb = ka + per
+        let tk = (0.5 * (ka + kb).to_f64()) / sr
+        let fk = pt.hz_at(tk).to_f64()
+        let t_init = if fk >= 0.85 * f0c && fk <= 1.15 * f0c { sr / fk } else { t0c }
+        if ka.to_f64() > 1.05 * t_init + 10.0 {
+            let (tl, _, al) = ez_refine_lag(hp, ka, kb, t_init)
+            lags.push(tl); alphas.push(al)
+        } else if ki > 0 {
+            lags.push(lags[ki - 1]); alphas.push(alphas[ki - 1])
+        } else {
+            lags.push(t_init); alphas.push(0.0)
+        }
+    }
+    // Evaluate strictly on the interior [a + per/2, b_use - per/2] so every sample is interpolated, never extrapolated.
+    let ia = a + per / 2; let ib = b_use - per / 2
+    let mlen = ib - ia
+    let res: Vec<f32> = Vec.with_capacity(mlen)
+    let tls: Vec<f64> = Vec.with_capacity(mlen)
+    let phs: Vec<f64> = Vec.with_capacity(mlen)
+    let e_res: f64 = 0.0; let e_hp: f64 = 0.0; let e_full: f64 = 0.0
+    let phi: f64 = 0.0
+    for i in ia..ib {
+        let uf = sounds.clamp_f64((i - a).to_f64() / per.to_f64() - 0.5, 0.0, (nk - 1).to_f64())
+        let k0 = std.num.min(nk - 1, std.f64.floor(uf).to_u64())
+        let k1 = std.num.min(nk - 1, k0 + 1)
+        let fr = uf - k0.to_f64()
+        let tl = lags[k0] + (lags[k1] - lags[k0]) * fr
+        let al = alphas[k0] + (alphas[k1] - alphas[k0]) * fr
+        let hv = hp[i].to_f64()
+        let rv = if al > 0.0 { hv - al * ez_sinc16(hp, i.to_f64() - tl) } else { hv }
+        res.push(rv.to_f32()); tls.push(tl); phs.push(phi)
+        e_res += rv * rv; e_hp += hv * hv
+        let fv = x[i].to_f64(); e_full += fv * fv
+        phi += std.f64.TAU / std.num.max(8.0, tl)
+    }
+    let r_hp_db = 10.0 * std.f64.log10((e_res + EZ_EPS) / (e_hp + EZ_EPS))
+    let r_fu_db = 10.0 * std.f64.log10((e_res + EZ_EPS) / (e_full + EZ_EPS))
+    // Gate out noise-free frames so numerical harmonic leakage never normalizes to 1.0.
+    if !(r_hp_db > -45.0 && r_fu_db > -55.0) { return .None }
+    let gate = sounds.clamp_f64((r_hp_db + 45.0) / 10.0, 0.0, 1.0)
+    // Tracked 2-period residual correlation (0 for noise and 1-period-differenced noise; ~1 for leaked harmonics).
+    let c2_num: f64 = 0.0; let c2_a: f64 = 0.0; let c2_b: f64 = 0.0
+    for j in 0..mlen {
+        let t1 = tls[j]
+        let j1 = j.to_f64() - t1
+        if j1 < 0.0 { continue }
+        let t2 = tls[std.num.min(mlen - 1, std.f64.round(j1).to_u64())]
+        let p2 = j.to_f64() - (t1 + t2)
+        if p2 >= 9.0 && p2 + 10.0 < mlen.to_f64() {
+            let u = res[j].to_f64(); let v = ez_sinc16(res.view_of(), p2)
+            c2_num += u * v; c2_a += u * u; c2_b += v * v
+        }
+    }
+    let corr2 = if c2_a > EZ_EPS && c2_b > EZ_EPS { (c2_num / std.f64.sqrt(c2_a * c2_b)).abs() } else { 0.0 }
+    let noise_w = sounds.clamp_f64(1.0 - (corr2 / 0.50) * (corr2 / 0.50), 0.0, 1.0)
+    let s0: f64 = 0.0; let c1: f64 = 0.0; let s1: f64 = 0.0; let c2: f64 = 0.0; let s2: f64 = 0.0
+    for j in 0..mlen {
+        let e = res[j].to_f64().abs(); let ph = phs[j]
+        s0 += e; c1 += e * std.f64.cos(ph); s1 += e * std.f64.sin(ph)
+        c2 += e * std.f64.cos(2.0 * ph); s2 += e * std.f64.sin(2.0 * ph)
+    }
+    if !(s0 > 1.0e-9 && noise_w > 0.05) { return .None }
+    let m1 = 2.0 * std.f64.sqrt(c1 * c1 + s1 * s1) / s0
+    let m2 = 2.0 * std.f64.sqrt(c2 * c2 + s2 * s2) / s0
+    let raw = std.num.min(1.0, std.f64.sqrt(m1 * m1 + 0.5 * m2 * m2))
+    let val = raw * gate * noise_w
+    if std.f64.is_finite(val) { .Some(sounds.clamp_f64(val, 0.0, 1.0)) } else { .None }
+}
+
+/// Single-clip phase-tracked pitch-synchronous HF (2-16 kHz) residual-noise modulation depth.
+priv fn ez_pitch_sync(x: [f32], rate: sounds.SampleRate, pt: sounds.PitchTrack) -> (f64, bool) {
+    let sr = rate.hz(); let n = x.len()
+    let hi_hz = std.num.min(16000.0, 0.44 * sr)
+    if hi_hz <= 2500.0 || n < rate.frames(0.090) || pt.len() == 0 { return (0.0, false) }
+    let hp = ez_psync_hp(x, n, rate, hi_hz)
+    let wlen = rate.frames(0.080)
+    let step = std.num.max(wlen / 2, (n - wlen) / 16 + 1)
+    let acc: f64 = 0.0; let cnt: f64 = 0.0; let pos: u64 = 0
+    while pos + wlen <= n {
+        let tc = (pos + wlen / 2).to_f64() / sr
+        let f0c = pt.hz_at(tc).to_f64()
+        if f0c >= 40.0 && f0c <= 1200.0 && pt.conf_at(tc) > 0.45 {
+            if ez_psync_win(x, hp.view_of(), n, sr, pos, wlen, f0c, pt) is .Some(v) {
+                acc += v; cnt += 1.0
+            }
+        }
+        pos += step
+    }
+    if cnt > 0.0 { (sounds.clamp_f64(ea_fin(acc / cnt, 0.0), 0.0, 1.0), true) } else { (0.0, false) }
+}
+
+/// Paired pitch-sync comparison on a shared reference-voiced window schedule.
+/// Evaluates `s` on the exact windows that pass the reference gate, compares `|r_i - s_i|`
+/// per window, and penalizes unvoiced/off-pitch/unavailable `s` windows with `max(r_i, 0.25)`.
+priv fn ez_pitch_sync_pair(
+    r: [f32], s: [f32], rate: sounds.SampleRate, r_pt: sounds.PitchTrack, s_pt: sounds.PitchTrack, voicing_err: f64,
+) -> (f64, bool, f64, bool, f64) {
+    let sr = rate.hz(); let n = std.num.min(r.len(), s.len())
+    let hi_hz = std.num.min(16000.0, 0.44 * sr)
+    if hi_hz <= 2500.0 || n < rate.frames(0.090) || r_pt.len() == 0 { return (0.0, false, 0.0, false, 0.0) }
+    let r_hp = ez_psync_hp(r, n, rate, hi_hz)
+    let s_hp = ez_psync_hp(s, n, rate, hi_hz)
+    let wlen = rate.frames(0.080)
+    let step = std.num.max(wlen / 2, (n - wlen) / 16 + 1)
+    let r_acc: f64 = 0.0; let r_cnt: f64 = 0.0
+    let s_acc: f64 = 0.0; let s_cnt: f64 = 0.0
+    let err_acc: f64 = 0.0; let pos: u64 = 0
+    while pos + wlen <= n {
+        let tc = (pos + wlen / 2).to_f64() / sr
+        let rf0 = r_pt.hz_at(tc).to_f64()
+        if rf0 >= 40.0 && rf0 <= 1200.0 && r_pt.conf_at(tc) > 0.45 {
+            if ez_psync_win(r, r_hp.view_of(), n, sr, pos, wlen, rf0, r_pt) is .Some(rv) {
+                r_acc += rv; r_cnt += 1.0
+                let sf0 = s_pt.hz_at(tc).to_f64()
+                let s_matched = sf0 >= 40.0 && sf0 <= 1200.0 && s_pt.conf_at(tc) > 0.35
+                    && (1200.0 * std.f64.log2(sf0 / rf0)).abs() <= 50.0
+                let s_opt: Option<f64> = if s_matched {
+                    ez_psync_win(s, s_hp.view_of(), n, sr, pos, wlen, sf0, s_pt)
+                } else {
+                    .None
+                }
+                if s_opt is .Some(sv) {
+                    s_acc += sv; s_cnt += 1.0
+                    err_acc += (rv - sv).abs()
+                } else {
+                    err_acc += std.num.max(rv, 0.25)
+                }
+            }
+        }
+        pos += step
+    }
+    if !(r_cnt > 0.0) { return (0.0, false, 0.0, false, 0.0) }
+    let rps = sounds.clamp_f64(ea_fin(r_acc / r_cnt, 0.0), 0.0, 1.0)
+    let spv = s_cnt > 0.0
+    let sps = if spv { sounds.clamp_f64(ea_fin(s_acc / s_cnt, 0.0), 0.0, 1.0) } else { 0.0 }
+    let ps_err = sounds.clamp_f64(ea_fin(err_acc / r_cnt + 0.25 * voicing_err, 0.0), 0.0, 2.0)
+    (rps, true, sps, spv, ps_err)
+}
+
+/// Downsamples a mono slice to 48 kHz when `rate > 48 kHz` (preserving the full 150 Hz..18 kHz HNR
+/// band while keeping bass FFT sizes `<= 16384`). Returns `(mono, analysis_rate)`.
+priv fn ez_hnr_prep(x: [f32], rate: sounds.SampleRate) -> (Vec<f32>, sounds.SampleRate) {
+    let target = sounds.SampleRate.studio()
+    if rate.hz_u32() <= target.hz_u32() {
+        let out: Vec<f32> = Vec.with_capacity(x.len())
+        for v in x { out.push(v) }
+        return (out, rate)
+    }
+    let rs = sounds.resample_buffer(sounds.buf_from_mono(rate.hz_u32(), x), target)
+    let nf = rs.frames()
+    let out: Vec<f32> = Vec.with_capacity(nf)
+    for i in 0..nf { out.push(rs.samples[i * 2]) }
+    (out, target)
+}
+
+/// Picks a power-of-two FFT size giving `f0 * n / sr >= 9.0` bins per harmonic (for BH4 `mask_r = 3.5`
+/// plus margin) and at least ~85 ms base resolution, clamped to `1024..=65536`.
+priv fn ez_hnr_fft_n(sr: f64, f0: f64) -> u64 {
+    let f = std.num.max(28.0, f0)
+    let need_bins = std.f64.ceil(9.0 * sr / f).to_u64()
+    let need_base = ea_sec_pow2(sr, 0.085333, 1024, 16384)
+    std.num.clamp(sounds.fft_next_pow2(std.num.max(need_bins, need_base)), 1024u64, 65536u64)
+}
+
+/// Places a window of target size `n` centered near `center` inside `[lo, len)`.
+/// Returns `(pos, use_len, ok)`.
+priv fn ez_place_win(center: u64, n: u64, lo: u64, len: u64) -> (u64, u64, bool) {
+    if len <= lo { return (0, 0, false) }
+    let avail = len - lo
+    if avail >= n {
+        let half = n / 2
+        let pos = if center >= lo + half { std.num.min(len - n, center - half) } else { lo }
+        (pos, n, true)
+    } else if avail >= n / 2 {
+        (lo, avail, true)
+    } else {
+        (0, 0, false)
+    }
+}
+
+/// Accumulates `(e_harm, e_res)` for one frequency range `[lo, hi]` from an already-computed BH4 FFT.
+priv fn ez_band_hr(re: [f32], im: [f32], half: u64, df: f64, spacing: f64, mask_r: f64, lo: f64, hi: f64) -> (f64, f64, bool) {
+    if hi <= lo * 1.1 { return (0.0, 0.0, false) }
+    let k0 = std.num.max(1u64, std.f64.ceil(lo / df).to_u64())
+    let k1 = std.num.min(half, std.f64.floor(hi / df).to_u64())
+    if k1 <= k0 + 2 { return (0.0, 0.0, false) }
+    let e_band: f64 = 0.0
+    let inter: Vec<f64> = []
+    for k in k0..=k1 {
+        let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+        e_band += p
+        let kf = k.to_f64(); let h = std.f64.round(kf / spacing)
+        let dist = if h >= 1.0 { (kf - h * spacing).abs() } else { kf }
+        if dist > mask_r { inter.push(p) }
+    }
+    if inter.len() < 2 { return (0.0, 0.0, false) }
+    et_sort_f64(mut inter)
+    let p_bin = et_quantile_sorted(inter.view_of(), 0.50) / EZ_LN2
+    let e_res = std.num.min(e_band, p_bin * (k1 - k0 + 1).to_f64())
+    (std.num.max(0.0, e_band - e_res), e_res, true)
+}
+
+/// Accumulates 5-band HNR + `3-16 kHz` slot (index 5) from the current `re, im` spectrum of `ez_res_frame`.
+priv fn ez_accum_band_hnr(
+    re: [f32], im: [f32], n: u64, ul: u64, f0: f64, sr: f64, spec_hi: f64,
+    mut eh: Vec<f64>, mut er: Vec<f64>, mut tot: f64,
+) {
+    let half = n / 2; let df = sr / n.to_f64()
+    let spacing = f0 / df
+    let mask_r = 3.5 * (n.to_f64() / std.num.max(1u64, std.num.min(ul, n)).to_f64())
+    let nyq = std.num.min(std.num.min(18000.0, 0.46 * sr), spec_hi)
+    let k_top = std.num.min(half, std.f64.floor(nyq / df).to_u64())
+    let et: f64 = 0.0
+    for k in 1..=k_top { et += re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+    tot += et
+    for b in 0..EAR_HNR_BANDS {
+        let (h, r, ok) = ez_band_hr(re, im, half, df, spacing, mask_r, EZ_HNR_EDGES[b], std.num.min(EZ_HNR_EDGES[b + 1], nyq))
+        if ok { eh[b] += h; er[b] += r }
+    }
+    let (h3, r3, ok3) = ez_band_hr(re, im, half, df, spacing, mask_r, 3000.0, std.num.min(16000.0, nyq))
+    if ok3 { eh[5] += h3; er[5] += r3 }
+}
+
+priv fn ez_hnr_db_of(eh: f64, er: f64, hi: f64) -> f64 {
+    sounds.clamp_f64(10.0 * std.f64.log10((eh + EZ_EPS) / (er + EZ_EPS)), -20.0, hi)
+}
+
+priv fn ez_res_frame(
+    x: [f32], pos: u64, use_len: u64, f0: f64, sr: f64, spec_hi: f64, plan: sounds.FftPlan,
+    mut re: Vec<f32>, mut im: Vec<f32>, mut out_db: Vec<f64>, mut out_ok: Vec<bool>,
+) -> (f64, f64, bool) {
+    let n = plan.n; let ul = std.num.min(use_len, n)
+    for b in 0..EAR_RES_BANDS { out_db[b] = EZ_FLOOR_DB; out_ok[b] = false }
+    if ul < 64 || pos + ul > x.len() || !(f0 >= 28.0) { return (0.0, 0.0, false) }
+    if re.len() != n { re = Vec.filled(n, 0.0); im = Vec.filled(n, 0.0) }
+    for i in 0..ul { re[i] = (x[pos + i].to_f64() * ez_bh4(i, ul)).to_f32(); im[i] = 0.0 }
+    for i in ul..n { re[i] = 0.0; im[i] = 0.0 }
+    plan.exec(mut re, mut im)
+    let half = n / 2; let df = sr / n.to_f64()
+    let spacing = f0 / df
+    let pad = n.to_f64() / ul.to_f64()
+    let mask_r = 3.5 * pad
+    if spacing < 2.0 * mask_r + 1.5 { return (0.0, 0.0, false) }
+    let nyq = std.num.min(std.num.min(18000.0, 0.46 * sr), spec_hi)
+    let k_top = if spec_hi < 0.46 * sr { std.num.min(half, std.f64.floor(nyq / df).to_u64()) } else { half }
+    let e_tot: f64 = 0.0
+    for k in 1..=k_top { e_tot += re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+    if e_tot < 1.0e-12 { return (0.0, 0.0, false) }
+    let e_res_tot: f64 = 0.0; let any_ok = false
+    for b in 0..EAR_RES_BANDS {
+        let lo = EZ_RES_EDGES[b]; let hi = std.num.min(EZ_RES_EDGES[b + 1], nyq)
+        if hi <= lo * 1.1 { continue }
+        let k0 = std.num.max(1u64, std.f64.ceil(lo / df).to_u64())
+        let k1 = std.num.min(half, std.f64.floor(hi / df).to_u64())
+        if k1 <= k0 + 2 { continue }
+        let inter: Vec<f64> = []
+        for k in k0..=k1 {
+            let kf = k.to_f64(); let h = std.f64.round(kf / spacing)
+            let dist = if h >= 1.0 { (kf - h * spacing).abs() } else { kf }
+            if dist > mask_r { inter.push(re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()) }
+        }
+        if inter.len() < 2 { continue }
+        et_sort_f64(mut inter)
+        let p_bin = et_quantile_sorted(inter.view_of(), 0.50) / EZ_LN2
+        let e_res = p_bin * (k1 - k0 + 1).to_f64()
+        e_res_tot += e_res
+        out_db[b] = sounds.clamp_f64(10.0 * std.f64.log10((e_res + EZ_EPS) / e_tot), EZ_FLOOR_DB, 0.0)
+        out_ok[b] = true; any_ok = true
+    }
+    (std.num.max(0.0, e_tot - e_res_tot), e_res_tot, any_ok)
+}
+
+priv fn ez_hnr_single(x: [f32], rate: sounds.SampleRate, pt: sounds.PitchTrack) -> EzHnrSingle {
+    let empty = EzHnrSingle { has_pitch: false, f0_hz: 0.0, voiced_frac: 0.0, hnr_db: 0.0, hf_hnr_db: 0.0, res_mean_db: -30.0, pitch_sync: 0.0, psync_valid: false }
+    let pn = pt.len(); if pn == 0 { return empty }
+    let vc: u64 = 0
+    for i in 0..pn { if pt.f0_hz[i] >= 28.0 && pt.conf[i] > 0.45 { vc += 1 } }
+    let med = pt.median_hz().to_f64()
+    if vc < 3 || !(med >= 28.0) { return empty }
+    let (xh, h_rate) = ez_hnr_prep(x, rate)
+    let h_sr = h_rate.hz(); let len = xh.len(); let spec_hi = 0.48 * h_sr
+    let cache = EzPlanCache { plans: [] }
+    let re: Vec<f32> = []; let im: Vec<f32> = []
+    let odb: Vec<f64> = Vec.filled(EAR_RES_BANDS, EZ_FLOOR_DB); let ook: Vec<bool> = Vec.filled(EAR_RES_BANDS, false)
+    let beh: Vec<f64> = Vec.filled(6, 0.0); let ber: Vec<f64> = Vec.filled(6, 0.0); let btot: f64 = 0.0
+    let eh: f64 = 0.0; let er: f64 = 0.0; let rs: f64 = 0.0; let rc: f64 = 0.0
+    let margin = std.num.max(1u64, h_rate.frames(0.040))
+    if len > margin * 2 {
+        let c0 = margin; let c1 = len - margin
+        let step = std.num.max(margin, (c1 - c0) / 28 + 1)
+        let c = c0
+        while c <= c1 {
+            let tc = c.to_f64() / h_sr; let f0 = pt.hz_at(tc).to_f64()
+            if f0 >= 28.0 && pt.conf_at(tc) > 0.45 {
+                let n = ez_hnr_fft_n(h_sr, f0)
+                let (pos, ul, fit) = ez_place_win(c, n, 0, len)
+                if fit {
+                    let pi = ez_plan_idx(mut cache, n)
+                    let (h, r, ok) = ez_res_frame(xh.view_of(), pos, ul, f0, h_sr, spec_hi, cache.plans[pi], mut re, mut im, mut odb, mut ook)
+                    if ok {
+                        ez_accum_band_hnr(re.view_of(), im.view_of(), n, ul, f0, h_sr, spec_hi, mut beh, mut ber, mut btot)
+                        eh += h; er += r; for b in 0..EAR_RES_BANDS { if ook[b] { rs += odb[b]; rc += 1.0 } }
+                    }
+                }
+            }
+            c += step
+        }
+    }
+    let hnr = if eh + er > EZ_EPS { ez_hnr_db_of(eh, er, 60.0) } else { 0.0 }
+    let hf_h = beh[2] + beh[3] + beh[4]; let hf_r = ber[2] + ber[3] + ber[4]
+    let hf_hnr = if btot > EZ_EPS && hf_h + hf_r > btot * 1.0e-6 { ez_hnr_db_of(hf_h, hf_r, 50.0) } else { 0.0 }
+    let (ps, psv) = ez_pitch_sync(x, rate, pt)
+    EzHnrSingle { has_pitch: rc > 0.0, f0_hz: med, voiced_frac: vc.to_f64() / pn.to_f64(), hnr_db: hnr, hf_hnr_db: hf_hnr, res_mean_db: if rc > 0.0 { rs / rc } else { -30.0 }, pitch_sync: ps, psync_valid: psv }
+}
+
+/// Reference-anchored symmetric HNR comparison with per-frame FFT sizing, 5-band HNR, and shared-window pitch-sync.
+/// Never drops HNR/pitch-sync when `syn` loses voicing.
+priv fn ez_hnr_pair(r: [f32], s: [f32], rate: sounds.SampleRate, r_pt: sounds.PitchTrack, s_pt: sounds.PitchTrack, first_on: u64, spec_hi: f64) -> EzHnrPair {
+    let empty = EzHnrPair {
+        has_pitch: false, ref_f0_hz: 0.0, hnr_coverage: 0.0, voicing_err: 0.0,
+        atk_err_db: 0.0, sus_err_db: 0.0, hnr_err_db: 0.0, res_bias_db: 0.0,
+        ref_hnr_db: 0.0, syn_hnr_db: 0.0,
+        band_ref_db: Vec.filled(EAR_HNR_BANDS, 0.0), band_syn_db: Vec.filled(EAR_HNR_BANDS, 0.0),
+        band_delta_db: Vec.filled(EAR_HNR_BANDS, 0.0), band_ok: Vec.filled(EAR_HNR_BANDS, false),
+        hf_hnr_valid: false, hf_hnr_err_db: 0.0, hf_hiss_excess_db: 0.0,
+        ref_psync: 0.0, syn_psync: 0.0, ref_psync_valid: false, syn_psync_valid: false, psync_err: 0.0,
+    }
+    let pn = r_pt.len(); if pn == 0 { return empty }
+    let r_vc: u64 = 0; let s_miss: u64 = 0
+    for i in 0..pn {
+        if r_pt.f0_hz[i] >= 28.0 && r_pt.conf[i] > 0.45 {
+            r_vc += 1
+            let t = i.to_f64() * r_pt.hop_s()
+            if !(s_pt.hz_at(t) >= 28.0 && s_pt.conf_at(t) > 0.35) { s_miss += 1 }
+        }
+    }
+    let med = r_pt.median_hz().to_f64()
+    if r_vc < 3 || !(med >= 28.0) { return empty }
+    let voicing_err = s_miss.to_f64() / r_vc.to_f64()
+
+    let (rh_v, h_rate) = ez_hnr_prep(r, rate)
+    let (sh_v, _) = ez_hnr_prep(s, rate)
+    let h_sr = h_rate.hz()
+    let len = std.num.min(rh_v.len(), sh_v.len())
+    let on_h = std.num.min(len, std.f64.round(first_on.to_f64() * h_sr / rate.hz()).to_u64())
+    let cache = EzPlanCache { plans: [] }
+    let re: Vec<f32> = []; let im: Vec<f32> = []
+    let rdb: Vec<f64> = Vec.filled(EAR_RES_BANDS, EZ_FLOOR_DB); let rok: Vec<bool> = Vec.filled(EAR_RES_BANDS, false)
+    let sdb: Vec<f64> = Vec.filled(EAR_RES_BANDS, EZ_FLOOR_DB); let sok: Vec<bool> = Vec.filled(EAR_RES_BANDS, false)
+    let r_beh: Vec<f64> = Vec.filled(6, 0.0); let r_ber: Vec<f64> = Vec.filled(6, 0.0); let r_btot: f64 = 0.0
+    let s_beh: Vec<f64> = Vec.filled(6, 0.0); let s_ber: Vec<f64> = Vec.filled(6, 0.0); let s_btot: f64 = 0.0
+
+    // Attack (0..60 ms from first reference onset).
+    let a_l1: f64 = 0.0; let a_c: f64 = 0.0
+    let atk_len = if len > on_h { std.num.min(len - on_h, h_rate.frames(0.060)) } else { 0 }
+    let ta = (on_h + atk_len / 2).to_f64() / h_sr
+    let f0_a = r_pt.hz_at(ta).to_f64()
+    if f0_a >= 120.0 && atk_len >= 256 {
+        let na = ez_hnr_fft_n(h_sr, f0_a)
+        let pa = ez_plan_idx(mut cache, na)
+        let sf = s_pt.hz_at(ta).to_f64()
+        let f0_sa = if sf > 28.0 && (1200.0 * std.f64.log2(sf / f0_a)).abs() <= 50.0 { sf } else { f0_a }
+        let (_, _, ok_r) = ez_res_frame(rh_v.view_of(), on_h, atk_len, f0_a, h_sr, spec_hi, cache.plans[pa], mut re, mut im, mut rdb, mut rok)
+        let (_, _, ok_s) = ez_res_frame(sh_v.view_of(), on_h, atk_len, f0_sa, h_sr, spec_hi, cache.plans[pa], mut re, mut im, mut sdb, mut sok)
+        if ok_r {
+            for b in 0..EAR_RES_BANDS {
+                if rok[b] {
+                    let sv = if ok_s && sok[b] { sdb[b] } else { 0.0 }
+                    a_l1 += (sv - rdb[b]).abs(); a_c += 1.0
+                }
+            }
+        }
+    }
+
+    // Sustain: walk a uniform center schedule and pick each frame's FFT size from its own ref F0.
+    let sus_a = std.num.min(len, on_h + h_rate.frames(0.060))
+    let margin = std.num.max(1u64, h_rate.frames(0.040))
+    let s_l1: f64 = 0.0; let s_bias: f64 = 0.0; let s_c: f64 = 0.0
+    let r_eh: f64 = 0.0; let r_er: f64 = 0.0; let s_eh: f64 = 0.0; let s_er: f64 = 0.0
+    let tot_f: u64 = 0; let used_f: u64 = 0
+    let start_b = if len > sus_a + margin * 2 { sus_a } else { on_h }
+    if len > start_b + margin * 2 {
+        let c0 = start_b + margin; let c1 = len - margin
+        let step = std.num.max(margin, (c1 - c0) / 36 + 1)
+        let c = c0
+        while c <= c1 {
+            tot_f += 1
+            let tc = c.to_f64() / h_sr
+            let f0 = r_pt.hz_at(tc).to_f64()
+            if f0 >= 28.0 && r_pt.conf_at(tc) > 0.45 {
+                let n = ez_hnr_fft_n(h_sr, f0)
+                let (pos, ul, fit) = ez_place_win(c, n, on_h, len)
+                if fit {
+                    let pi = ez_plan_idx(mut cache, n)
+                    let sf = s_pt.hz_at(tc).to_f64()
+                    let f0_s = if sf > 28.0 && s_pt.conf_at(tc) > 0.35 && (1200.0 * std.f64.log2(sf / f0)).abs() <= 50.0 { sf } else { f0 }
+                    let (rh, rr, ok_r) = ez_res_frame(rh_v.view_of(), pos, ul, f0, h_sr, spec_hi, cache.plans[pi], mut re, mut im, mut rdb, mut rok)
+                    if ok_r {
+                        ez_accum_band_hnr(re.view_of(), im.view_of(), n, ul, f0, h_sr, spec_hi, mut r_beh, mut r_ber, mut r_btot)
+                        let (sh, sr_e, ok_s) = ez_res_frame(sh_v.view_of(), pos, ul, f0_s, h_sr, spec_hi, cache.plans[pi], mut re, mut im, mut sdb, mut sok)
+                        if ok_s {
+                            ez_accum_band_hnr(re.view_of(), im.view_of(), n, ul, f0_s, h_sr, spec_hi, mut s_beh, mut s_ber, mut s_btot)
+                        }
+                        r_eh += rh; r_er += rr
+                        if ok_s { s_eh += sh; s_er += sr_e } else { s_er += rh + rr }
+                        for b in 0..EAR_RES_BANDS {
+                            if rok[b] {
+                                let sv = if ok_s && sok[b] { sdb[b] } else { EZ_FLOOR_DB }
+                                let d = sv - rdb[b]
+                                s_l1 += d.abs(); s_bias += d; s_c += 1.0
+                            }
+                        }
+                        used_f += 1
+                    }
+                }
+            }
+            c += step
+        }
+    } else if len > on_h {
+        let n = ez_hnr_fft_n(h_sr, med)
+        let (pos, ul, fit) = ez_place_win((on_h + len) / 2, n, on_h, len)
+        if fit {
+            tot_f = 1
+            let pi = ez_plan_idx(mut cache, n)
+            let (rh, rr, ok_r) = ez_res_frame(rh_v.view_of(), pos, ul, med, h_sr, spec_hi, cache.plans[pi], mut re, mut im, mut rdb, mut rok)
+            if ok_r {
+                ez_accum_band_hnr(re.view_of(), im.view_of(), n, ul, med, h_sr, spec_hi, mut r_beh, mut r_ber, mut r_btot)
+                let (sh, sr_e, ok_s) = ez_res_frame(sh_v.view_of(), pos, ul, med, h_sr, spec_hi, cache.plans[pi], mut re, mut im, mut sdb, mut sok)
+                if ok_s {
+                    ez_accum_band_hnr(re.view_of(), im.view_of(), n, ul, med, h_sr, spec_hi, mut s_beh, mut s_ber, mut s_btot)
+                }
+                r_eh += rh; r_er += rr; if ok_s { s_eh += sh; s_er += sr_e } else { s_er += rh + rr }
+                for b in 0..EAR_RES_BANDS {
+                    if rok[b] { let sv = if ok_s && sok[b] { sdb[b] } else { EZ_FLOOR_DB }; let d = sv - rdb[b]; s_l1 += d.abs(); s_bias += d; s_c += 1.0 }
+                }
+                used_f = 1
+            }
+        }
+    }
+    let b_ref: Vec<f64> = Vec.filled(EAR_HNR_BANDS, 0.0)
+    let b_syn: Vec<f64> = Vec.filled(EAR_HNR_BANDS, 0.0)
+    let b_del: Vec<f64> = Vec.filled(EAR_HNR_BANDS, 0.0)
+    let b_ok: Vec<bool> = Vec.filled(EAR_HNR_BANDS, false)
+    let hf_sum: f64 = 0.0; let hf_cnt: f64 = 0.0
+    for b in 0..EAR_HNR_BANDS {
+        let re_b = r_beh[b] + r_ber[b]
+        let se_b = s_beh[b] + s_ber[b]
+        if r_btot > EZ_EPS && re_b > r_btot * 1.0e-6 {
+            let rv = ez_hnr_db_of(r_beh[b], r_ber[b], 50.0)
+            let sv = if s_btot > EZ_EPS && se_b > s_btot * 1.0e-7 { ez_hnr_db_of(s_beh[b], s_ber[b], 50.0) } else { -20.0 }
+            b_ref[b] = rv; b_syn[b] = sv; b_del[b] = sv - rv; b_ok[b] = true
+            if b >= 2 { hf_sum += (sv - rv).abs(); hf_cnt += 1.0 }
+        }
+    }
+    let hiss_sum: f64 = 0.0; let hiss_cnt: f64 = 0.0
+    let r3 = r_beh[5] + r_ber[5]; let s3 = s_beh[5] + s_ber[5]
+    let ref_r3_ok = r_btot > EZ_EPS && r3 > r_btot * 1.0e-6
+    if ref_r3_ok {
+        let rv3 = ez_hnr_db_of(r_beh[5], r_ber[5], 50.0)
+        let sv3 = if s_btot > EZ_EPS && s3 > s_btot * 1.0e-7 { ez_hnr_db_of(s_beh[5], s_ber[5], 50.0) } else { -20.0 }
+        hiss_sum += std.num.max(0.0, rv3 - sv3); hiss_cnt += 1.0
+    } else if s_btot > EZ_EPS && s_ber[5] > s_btot * 3.0e-5 {
+        // Continuous from 0 dB at the 3e-5 floor; does not alter reference-only hf_hnr_valid.
+        hiss_sum += sounds.clamp_f64(10.0 * std.f64.log10(s_ber[5] / (s_btot * 3.0e-5)), 0.0, 40.0); hiss_cnt += 1.0
+    }
+    for b in 3..EAR_HNR_BANDS {
+        if b_ok[b] { hiss_sum += std.num.max(0.0, b_ref[b] - b_syn[b]); hiss_cnt += 1.0 }
+    }
+    let hf_hnr_err = if hf_cnt > 0.0 { ea_fin(hf_sum / hf_cnt, 0.0) } else { 0.0 }
+    let hf_hiss_ex = if hiss_cnt > 0.0 { ea_fin(hiss_sum / hiss_cnt, 0.0) } else { 0.0 }
+
+    let has_pitch = s_c > 0.0 || a_c > 0.0
+    let atk_e = if a_c > 0.0 { a_l1 / a_c } else { 0.0 }
+    let sus_e = if s_c > 0.0 { s_l1 / s_c } else { 0.0 }
+    let bias = if s_c > 0.0 { s_bias / s_c } else { 0.0 }
+    let base_e = if a_c > 0.0 && s_c > 0.0 { 0.30 * atk_e + 0.70 * sus_e } else if s_c > 0.0 { sus_e } else { atk_e }
+    // Penalize lost voicing directly so unvoiced/noisy/silent syn can never dodge HNR.
+    let hnr_err = if has_pitch { base_e + 12.0 * voicing_err } else { 0.0 }
+    let r_hnr = if r_eh + r_er > EZ_EPS { ez_hnr_db_of(r_eh, r_er, 60.0) } else { 0.0 }
+    let s_hnr = if s_eh + s_er > EZ_EPS { ez_hnr_db_of(s_eh, s_er, 60.0) } else { -20.0 }
+    let (rps, rpv, sps, spv, ps_err) = ez_pitch_sync_pair(r, s, rate, r_pt, s_pt, voicing_err)
+    EzHnrPair {
+        has_pitch, ref_f0_hz: med,
+        hnr_coverage: if tot_f > 0 { used_f.to_f64() / tot_f.to_f64() } else { 0.0 },
+        voicing_err, atk_err_db: atk_e, sus_err_db: sus_e, hnr_err_db: hnr_err, res_bias_db: bias,
+        ref_hnr_db: r_hnr, syn_hnr_db: s_hnr,
+        band_ref_db: b_ref, band_syn_db: b_syn, band_delta_db: b_del, band_ok: b_ok,
+        hf_hnr_valid: hf_cnt > 0.0 || ref_r3_ok, hf_hnr_err_db: hf_hnr_err, hf_hiss_excess_db: hf_hiss_ex,
+        ref_psync: rps, syn_psync: sps, ref_psync_valid: rpv, syn_psync_valid: spv, psync_err: ps_err,
+    }
+}

@@ -1,0 +1,617 @@
+/// Pure-Blood Standard MIDI File (`.mid`) reader (Format 0 and Format 1) with exact multi-tempo
+/// tick-to-seconds integration, `Timeline` conversion, and GM + Roland TD-11 drum mapping.
+namespace sounds_labs.smf
+
+/// One parsed MIDI channel event.
+@derive(Copy, Eq, Show)
+pub enum MidiKind {
+    NoteOn { key: u8, vel: u8 }
+    NoteOff { key: u8, vel: u8 }
+    PolyTouch { key: u8, val: u8 }
+    Cc { cc: u8, val: u8 }
+    Program { prog: u8 }
+    ChanTouch { val: u8 }
+    /// 14-bit signed pitch bend in `[-8192, 8191]`.
+    PitchBend { val: i32 }
+}
+
+/// One timestamped MIDI channel event with both tick and integrated seconds.
+@derive(Copy, Eq, Show)
+pub struct MidiEvent {
+    pub tick: u64
+    pub at_s: f64
+    pub track: u64
+    pub channel: u8
+    pub kind: MidiKind
+}
+
+/// One tempo-map change (`0x51` meta event).
+@derive(Copy, std.Json, Eq, Show)
+pub struct TempoPoint {
+    pub tick: u64
+    pub us_per_qn: u32
+    pub at_s: f64 = 0.0
+}
+
+/// One time-signature change (`0x58` meta event).
+@derive(Copy, std.Json, Eq, Show)
+pub struct TimeSig {
+    pub tick: u64
+    pub at_s: f64 = 0.0
+    pub num: u8 = 4u8
+    pub den: u8 = 4u8
+}
+
+/// Parsed track metadata and events.
+pub struct Track {
+    pub index: u64
+    pub name: str
+    pub end_tick: u64
+    pub events: Vec<MidiEvent>
+}
+
+/// Parsed Standard MIDI File (Format 0 or 1).
+pub struct File {
+    pub format: u16
+    /// True when header division is SMPTE rather than PPQN.
+    pub is_smpte: bool
+    /// Pulses per quarter note (when `!is_smpte`), else 0.
+    pub ppqn: u16
+    /// Constant seconds per tick (when `is_smpte`), else 0.0.
+    pub smpte_sec_per_tick: f64
+    pub tempos: Vec<TempoPoint>
+    pub time_sigs: Vec<TimeSig>
+    pub tracks: Vec<Track>
+    pub dur_s: f64
+    pub note_count: u64
+}
+
+/// Optional track and channel filter for [[smf_to_timeline]].
+@derive(Copy, Eq, Show)
+pub struct Filter {
+    pub track: Option<u64> = .None
+    pub channel: Option<u8> = .None
+}
+
+/// Conversion options for [[smf_to_timeline]].
+@derive(Copy, Eq, Show)
+pub struct TimelineOptions {
+    pub bend_range_st: f32 = 2.0
+    pub transpose: i32 = 0
+    pub vel_scale: f32 = 1.0
+    pub map_cc: bool = true
+    pub preserve_channel: bool = false
+}
+
+priv fn smf_err(msg: str) -> sounds.SoundError { sounds.SoundError { detail: "smf: ${msg}" } }
+
+priv fn smf_u16_be(b: [u8], off: u64) -> u16 fails { sounds.SoundError } {
+    if off + 2 > b.len() { fail smf_err("unexpected EOF reading u16 at ${off}") }
+    ((b[off].to_u16() << 8) | b[off + 1].to_u16())
+}
+
+priv fn smf_u32_be(b: [u8], off: u64) -> u32 fails { sounds.SoundError } {
+    if off + 4 > b.len() { fail smf_err("unexpected EOF reading u32 at ${off}") }
+    (b[off].to_u32() << 24) | (b[off + 1].to_u32() << 16) | (b[off + 2].to_u32() << 8) | b[off + 3].to_u32()
+}
+
+priv fn smf_tag(b: [u8], off: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    off + 4 <= b.len() && b[off] == c0 && b[off + 1] == c1 && b[off + 2] == c2 && b[off + 3] == c3
+}
+
+priv fn smf_vlq(b: [u8], mut pos: u64, end: u64) -> u64 fails { sounds.SoundError } {
+    let val: u64 = 0
+    for step in 0..4 {
+        if pos >= end { fail smf_err("truncated VLQ at ${pos}") }
+        let byte = b[pos]
+        pos += 1
+        val = (val << 7) | (byte & 0x7Fu8).to_u64()
+        if (byte & 0x80u8) == 0u8 { return val }
+        if step == 3 { fail smf_err("VLQ exceeds 4 bytes at ${pos}") }
+    }
+    val
+}
+
+priv fn smf_ascii(b: [u8], a: u64, e: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(e - a)
+    for i in a..e {
+        let c = b[i]
+        if c >= 32u8 && c < 127u8 { out.push_byte(c) } else if c == '\t' { out.push_byte(' ') }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn smf_sort_tempos(mut v: Vec<TempoPoint>) {
+    let n = v.len()
+    if n < 2 { return }
+    let tmp: Vec<TempoPoint> = v.clone()
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let mid = std.num.min(i + width, n)
+            let end = std.num.min(i + 2 * width, n)
+            let l = i; let r = mid; let k = i
+            while l < mid && r < end {
+                if v[l].tick <= v[r].tick { tmp[k] = v[l]; l += 1 } else { tmp[k] = v[r]; r += 1 }
+                k += 1
+            }
+            while l < mid { tmp[k] = v[l]; l += 1; k += 1 }
+            while r < end { tmp[k] = v[r]; r += 1; k += 1 }
+            i += 2 * width
+        }
+        for j in 0..n { v[j] = tmp[j] }
+        width *= 2
+    }
+}
+
+priv fn smf_sort_events(mut v: Vec<MidiEvent>) {
+    let n = v.len()
+    if n < 2 { return }
+    let tmp: Vec<MidiEvent> = v.clone()
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let mid = std.num.min(i + width, n)
+            let end = std.num.min(i + 2 * width, n)
+            let l = i; let r = mid; let k = i
+            while l < mid && r < end {
+                if v[l].tick <= v[r].tick { tmp[k] = v[l]; l += 1 } else { tmp[k] = v[r]; r += 1 }
+                k += 1
+            }
+            while l < mid { tmp[k] = v[l]; l += 1; k += 1 }
+            while r < end { tmp[k] = v[r]; r += 1; k += 1 }
+            i += 2 * width
+        }
+        for j in 0..n { v[j] = tmp[j] }
+        width *= 2
+    }
+}
+
+priv fn smf_build_tempos(mut raw: Vec<TempoPoint>, ppqn: u16, is_smpte: bool, smpte_spt: f64) -> Vec<TempoPoint> {
+    // O(n log n) stable mergesort by tick so later tempo events at the same tick win.
+    smf_sort_tempos(mut raw)
+    let out: Vec<TempoPoint> = []
+    if raw.is_empty() || raw[0].tick > 0 {
+        out.push(TempoPoint { tick: 0, us_per_qn: 500_000u32, at_s: 0.0 })
+    }
+    for tp in raw {
+        if !out.is_empty() && out[out.len() - 1].tick == tp.tick {
+            let last = out.len() - 1
+            out[last] = TempoPoint { tick: tp.tick, us_per_qn: tp.us_per_qn, at_s: out[last].at_s }
+        } else {
+            out.push(tp)
+        }
+    }
+    let acc_s: f64 = 0.0
+    for i in 1..out.len() {
+        let prev = out[i - 1]
+        let dt = (out[i].tick - prev.tick).to_f64()
+        if is_smpte {
+            acc_s += dt * smpte_spt
+        } else {
+            acc_s += dt * prev.us_per_qn.to_f64() / (1_000_000.0 * ppqn.to_f64())
+        }
+        out[i] = TempoPoint { tick: out[i].tick, us_per_qn: out[i].us_per_qn, at_s: acc_s }
+    }
+    out
+}
+
+priv fn smf_tick_to_s(tick: u64, tempos: [TempoPoint], ppqn: u16, is_smpte: bool, smpte_spt: f64) -> f64 {
+    if is_smpte { return tick.to_f64() * smpte_spt }
+    let idx: u64 = 0
+    for i in 1..tempos.len() {
+        if tempos[i].tick <= tick { idx = i } else { break }
+    }
+    let tp = tempos[idx]
+    tp.at_s + (tick - tp.tick).to_f64() * tp.us_per_qn.to_f64() / (1_000_000.0 * ppqn.to_f64())
+}
+
+/// Parses a Standard MIDI File (Format 0 or 1) from raw bytes.
+pub fn parse(data: [u8]) -> File fails { sounds.SoundError } {
+    if data.len() < 14 || !smf_tag(data, 0, 'M', 'T', 'h', 'd') {
+        fail smf_err("missing MThd header")
+    }
+    let hdr_len = smf_u32_be(data, 4)?.to_u64()
+    if hdr_len < 6 || 8 + hdr_len > data.len() {
+        fail smf_err("invalid MThd length ${hdr_len}")
+    }
+    let format = smf_u16_be(data, 8)?
+    if format > 1u16 {
+        fail smf_err("unsupported SMF format ${format} (only 0 and 1 supported)")
+    }
+    let n_tracks = smf_u16_be(data, 10)?.to_u64()
+    if format == 0u16 && n_tracks != 1 {
+        fail smf_err("format 0 must contain exactly 1 track, got ${n_tracks}")
+    }
+    let div = smf_u16_be(data, 12)?
+    let is_smpte = (div & 0x8000u16) != 0u16
+    let ppqn: u16 = 0u16
+    let smpte_spt: f64 = 0.0
+    if is_smpte {
+        let hi = (div >> 8).to_u8()
+        let neg_fps = 256i32 - hi.to_i32()
+        let tpf = (div & 0x00FFu16).to_u64()
+        let fps: f64 = if neg_fps == 24 { 24.0 } else if neg_fps == 25 { 25.0 }
+            else if neg_fps == 29 { 29.97 } else if neg_fps == 30 { 30.0 }
+            else { fail smf_err("unsupported SMPTE fps -${neg_fps}") }
+        if tpf == 0 { fail smf_err("SMPTE ticks-per-frame is 0") }
+        smpte_spt = 1.0 / (fps * tpf.to_f64())
+    } else {
+        if div == 0u16 { fail smf_err("PPQN division is 0") }
+        ppqn = div
+    }
+
+    let pos = 8 + hdr_len
+    let raw_tempos: Vec<TempoPoint> = []
+    let time_sigs: Vec<TimeSig> = []
+    let tracks: Vec<Track> = Vec.with_capacity(n_tracks)
+    let note_count: u64 = 0
+
+    while tracks.len() < n_tracks {
+        if pos + 8 > data.len() { fail smf_err("truncated track header (expected ${n_tracks} tracks)") }
+        let clen = smf_u32_be(data, pos + 4)?.to_u64()
+        let cstart = pos + 8
+        let cend = cstart + clen
+        if cend > data.len() { fail smf_err("truncated chunk at ${pos}") }
+        if !smf_tag(data, pos, 'M', 'T', 'r', 'k') {
+            pos = cend // Skip unknown non-MTrk chunks per SMF spec.
+            continue
+        }
+        let ti = tracks.len()
+        let p = cstart
+        let tick: u64 = 0
+        let running: u8 = 0u8
+        let name = ""
+        let evs: Vec<MidiEvent> = []
+        let ended = false
+        while p < cend && !ended {
+            let dt = smf_vlq(data, mut p, cend)?
+            tick += dt
+            if p >= cend { fail smf_err("truncated event at ${p}") }
+            let first = data[p]
+            if first == 0xFFu8 {
+                p += 1
+                if p >= cend { fail smf_err("truncated meta type at ${p}") }
+                let mtype = data[p]; p += 1
+                let mlen = smf_vlq(data, mut p, cend)?
+                if p + mlen > cend { fail smf_err("truncated meta payload at ${p}") }
+                if mtype == 0x2Fu8 {
+                    ended = true
+                } else if mtype == 0x03u8 {
+                    name = smf_ascii(data, p, p + mlen)
+                } else if mtype == 0x51u8 {
+                    if mlen != 3 { fail smf_err("tempo meta length ${mlen} != 3") }
+                    let us = (data[p].to_u32() << 16) | (data[p + 1].to_u32() << 8) | data[p + 2].to_u32()
+                    if us == 0u32 { fail smf_err("zero tempo") }
+                    raw_tempos.push(TempoPoint { tick, us_per_qn: us })
+                } else if mtype == 0x58u8 && mlen >= 2 {
+                    let num = data[p]
+                    let exp = std.num.min(data[p + 1], 7u8)
+                    let den = (1u32 << exp.to_u32()).to_u8()
+                    time_sigs.push(TimeSig { tick, num, den })
+                }
+                p += mlen
+                running = 0u8
+            } else if first == 0xF0u8 || first == 0xF7u8 {
+                p += 1
+                let slen = smf_vlq(data, mut p, cend)?
+                if p + slen > cend { fail smf_err("truncated SysEx at ${p}") }
+                p += slen
+                running = 0u8
+            } else {
+                let status = if (first & 0x80u8) != 0u8 {
+                    p += 1
+                    if first >= 0xF0u8 { fail smf_err("unexpected system status ${first} at ${p}") }
+                    running = first
+                    first
+                } else {
+                    if running < 0x80u8 { fail smf_err("data byte without running status at ${p}") }
+                    running
+                }
+                let hi = status & 0xF0u8
+                let ch = status & 0x0Fu8
+                let need: u64 = if hi == 0xC0u8 || hi == 0xD0u8 { 1 } else { 2 }
+                if p + need > cend { fail smf_err("truncated channel event at ${p}") }
+                if data[p] >= 0x80u8 || (need == 2 && data[p + 1] >= 0x80u8) {
+                    fail smf_err("invalid high-bit MIDI data byte at ${p}")
+                }
+                let d1 = data[p]
+                let d2 = if need == 2 { data[p + 1] } else { 0u8 }
+                p += need
+                let kind: MidiKind = if hi == 0x80u8 {
+                    .NoteOff { key: d1, vel: d2 }
+                } else if hi == 0x90u8 {
+                    if d2 == 0u8 { .NoteOff { key: d1, vel: 0u8 } }
+                    else { note_count += 1; .NoteOn { key: d1, vel: d2 } }
+                } else if hi == 0xA0u8 {
+                    .PolyTouch { key: d1, val: d2 }
+                } else if hi == 0xB0u8 {
+                    .Cc { cc: d1, val: d2 }
+                } else if hi == 0xC0u8 {
+                    .Program { prog: d1 }
+                } else if hi == 0xD0u8 {
+                    .ChanTouch { val: d1 }
+                } else {
+                    let raw14 = d1.to_i32() | (d2.to_i32() << 7)
+                    .PitchBend { val: raw14 - 8192 }
+                }
+                evs.push(MidiEvent { tick, at_s: 0.0, track: ti, channel: ch, kind })
+            }
+        }
+        tracks.push(Track { index: ti, name, end_tick: tick, events: evs })
+        pos = cend
+    }
+
+    let tempos = smf_build_tempos(mut raw_tempos, ppqn, is_smpte, smpte_spt)
+    for i in 0..time_sigs.len() {
+        let ts = time_sigs[i]
+        time_sigs[i] = TimeSig { tick: ts.tick, at_s: smf_tick_to_s(ts.tick, tempos.view_of(), ppqn, is_smpte, smpte_spt), num: ts.num, den: ts.den }
+    }
+    let dur_s: f64 = 0.0
+    for ti in 0..tracks.len() {
+        for ei in 0..tracks[ti].events.len() {
+            let ev = tracks[ti].events[ei]
+            let ts = smf_tick_to_s(ev.tick, tempos.view_of(), ppqn, is_smpte, smpte_spt)
+            tracks[ti].events[ei] = MidiEvent { tick: ev.tick, at_s: ts, track: ev.track, channel: ev.channel, kind: ev.kind }
+            if ts > dur_s { dur_s = ts }
+        }
+        let end_s = smf_tick_to_s(tracks[ti].end_tick, tempos.view_of(), ppqn, is_smpte, smpte_spt)
+        if end_s > dur_s { dur_s = end_s }
+    }
+    File { format, is_smpte, ppqn, smpte_sec_per_tick: smpte_spt, tempos, time_sigs, tracks, dur_s, note_count }
+}
+
+/// Reads and parses a `.mid` file from `Fs`.
+pub fn read_file(path: str) -> File needs { std.sys.Fs } fails { sounds.SoundError } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail smf_err("cannot read '${path}'") }
+    parse(bytes.view_of())?
+}
+
+priv fn smf_collect(file: File, filter: Filter) -> Vec<MidiEvent> {
+    let out: Vec<MidiEvent> = []
+    for tr in file.tracks {
+        if filter.track is .Some(wt) && tr.index != wt { continue }
+        for ev in tr.events {
+            if filter.channel is .Some(wc) && ev.channel != wc { continue }
+            out.push(ev)
+        }
+    }
+    smf_sort_events(mut out)
+    out
+}
+
+priv fn smf_emit_ch_touch(mut tl: sounds.Timeline, active_src: [u64], src_ch: u64, out_ch: u8, axis: sounds.TouchAxis, at_s: f64, val: f32) {
+    let base = src_ch * 128
+    for k in 0..128 {
+        if active_src[base + k] > 0 {
+            tl.push_at(at_s, .Touch {
+                note: .Some(sounds.NoteRef { key: k.to_u8(), channel: out_ch }),
+                axis, to: sounds.Norm.of(val), over_ms: 5.0,
+            })
+        }
+    }
+}
+
+/// Converts filtered MIDI events into a [[sounds.Timeline]] preserving exact timing, velocities,
+/// release velocities, continuous pedals (CC64/66/67), pitch bend, and per-channel expression CCs.
+pub fn to_timeline(file: File, filter: Filter, options: TimelineOptions) -> sounds.Timeline {
+    let evs = smf_collect(file, filter)
+    let tl = sounds.Timeline.new()
+    let active: Vec<u64> = Vec.filled(16 * 128, 0)
+    let active_src: Vec<u64> = Vec.filled(16 * 128, 0)
+    let ch_press: Vec<f32> = Vec.filled(16, -1.0)
+    let ch_place: Vec<f32> = Vec.filled(16, -1.0)
+    let ch_bright: Vec<f32> = Vec.filled(16, -1.0)
+    for ev in evs {
+        let sc = (ev.channel & 0x0Fu8).to_u64()
+        let out_ch = if options.preserve_channel { ev.channel } else { 0u8 }
+        match ev.kind {
+            .NoteOn { key, vel } => {
+                let k = std.num.clamp(key.to_i32() + options.transpose, 0, 127).to_u8()
+                let v = sounds.clamp_f32((vel.to_f32() / 127.0) * options.vel_scale, 0.008, 1.0)
+                active[out_ch.to_u64() * 128 + k.to_u64()] += 1
+                active_src[sc * 128 + k.to_u64()] += 1
+                let nr = sounds.NoteRef { key: k, channel: out_ch }
+                tl.push_at(ev.at_s, .NoteOn { note: nr, vel: sounds.Norm.of(v) })
+                if options.map_cc {
+                    if ch_press[sc] >= 0.0 { tl.push_at(ev.at_s, .Touch { note: .Some(nr), axis: .Pressure, to: sounds.Norm.of(ch_press[sc]), over_ms: 0.0 }) }
+                    if ch_place[sc] >= 0.0 { tl.push_at(ev.at_s, .Touch { note: .Some(nr), axis: .Place, to: sounds.Norm.of(ch_place[sc]), over_ms: 0.0 }) }
+                    if ch_bright[sc] >= 0.0 { tl.push_at(ev.at_s, .Touch { note: .Some(nr), axis: .Bright, to: sounds.Norm.of(ch_bright[sc]), over_ms: 0.0 }) }
+                }
+            }
+            .NoteOff { key, vel } => {
+                let k = std.num.clamp(key.to_i32() + options.transpose, 0, 127).to_u8()
+                let slot = out_ch.to_u64() * 128 + k.to_u64()
+                let sslot = sc * 128 + k.to_u64()
+                if active_src[sslot] > 0 { active_src[sslot] -= 1 }
+                if active[slot] > 0 {
+                    active[slot] -= 1
+                    let rv = sounds.clamp_f32(vel.to_f32() / 127.0, 0.0, 1.0)
+                    tl.push_at(ev.at_s, .NoteOff { note: sounds.NoteRef { key: k, channel: out_ch }, vel: sounds.Norm.of(rv) })
+                }
+            }
+            .Cc { cc, val } => {
+                let u = sounds.clamp_f32(val.to_f32() / 127.0, 0.0, 1.0)
+                if cc == 64u8 { tl.pedal(.Sustain, ev.at_s, u) }
+                else if cc == 66u8 { tl.pedal(.Sostenuto, ev.at_s, u) }
+                else if cc == 67u8 { tl.pedal(.Soft, ev.at_s, u) }
+                else if options.map_cc && (cc == 2u8 || cc == 11u8) {
+                    ch_press[sc] = u
+                    smf_emit_ch_touch(mut tl, active_src.view_of(), sc, out_ch, .Pressure, ev.at_s, u)
+                } else if options.map_cc && cc == 1u8 {
+                    ch_place[sc] = u
+                    smf_emit_ch_touch(mut tl, active_src.view_of(), sc, out_ch, .Place, ev.at_s, u)
+                } else if options.map_cc && cc == 74u8 {
+                    ch_bright[sc] = u
+                    smf_emit_ch_touch(mut tl, active_src.view_of(), sc, out_ch, .Bright, ev.at_s, u)
+                }
+            }
+            .ChanTouch { val } => {
+                if options.map_cc {
+                    let u = val.to_f32() / 127.0
+                    ch_press[sc] = u
+                    smf_emit_ch_touch(mut tl, active_src.view_of(), sc, out_ch, .Pressure, ev.at_s, u)
+                }
+            }
+            .PolyTouch { key, val } => {
+                if options.map_cc {
+                    let k = std.num.clamp(key.to_i32() + options.transpose, 0, 127).to_u8()
+                    tl.push_at(ev.at_s, .Touch { note: .Some(sounds.NoteRef { key: k, channel: out_ch }), axis: .Pressure, to: sounds.Norm.of(val.to_f32() / 127.0), over_ms: 5.0 })
+                }
+            }
+            .PitchBend { val } => {
+                let st = (val.to_f32() / 8192.0) * options.bend_range_st
+                tl.bend_all(ev.at_s, 0.004, st)
+            }
+            .Program => {}
+        }
+    }
+    // Close any dangling notes at end of file.
+    for ch in 0..16 {
+        for k in 0..128 {
+            if active[ch * 128 + k] > 0 {
+                tl.push_at(file.dur_s, .NoteOff { note: sounds.NoteRef { key: k.to_u8(), channel: ch.to_u8() }, vel: sounds.Norm.of(0.5) })
+            }
+        }
+    }
+    tl
+}
+
+/// Maps a General MIDI or Roland TD-11 (Groove MIDI Dataset) drum note to [[sounds.DrumPiece]].
+/// When `hat_cc4` is present, hi-hat foot position modulates open/closed hat notes (0 = open, 127 = tight).
+pub fn gm_drum_piece(note: u8, hat_cc4: Option<u8>) -> Option<sounds.DrumPiece> {
+    if note == 35u8 { return .Some(.KickSub) }
+    if note == 36u8 { return .Some(.Kick) }
+    if note == 37u8 { return .Some(.CrossStick) }
+    if note == 38u8 { return .Some(.Snare) }
+    if note == 39u8 { return .Some(.Clap) }
+    if note == 40u8 { return .Some(.Rimshot) }
+    if note == 41u8 || note == 43u8 || note == 58u8 { return .Some(.TomLow) }
+    if note == 45u8 || note == 47u8 { return .Some(.TomMid) }
+    if note == 48u8 || note == 50u8 { return .Some(.TomHigh) }
+    if note == 44u8 { return .Some(.HatPedal) }
+    if note == 24u8 { return .Some(.HatHalf) }
+    if note == 42u8 || note == 22u8 {
+        if hat_cc4 is .Some(c) {
+            if c < 35u8 { return .Some(.HatOpen) }
+            if c < 85u8 { return .Some(.HatHalf) }
+        }
+        return .Some(.HatClosed)
+    }
+    if note == 46u8 || note == 26u8 {
+        if hat_cc4 is .Some(c) {
+            if c >= 90u8 { return .Some(.HatClosed) }
+            if c >= 40u8 { return .Some(.HatHalf) }
+        }
+        return .Some(.HatOpen)
+    }
+    // GM + Roland TD-11 / Groove MIDI Dataset: 49 crash1_edge, 55 crash1_bow, 52 crash2_edge, 57 crash2_bow.
+    if note == 49u8 || note == 52u8 || note == 55u8 || note == 57u8 { return .Some(.Crash) }
+    if note == 51u8 || note == 59u8 { return .Some(.Ride) }
+    if note == 53u8 { return .Some(.RideBell) }
+    if note == 56u8 { return .Some(.Cowbell) }
+    if note == 54u8 || note == 69u8 || note == 70u8 || note == 82u8 { return .Some(.Shaker) }
+    .None
+}
+
+/// Converts MIDI drum notes (GM + Roland TD-11/GMD) into [[sounds.DrumHit]]s, honoring CC4 hi-hat foot.
+pub fn to_drum_hits(file: File, ch_filter: Option<u8>) -> Vec<sounds.DrumHit> {
+    let evs = smf_collect(file, Filter { channel: ch_filter })
+    let out: Vec<sounds.DrumHit> = []
+    let cc4: Vec<Option<u8>> = Vec.filled(16, .None)
+    for ev in evs {
+        let sc = (ev.channel & 0x0Fu8).to_u64()
+        match ev.kind {
+            .Cc { cc, val } => { if cc == 4u8 { cc4[sc] = .Some(val) } }
+            .NoteOn { key, vel } => {
+                if gm_drum_piece(key, cc4[sc]) is .Some(piece) {
+                    let v = sounds.clamp_f32(vel.to_f32() / 127.0, 0.02, 1.0)
+                    out.push(sounds.DrumHit { at_s: ev.at_s, piece, vel: v })
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn smf_push_chunk(mut out: Vec<u8>, tag: str, body: [u8]) {
+    for i in 0..4 { out.push(tag.byte(i)) }
+    let n = body.len().to_u32()
+    out.push(((n >> 24) & 0xFFu32).to_u8()); out.push(((n >> 16) & 0xFFu32).to_u8())
+    out.push(((n >> 8) & 0xFFu32).to_u8()); out.push((n & 0xFFu32).to_u8())
+    for b in body { out.push(b) }
+}
+
+test "smf: format 0 and 1, tempo change, running status, vel-0 off, CC64, bend, drums, and errors" {
+    // Format 0, 480 PPQN: 120 BPM (0.5 s/qn) for 480 ticks, then 60 BPM (1.0 s/qn) for 480 ticks.
+    let tr0: Vec<u8> = [
+        0x00u8, 0xFFu8, 0x03u8, 0x04u8, 'P', 'i', 'n', 'o',
+        0x00u8, 0xFFu8, 0x51u8, 0x03u8, 0x07u8, 0xA1u8, 0x20u8, // 500_000 us/qn
+        0x00u8, 0xB0u8, 64u8, 127u8,                            // CC64 sustain on
+        0x00u8, 0x90u8, 60u8, 100u8,                            // NoteOn C4 vel 100
+        0x00u8, 64u8, 80u8,                                     // running status NoteOn E4 vel 80
+        0x83u8, 0x60u8, 60u8, 0u8,                              // dt=480 (0.5s), vel-0 NoteOff C4
+        0x00u8, 0xE0u8, 0x00u8, 0x60u8,                         // pitch bend +4096 (0x3000 - 0x2000)
+        0x00u8, 0xFFu8, 0x51u8, 0x03u8, 0x0Fu8, 0x42u8, 0x40u8, // 1_000_000 us/qn (60 BPM)
+        0x83u8, 0x60u8, 0x80u8, 64u8, 50u8,                     // dt=480 (1.5s), NoteOff E4 rel 50
+        0x00u8, 0xFFu8, 0x2Fu8, 0x00u8,
+    ]
+    let f0: Vec<u8> = []
+    smf_push_chunk(mut f0, "MThd", [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8])
+    smf_push_chunk(mut f0, "MTrk", tr0.view_of())
+    let p0 = parse(f0.view_of()) catch { sounds.SoundError { .. } => { assert false; return } }
+    assert p0.format == 0u16 && p0.ppqn == 480u16 && p0.note_count == 2
+    assert p0.tracks[0].name == "Pino"
+    assert (p0.dur_s - 1.5).abs() < 1.0e-6
+    assert p0.tempos.len() == 2 && (p0.tempos[1].at_s - 0.5).abs() < 1.0e-6
+    let tl = to_timeline(p0, Filter {}, TimelineOptions {})
+    assert tl.len() == 6 // CC64 + 2 NoteOn + 2 NoteOff + 1 Bend
+    let evs = tl.to_events(sounds.SampleRate.studio())
+    assert evs.len() == 6
+
+    // Format 1 with tempo track + GM/TD-11 drum track on ch 9.
+    let t_meta: Vec<u8> = [0x00u8, 0xFFu8, 0x51u8, 0x03u8, 0x07u8, 0xA1u8, 0x20u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8]
+    let t_drum: Vec<u8> = [
+        0x00u8, 0x99u8, 36u8, 120u8, // kick
+        0x00u8, 22u8, 90u8,          // TD-11 closed hat edge (running status)
+        0x81u8, 0x70u8, 51u8, 100u8, // dt=240 (0.25s) ride bow
+        0x00u8, 53u8, 110u8,         // ride bell
+        0x00u8, 0xB9u8, 4u8, 60u8,   // CC4 half-open
+        0x00u8, 0x99u8, 46u8, 95u8,  // open hat -> HatHalf via CC4
+        0x00u8, 0xFFu8, 0x2Fu8, 0x00u8,
+    ]
+    let f1: Vec<u8> = []
+    smf_push_chunk(mut f1, "MThd", [0x00u8, 0x01u8, 0x00u8, 0x02u8, 0x01u8, 0xE0u8])
+    smf_push_chunk(mut f1, "MTrk", t_meta.view_of())
+    smf_push_chunk(mut f1, "MTrk", t_drum.view_of())
+    let p1 = parse(f1.view_of()) catch { sounds.SoundError { .. } => { assert false; return } }
+    let hits = to_drum_hits(p1, .Some(9u8))
+    assert hits.len() == 5
+    assert hits[0].piece is .Kick && hits[1].piece is .HatClosed
+    assert hits[2].piece is .Ride && (hits[2].at_s - 0.25).abs() < 1.0e-6
+    assert hits[3].piece is .RideBell && hits[4].piece is .HatHalf
+    assert to_drum_hits(p1, .Some(0u8)).is_empty()
+
+    // Reject Format 2, bad magic, and truncated buffer.
+    let f2: Vec<u8> = []
+    smf_push_chunk(mut f2, "MThd", [0x00u8, 0x02u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8])
+    assert (try parse(f2.view_of())).is_err()
+    assert (try parse([0x00u8, 0x01u8, 0x02u8])).is_err()
+    let trunc = f0.slice(0, f0.len() - 5)
+    assert (try parse(trunc.view_of())).is_err()
+    // Reject high-bit data byte, verify note 55 -> Crash, and verify per-channel CC4 isolation.
+    let bad_hb: Vec<u8> = []
+    smf_push_chunk(mut bad_hb, "MThd", [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8])
+    smf_push_chunk(mut bad_hb, "MTrk", [0x00u8, 0x90u8, 60u8, 0x85u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8])
+    assert (try parse(bad_hb.view_of())).is_err()
+    assert gm_drum_piece(55u8, .None) == .Some(.Crash)
+    let iso: Vec<u8> = []
+    smf_push_chunk(mut iso, "MThd", [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0xE0u8])
+    smf_push_chunk(mut iso, "MTrk", [0x00u8, 0xB0u8, 4u8, 120u8, 0x00u8, 0x99u8, 46u8, 100u8, 0x00u8, 0xFFu8, 0x2Fu8, 0x00u8])
+    let pi = parse(iso.view_of()) catch { sounds.SoundError { .. } => { assert false; return } }
+    let ih = to_drum_hits(pi, .None)
+    assert ih.len() == 1 && ih[0].piece is .HatOpen // CC4 on ch 0 must not close ch 9 hat
+}

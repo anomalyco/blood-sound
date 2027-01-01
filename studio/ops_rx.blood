@@ -1,0 +1,611 @@
+/// Blinded RX-vs-Blood A/B listening set initialization, view, voting, reveal, and token rotation.
+namespace sounds_studio
+
+priv const RX_ALPHABET: str = "abcdefghjkmnpqrstuvwxyz23456789"
+
+/// Inputs for `rx_ab_init`.
+priv struct RxInitReq {
+    set_id: str
+    label: str
+    raw_path: str
+    rx_path: str
+    rx_soft_path: str
+    rx_clicks_path: str = ""
+    rx_ess_path: str = ""
+}
+
+@overflow(wrap)
+priv fn rx_splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn rx_mix_seed(a: u64, b: u64, c: u64) -> u64 {
+    a ^ (b * 0x9e3779b9u64) ^ c
+}
+
+priv fn rx_make_token(mut state: u64) -> str {
+    let n = RX_ALPHABET.len()
+    let out = ""
+    for _ in 0..4 {
+        let v = rx_splitmix64(mut state)
+        let b = RX_ALPHABET.byte(v % n)
+        if b < 128u8 { out.push_byte(b) }
+    }
+    out
+}
+
+priv fn rx_fresh_tokens(count: u64, avoid: [str], seed: u64) -> Vec<str> {
+    let st = seed ^ 0x517cc1b727220a95u64
+    let out: Vec<str> = []
+    while out.len() < count {
+        let tok = rx_make_token(mut st)
+        let clash = false
+        for i in 0..out.len() {
+            if out[i] == tok { clash = true }
+        }
+        for i in 0..avoid.len() {
+            if avoid[i] == tok { clash = true }
+        }
+        if !clash { out.push(tok) }
+    }
+    out
+}
+
+priv fn rx_root_dir(dirs: StudioDirs) -> str {
+    "${dirs.data}/rx-ab"
+}
+
+priv fn rx_set_dir(dirs: StudioDirs, set_id: str) -> str {
+    "${dirs.data}/rx-ab/${set_id}"
+}
+
+/// Per-set lock stored outside `sdir` so `rx_ab_init` and `rx_ab_vote` serialize on one stable
+/// inode even before `sdir` exists. Dot-prefixed so `rx_ab_view` ignores it.
+priv fn rx_lock_path(dirs: StudioDirs, set_id: str) -> str {
+    "${dirs.data}/rx-ab/.lock-${set_id}"
+}
+
+/// Validates a generation directory name: `""` (legacy flat set) or `g-<lowercase hex>`.
+priv fn rx_valid_gen(gen: str) -> bool {
+    if gen.is_empty() { return true }
+    if !gen.starts_with("g-") { return false }
+    let n = gen.len()
+    n >= 3 && n <= 34 && mi_is_lower_hex_range(gen, 2, n)
+}
+
+/// Resolves the active media directory for `sdir` and a validated `gen`.
+priv fn rx_gen_dir(sdir: str, gen: str) -> str fails { StudioError } {
+    if !rx_valid_gen(gen) {
+        fail .WriteFailed { detail: "invalid rx-ab generation '${gen}'" }
+    }
+    if gen.is_empty() { sdir.clone() } else { "${sdir}/${gen}" }
+}
+
+/// Atomically creates a fresh `g-<hex>` generation directory inside `sdir`.
+priv fn rx_create_gen_dir(sdir: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    for attempt in 0..64 {
+        let gen = "g-${mi_fresh_nonce("rxgen", attempt)}"
+        let gdir = "${sdir}/${gen}"
+        let created = try {
+            std.sys.Fs.create_dir(gdir)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: p } => {
+                match kind {
+                    .Exists => false,
+                    _ => fail .WriteFailed { detail: "mkdir '${p}': ${kind.message()}" },
+                }
+            }
+        }
+        if created { return (gen, gdir) }
+    }
+    fail .WriteFailed { detail: "could not allocate unique rx-ab generation in '${sdir}'" }
+}
+
+/// Removes legacy `.${set_id}.stage-*` dirs (and `.${set_id}.old-*` only when a live manifest exists).
+/// Caller must hold `rx_lock_path(dirs, set_id)`.
+priv fn rx_clean_stale_temps(rx_root: str, set_id: str, has_live: bool) needs { std.sys.Fs } {
+    let stage_pfx = ".${set_id}.stage-"
+    let old_pfx = ".${set_id}.old-"
+    let entries = std.sys.Fs.list(rx_root) ?? []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with(stage_pfx) || (has_live && name.starts_with(old_pfx)) {
+            std.sys.Fs.remove_tree("${rx_root}/${name}") ?? ()
+        }
+    }
+}
+
+/// Retires the previous generation (or legacy flat files) and any orphaned `g-*` directories
+/// inside `sdir` after `manifest.json` has been atomically published with `new_gen`.
+/// Never touches `manifest.json` or `new_gen`.
+priv fn rx_retire_prior_gen(sdir: str, new_gen: str, clean_flat: bool) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(sdir) ?? []
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "manifest.json" || name == new_gen { continue }
+        if name.starts_with("g-") {
+            std.sys.Fs.remove_tree("${sdir}/${name}") ?? ()
+        } else if clean_flat && (name == "diff.png" || name == "removed" || name.ends_with(".wav")) {
+            std.sys.Fs.remove_tree("${sdir}/${name}") ?? ()
+        }
+    }
+}
+
+priv fn rx_load_manifest(dirs: StudioDirs, set_id: str) -> RxAbManifest needs { std.sys.Fs } fails { StudioError } {
+    if !md_valid_item_id(set_id) {
+        fail .NotFound { detail: "invalid rx-ab set '${set_id}'" }
+    }
+    let p = "${rx_set_dir(dirs, set_id)}/manifest.json"
+    let txt = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { kind, path: _ } => {
+            match kind {
+                .NotFound => fail .NotFound { detail: "rx-ab set '${set_id}' not found" },
+                _ => fail .WriteFailed { detail: "read manifest: ${kind.message()}" },
+            }
+        }
+        std.Malformed { .. } => fail .WriteFailed { detail: "manifest is not valid UTF-8" },
+    }
+    let m = std.json.decode<RxAbManifest>(txt) catch {
+        b => fail .WriteFailed { detail: "invalid manifest JSON: ${b.format()}" }
+    }
+    if !rx_valid_gen(m.gen) {
+        fail .WriteFailed { detail: "invalid manifest generation '${m.gen}'" }
+    }
+    m
+}
+
+/// Loads `manifest.json` if present, returning `.None` only on `NotFound`.
+/// Propagates all other read, UTF-8, JSON, and generation-validation failures.
+priv fn rx_load_manifest_optional(dirs: StudioDirs, set_id: str) -> Option<RxAbManifest> needs { std.sys.Fs } fails { StudioError } {
+    try {
+        .Some(rx_load_manifest(dirs, set_id)?)
+    } catch {
+        e => match e {
+            .NotFound(_) => .None,
+            _ => fail e,
+        }
+    }
+}
+
+priv fn rx_peak_abs(buf: sounds.AudioBuffer) -> f32 {
+    let pk: f32 = 0.0
+    for i in 0..buf.samples.len() {
+        let a = std.f32.abs(buf.samples[i])
+        if std.f32.is_finite(a) && a > pk { pk = a }
+    }
+    pk
+}
+
+priv fn rx_apply_gain(buf: sounds.AudioBuffer, gain_db: f32) -> sounds.AudioBuffer {
+    let g = sounds.db_to_lin(gain_db)
+    let out = buf.clone()
+    for i in 0..out.samples.len() {
+        let v = out.samples[i] * g
+        out.samples[i] = if std.f32.is_finite(v) { std.num.clamp(v, -1.0, 1.0) } else { 0.0 }
+    }
+    out
+}
+
+priv fn rx_conform_clip(buf: sounds.AudioBuffer, target_sr: sounds.SampleRate, target_frames: u64) -> sounds.AudioBuffer {
+    let rs = if buf.sample_rate == target_sr.hz_u32() { buf.clone() } else { sounds.resample_buffer(buf, target_sr) }
+    if rs.frames() == target_frames { return rs }
+    let out = sounds.AudioBuffer.silent(target_sr.hz_u32(), target_frames)
+    let copy_n = std.num.min(rs.frames(), target_frames) * 2
+    for i in 0..copy_n { out.samples[i] = rs.samples[i] }
+    out
+}
+
+priv fn rx_write_matched_clip(
+    sdir: str,
+    token: str,
+    engine: str,
+    buf: sounds.AudioBuffer,
+    match_lufs: f32,
+    target_sr: sounds.SampleRate,
+    target_frames: u64,
+) -> RxAbClip needs { std.sys.Fs } fails { StudioError } {
+    let conformed = rx_conform_clip(buf, target_sr, target_frames)
+    let (lufs_before, tp_before, _) = od_measure_mono_lufs(conformed)
+    let gain_db = if lufs_before > -100.0 && match_lufs > -100.0 {
+        let want = std.num.clamp(match_lufs - lufs_before, -18.0, 18.0)
+        if tp_before > -100.0 { std.num.min(want, -1.0 - tp_before) } else { want }
+    } else {
+        0.0
+    }
+    let matched = rx_apply_gain(conformed, gain_db)
+    let bs = sounds.encode_wav_mono_i24(matched)
+    mi_write_bytes_atomic("${sdir}/${token}.wav", bs.view_of())?
+    RxAbClip { token: token.clone(), engine: engine.clone(), lufs_before, gain_db }
+}
+
+/// Initializes (or atomically replaces) a blinded 5-clip RX A/B set and renders `diff.png`.
+/// All required and optional inputs are validated before any directory is touched. `sdir` stays
+/// at a stable path; the new generation is staged in `sdir/g-<nonce>/` and published by a single
+/// atomic `manifest.json` replacement under the shared per-set lock.
+priv fn rx_ab_init(dirs: StudioDirs, req: RxInitReq) -> RxAbManifest needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    let mp = "${rx_set_dir(dirs, req.set_id)}/manifest.json"
+    rx_ab_init_with_manifest(dirs, req, mp)?
+}
+
+priv fn rx_ab_init_with_manifest(
+    dirs: StudioDirs,
+    req: RxInitReq,
+    manifest_path: str,
+) -> RxAbManifest needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    if !md_valid_item_id(req.set_id) {
+        fail .BadInput { detail: "invalid set id '${req.set_id}'" }
+    }
+    // Validate and read every required and optional input before touching any existing data.
+    let raw = sounds.io.read_wav(req.raw_path) catch {
+        sounds.SoundError { detail } => fail .BadAudio { detail: "raw: ${detail}" }
+    }
+    let rx_inst = sounds.io.read_wav(req.rx_path) catch {
+        sounds.SoundError { detail } => fail .BadAudio { detail: "rx: ${detail}" }
+    }
+    let rx_soft = sounds.io.read_wav(req.rx_soft_path) catch {
+        sounds.SoundError { detail } => fail .BadAudio { detail: "rx-soft: ${detail}" }
+    }
+    let rx_clicks: Option<sounds.AudioBuffer> = if !req.rx_clicks_path.is_empty() {
+        let cb = sounds.io.read_wav(req.rx_clicks_path) catch {
+            sounds.SoundError { detail } => fail .BadAudio { detail: "rx-clicks: ${detail}" }
+        }
+        .Some(cb)
+    } else { .None }
+    let rx_ess: Option<sounds.AudioBuffer> = if !req.rx_ess_path.is_empty() {
+        let eb = sounds.io.read_wav(req.rx_ess_path) catch {
+            sounds.SoundError { detail } => fail .BadAudio { detail: "rx-ess: ${detail}" }
+        }
+        .Some(eb)
+    } else { .None }
+
+    // Render DSP and diff sheet before acquiring the per-set lock.
+    let blood = od_render_rx_ab_blood(raw, rx_inst, rx_soft)?
+    let (match_lufs, _, _) = od_measure_mono_lufs(rx_inst)
+    let dspec = sounds.verify.DiffSheetSpec {
+        title: "rx-ab: ${req.set_id}",
+        subtitle: "RX institute vs Blood institute",
+    }
+    let cv = sounds.verify.render_diff_sheet(rx_inst, blood.institute, dspec)
+    let png = cv.to_png()
+
+    let rx_root = rx_root_dir(dirs)
+    mi_ensure_dir(rx_root)?
+    let lock = mi_lock_dir(rx_lock_path(dirs, req.set_id))?
+    let res: Result<RxAbManifest, StudioError> = try {
+        let sdir = rx_set_dir(dirs, req.set_id)
+        let had_sdir = mi_path_exists_strict(sdir)?
+        // Strictly load any prior manifest before touching sdir; only NotFound is treated as absent.
+        let prev_opt: Option<RxAbManifest> = if had_sdir {
+            rx_load_manifest_optional(dirs, req.set_id)?
+        } else {
+            .None
+        }
+        rx_clean_stale_temps(rx_root, req.set_id, prev_opt.is_some())
+
+        // Exclude prior-generation tokens when present so reinit never reuses an active blind URL.
+        let avoid: Vec<str> = []
+        let clean_flat = match prev_opt {
+            .Some(prev) => {
+                for i in 0..prev.clips.len() { avoid.push(prev.clips[i].token.clone()) }
+                prev.gen.is_empty()
+            },
+            .None => true,
+        }
+
+        mi_ensure_dir(sdir)?
+        let (new_gen, stage) = rx_create_gen_dir(sdir)?
+        let published = false
+        let stage_res: Result<RxAbManifest, StudioError> = try {
+            mi_ensure_dir("${stage}/removed")?
+            let now_ns = std.sys.Clock.now()
+            let wall_ns = std.sys.Clock.wall().ns.to_u64()
+            let seed = now_ns ^ wall_ns
+            let toks = rx_fresh_tokens(5, avoid.view_of(), seed)
+            let target_sr = sounds.voice_rate(rx_inst)
+            let target_frames = rx_inst.frames()
+            // Write in token-sorted order so neither manifest order nor disk mtime mirrors the engine list.
+            let order: Vec<u64> = [0, 1, 2, 3, 4]
+            order.sort_by_key({ idx => toks[idx].clone() })
+            let clips: Vec<RxAbClip> = []
+            for oi in 0..order.len() {
+                let idx = order[oi]
+                let tok = toks[idx].clone()
+                let clip = if idx == 0 {
+                    rx_write_matched_clip(stage, tok, "raw", raw, match_lufs, target_sr, target_frames)?
+                } else if idx == 1 {
+                    rx_write_matched_clip(stage, tok, "rx_institute", rx_inst, match_lufs, target_sr, target_frames)?
+                } else if idx == 2 {
+                    rx_write_matched_clip(stage, tok, "rx_soft", rx_soft, match_lufs, target_sr, target_frames)?
+                } else if idx == 3 {
+                    rx_write_matched_clip(stage, tok, "blood_institute", blood.institute, match_lufs, target_sr, target_frames)?
+                } else {
+                    rx_write_matched_clip(stage, tok, "blood_soft", blood.soft, match_lufs, target_sr, target_frames)?
+                }
+                clips.push(clip)
+            }
+
+            let removed: Vec<RxAbRemoved> = []
+            if rx_clicks is .Some(cb) {
+                let rel = "removed/rx_institute-clicks.wav"
+                let bs = sounds.encode_wav_mono_i24(cb)
+                mi_write_bytes_atomic("${stage}/${rel}", bs.view_of())?
+                removed.push(RxAbRemoved { engine: "rx_institute", kind: "clicks", file: rel, peak: rx_peak_abs(cb) })
+            }
+            if rx_ess is .Some(eb) {
+                let rel = "removed/rx_institute-ess.wav"
+                let bs = sounds.encode_wav_mono_i24(eb)
+                mi_write_bytes_atomic("${stage}/${rel}", bs.view_of())?
+                removed.push(RxAbRemoved { engine: "rx_institute", kind: "ess", file: rel, peak: rx_peak_abs(eb) })
+            }
+            let bc_rel = "removed/blood_institute-clicks.wav"
+            let bc_bs = sounds.encode_wav_mono_i24(blood.clicks)
+            mi_write_bytes_atomic("${stage}/${bc_rel}", bc_bs.view_of())?
+            removed.push(RxAbRemoved { engine: "blood_institute", kind: "clicks", file: bc_rel, peak: blood.click_peak })
+
+            let be_rel = "removed/blood_institute-ess.wav"
+            let be_bs = sounds.encode_wav_mono_i24(blood.ess)
+            mi_write_bytes_atomic("${stage}/${be_rel}", be_bs.view_of())?
+            removed.push(RxAbRemoved { engine: "blood_institute", kind: "ess", file: be_rel, peak: blood.ess_peak })
+
+            if blood.breath_peak > 0.0001 {
+                let bb_rel = "removed/blood_institute-breaths.wav"
+                let bb_bs = sounds.encode_wav_mono_i24(blood.breaths)
+                mi_write_bytes_atomic("${stage}/${bb_rel}", bb_bs.view_of())?
+                removed.push(RxAbRemoved { engine: "blood_institute", kind: "breaths", file: bb_rel, peak: blood.breath_peak })
+            }
+
+            mi_write_bytes_atomic("${stage}/diff.png", png.view_of())?
+
+            let dur_s = if raw.sample_rate == 0u32 { 0.0 } else { raw.frames().to_f64() / raw.sample_rate.to_f64() }
+            let label = if req.label.trim().is_empty() { req.set_id.clone() } else { req.label.trim() }
+            let man = RxAbManifest {
+                schema: STUDIO_SCHEMA,
+                id: req.set_id.clone(),
+                label,
+                gen: new_gen.clone(),
+                round: 1u32,
+                dur_s,
+                match_lufs,
+                clips,
+                removed,
+                metrics: blood.metrics,
+                votes: [],
+                last_reveal: .None,
+            }
+            mi_write_text_atomic(manifest_path, std.json.encode(man))?
+            published = true
+            .Ok(man)
+        } catch {
+            e => .Err(e),
+        }
+        if !published {
+            std.sys.Fs.remove_tree(stage) ?? ()
+            if !had_sdir { std.sys.Fs.remove(sdir) ?? () }
+        }
+        let man = match stage_res {
+            .Ok(m) => m,
+            .Err(e) => fail e,
+        }
+        rx_retire_prior_gen(sdir, new_gen, clean_flat)
+        .Ok(man)
+    } catch {
+        e => .Err(e),
+    }
+    mi_unlock_dir(move lock)
+    match res {
+        .Ok(m) => m,
+        .Err(e) => fail e,
+    }
+}
+
+/// Returns true iff `set_id` has received at least one vote (gates `diff.png` and `removed/`).
+priv fn rx_ab_can_reveal(dirs: StudioDirs, set_id: str) -> bool needs { std.sys.Fs } {
+    let r: Result<RxAbManifest, StudioError> = try {
+        .Ok(rx_load_manifest(dirs, set_id)?)
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Ok(m) => !m.votes.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+/// Builds the blinded `RxAbView` across all sets. Never exposes current-round engine names!
+priv fn rx_ab_view(dirs: StudioDirs) -> RxAbView needs { std.sys.Fs } {
+    let root = "${dirs.data}/rx-ab"
+    let entries = std.sys.Fs.list(root) ?? []
+    let ids: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].kind == .Dir && md_valid_item_id(entries[i].name) {
+            ids.push(entries[i].name.clone())
+        }
+    }
+    ids.sort()
+    let sets: Vec<RxAbSetView> = []
+    for i in 0..ids.len() {
+        let m_res: Result<RxAbManifest, StudioError> = try {
+            .Ok(rx_load_manifest(dirs, ids[i])?)
+        } catch {
+            e => .Err(e),
+        }
+        if m_res is .Ok(m) {
+            let clips: Vec<RxAbClipView> = []
+            for ci in 0..m.clips.len() {
+                let tok = m.clips[ci].token.clone()
+                clips.push(RxAbClipView {
+                    token: tok.clone(),
+                    url: "/media/_rx-ab/${m.id}/${tok}.wav",
+                })
+            }
+            let n_clips = if m.clips.is_empty() { 1u64 } else { m.clips.len() }
+            let rounds_voted = m.votes.len() / n_clips
+            let last: Option<RxAbReveal> = if m.votes.is_empty() { .None } else { m.last_reveal.clone() }
+            sets.push(RxAbSetView {
+                id: m.id,
+                label: m.label,
+                round: m.round,
+                dur_s: m.dur_s,
+                votes: rounds_voted,
+                clips,
+                last_reveal: last,
+            })
+        }
+    }
+    RxAbView { sets }
+}
+
+/// Records a blind vote for all 5 clips (1..=5), computes `mean_score` per engine across all
+/// rounds, stores `last_reveal`, renames the 5 WAVs to fresh unique tokens, and bumps `round`.
+priv fn rx_ab_vote(dirs: StudioDirs, vote: RxAbVote) -> RxAbReveal needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    rx_ab_vote_seeded(dirs, vote, .None)?
+}
+
+priv fn rx_ab_vote_seeded(
+    dirs: StudioDirs,
+    vote: RxAbVote,
+    seed_override: Option<u64>,
+) -> RxAbReveal needs { std.sys.Fs, std.sys.Clock } fails { StudioError } {
+    if !md_valid_item_id(vote.set_id) {
+        fail .NotFound { detail: "rx-ab set '${vote.set_id}' not found" }
+    }
+    let sdir = rx_set_dir(dirs, vote.set_id)
+    if !mi_path_exists_strict("${sdir}/manifest.json")? {
+        fail .NotFound { detail: "rx-ab set '${vote.set_id}' not found" }
+    }
+    let lock = mi_lock_dir(rx_lock_path(dirs, vote.set_id))?
+    let res: Result<RxAbReveal, StudioError> = try {
+        let m = rx_load_manifest(dirs, vote.set_id)?
+        let gdir = rx_gen_dir(sdir, m.gen)?
+        if vote.round != m.round {
+            fail StudioError.Conflict { detail: "round ${vote.round} is over; current round is ${m.round}" }
+        }
+        let n = m.clips.len()
+        if vote.scores.len() != n || n == 0 {
+            fail StudioError.BadInput { detail: "vote must score all ${n} clips" }
+        }
+        let matched_scores: Vec<u32> = []
+        for ci in 0..n {
+            let tok = m.clips[ci].token.clone()
+            let found: Option<u32> = .None
+            for si in 0..vote.scores.len() {
+                if vote.scores[si].token == tok {
+                    if found.is_some() {
+                        fail StudioError.BadInput { detail: "duplicate score for token '${tok}'" }
+                    }
+                    let sc = vote.scores[si].score
+                    if sc < 1u32 || sc > 5u32 {
+                        fail StudioError.BadInput { detail: "score for '${tok}' must be 1..5" }
+                    }
+                    found = .Some(sc)
+                }
+            }
+            let .Some(sc) = found else {
+                fail StudioError.BadInput { detail: "missing score for token '${tok}'" }
+            }
+            matched_scores.push(sc)
+        }
+
+        let now = md_now_ms()
+        for ci in 0..n {
+            m.votes.push(RxAbVoteRow {
+                round: m.round,
+                ms: now,
+                engine: m.clips[ci].engine.clone(),
+                score: matched_scores[ci],
+                comment: vote.comment.clone(),
+            })
+        }
+
+        let rows: Vec<RxAbRevealRow> = []
+        for ci in 0..n {
+            let eng = m.clips[ci].engine.clone()
+            let sum: u64 = 0
+            let cnt: u64 = 0
+            for vi in 0..m.votes.len() {
+                if m.votes[vi].engine == eng {
+                    sum = sum + m.votes[vi].score.to_u64()
+                    cnt = cnt + 1
+                }
+            }
+            let mean = if cnt == 0 { 0.0 } else { (sum.to_f64() / cnt.to_f64()).to_f32() }
+            rows.push(RxAbRevealRow {
+                token: m.clips[ci].token.clone(),
+                engine: eng,
+                score: matched_scores[ci],
+                mean_score: mean,
+            })
+        }
+        let rem_views: Vec<RxAbRemovedView> = []
+        for ri in 0..m.removed.len() {
+            let r = m.removed[ri].clone()
+            rem_views.push(RxAbRemovedView {
+                engine: r.engine,
+                kind: r.kind,
+                url: "/media/_rx-ab/${m.id}/${r.file}",
+                peak: r.peak,
+            })
+        }
+        let reveal = RxAbReveal {
+            round: m.round,
+            reveal: rows,
+            diff_png: "/media/_rx-ab/${m.id}/diff.png",
+            metrics: m.metrics.clone(),
+            removed: rem_views,
+        }
+
+        // Stage all new-token WAVs in sorted order (resetting mtimes) before updating manifest.json.
+        // new_toks is disjoint from old_toks, so old files stay intact until the manifest commits.
+        let old_toks: Vec<str> = []
+        for ci in 0..n { old_toks.push(m.clips[ci].token.clone()) }
+        let seed = seed_override ?? rx_mix_seed(std.sys.Clock.now(), now.to_u64(), m.round.to_u64())
+        let new_toks = rx_fresh_tokens(n, old_toks.view_of(), seed)
+        let rorder: Vec<u64> = []
+        for ci in 0..n { rorder.push(ci) }
+        rorder.sort_by_key({ idx => new_toks[idx].clone() })
+        let staged: Vec<str> = []
+        let commit_res: Result<(), StudioError> = try {
+            for oi in 0..rorder.len() {
+                let ci = rorder[oi]
+                let src = "${gdir}/${old_toks[ci]}.wav"
+                let dst = "${gdir}/${new_toks[ci]}.wav"
+                let bs = std.sys.Fs.read(src) catch {
+                    std.sys.IoError { kind, path: _ } => fail StudioError.WriteFailed { detail: "read clip for rotation: ${kind.message()}" }
+                }
+                mi_write_bytes_atomic(dst, bs.view_of())?
+                staged.push(dst)
+                m.clips[ci].token = new_toks[ci].clone()
+            }
+            m.clips.sort_by_key({ c => c.token.clone() })
+            m.last_reveal = .Some(reveal.clone())
+            m.round = m.round + 1u32
+            mi_write_text_atomic("${sdir}/manifest.json", std.json.encode(m))?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if commit_res is .Err(e) {
+            for si in 0..staged.len() {
+                std.sys.Fs.remove(staged[si]) ?? ()
+            }
+            fail e
+        }
+        for ci in 0..n {
+            std.sys.Fs.remove("${gdir}/${old_toks[ci]}.wav") ?? ()
+        }
+        .Ok(reveal)
+    } catch {
+        e => .Err(e),
+    }
+    mi_unlock_dir(move lock)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}

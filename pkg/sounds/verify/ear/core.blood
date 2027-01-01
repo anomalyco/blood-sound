@@ -1,0 +1,676 @@
+/// Real-Ears Judge v2: rate-aware multi-resolution STFT, 10-band octave balance, 32-band log-ERB,
+/// strictly symmetric Wiener-entropy flatness (5-band + broadband 200 Hz-10 kHz), reference-anchored
+/// HNR/residual & pitch-sync modulation, multi-onset micro-transients, and phrase transition scoring.
+namespace sounds.verify
+pub const EAR_AXES_V2: u64 = 12
+pub const EAR_AXES: u64 = 17
+pub const EAR_OCT_BANDS: u64 = 10
+pub const EAR_ERB_BANDS: u64 = 32
+pub const EAR_FLAT_BANDS: u64 = 5
+pub const EAR_RES_BANDS: u64 = 10
+
+priv const EA_SCALES_S: [f64; 5] = [0.005333, 0.010667, 0.021333, 0.042667, 0.085333]
+priv const EA_OCT_EDGES: [f64; 11] = [20.0, 60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 12000.0, 18000.0]
+priv const EA_FLAT_EDGES: [f64; 6] = [200.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+priv const EA_FLOOR_DB: f64 = -72.0
+priv const EA_MAX_DUR_CAP_S: f64 = 180.0
+priv const EA_EPS: f64 = 1.0e-18
+
+/// Evaluation profile selecting axis weights and alignment behavior.
+@derive(Copy, Eq, Show)
+pub enum EarMode { Default, Pitched, Percussive, Piano, Phrase, Mix }
+
+pub fn EarMode.name(m: EarMode) -> str {
+    match m {
+        .Default => "default", .Pitched => "pitched", .Percussive => "percussive",
+        .Piano => "piano", .Phrase => "phrase", .Mix => "mix",
+    }
+}
+
+pub fn ear_mode_parse(s: str) -> Option<EarMode> {
+    let t = s.trim().lower()
+    if t == "default" { .Some(.Default) }
+    else if t == "pitched" || t == "note" { .Some(.Pitched) }
+    else if t == "perc" || t == "percussive" || t == "drum" || t == "hit" { .Some(.Percussive) }
+    else if t == "piano" || t == "keys" { .Some(.Piano) }
+    else if t == "phrase" || t == "solo" { .Some(.Phrase) }
+    else if t == "mix" || t == "band" { .Some(.Mix) }
+    else { .None }
+}
+
+pub fn ear_axis_names() -> Vec<str> {
+    ["mr_stft", "erb_db", "flatness_db", "hnr_db", "pitch_sync", "transient",
+     "crest_kurt", "transition", "dynamics_db", "texture", "space", "octave_db",
+     "liveness", "hf_hnr_db", "formant_db", "sharpness", "roughness"]
+}
+
+pub fn ear_octave_labels() -> Vec<str> {
+    ["20-60", "60-125", "125-250", "250-500", "500-1k", "1-2k", "2-4k", "4-8k", "8-12k", "12-18k"]
+}
+
+pub fn ear_flat_labels() -> Vec<str> { ["200-1k", "1-2k", "2-4k", "4-8k", "8-16k"] }
+
+/// Per-axis weights (length `EAR_AXES`, matching [[ear_axis_names]]).
+@derive(std.Json, Eq, Show)
+pub struct EarWeights { pub w: Vec<f64> = [] }
+
+pub fn EarWeights.for_mode(mode: EarMode) -> EarWeights {
+    // Monophonic HNR, pitch_sync, liveness, and hf_hnr are disabled (0.0) in .Percussive, .Piano, and .Mix
+    // because polyphonic chords and unpitched hits contaminate monophonic F0 residuals.
+    let w: Vec<f64> = match mode {
+        .Default    => [0.12, 0.10, 0.10, 0.10, 0.05, 0.12, 0.08, 0.05, 0.05, 0.10, 0.05, 0.08, 0.08, 0.07, 0.06, 0.04, 0.04]
+        .Pitched    => [0.11, 0.11, 0.12, 0.16, 0.08, 0.10, 0.06, 0.02, 0.03, 0.10, 0.03, 0.08, 0.12, 0.10, 0.08, 0.05, 0.04]
+        .Percussive => [0.14, 0.10, 0.12, 0.00, 0.00, 0.20, 0.12, 0.00, 0.04, 0.12, 0.06, 0.10, 0.00, 0.00, 0.06, 0.05, 0.05]
+        .Piano      => [0.13, 0.12, 0.10, 0.00, 0.00, 0.20, 0.11, 0.05, 0.07, 0.10, 0.04, 0.08, 0.00, 0.00, 0.06, 0.05, 0.05]
+        .Phrase     => [0.09, 0.08, 0.10, 0.12, 0.06, 0.08, 0.06, 0.16, 0.07, 0.09, 0.03, 0.06, 0.10, 0.09, 0.07, 0.04, 0.04]
+        .Mix        => [0.08, 0.12, 0.10, 0.00, 0.00, 0.10, 0.10, 0.06, 0.10, 0.12, 0.10, 0.12, 0.00, 0.00, 0.06, 0.05, 0.05]
+    }
+    EarWeights { w }
+}
+
+/// Options controlling alignment, pitch range, spectral bounds, and evaluation mode.
+@derive(Copy, Eq, Show)
+pub struct EarOptions {
+    pub mode: EarMode = .Default
+    pub align_level: bool = true
+    pub align_onset: bool = true
+    /// Disables monophonic HNR, pitch-sync, and liveness (e.g. for polyphonic phrases).
+    pub polyphonic: bool = false
+    /// In `.Pitched`/`.Phrase`, ignores missing sub-`0.65 * f0_p05` room rumble while still penalizing excess synth hum.
+    pub mask_sub_f0: bool = true
+    /// Short envelope cross-correlation search (`±ms`) used in `.Phrase` mode when `align_onset` is true.
+    pub phrase_lag_ms: f64 = 15.0
+    /// Lower F0 bound (Hz); default 30 Hz covers upright bass down to C1 (32.7 Hz) and E1 (41.2 Hz).
+    pub fmin_hz: f32 = 30.0
+    pub fmax_hz: f32 = 1400.0
+    /// Maximum evaluated duration in seconds (`<= 0.0` uses the 180 s ceiling).
+    pub max_dur_s: f64 = 180.0
+    /// Optional spectral evaluation lower bound in Hz (`<= 0.0` uses 20 Hz).
+    pub spec_fmin_hz: f64 = 0.0
+    /// Optional spectral evaluation upper bound in Hz (`<= 0.0` uses `min(20 kHz, 0.48 * sr)`).
+    pub spec_fmax_hz: f64 = 0.0
+}
+
+pub fn EarOptions.for_mode(mode: EarMode) -> EarOptions {
+    EarOptions {
+        mode, align_onset: !(mode is .Mix),
+        polyphonic: mode is .Piano || mode is .Mix || mode is .Percussive,
+        phrase_lag_ms: if mode is .Phrase { 15.0 } else { 0.0 },
+    }
+}
+
+/// Complete physical-unit and calibrated comparison report. Invalid audio sets `valid: false, total: .None`.
+@derive(std.Json, Eq, Show)
+pub struct EarReport {
+    pub valid: bool = false, pub reason: str = "", pub mode: str = "default", pub provisional_calib: bool = true,
+    pub sample_rate: u32 = 0u32, pub resampled: bool = false, pub truncated: bool = false,
+    pub eval_s: f64 = 0.0, pub dur_mismatch_s: f64 = 0.0, pub dur_penalty: f64 = 0.0,
+    pub total: Option<f64> = .None, pub raw_level_delta_db: f64 = 0.0, pub align_shift_ms: f64 = 0.0,
+    pub ref_lufs: f64 = 0.0, pub syn_lufs: f64 = 0.0, pub ref_lra_lu: f64 = 0.0, pub syn_lra_lu: f64 = 0.0, pub lra_delta_lu: f64 = 0.0,
+    pub mr_stft_sc: f64 = 0.0, pub mr_stft_log_db: f64 = 0.0, pub mr_stft: f64 = 0.0,
+    pub total_v2: Option<f64> = .None, pub total_v3: Option<f64> = .None,
+    pub octave_labels: Vec<str> = [], pub octave_delta_db: Vec<f64> = [], pub octave_l1_db: f64 = 0.0,
+    pub raw_octave_l1_db: f64 = 0.0, pub erb_l1_db: f64 = 0.0, pub raw_erb_l1_db: f64 = 0.0,
+    pub sub_f0_masked_bands: u64 = 0,
+    pub erb_max_err_db: f64 = 0.0, pub erb_p90_err_db: f64 = 0.0, pub notch_fill_db: f64 = 0.0,
+    pub flat_labels: Vec<str> = [], pub flat_ref_db: Vec<f64> = [], pub flat_syn_db: Vec<f64> = [],
+    pub flat_delta_db: Vec<f64> = [], pub flat_l1_db: f64 = 0.0, pub flat_bias_db: f64 = 0.0,
+    /// Matched-active-frame broadband (200 Hz - 10 kHz) Wiener-entropy flatness in dB.
+    pub flat_bb_ref_db: f64 = 0.0, pub flat_bb_syn_db: f64 = 0.0, pub flat_bb_delta_db: f64 = 0.0,
+    pub flat_coverage: f64 = 0.0,
+    pub has_pitch: bool = false, pub ref_f0_hz: f64 = 0.0, pub ref_f0_min_hz: f64 = 0.0,
+    pub hnr_coverage: f64 = 0.0, pub voicing_err: f64 = 0.0,
+    pub hnr_atk_err_db: f64 = 0.0, pub hnr_sus_err_db: f64 = 0.0, pub hnr_err_db: f64 = 0.0,
+    /// Signed `syn - ref` residual noise level (dB): negative = too sterile, positive = too hissy.
+    pub residual_bias_db: f64 = 0.0, pub ref_hnr_db: f64 = 0.0, pub syn_hnr_db: f64 = 0.0,
+    pub hnr_band_labels: Vec<str> = [], pub hnr_band_ref_db: Vec<f64> = [],
+    pub hnr_band_syn_db: Vec<f64> = [], pub hnr_band_delta_db: Vec<f64> = [], pub hnr_band_ok: Vec<bool> = [],
+    pub hf_hnr_valid: bool = false, pub hf_hnr_err_db: f64 = 0.0, pub hf_hiss_excess_db: f64 = 0.0,
+    pub liveness_valid: bool = false, pub liveness_err: f64 = 0.0,
+    pub ref_liveness: EarLiveness = EarLiveness {}, pub syn_liveness: EarLiveness = EarLiveness {},
+    pub ref_psycho: EarPsycho = EarPsycho {}, pub syn_psycho: EarPsycho = EarPsycho {},
+    pub sharpness_delta_acum: f64 = 0.0, pub rough_delta_mean: f64 = 0.0, pub rough_delta_p90: f64 = 0.0,
+    pub ref_pitch_sync: f64 = 0.0, pub syn_pitch_sync: f64 = 0.0,
+    pub ref_psync_valid: bool = false, pub syn_psync_valid: bool = false, pub pitch_sync_err: f64 = 0.0,
+    pub onset_count: u64 = 0,
+    pub atk_env_20_db: f64 = 0.0, pub atk_env_50_db: f64 = 0.0, pub atk_stft_db: f64 = 0.0,
+    pub ref_rise_ms: f64 = 0.0, pub syn_rise_ms: f64 = 0.0, pub rise_delta_ms: f64 = 0.0,
+    pub ref_slope_db_ms: f64 = 0.0, pub syn_slope_db_ms: f64 = 0.0,
+    pub ref_hf_tr_db: f64 = 0.0, pub syn_hf_tr_db: f64 = 0.0, pub hf_tr_delta_db: f64 = 0.0,
+    pub ref_flux_sharp: f64 = 0.0, pub syn_flux_sharp: f64 = 0.0, pub transient_err: f64 = 0.0,
+    pub ref_crest_db: f64 = 0.0, pub syn_crest_db: f64 = 0.0, pub crest_delta_db: f64 = 0.0,
+    pub ref_kurt: f64 = 0.0, pub syn_kurt: f64 = 0.0, pub kurt_log_ratio: f64 = 0.0,
+    pub transitions: u64 = 0, pub transition_err: f64 = 0.0,
+    pub ref_gap_db: f64 = 0.0, pub syn_gap_db: f64 = 0.0, pub gap_delta_db: f64 = 0.0,
+    pub texture: EarTextureDist = EarTextureDist {}, pub space: EarSpaceDist = EarSpaceDist {},
+    pub raw_axes: Vec<f64> = [], pub norm_axes: Vec<f64> = [],
+}
+
+priv struct EaSpec {
+    oct_db: Vec<f64>, oct_ok: Vec<bool>, oct_hi: Vec<f64>,
+    erb_db: Vec<f64>, erb_ok: Vec<bool>, erb_lo: Vec<f64>, erb_hi: Vec<f64>,
+    flat_db: Vec<f64>, flat_ok: Vec<bool>, flat_bb_db: f64,
+}
+
+priv fn ea_fin(x: f64, fb: f64) -> f64 { if std.f64.is_finite(x) { x } else { fb } }
+
+priv fn ea_sec_pow2(sr: f64, sec: f64, lo: u64, hi: u64) -> u64 {
+    let t = std.num.max(lo.to_f64(), sec * sr)
+    let p = sounds.fft_next_pow2(std.f64.round(t).to_u64())
+    let q = if p > lo && (t - (p / 2).to_f64()).abs() < (p.to_f64() - t).abs() { p / 2 } else { p }
+    std.num.clamp(q, lo, hi)
+}
+
+priv fn ea_check_buf(buf: sounds.AudioBuffer, label: str) -> Option<str> {
+    let n = buf.frames()
+    if n < 32 { return .Some("${label} is empty or too short (${n} frames)") }
+    let _ = sounds.SampleRate.from_hz(buf.sample_rate) catch { sounds.RateError { .. } => return .Some("${label} has invalid sample rate ${buf.sample_rate}") }
+    let pk: f32 = 0.0
+    for i in 0..(n * 2) {
+        let s = buf.samples[i]
+        if !std.f32.is_finite(s) { return .Some("${label} contains non-finite sample") }
+        let a = s.abs(); if a > pk { pk = a }
+    }
+    if !(pk > 1.0e-6) { return .Some("${label} is silent") }
+    .None
+}
+
+priv fn ea_mono_peak(x: [f32]) -> f64 {
+    let pk: f64 = 0.0
+    for v in x { let a = v.to_f64().abs(); if a > pk { pk = a } }
+    pk
+}
+
+priv fn ea_load_win(x: [f32], pos: u64, n: u64, win: [f32], mut re: Vec<f32>, mut im: Vec<f32>) {
+    let xn = x.len()
+    for i in 0..n {
+        let v = if pos + i < xn { x[pos + i] } else { 0.0 }
+        re[i] = v * win[i]; im[i] = 0.0
+    }
+}
+
+/// Computes 5-scale MR-STFT `(sc, log_db)` over `spec_lo .. min(20 kHz, spec_hi, 0.48*sr)`.
+priv fn ea_mr_stft(r: [f32], s: [f32], sr: f64, spec_lo: f64, spec_hi: f64) -> (f64, f64) {
+    let len = std.num.min(r.len(), s.len())
+    let f_lo = std.num.max(20.0, spec_lo)
+    let f_hi = std.num.min(std.num.min(20000.0, 0.48 * sr), spec_hi)
+    let sc_sum: f64 = 0.0; let log_sum: f64 = 0.0; let scales: f64 = 0.0
+    for si in 0..5 {
+        let n = ea_sec_pow2(sr, EA_SCALES_S[si], 128, 8192)
+        if len < n / 2 { continue }
+        let hop = std.num.max(16u64, n / 4)
+        let plan = sounds.FftPlan.new(n); let half = n / 2; let df = sr / n.to_f64()
+        let k0 = std.num.max(1u64, std.f64.ceil(f_lo / df).to_u64())
+        let k1 = std.num.min(half, std.f64.floor(f_hi / df).to_u64())
+        if k1 <= k0 { continue }
+        let rr: Vec<f32> = Vec.filled(n, 0.0); let ri: Vec<f32> = Vec.filled(n, 0.0)
+        let sr_v: Vec<f32> = Vec.filled(n, 0.0); let si_v: Vec<f32> = Vec.filled(n, 0.0)
+        let nf = if len > n { (len - n) / hop + 1 } else { 1 }
+        // Evenly subsample only past 2000 frames for very long (60-180 s) pieces;
+        // local attack STFT is always computed unstrided in eo_multi_transients.
+        let stride = if nf > 2000 { (nf + 1999) / 2000 } else { 1 }
+        let pk_mag: f64 = 1.0e-9
+        let rm_all: Vec<f32> = []; let sm_all: Vec<f32> = []
+        let nb = k1 - k0 + 1; let fi: u64 = 0; let used: u64 = 0
+        let diff_sq: f64 = 0.0; let ref_sq: f64 = 0.0
+        while fi < nf {
+            let pos = fi * hop
+            ea_load_win(r, pos, n, plan.win.view_of(), mut rr, mut ri)
+            ea_load_win(s, pos, n, plan.win.view_of(), mut sr_v, mut si_v)
+            plan.exec(mut rr, mut ri); plan.exec(mut sr_v, mut si_v)
+            for k in k0..=k1 {
+                let mr = std.f64.sqrt(rr[k].to_f64() * rr[k].to_f64() + ri[k].to_f64() * ri[k].to_f64())
+                let ms = std.f64.sqrt(sr_v[k].to_f64() * sr_v[k].to_f64() + si_v[k].to_f64() * si_v[k].to_f64())
+                if mr > pk_mag { pk_mag = mr }; if ms > pk_mag { pk_mag = ms }
+                let d = mr - ms; diff_sq += d * d; ref_sq += mr * mr
+                rm_all.push(mr.to_f32()); sm_all.push(ms.to_f32())
+            }
+            used += 1; fi += stride
+        }
+        let fl = pk_mag * std.f64.pow(10.0, EA_FLOOR_DB / 20.0)
+        let l1: f64 = 0.0; let tot = used * nb
+        for i in 0..tot {
+            let dr = 20.0 * std.f64.log10(std.num.max(fl, rm_all[i].to_f64()))
+            let ds = 20.0 * std.f64.log10(std.num.max(fl, sm_all[i].to_f64()))
+            l1 += (dr - ds).abs()
+        }
+        let sc = if ref_sq > EA_EPS { sounds.clamp_f64(std.f64.sqrt(diff_sq / ref_sq), 0.0, 10.0) } else { 0.0 }
+        sc_sum += sc; log_sum += if tot > 0 { l1 / tot.to_f64() } else { 0.0 }; scales += 1.0
+    }
+    if scales == 0.0 { (0.0, 0.0) } else { (ea_fin(sc_sum / scales, 0.0), ea_fin(log_sum / scales, 0.0)) }
+}
+
+priv fn ea_band_flat_db(f_psd: [f64], k0: u64, k1: u64) -> Option<f64> {
+    if k1 <= k0 + 2 { return .None }
+    let cnt = (k1 - k0 + 1).to_f64(); let ar: f64 = 0.0
+    for k in k0..=k1 { ar += f_psd[k] }
+    ar /= cnt
+    if ar < 1.0e-14 { return .None }
+    let fl = ar * 1.0e-6; let ls: f64 = 0.0
+    for k in k0..=k1 { ls += std.f64.ln(std.num.max(fl, f_psd[k])) }
+    let gm = std.f64.exp(ls / cnt)
+    .Some(sounds.clamp_f64(10.0 * std.f64.log10(std.num.max(1.0e-6, gm / ar)), -60.0, 0.0))
+}
+
+/// Computes active-frame 10-band octave, 32-band log-ERB, 5-band flatness, and 200 Hz-10 kHz broadband flatness.
+priv fn ea_spectrum(x: [f32], sr: f64, spec_lo: f64, spec_hi: f64) -> EaSpec {
+    let n = ea_sec_pow2(sr, 0.042667, 512, 8192)
+    let hop = n / 2; let half = n / 2; let df = sr / n.to_f64()
+    let plan = sounds.FftPlan.new(n)
+    let re: Vec<f32> = Vec.filled(n, 0.0); let im: Vec<f32> = Vec.filled(n, 0.0)
+    let psd: Vec<f64> = Vec.filled(half + 1, 0.0); let f_psd: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let flat_acc: Vec<f64> = Vec.filled(EAR_FLAT_BANDS, 0.0); let flat_cnt: Vec<f64> = Vec.filled(EAR_FLAT_BANDS, 0.0)
+    let nf = if x.len() > n { (x.len() - n) / hop + 1 } else { 1 }
+    let f_pow: Vec<f64> = Vec.with_capacity(nf); let pk_p: f64 = 0.0
+    for fi in 0..nf {
+        let a = fi * hop; let e = std.num.min(x.len(), a + n); let sq: f64 = 0.0
+        for i in a..e { let v = x[i].to_f64(); sq += v * v }
+        let p = sq / n.to_f64(); if p > pk_p { pk_p = p }; f_pow.push(p)
+    }
+    let gate = pk_p * 1.0e-4; let used: f64 = 0.0
+    let f_lo = std.num.max(20.0, spec_lo)
+    let nyq = std.num.min(0.48 * sr, spec_hi)
+    let bb0 = std.num.max(1u64, std.f64.ceil(std.num.max(200.0, f_lo) / df).to_u64())
+    let bb1 = std.num.min(half, std.f64.floor(std.num.min(10000.0, nyq) / df).to_u64())
+    let bb_acc: f64 = 0.0; let bb_cnt: f64 = 0.0
+    for fi in 0..nf {
+        if f_pow[fi] < gate { continue }
+        ea_load_win(x, fi * hop, n, plan.win.view_of(), mut re, mut im); plan.exec(mut re, mut im)
+        for k in 0..=half {
+            let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+            f_psd[k] = p; psd[k] += p
+        }
+        if ea_band_flat_db(f_psd.view_of(), bb0, bb1) is .Some(bv) { bb_acc += bv; bb_cnt += 1.0 }
+        for b in 0..EAR_FLAT_BANDS {
+            let lo = std.num.max(EA_FLAT_EDGES[b], f_lo); let hi = std.num.min(EA_FLAT_EDGES[b + 1], nyq)
+            if hi <= lo * 1.1 { continue }
+            let k0 = std.num.max(1u64, std.f64.ceil(lo / df).to_u64())
+            let k1 = std.num.min(half, std.f64.floor(hi / df).to_u64())
+            if ea_band_flat_db(f_psd.view_of(), k0, k1) is .Some(fv) { flat_acc[b] += fv; flat_cnt[b] += 1.0 }
+        }
+        used += 1.0
+    }
+    let kt0 = if f_lo > 20.0 { std.num.max(1u64, std.f64.ceil(f_lo / df).to_u64()) } else { 1u64 }
+    let kt1 = if spec_hi < 0.48 * sr { std.num.min(half, std.f64.floor(nyq / df).to_u64()) } else { half }
+    let tot_p: f64 = 0.0; for k in kt0..=kt1 { tot_p += psd[k] }
+    let ref_p = std.num.max(EA_EPS, tot_p)
+    let oct_db: Vec<f64> = Vec.filled(EAR_OCT_BANDS, EA_FLOOR_DB); let oct_ok: Vec<bool> = Vec.filled(EAR_OCT_BANDS, false)
+    let oct_hi: Vec<f64> = Vec.filled(EAR_OCT_BANDS, 0.0)
+    for b in 0..EAR_OCT_BANDS {
+        let lo = std.num.max(EA_OCT_EDGES[b], f_lo); let hi = std.num.min(EA_OCT_EDGES[b + 1], nyq)
+        oct_hi[b] = EA_OCT_EDGES[b + 1]
+        if hi <= lo * 1.05 { continue }
+        let k0 = std.num.max(1u64, std.f64.ceil(lo / df).to_u64())
+        let k1 = std.num.min(half, std.f64.floor(hi / df).to_u64())
+        if k1 < k0 { continue }
+        let s: f64 = 0.0; for k in k0..=k1 { s += psd[k] }
+        oct_db[b] = sounds.clamp_f64(10.0 * std.f64.log10((s + EA_EPS) / ref_p), EA_FLOOR_DB, 0.0); oct_ok[b] = used > 0.0
+    }
+    let e0 = et_hz_to_erb(20.0); let e1 = et_hz_to_erb(20000.0)
+    let erb_db: Vec<f64> = Vec.filled(EAR_ERB_BANDS, EA_FLOOR_DB); let erb_ok: Vec<bool> = Vec.filled(EAR_ERB_BANDS, false)
+    let erb_lo: Vec<f64> = Vec.filled(EAR_ERB_BANDS, 0.0); let erb_hi: Vec<f64> = Vec.filled(EAR_ERB_BANDS, 0.0)
+    for b in 0..EAR_ERB_BANDS {
+        let raw_lo = et_erb_to_hz(e0 + (e1 - e0) * b.to_f64() / EAR_ERB_BANDS.to_f64())
+        let raw_hi = et_erb_to_hz(e0 + (e1 - e0) * (b + 1).to_f64() / EAR_ERB_BANDS.to_f64())
+        erb_lo[b] = raw_lo; erb_hi[b] = raw_hi
+        let lo = std.num.max(raw_lo, f_lo)
+        let hi = std.num.min(nyq, raw_hi)
+        if hi <= lo || lo >= nyq { continue }
+        let k0 = std.num.max(1u64, std.f64.floor(lo / df).to_u64())
+        let k1 = std.num.max(k0, std.num.min(half, std.f64.ceil(hi / df).to_u64()))
+        let s: f64 = 0.0; for k in k0..=k1 { s += psd[k] }
+        erb_db[b] = sounds.clamp_f64(10.0 * std.f64.log10((s + EA_EPS) / ref_p), EA_FLOOR_DB, 0.0); erb_ok[b] = used > 0.0
+    }
+    let flat_db: Vec<f64> = Vec.filled(EAR_FLAT_BANDS, -60.0); let flat_ok: Vec<bool> = Vec.filled(EAR_FLAT_BANDS, false)
+    for b in 0..EAR_FLAT_BANDS {
+        if flat_cnt[b] > 0.0 { flat_db[b] = ea_fin(flat_acc[b] / flat_cnt[b], -60.0); flat_ok[b] = true }
+    }
+    EaSpec { oct_db, oct_ok, oct_hi, erb_db, erb_ok, erb_lo, erb_hi, flat_db, flat_ok, flat_bb_db: if bb_cnt > 0.0 { bb_acc / bb_cnt } else { -60.0 } }
+}
+
+/// Matched-active-frame broadband (200 Hz - 10 kHz) spectral flatness: `(ref_db, syn_db, coverage)`.
+priv fn ea_matched_flat_bb(r: [f32], s: [f32], sr: f64, spec_lo: f64, spec_hi: f64) -> (f64, f64, f64) {
+    let n = ea_sec_pow2(sr, 0.042667, 512, 8192); let hop = n / 2; let half = n / 2; let df = sr / n.to_f64()
+    let len = std.num.min(r.len(), s.len())
+    let nf = if len > n { (len - n) / hop + 1 } else { 1 }
+    let plan = sounds.FftPlan.new(n)
+    let re: Vec<f32> = Vec.filled(n, 0.0); let im: Vec<f32> = Vec.filled(n, 0.0)
+    let fp: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let rp: Vec<f64> = Vec.with_capacity(nf); let pk: f64 = 0.0
+    for fi in 0..nf {
+        let a = fi * hop; let e = std.num.min(len, a + n); let sq: f64 = 0.0
+        for i in a..e { let v = r[i].to_f64(); sq += v * v }
+        let p = sq / n.to_f64(); if p > pk { pk = p }; rp.push(p)
+    }
+    let gate = pk * 1.0e-3 // -30 dB active reference frames
+    let k0 = std.num.max(1u64, std.f64.ceil(std.num.max(200.0, spec_lo) / df).to_u64())
+    let k1 = std.num.min(half, std.f64.floor(std.num.min(std.num.min(10000.0, 0.48 * sr), spec_hi) / df).to_u64())
+    let rs: f64 = 0.0; let ss: f64 = 0.0; let r_act: f64 = 0.0; let matched: f64 = 0.0
+    for fi in 0..nf {
+        if rp[fi] < gate { continue }
+        r_act += 1.0
+        let pos = fi * hop
+        ea_load_win(r, pos, n, plan.win.view_of(), mut re, mut im); plan.exec(mut re, mut im)
+        for k in k0..=k1 { fp[k] = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+        let .Some(rv) = ea_band_flat_db(fp.view_of(), k0, k1) else { continue }
+        ea_load_win(s, pos, n, plan.win.view_of(), mut re, mut im); plan.exec(mut re, mut im)
+        for k in k0..=k1 { fp[k] = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+        let sv = ea_band_flat_db(fp.view_of(), k0, k1) ?? -60.0
+        rs += rv; ss += sv; matched += 1.0
+    }
+    if matched <= 0.0 { return (-60.0, -60.0, 0.0) }
+    (rs / matched, ss / matched, if r_act > 0.0 { matched / r_act } else { 0.0 })
+}
+
+/// Returns `(active_rms, crest_db, kurtosis, flux_sharpness)`.
+priv fn ea_wave_stats(x: [f32], rate: sounds.SampleRate) -> (f64, f64, f64, f64) {
+    let n = x.len(); let sr = rate.hz()
+    let pk: f64 = 0.0; let sq_all: f64 = 0.0
+    for i in 0..n { let v = x[i].to_f64(); let a = v.abs(); if a > pk { pk = a }; sq_all += v * v }
+    let step1 = std.num.max(1u64, rate.frames(0.001)); let nb = std.num.max(1u64, n / step1)
+    let rms1: Vec<f64> = Vec.with_capacity(nb); let rpk: f64 = 0.0
+    for b in 0..nb {
+        let a = b * step1; let e = std.num.min(n, a + step1); let sq: f64 = 0.0
+        for i in a..e { let v = x[i].to_f64(); sq += v * v }
+        let r = std.f64.sqrt(sq / std.num.max(1u64, e - a).to_f64())
+        if r > rpk { rpk = r }; rms1.push(r)
+    }
+    let gate = rpk * 0.01; let act_sq: f64 = 0.0; let act_m4: f64 = 0.0; let act_n: f64 = 0.0
+    for b in 0..nb {
+        if rms1[b] < gate { continue }
+        let a = b * step1; let e = std.num.min(n, a + step1)
+        for i in a..e { let v = x[i].to_f64(); let v2 = v * v; act_sq += v2; act_m4 += v2 * v2; act_n += 1.0 }
+    }
+    let act_rms = if act_n > 0.0 { std.f64.sqrt(act_sq / act_n) } else { std.f64.sqrt(sq_all / std.num.max(1u64, n).to_f64()) }
+    let crest_db = sounds.clamp_f64(20.0 * std.f64.log10((pk + 1.0e-9) / (act_rms + 1.0e-9)), 0.0, 48.0)
+    let m2 = if act_n > 0.0 { act_sq / act_n } else { 0.0 }
+    let kurt = if m2 > 1.0e-14 { sounds.clamp_f64((act_m4 / act_n) / (m2 * m2), 1.0, 200.0) } else { 3.0 }
+    let nf_sz = ea_sec_pow2(sr, 0.005333, 128, 1024); let fhop = nf_sz / 4
+    let plan = sounds.FftPlan.new(nf_sz); let half = nf_sz / 2
+    let re: Vec<f32> = Vec.filled(nf_sz, 0.0); let im: Vec<f32> = Vec.filled(nf_sz, 0.0)
+    let prev: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let fl_end = std.num.min(n, rate.frames(2.0))
+    let f_max: f64 = 0.0; let f_sum: f64 = 0.0; let f_cnt: f64 = 0.0; let pos: u64 = 0
+    while pos + nf_sz <= fl_end {
+        ea_load_win(x, pos, nf_sz, plan.win.view_of(), mut re, mut im); plan.exec(mut re, mut im)
+        let fx: f64 = 0.0
+        for k in 1..=half {
+            let m = std.f64.sqrt(re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64())
+            if m > prev[k] { fx += m - prev[k] }
+            prev[k] = m
+        }
+        if fx > f_max { f_max = fx }; f_sum += fx; f_cnt += 1.0; pos += fhop
+    }
+    let flux = if f_cnt > 1.0 && f_sum > 1.0e-12 { sounds.clamp_f64(f_max / (f_sum / f_cnt), 0.0, 100.0) } else { 0.0 }
+    (act_rms, crest_db, kurt, flux)
+}
+
+priv fn ea_hf_tr_ratio(x: [f32], on: u64, end: u64, rate: sounds.SampleRate, hi_hz: f64) -> f64 {
+    let hp = sounds.RateBiquad.highpass(rate, 4000.0, 0.707)
+    let lp = sounds.RateBiquad.lowpass(rate, hi_hz.to_f32(), 0.707)
+    let t_end = std.num.min(end, on + rate.frames(0.025))
+    let s_a = std.num.min(end, on + rate.frames(0.050))
+    let et: f64 = 0.0; let es: f64 = 0.0
+    for i in on..end {
+        let y = lp.step(hp.step(x[i])).to_f64()
+        if i < t_end { et += y * y } else if i >= s_a { es += y * y }
+    }
+    let pt_e = et / std.num.max(1u64, t_end - on).to_f64()
+    let ps_e = es / std.num.max(1u64, end - s_a).to_f64()
+    sounds.clamp_f64(10.0 * std.f64.log10((pt_e + 1.0e-12) / (ps_e + 1.0e-12)), -30.0, 40.0)
+}
+
+priv fn ea_sym_band_err(ra: [f64], rok: [bool], sa: [f64], sok: [bool]) -> (f64, f64) {
+    let l1: f64 = 0.0; let bias: f64 = 0.0; let c: f64 = 0.0
+    for i in 0..ra.len() {
+        if rok[i] {
+            let sv = if sok[i] { sa[i] } else { -60.0 }
+            let d = sv - ra[i]; l1 += d.abs(); bias += d; c += 1.0
+        }
+    }
+    if c > 0.0 { (l1 / c, bias / c) } else { (0.0, 0.0) }
+}
+
+/// 5th-percentile voiced F0 (Hz) so a low note inside a phrase is never masked as sub-F0 rumble.
+priv fn ea_f0_p05(pt: sounds.PitchTrack) -> f64 {
+    let vs: Vec<f64> = []
+    for i in 0..pt.len() {
+        if pt.f0_hz[i] >= 28.0 && pt.conf[i] > 0.45 { vs.push(pt.f0_hz[i].to_f64()) }
+    }
+    if vs.is_empty() { return 0.0 }
+    et_sort_f64(mut vs)
+    et_quantile_sorted(vs.view_of(), 0.05)
+}
+
+/// Evaluates one band under sub-`cut_hz` room-rumble masking (`r_db < r_pk - 20 dB`).
+/// Returns `(is_sub_f0, err_db)`, where `err_db` is `.None` when missing rumble is ignored
+/// and `.Some(excess)` when synth hum/thump exceeds `max(r_db, r_pk - 48 dB)`.
+priv fn ea_sub_f0_band(r_db: f64, s_db: f64, r_pk: f64, hi_hz: f64, cut_hz: f64) -> (bool, Option<f64>) {
+    if cut_hz > 0.0 && hi_hz < cut_hz && r_db < r_pk - 20.0 {
+        let th = std.num.max(r_db, r_pk - 48.0)
+        return (true, if s_db > th { .Some(s_db - th) } else { .None })
+    }
+    (false, .Some((s_db - r_db).abs()))
+}
+
+/// Band L1 error ignoring missing sub-`cut_hz` reference room rumble via [[ea_sub_f0_band]].
+priv fn ea_masked_band_l1(ra: [f64], rok: [bool], sa: [f64], sok: [bool], hi_hz: [f64], cut_hz: f64) -> (f64, u64) {
+    if !(cut_hz > 0.0) {
+        let (l1, _) = ea_sym_band_err(ra, rok, sa, sok)
+        return (l1, 0u64)
+    }
+    let pk: f64 = EA_FLOOR_DB
+    for i in 0..ra.len() { if rok[i] && ra[i] > pk { pk = ra[i] } }
+    let l1: f64 = 0.0; let c: f64 = 0.0; let masked: u64 = 0
+    for i in 0..ra.len() {
+        if !rok[i] { continue }
+        let sv = if sok[i] { sa[i] } else { EA_FLOOR_DB }
+        let (_, err) = ea_sub_f0_band(ra[i], sv, pk, hi_hz[i], cut_hz)
+        if err is .Some(e) { l1 += e; c += 1.0 } else { masked += 1 }
+    }
+    (if c > 0.0 { l1 / c } else { 0.0 }, masked)
+}
+
+/// Scores `syn_buf` against `ref_buf` using `options` and `calib`.
+pub fn ear_score(ref_buf: sounds.AudioBuffer, syn_buf: sounds.AudioBuffer, options: EarOptions, calib: EarCalib) -> EarReport {
+    if ea_check_buf(ref_buf, "reference") is .Some(msg) { return EarReport { reason: msg, mode: options.mode.name() } }
+    if ea_check_buf(syn_buf, "synth") is .Some(msg) { return EarReport { reason: msg, mode: options.mode.name() } }
+    if calib.validate(options.mode) is .Some(msg) { return EarReport { reason: "invalid calib: ${msg}", mode: options.mode.name() } }
+    let rate = sounds.SampleRate.from_hz(ref_buf.sample_rate) catch { sounds.RateError { .. } => return EarReport { reason: "bad rate" } }
+    let resampled = syn_buf.sample_rate != ref_buf.sample_rate
+    let syn_rs = if resampled { sounds.resample_buffer(syn_buf, rate) } else { sounds.AudioBuffer { sample_rate: syn_buf.sample_rate, samples: syn_buf.samples.clone() } }
+    let cap_s = if options.max_dur_s <= 0.0 { EA_MAX_DUR_CAP_S } else { sounds.clamp_f64(options.max_dur_s, 0.2, EA_MAX_DUR_CAP_S) }
+    let max_f = rate.frames(cap_s)
+    let truncated = ref_buf.frames() > max_f || syn_rs.frames() > max_f
+    let r_kw = er_kweight_active_db(ref_buf, rate, max_f)
+    let s_kw = er_kweight_active_db(syn_rs, rate, max_f)
+    if r_kw <= -110.0 || s_kw <= -110.0 { return EarReport { reason: "silent after K-weighting", mode: options.mode.name() } }
+    let raw_delta = s_kw - r_kw
+    let gain = if options.align_level { std.f64.pow(10.0, sounds.clamp_f64(-raw_delta, -60.0, 60.0) / 20.0) } else { 1.0 }
+    let r_raw = er_mono_cap(ref_buf, max_f, 1.0)
+    let s_raw = er_mono_cap(syn_rs, max_f, gain)
+    let sr = rate.hz()
+    let (r_off, s_off, shift_ms): (i64, i64, f64) = if !options.align_onset {
+        (0i64, 0i64, 0.0f64)
+    } else if options.mode is .Phrase && options.phrase_lag_ms > 0.0 {
+        let lag = er_phrase_lag(r_raw.view_of(), s_raw.view_of(), rate, options.phrase_lag_ms)
+        (0i64, lag, 1000.0 * lag.to_f64() / sr)
+    } else {
+        let ro = er_onset_frame(r_raw.view_of(), rate).to_i64()
+        let so = er_onset_frame(s_raw.view_of(), rate).to_i64()
+        (ro, so, 1000.0 * (so - ro).to_f64() / sr)
+    }
+    // Always evaluate over the FULL reference duration (never truncate to min(ref, syn)!).
+    let r_rem = if r_raw.len().to_i64() > r_off { (r_raw.len().to_i64() - r_off).to_u64() } else { 0 }
+    let s_rem = if s_raw.len().to_i64() > std.num.max(0i64, s_off) { (s_raw.len().to_i64() - std.num.max(0i64, s_off)).to_u64() } else { 0 }
+    if r_rem < 64 { return EarReport { reason: "aligned reference too short", mode: options.mode.name() } }
+    let eval_n = r_rem
+    let r = er_slice_pad(r_raw.view_of(), r_off, eval_n)
+    let s = er_slice_pad(s_raw.view_of(), s_off, eval_n)
+    if !(ea_mono_peak(r.view_of()) > 1.0e-6) { return EarReport { reason: "reference is silent after mono downmix", mode: options.mode.name() } }
+    if !(ea_mono_peak(s.view_of()) > 1.0e-6) { return EarReport { reason: "synth is silent after mono downmix/alignment", mode: options.mode.name() } }
+
+    // Duration mismatch: penalize missing tail and excessive extra active tail beyond 0.5 s grace.
+    let dur_mismatch_s = (s_rem.to_i64() - r_rem.to_i64()).to_f64() / sr
+    let ref_dur_s = eval_n.to_f64() / sr
+    let missing_frac = if s_rem < r_rem { (r_rem - s_rem).to_f64() / r_rem.to_f64() } else { 0.0 }
+    let extra_active_s: f64 = if s_rem > r_rem + rate.frames(0.5) {
+        let r_pk = ea_mono_peak(r.view_of()); let th = r_pk * 0.03
+        let ea = (std.num.max(0i64, s_off).to_u64()) + r_rem + rate.frames(0.5)
+        let cnt: u64 = 0
+        for i in ea..s_raw.len() { if s_raw[i].to_f64().abs() > th { cnt += 1 } }
+        cnt.to_f64() / sr
+    } else { 0.0 }
+    let dur_penalty = sounds.clamp_f64(2.0 * missing_frac + 0.5 * (extra_active_s / std.num.max(1.0, ref_dur_s)), 0.0, 5.0)
+
+    let rl = sounds.measure_lufs(ref_buf.samples.view_of(), ref_buf.sample_rate)
+    let sl = sounds.measure_lufs(syn_rs.samples.view_of(), syn_rs.sample_rate)
+    let lra_d = (sl.lra_lu - rl.lra_lu).to_f64()
+
+    let spec_lo = if options.spec_fmin_hz > 20.0 { std.num.min(options.spec_fmin_hz, 0.40 * sr) } else { 20.0 }
+    if !std.f64.is_finite(options.spec_fmax_hz) || (options.spec_fmax_hz > 0.0 && options.spec_fmax_hz <= spec_lo + 50.0) {
+        return EarReport {
+            reason: "spec_fmax_hz must be > spec_fmin_hz + 50 Hz", mode: options.mode.name(),
+            sample_rate: rate.hz_u32(), resampled, truncated,
+        }
+    }
+    let spec_hi = if options.spec_fmax_hz > 0.0 { std.num.min(options.spec_fmax_hz, 0.48 * sr) } else { 0.48 * sr }
+    let (sc, log_db) = ea_mr_stft(r.view_of(), s.view_of(), sr, spec_lo, spec_hi)
+    let mr_stft = log_db + 4.0 * sc
+    let rsp = ea_spectrum(r.view_of(), sr, spec_lo, spec_hi); let ssp = ea_spectrum(s.view_of(), sr, spec_lo, spec_hi)
+    let oct_d: Vec<f64> = Vec.filled(EAR_OCT_BANDS, 0.0)
+    for b in 0..EAR_OCT_BANDS { if rsp.oct_ok[b] && ssp.oct_ok[b] { oct_d[b] = ssp.oct_db[b] - rsp.oct_db[b] } }
+    let (raw_oct_l1, _) = ea_sym_band_err(rsp.oct_db.view_of(), rsp.oct_ok.view_of(), ssp.oct_db.view_of(), ssp.oct_ok.view_of())
+    let (raw_erb_l1, _) = ea_sym_band_err(rsp.erb_db.view_of(), rsp.erb_ok.view_of(), ssp.erb_db.view_of(), ssp.erb_ok.view_of())
+    let flat_d: Vec<f64> = Vec.filled(EAR_FLAT_BANDS, 0.0)
+    for b in 0..EAR_FLAT_BANDS { if rsp.flat_ok[b] { flat_d[b] = (if ssp.flat_ok[b] { ssp.flat_db[b] } else { -60.0 }) - rsp.flat_db[b] } }
+    let (flat_sub_l1, flat_bias) = ea_sym_band_err(rsp.flat_db.view_of(), rsp.flat_ok.view_of(), ssp.flat_db.view_of(), ssp.flat_ok.view_of())
+    let (fbb_r, fbb_s, fbb_cov) = ea_matched_flat_bb(r.view_of(), s.view_of(), sr, spec_lo, spec_hi)
+    let fbb_d = fbb_s - fbb_r
+    let flat_l1 = 0.75 * flat_sub_l1 + 0.25 * fbb_d.abs()
+
+    let want_pitch = !options.polyphonic && !(options.mode is .Percussive) && !(options.mode is .Mix) && !(options.mode is .Piano)
+    let pspec = sounds.PitchSpec { min_hz: options.fmin_hz, max_hz: options.fmax_hz, hop_ms: 10.0 }
+    let r_pt = if want_pitch { sounds.track_pitch(r.view_of(), rate, pspec) } else { sounds.PitchTrack.empty(rate.hz_u32(), 1u32) }
+    let s_pt = if want_pitch { sounds.track_pitch(s.view_of(), rate, pspec) } else { sounds.PitchTrack.empty(rate.hz_u32(), 1u32) }
+
+    let onsets = eo_detect_onsets(r.view_of(), rate, r_pt)
+    let first_on = if onsets.is_empty() { 0u64 } else { onsets[0] }
+    let hp = ez_hnr_pair(r.view_of(), s.view_of(), rate, r_pt, s_pt, first_on, spec_hi)
+    let f0_min = if hp.has_pitch { ea_f0_p05(r_pt) } else { 0.0 }
+    let mask_cut = if options.mask_sub_f0 && hp.has_pitch && f0_min >= 28.0
+        && (options.mode is .Pitched || options.mode is .Phrase) { 0.65 * f0_min } else { 0.0 }
+    let (oct_l1, oct_masked) = ea_masked_band_l1(rsp.oct_db.view_of(), rsp.oct_ok.view_of(), ssp.oct_db.view_of(), ssp.oct_ok.view_of(), rsp.oct_hi.view_of(), mask_cut)
+    let (erb_l1, erb_masked) = ea_masked_band_l1(rsp.erb_db.view_of(), rsp.erb_ok.view_of(), ssp.erb_db.view_of(), ssp.erb_ok.view_of(), rsp.erb_hi.view_of(), mask_cut)
+    let (erb_max_e, erb_p90_e, notch_fill) = epy_formant_err(
+        rsp.erb_db.view_of(), rsp.erb_ok.view_of(), ssp.erb_db.view_of(), ssp.erb_ok.view_of(),
+        rsp.erb_lo.view_of(), rsp.erb_hi.view_of(), mask_cut, if hp.has_pitch { hp.ref_f0_hz } else { 0.0 }, spec_hi,
+    )
+    let r_live = if want_pitch && hp.has_pitch { epy_liveness(r.view_of(), rate, r_pt, spec_hi) } else { EarLiveness {} }
+    let s_live = if r_live.valid { epy_liveness(s.view_of(), rate, s_pt, spec_hi) } else { EarLiveness {} }
+    let live_err = epy_liveness_err(r_live, s_live)
+    let r_psy = epy_psycho_single(r.view_of(), rate, spec_lo, spec_hi)
+    let s_psy = epy_psycho_single(s.view_of(), rate, spec_lo, spec_hi)
+    let sharp_d = s_psy.sharpness_acum - r_psy.sharpness_acum
+    let rough_dm = s_psy.rough_mean - r_psy.rough_mean
+    let rough_dp = s_psy.rough_p90 - r_psy.rough_p90
+
+    let is_multi = options.mode is .Phrase || options.mode is .Piano || options.mode is .Mix
+    let (mt, r_rms, s_rms) = eo_multi_transients(r.view_of(), s.view_of(), rate, onsets.view_of(), is_multi)
+    let crest_d = mt.syn_crest_db - mt.ref_crest_db
+    let kurt_lr = std.f64.ln(mt.syn_kurt / mt.ref_kurt)
+    let ck_err = crest_d.abs() + 4.0 * kurt_lr.abs()
+
+    let (ntr, trans_e, rgap, sgap) = eo_transitions(r.view_of(), s.view_of(), rate, onsets.view_of(), r_pt, r_rms, s_rms)
+    let gap_d = sgap - rgap
+    let trans_axis = trans_e + 0.35 * gap_d.abs()
+
+    let tex_d = ear_texture_dist(ear_texture_stats(sounds.buf_from_mono(rate.hz_u32(), r.view_of())), ear_texture_stats(sounds.buf_from_mono(rate.hz_u32(), s.view_of())))
+    let sp_d = ear_space_dist(ear_space_stats(ref_buf), ear_space_stats(syn_rs))
+
+    let hf_hnr_axis = hp.hf_hnr_err_db + 0.5 * hp.hf_hiss_excess_db
+    let formant_axis = 0.5 * erb_p90_e + 0.5 * notch_fill
+    let rough_axis = 0.6 * rough_dm.abs() + 0.4 * rough_dp.abs()
+    let raw_axes: Vec<f64> = [
+        mr_stft, erb_l1, flat_l1, hp.hnr_err_db, hp.psync_err, mt.transient_err,
+        ck_err, trans_axis, lra_d.abs(), tex_d.total, sp_d.total, oct_l1,
+        live_err, hf_hnr_axis, formant_axis, sharp_d.abs(), rough_axis,
+    ]
+    let w = EarWeights.for_mode(options.mode).w
+    let norm_axes: Vec<f64> = Vec.with_capacity(EAR_AXES)
+    let ws: f64 = 0.0; let tot: f64 = 0.0; let ws2: f64 = 0.0; let tot2: f64 = 0.0; let bad_axis = false
+    // Eligible axes are determined strictly from the REFERENCE (never dropped if syn loses voicing).
+    for i in 0..EAR_AXES {
+        let wi = if i == 3 && !hp.has_pitch { 0.0 }
+            else if i == 4 && (!hp.has_pitch || !hp.ref_psync_valid) { 0.0 }
+            else if i == 7 && ntr == 0 { 0.0 }
+            else if i == 10 && sp_d.ref_is_mono { 0.0 }
+            else if i == 12 && !r_live.valid { 0.0 }
+            else if i == 13 && (!hp.has_pitch || !hp.hf_hnr_valid) { 0.0 }
+            else { w[i] }
+        let sc_i = calib.scale(i)
+        let q = raw_axes[i] / sc_i
+        if wi > 0.0 && !std.f64.is_finite(q) { bad_axis = true }
+        let nv = ea_fin(q, 0.0)
+        norm_axes.push(nv)
+        tot += wi * nv; ws += wi
+        if i < EAR_AXES_V2 {
+            let nv2 = if i == 1 { ea_fin(raw_erb_l1 / sc_i, 0.0) }
+                else if i == 11 { ea_fin(raw_oct_l1 / sc_i, 0.0) } else { nv }
+            tot2 += wi * nv2; ws2 += wi
+        }
+    }
+    let raw_tot = if ws > EA_EPS { tot / ws + dur_penalty } else { dur_penalty }
+    let raw_tot2 = if ws2 > EA_EPS { tot2 / ws2 + dur_penalty } else { dur_penalty }
+    if bad_axis || !std.f64.is_finite(raw_tot) || raw_tot < 0.0 {
+        return EarReport {
+            reason: "non-finite or invalid total score", mode: options.mode.name(),
+            sample_rate: rate.hz_u32(), resampled, truncated,
+        }
+    }
+    let total: Option<f64> = .Some(raw_tot)
+    let total_v2: Option<f64> = if std.f64.is_finite(raw_tot2) && raw_tot2 >= 0.0 { .Some(raw_tot2) } else { .None }
+
+    EarReport {
+        valid: true, reason: "", mode: options.mode.name(),
+        provisional_calib: calib.provisional || calib.median.len() < EAR_AXES,
+        sample_rate: rate.hz_u32(), resampled, truncated, eval_s: ref_dur_s, dur_mismatch_s, dur_penalty,
+        total, total_v2, total_v3: total, raw_level_delta_db: raw_delta, align_shift_ms: shift_ms,
+        ref_lufs: rl.integrated_lufs.to_f64(), syn_lufs: sl.integrated_lufs.to_f64(),
+        ref_lra_lu: rl.lra_lu.to_f64(), syn_lra_lu: sl.lra_lu.to_f64(), lra_delta_lu: lra_d,
+        mr_stft_sc: sc, mr_stft_log_db: log_db, mr_stft,
+        octave_labels: ear_octave_labels(), octave_delta_db: oct_d, octave_l1_db: oct_l1,
+        raw_octave_l1_db: raw_oct_l1, erb_l1_db: erb_l1, raw_erb_l1_db: raw_erb_l1,
+        sub_f0_masked_bands: oct_masked + erb_masked,
+        erb_max_err_db: erb_max_e, erb_p90_err_db: erb_p90_e, notch_fill_db: notch_fill,
+        flat_labels: ear_flat_labels(), flat_ref_db: rsp.flat_db, flat_syn_db: ssp.flat_db,
+        flat_delta_db: flat_d, flat_l1_db: flat_l1, flat_bias_db: flat_bias,
+        flat_bb_ref_db: fbb_r, flat_bb_syn_db: fbb_s, flat_bb_delta_db: fbb_d, flat_coverage: fbb_cov,
+        has_pitch: hp.has_pitch, ref_f0_hz: hp.ref_f0_hz, ref_f0_min_hz: f0_min,
+        hnr_coverage: hp.hnr_coverage, voicing_err: hp.voicing_err,
+        hnr_atk_err_db: hp.atk_err_db, hnr_sus_err_db: hp.sus_err_db, hnr_err_db: hp.hnr_err_db,
+        residual_bias_db: hp.res_bias_db, ref_hnr_db: hp.ref_hnr_db, syn_hnr_db: hp.syn_hnr_db,
+        hnr_band_labels: ear_hnr_band_labels(), hnr_band_ref_db: hp.band_ref_db,
+        hnr_band_syn_db: hp.band_syn_db, hnr_band_delta_db: hp.band_delta_db, hnr_band_ok: hp.band_ok,
+        hf_hnr_valid: hp.hf_hnr_valid, hf_hnr_err_db: hp.hf_hnr_err_db, hf_hiss_excess_db: hp.hf_hiss_excess_db,
+        liveness_valid: r_live.valid, liveness_err: live_err, ref_liveness: r_live, syn_liveness: s_live,
+        ref_psycho: r_psy, syn_psycho: s_psy,
+        sharpness_delta_acum: sharp_d, rough_delta_mean: rough_dm, rough_delta_p90: rough_dp,
+        ref_pitch_sync: hp.ref_psync, syn_pitch_sync: hp.syn_psync,
+        ref_psync_valid: hp.ref_psync_valid, syn_psync_valid: hp.syn_psync_valid, pitch_sync_err: hp.psync_err,
+        onset_count: mt.onset_count, atk_env_20_db: mt.env20_db, atk_env_50_db: mt.env50_db, atk_stft_db: mt.atk_stft_db,
+        ref_rise_ms: mt.ref_rise_ms, syn_rise_ms: mt.syn_rise_ms, rise_delta_ms: mt.syn_rise_ms - mt.ref_rise_ms,
+        ref_slope_db_ms: mt.ref_slope, syn_slope_db_ms: mt.syn_slope,
+        ref_hf_tr_db: mt.ref_hf_tr_db, syn_hf_tr_db: mt.syn_hf_tr_db, hf_tr_delta_db: mt.syn_hf_tr_db - mt.ref_hf_tr_db,
+        ref_flux_sharp: mt.ref_flux, syn_flux_sharp: mt.syn_flux, transient_err: mt.transient_err,
+        ref_crest_db: mt.ref_crest_db, syn_crest_db: mt.syn_crest_db, crest_delta_db: crest_d,
+        ref_kurt: mt.ref_kurt, syn_kurt: mt.syn_kurt, kurt_log_ratio: kurt_lr,
+        transitions: ntr, transition_err: trans_e, ref_gap_db: rgap, syn_gap_db: sgap, gap_delta_db: gap_d,
+        texture: tex_d, space: sp_d, raw_axes, norm_axes,
+    }
+}
+
+/// Convenience wrapper scoring with `EarOptions.for_mode(mode)` and provisional calibration.
+pub fn ear_score_mode(ref_buf: sounds.AudioBuffer, syn_buf: sounds.AudioBuffer, mode: EarMode) -> EarReport {
+    ear_score(ref_buf, syn_buf, EarOptions.for_mode(mode), EarCalib.provisional_for(mode))
+}

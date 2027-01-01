@@ -1,0 +1,557 @@
+/// Continuous monophonic real-player phrase-curve extractor, JSON codec, and `Timeline` driver
+/// for benchmarking horn and upright-bass synthesis on exact recorded performances.
+namespace sounds_labs.phrase_drive
+
+/// Instrument articulation family for curve extraction and `Timeline` driving.
+@derive(Copy, Eq, Show)
+pub enum DriveKind { Horn, Bass }
+
+pub fn DriveKind.name(k: DriveKind) -> str {
+    match k { .Horn => "horn", .Bass => "bass" }
+}
+
+pub fn parse_drive_kind(s: str) -> Option<DriveKind> {
+    let t = s.trim().lower()
+    if t == "horn" || t == "sax" || t == "trumpet" || t == "wind" { .Some(.Horn) }
+    else if t == "bass" || t == "pluck" || t == "upright" { .Some(.Bass) }
+    else { .None }
+}
+
+/// Returns `(kind, fmin_hz, fmax_hz)` F0 extraction preset for a known monophonic instrument.
+pub fn inst_f0_range(inst: str) -> Option<(DriveKind, f32, f32)> {
+    let t = inst.trim().lower()
+    if t == "trumpet" || t == "muted_trumpet" || t == "tpt" || t == "harmon" { .Some((.Horn, 150.0, 1250.0)) }
+    else if t == "alto_sax" || t == "alto" { .Some((.Horn, 130.0, 1100.0)) }
+    else if t == "tenor_sax" || t == "tenor" { .Some((.Horn, 95.0, 800.0)) }
+    else if t == "bari_sax" || t == "bari" { .Some((.Horn, 60.0, 520.0)) }
+    else if t == "french_horn" || t == "fhorn" { .Some((.Horn, 50.0, 780.0)) }
+    else if t == "trombone" || t == "tbn" { .Some((.Horn, 40.0, 620.0)) }
+    else if t == "tuba" || t == "bass_tuba" { .Some((.Horn, 30.0, 380.0)) }
+    else if t == "upright_bass" || t == "bass" || t == "upright" { .Some((.Bass, 38.0, 350.0)) }
+    else { .None }
+}
+
+/// One segmented note inside a [[PhraseCurve]].
+@derive(Copy, std.Json, Eq, Show)
+pub struct PhraseNote {
+    pub start_s: f64 = 0.0, pub end_s: f64 = 0.0, pub key: u8 = 60u8, pub vel: f32 = 0.7,
+    /// True when entered smoothly (legato/slur) from the previous note without a breath/pluck dip.
+    pub slurred: bool = false, pub start_frame: u64 = 0, pub end_frame: u64 = 0,
+}
+
+/// Continuous ~5 ms performance curve extracted from a monophonic WAV.
+@derive(std.Json, Eq, Show)
+pub struct PhraseCurve {
+    pub kind: str = "horn", pub sample_rate: u32 = 48000u32, pub dur_s: f64 = 0.0, pub hop_s: f64 = 0.005,
+    pub f0_hz: Vec<f32> = [], pub voiced: Vec<bool> = [], pub rms_db: Vec<f32> = [],
+    pub bright_norm: Vec<f32> = [], pub air_norm: Vec<f32> = [], pub pressure: Vec<f32> = [],
+    pub bend_st: Vec<f32> = [], pub notes: Vec<PhraseNote> = [],
+    /// True when the source recording was still sustaining past `dur_s` (matched-window eval:
+    /// `render_curve` holds the final note through `dur_s`, omits the release tail, and fades 5 ms).
+    pub censored: bool = false,
+}
+
+/// Extraction settings for [[extract_curve]]. `fmin_hz == 0` / `fmax_hz == 0` select `kind` defaults.
+@derive(Copy, Eq, Show)
+pub struct ExtractOptions {
+    pub kind: DriveKind = .Horn, pub fmin_hz: f32 = 0.0, pub fmax_hz: f32 = 0.0, pub hop_ms: f32 = 5.0,
+    pub dyn_floor_db: f32 = -42.0, pub dyn_gamma: f32 = 0.85, pub min_note_ms: f32 = 40.0,
+}
+
+/// Playback/driving settings for [[curve_to_timeline]] and [[render_curve]].
+@derive(Copy, Eq, Show)
+pub struct DriveOptions {
+    pub kind: DriveKind = .Horn,
+    /// Drives `.Bright` from `bright_norm` when true (defaults off in v2).
+    pub emit_bright: bool = false, pub emit_bend: bool = true,
+    /// Emits initial `bend_st` at `at` (any onset `.Bend` within 2 ms zeroes `HornV2` auto-scoop, even when `0.0`).
+    pub suppress_auto_scoop: bool = true, pub max_bend_st: f32 = 12.0, pub slur_overlap_s: f64 = 0.016,
+    pub vel_scale: f32 = 1.0, pub stride: u64 = 2, pub dry: bool = false,
+    /// Extra post-curve render tail in seconds (ignored when `curve.censored` is true).
+    pub tail_s: f64 = 0.35,
+}
+
+priv fn phd_err(msg: str) -> sounds.SoundError { sounds.SoundError { detail: "phrase_drive: ${msg}" } }
+
+priv fn phd_median_f32(vals: [f32]) -> f32 {
+    if vals.is_empty() { return 0.0 }
+    // Reuses sounds.percentile_f32 (O(n log n) heapsort in voice/stft.blood).
+    sounds.percentile_f32(vals, 50.0)
+}
+
+priv fn phd_frame_features(mono: [f32], rate: sounds.SampleRate, hop: u64, nf: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>, f32) {
+    let sr = rate.hz()
+    let n_fft = std.num.clamp(sounds.fft_next_pow2(std.f64.round(0.0213 * sr).to_u64()), 256u64, 4096u64)
+    let plan = sounds.FftPlan.new(n_fft)
+    let half = n_fft / 2; let df = sr / n_fft.to_f64()
+    let re: Vec<f32> = Vec.filled(n_fft, 0.0); let im: Vec<f32> = Vec.filled(n_fft, 0.0)
+    let rms_db: Vec<f32> = Vec.with_capacity(nf)
+    let cent: Vec<f32> = Vec.with_capacity(nf)
+    let air: Vec<f32> = Vec.with_capacity(nf)
+    let pk_db: f32 = -120.0
+    let k_hi = std.num.min(half, std.f64.floor(std.num.min(12000.0, 0.46 * sr) / df).to_u64())
+    let k_air0 = std.num.max(1u64, std.f64.ceil(1500.0 / df).to_u64())
+    let xn = mono.len()
+    for fi in 0..nf {
+        let c = fi * hop
+        let a = if c >= n_fft / 2 { c - n_fft / 2 } else { 0 }
+        let sq: f64 = 0.0
+        let rw = std.num.max(hop, rate.frames(0.020))
+        let ra = if c >= rw / 2 { c - rw / 2 } else { 0 }; let rb = std.num.min(xn, ra + rw)
+        for i in ra..rb { let v = mono[i].to_f64(); sq += v * v }
+        let r = if rb > ra { std.f64.sqrt(sq / (rb - ra).to_f64()) } else { 0.0 }
+        let db = sounds.lin_to_db(r)
+        if db > pk_db { pk_db = db }
+        rms_db.push(db)
+
+        for i in 0..n_fft {
+            let v = if a + i < xn { mono[a + i] } else { 0.0 }
+            re[i] = v * plan.win[i]; im[i] = 0.0
+        }
+        plan.exec(mut re, mut im)
+        let ws: f64 = 0.0; let fs: f64 = 0.0
+        let a_ar: f64 = 0.0; let a_ls: f64 = 0.0; let a_cnt: f64 = 0.0
+        for k in 1..=k_hi {
+            let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+            let m = std.f64.sqrt(p)
+            ws += m; fs += m * (k.to_f64() * df)
+            if k >= k_air0 { a_ar += p; a_cnt += 1.0 }
+        }
+        let chz = if ws > 1.0e-9 { fs / ws } else { 400.0 }
+        cent.push(std.f64.log2(std.num.max(80.0, chz)).to_f32())
+        if a_cnt > 4.0 && a_ar / a_cnt > 1.0e-12 {
+            let am = a_ar / a_cnt; let fl = am * 1.0e-5
+            for k in k_air0..=k_hi {
+                let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+                a_ls += std.f64.ln(std.num.max(fl, p))
+            }
+            let fdb = 10.0 * std.f64.log10(std.num.max(1.0e-5, std.f64.exp(a_ls / a_cnt) / am))
+            air.push(sounds.clamp_f32(((fdb + 40.0) / 40.0).to_f32(), 0.0, 1.0))
+        } else {
+            air.push(0.0)
+        }
+    }
+    // Normalize log-centroid across active frames to [0, 1].
+    let act_c: Vec<f32> = []
+    for fi in 0..nf { if rms_db[fi] >= pk_db - 35.0 { act_c.push(cent[fi]) } }
+    let c_lo = if act_c.len() >= 4 { sounds.percentile_f32(act_c.view_of(), 10.0) } else { 7.5 }
+    let c_hi = if act_c.len() >= 4 { sounds.percentile_f32(act_c.view_of(), 90.0) } else { 11.5 }
+    let span = std.num.max(0.5, c_hi - c_lo)
+    let bright: Vec<f32> = Vec.with_capacity(nf)
+    for fi in 0..nf { bright.push(sounds.clamp_f32((cent[fi] - c_lo) / span, 0.0, 1.0)) }
+    (rms_db, bright, air, pk_db)
+}
+
+priv fn phd_acorr_at(mono: [f32], center: u64, lag: u64, w_cap: u64) -> f64 {
+    if lag < 2 || mono.len() < lag * 3 + 8 { return -1.0 }
+    let w = std.num.clamp(lag * 2, 64u64, w_cap)
+    if center < lag + w / 2 || center + w / 2 >= mono.len() { return -1.0 }
+    let a = center - w / 2
+    let sxx: f64 = 0.0; let syy: f64 = 0.0; let sxy: f64 = 0.0
+    for i in a..(a + w) {
+        let u = mono[i].to_f64(); let v = mono[i - lag].to_f64()
+        sxx += u * u; syy += v * v; sxy += u * v
+    }
+    if sxx < 1.0e-14 || syy < 1.0e-14 { -1.0 } else { sxy / std.f64.sqrt(sxx * syy) }
+}
+
+/// Repairs isolated 1-4 frame `±12/±19/±24 st` spikes and short octave-flipped runs via local median
+/// plus a 3-state `{-12, 0, +12}` continuity Viterbi DP with optional autocorrelation support.
+priv fn phd_repair_octaves(
+    mut midi_f: Vec<f32>, mut f0_hz: Vec<f32>, voiced: [bool], conf: [f32],
+    mono: [f32], sr: f64, hop: u64, fmin: f32, fmax: f32,
+) {
+    let nf = midi_f.len(); if nf < 3 { return }
+    let hop_s = if sr > 0.0 && hop > 0 { hop.to_f64() / sr } else { 0.005 }
+    let med_hw = std.num.max(2u64, std.f64.round(0.030 / hop_s).to_u64())
+    let dp_gap = std.num.max(1u64, std.f64.round(0.015 / hop_s).to_u64())
+    let w_need = std.f64.round(sr * std.num.max(0.028, 1.5 / std.num.max(20.0, fmin.to_f64()))).to_u64()
+    let w_cap = std.num.clamp(w_need, 256u64, std.num.max(256u64, std.f64.round(0.085 * sr).to_u64()))
+    let shifts: [f32; 6] = [-12.0, 12.0, -19.02, 19.02, -24.0, 24.0]; let orig = midi_f.clone()
+    for i in 0..nf {
+        if !voiced[i] { continue }
+        let a = if i >= med_hw { i - med_hw } else { 0 }; let b = std.num.min(nf, i + med_hw + 1); let nb: Vec<f32> = []
+        for j in a..b { if voiced[j] { nb.push(orig[j]) } }
+        if nb.len() < std.num.min(5u64, med_hw + 1) { continue }
+        let med = phd_median_f32(nb.view_of()); if (orig[i] - med).abs() <= 10.0 { continue }
+        for sh in shifts {
+            let cand = orig[i] + sh; let hz = sounds.midi_to_hz(cand)
+            if (cand - med).abs() < 1.2 && hz >= fmin && hz <= fmax { midi_f[i] = cand; f0_hz[i] = hz; break }
+        }
+    }
+    let st_sh: [f32; 3] = [-12.0, 0.0, 12.0]; let idx: Vec<u64> = []; let i: u64 = 0
+    while i < nf {
+        if !voiced[i] { i += 1; continue }
+        idx.clear(); let last_v = i
+        while i < nf {
+            if voiced[i] { idx.push(i); last_v = i; i += 1 } else if i - last_v <= dp_gap { i += 1 } else { break }
+        }
+        let m = idx.len(); if m < 4 { continue }
+        let dp: Vec<f64> = Vec.filled(m * 3, 1.0e9); let bt: Vec<u8> = Vec.filled(m * 3, 1u8)
+        for t in 0..m {
+            let fi = idx[t]; let m0 = midi_f[fi]; let c_samp = fi * hop; let hz0 = sounds.midi_to_hz(m0).to_f64()
+            let cf = if fi < conf.len() { sounds.clamp_f32(conf[fi], 0.0, 1.0).to_f64() } else { 0.5 }
+            let r0 = if !mono.is_empty() && hz0 > 20.0 { phd_acorr_at(mono, c_samp, std.f64.round(sr / hz0).to_u64(), w_cap) } else { -1.0 }
+            for s in 0..3 {
+                let mc = m0 + st_sh[s]; let hzc = sounds.midi_to_hz(mc)
+                let emit = if hzc < fmin || hzc > fmax { 1.0e6 } else if s == 1 { 0.0 }
+                    else if r0 >= 0.0 && s == 0 {
+                        let rs = phd_acorr_at(mono, c_samp, std.f64.round(sr / (0.5 * hz0)).to_u64(), w_cap)
+                        if rs > r0 + 0.08 && rs > 0.55 { 1.5 } else if rs < 0.35 { 12.0 } else { 3.2 + 2.5 * cf }
+                    } else if r0 >= 0.0 && s == 2 {
+                        let ru = phd_acorr_at(mono, c_samp, std.f64.round(sr / (2.0 * hz0)).to_u64(), w_cap)
+                        if ru >= 0.85 * r0 && ru > 0.60 { 1.5 } else { 12.0 }
+                    } else { 3.2 + 2.0 * cf }
+                if t == 0 { dp[s] = emit; continue }
+                let mp0 = midi_f[idx[t - 1]]; let best: f64 = 1.0e12; let bp: u8 = 1u8
+                for ps in 0..3 {
+                    let d = (mc - (mp0 + st_sh[ps])).abs().to_f64()
+                    let tr = if (d >= 10.5 && d <= 13.5) || (d >= 17.5 && d <= 20.5) { 18.0 } else { std.num.min(12.0, 1.2 * d) }
+                    let val = dp[(t - 1) * 3 + ps] + tr + emit
+                    if val < best { best = val; bp = ps.to_u8() }
+                }
+                dp[t * 3 + s] = best; bt[t * 3 + s] = bp
+            }
+        }
+        let cur: u64 = 1
+        if dp[(m - 1) * 3] < dp[(m - 1) * 3 + cur] { cur = 0 }
+        if dp[(m - 1) * 3 + 2] < dp[(m - 1) * 3 + cur] { cur = 2 }
+        let t = m
+        while t > 0 {
+            t -= 1
+            if cur != 1 { let fi = idx[t]; let mc = midi_f[fi] + st_sh[cur]; midi_f[fi] = mc; f0_hz[fi] = sounds.midi_to_hz(mc) }
+            cur = bt[t * 3 + cur].to_u64()
+        }
+    }
+}
+
+/// Returns true if `[ga, gb)` shows a genuine re-articulation (tongue dip+rise, or sharp bass re-pluck).
+priv fn phd_is_tongue_dip(rms_db: [f32], ga: u64, gb: u64, kind: DriveKind) -> bool {
+    let nf = rms_db.len(); if ga == 0 || gb >= nf { return false }
+    let a0 = if ga >= 3 { ga - 3 } else { 0 }; let b1 = std.num.min(nf, gb + 3)
+    let before: f32 = -120.0; let after: f32 = -120.0; let low: f32 = 120.0
+    for k in a0..ga { if rms_db[k] > before { before = rms_db[k] } }
+    for k in gb..b1 { if rms_db[k] > after { after = rms_db[k] } }
+    let lo_a = if ga == gb || kind is .Bass { if ga >= 2 { ga - 2 } else { 0 } } else { ga }
+    let lo_b = if ga == gb { std.num.min(nf, gb + 1) } else { gb }
+    for k in lo_a..lo_b { if rms_db[k] < low { low = rms_db[k] } }
+    let dip = before - low; let rise = after - low
+    if kind is .Bass { (dip >= 2.5 && rise >= 4.5) || rise >= 5.5 } else { dip >= 5.5 && rise >= 6.0 }
+}
+
+/// Bridges brief (`<= 25 ms`) low-confidence dropouts inside a sustained note when RMS stays within
+/// 12 dB of surrounding voiced frames, pitch matches within 1.2 st, and there is no re-articulation.
+priv fn phd_bridge_dropouts(
+    mut voiced: Vec<bool>, mut midi_f: Vec<f32>, mut f0_hz: Vec<f32>, rms_db: [f32], hop_s: f64, kind: DriveKind,
+) {
+    let nf = voiced.len()
+    let max_gap = std.num.max(1u64, std.f64.round(0.025 / hop_s).to_u64())
+    let i: u64 = 1
+    while i < nf {
+        if voiced[i] { i += 1; continue }
+        let ga = i
+        while i < nf && !voiced[i] { i += 1 }
+        let gb = i
+        if gb >= nf || !voiced[ga - 1] || gb - ga > max_gap { continue }
+        if (midi_f[gb] - midi_f[ga - 1]).abs() > 1.2 { continue }
+        let ref_rms = 0.5 * (rms_db[ga - 1] + rms_db[gb])
+        let rms_ok = for k in ga..gb { if rms_db[k] < ref_rms - 12.0 { break false } } else { true }
+        if !rms_ok || phd_is_tongue_dip(rms_db, ga, gb, kind) { continue }
+        let span = (gb - ga + 1).to_f32()
+        for k in ga..gb {
+            let u = (k - ga + 1).to_f32() / span
+            let mk = midi_f[ga - 1] + (midi_f[gb] - midi_f[ga - 1]) * u
+            voiced[k] = true; midi_f[k] = mk; f0_hz[k] = sounds.midi_to_hz(mk)
+        }
+    }
+}
+
+priv fn phd_med3(a: f32, b: f32, c: f32) -> f32 {
+    if a <= b { if b <= c { b } else if a <= c { c } else { a } }
+    else { if a <= c { a } else if b <= c { c } else { b } }
+}
+
+/// Zero-phase forward-backward 1-pole lowpass (effective -3 dB cutoff `fc_hz`).
+priv fn phd_smooth_zp(vals: [f32], hop_s: f64, fc_hz: f64) -> Vec<f32> {
+    let n = vals.len()
+    let out = vals.to_vec()
+    if n < 3 || !(hop_s > 0.0) { return out }
+    let fc1 = fc_hz / 0.6435942529
+    let a = sounds.clamp_f64(1.0 - std.f64.exp(-std.f64.TAU * fc1 * hop_s), 0.05, 1.0).to_f32()
+    for i in 1..n { out[i] = out[i - 1] + a * (out[i] - out[i - 1]) }
+    let j = n - 1
+    while j > 0 { j -= 1; out[j] = out[j + 1] + a * (out[j] - out[j + 1]) }
+    out
+}
+
+/// Interpolates `bend_st` linearly across internal unvoiced gaps (holding edges); never snaps to 0.
+priv fn phd_interp_note_bend(raw: [f32], ok: [bool]) -> Vec<f32> {
+    let n = raw.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let first = n; let last: u64 = 0
+    for i in 0..n {
+        if ok[i] { if first == n { first = i }; last = i; out[i] = raw[i] }
+    }
+    if first == n { return out }
+    for i in 0..first { out[i] = raw[first] }
+    for i in (last + 1)..n { out[i] = raw[last] }
+    let prev = first
+    for i in (first + 1)..=last {
+        if ok[i] {
+            if i > prev + 1 {
+                let span = (i - prev).to_f32()
+                for k in (prev + 1)..i {
+                    out[k] = raw[prev] + (raw[i] - raw[prev]) * ((k - prev).to_f32() / span)
+                }
+            }
+            prev = i
+        }
+    }
+    out
+}
+
+/// Computes `(early_p80, rise_s)` from the note's early-attack plateau (25-120 ms, or full note if shorter).
+priv fn phd_early_pressure(pressure: [f32], sf: u64, ef: u64, hop_s: f64) -> (f32, f64) {
+    if ef <= sf || sf >= pressure.len() { return (0.5, 0.0) }
+    let end_f = std.num.min(ef, pressure.len())
+    let o25 = std.f64.round(0.025 / hop_s).to_u64()
+    let o120 = std.num.max(o25 + 2, std.f64.round(0.120 / hop_s).to_u64())
+    let (pa, pb) = if end_f > sf + o25 + 2 { (sf + o25, std.num.min(end_f, sf + o120)) } else { (sf, end_f) }
+    let sl: Vec<f32> = Vec.with_capacity(pb - pa)
+    for k in pa..pb { sl.push(pressure[k]) }
+    let p80 = sounds.percentile_f32(sl.view_of(), 80.0)
+    let th = 0.75 * p80
+    let rise_f = pb - sf
+    for k in sf..pb { if pressure[k] >= th { rise_f = k - sf; break } }
+    (p80, rise_f.to_f64() * hop_s)
+}
+
+/// Extracts a continuous [[PhraseCurve]] from a monophonic audio buffer.
+pub fn extract_curve(buf: sounds.AudioBuffer, options: ExtractOptions) -> PhraseCurve fails { sounds.SoundError } {
+    let frames = buf.frames()
+    if frames < 128 { fail phd_err("audio too short") }
+    let rate = sounds.SampleRate.from_hz(buf.sample_rate) catch { sounds.RateError { .. } => fail phd_err("invalid sample rate") }
+    for i in 0..(frames * 2) {
+        if !std.f32.is_finite(buf.samples[i]) { fail phd_err("non-finite sample") }
+    }
+    let mono = sounds.mono_from_buf(buf)
+    let fmin = if options.fmin_hz > 10.0 { options.fmin_hz } else if options.kind is .Bass { 38.0 } else { 90.0 }
+    let fmax = if options.fmax_hz > fmin + 10.0 { options.fmax_hz } else if options.kind is .Bass { 380.0 } else { 1200.0 }
+    let hop_ms = sounds.clamp_f32(options.hop_ms, 2.0, 20.0)
+    let pt = sounds.track_pitch(mono.view_of(), rate, sounds.PitchSpec { min_hz: fmin, max_hz: fmax, hop_ms })
+    let nf = pt.len()
+    if nf < 4 { fail phd_err("pitch track too short") }
+    let hop = std.num.max(1u64, pt.hop.to_u64())
+    let hop_s = hop.to_f64() / rate.hz()
+    let (rms_db, bright_norm, air_norm, pk_db) = phd_frame_features(mono.view_of(), rate, hop, nf)
+    if pk_db < -80.0 { fail phd_err("audio is silent") }
+
+    let floor_db = pk_db + std.num.min(-12.0, options.dyn_floor_db)
+    let dyn_span = std.num.max(6.0, pk_db - floor_db)
+    let gamma = sounds.clamp_f32(options.dyn_gamma, 0.25, 3.0).to_f64()
+    let voiced: Vec<bool> = Vec.with_capacity(nf)
+    let pressure: Vec<f32> = Vec.with_capacity(nf)
+    let midi_f: Vec<f32> = Vec.with_capacity(nf)
+    for i in 0..nf {
+        let u = sounds.clamp_f64(((rms_db[i] - floor_db) / dyn_span).to_f64(), 0.0, 1.0)
+        pressure.push(std.f64.pow(u, gamma).to_f32())
+        let hz = pt.f0_hz[i]
+        let is_v = hz >= fmin && hz <= fmax && pt.conf[i] >= 0.42 && rms_db[i] >= floor_db
+        voiced.push(is_v)
+        midi_f.push(if is_v { sounds.hz_to_midi(hz) } else { 0.0 })
+    }
+
+    let f0_out = pt.f0_hz.clone()
+    phd_repair_octaves(mut midi_f, mut f0_out, voiced.view_of(), pt.conf.view_of(), mono.view_of(), rate.hz(), hop, fmin, fmax)
+    phd_bridge_dropouts(mut voiced, mut midi_f, mut f0_out, rms_db.view_of(), hop_s, options.kind)
+
+    // Segment voiced frames into notes. Smooth continuous slides (no dip/pluck and gradual slope)
+    // stay on one note as a continuous bend (up to +-12 st), especially in .Bass mode.
+    let min_frames = std.num.max(2u64, std.f64.round(options.min_note_ms.to_f64() / (hop_s * 1000.0)).to_u64())
+    let merge_gap = std.num.max(1u64, std.f64.round(0.030 / hop_s).to_u64())
+    let bridge_gap = std.num.max(1u64, std.f64.round(0.025 / hop_s).to_u64())
+    let seg_a: Vec<u64> = []; let seg_b: Vec<u64> = []; let seg_slur: Vec<bool> = []; let seg_ra: Vec<bool> = []
+    let i: u64 = 0; let next_ra = false
+    while i < nf {
+        if !voiced[i] { next_ra = false; i += 1; continue }
+        let start = i; let is_ra = next_ra; next_ra = false
+        let ref_m = midi_f[i]
+        let prev_end = if seg_b.is_empty() { 0u64 } else { seg_b[seg_b.len() - 1] }
+        let gap = if seg_b.is_empty() { 999u64 } else { start - prev_end }
+        let dip_db: f32 = 0.0
+        if !seg_b.is_empty() && gap <= 4 && start >= 3 {
+            let before = std.num.max(rms_db[start - 3], rms_db[start - 2])
+            let low = std.num.min(rms_db[start - 1], rms_db[start])
+            dip_db = before - low
+        }
+        let slurred = !is_ra && !seg_b.is_empty() && gap <= 2 && dip_db < (if options.kind is .Bass { 3.5 } else { 5.5 })
+        i += 1
+        while i < nf && voiced[i] {
+            let len_so_far = i - start
+            let step2 = if i >= 2 && voiced[i - 2] { (midi_f[i] - midi_f[i - 2]).abs() } else { 0.0 }
+            let drift = (midi_f[i] - ref_m).abs()
+            let local_dip = if i >= 3 { std.num.max(rms_db[i - 3], rms_db[i - 2]) - std.num.min(rms_db[i - 1], rms_db[i]) } else { 0.0 }
+            let local_rise = if i >= 3 { rms_db[i] - std.num.min(rms_db[i - 1], rms_db[i - 2]) } else { 0.0 }
+            let re_atk = len_so_far >= min_frames && i >= 3 && (if options.kind is .Bass {
+                (local_rise >= 4.5 && local_dip >= 2.5) || local_rise >= 5.5
+            } else { local_rise >= 7.0 && local_dip >= 2.5 })
+            let jump = if options.kind is .Bass {
+                // In Bass mode, only split on a sharp discrete step, a dip/pluck, or exceeding +-11.5 st bend.
+                drift >= 11.5 || (drift >= 0.75 && (step2 >= 0.70 || local_dip >= 2.5 || local_rise >= 3.0))
+            } else {
+                drift >= 11.5 || (drift >= 0.75
+                    && (i + 1 >= nf || !voiced[i + 1] || (midi_f[i + 1] - ref_m).abs() >= 0.65)
+                    && (step2 >= 0.45 || local_dip >= 2.0))
+            }
+            if (jump && len_so_far >= 3) || re_atk { if re_atk { next_ra = true }; break }
+            if len_so_far < 12 && drift < 0.6 { ref_m = 0.85 * ref_m + 0.15 * midi_f[i] }
+            i += 1
+        }
+        seg_a.push(start); seg_b.push(i); seg_slur.push(slurred); seg_ra.push(is_ra)
+    }
+    // Merge short (< min_frames) voiced fragments into an adjacent note when within 30 ms (never across re_atk).
+    let ma: Vec<u64> = []; let mb: Vec<u64> = []; let msl: Vec<bool> = []; let mra: Vec<bool> = []
+    let si: u64 = 0
+    while si < seg_a.len() {
+        let a = seg_a[si]; let b = seg_b[si]; let sl = seg_slur[si]; let ra = seg_ra[si]
+        if b - a < min_frames {
+            if !ra && !mb.is_empty() && a <= mb[mb.len() - 1] + merge_gap {
+                let last = mb.len() - 1; mb[last] = b; si += 1; continue
+            } else if si + 1 < seg_a.len() && !seg_ra[si + 1] && seg_a[si + 1] <= b + merge_gap {
+                seg_a[si + 1] = a; seg_slur[si + 1] = sl; if ra { seg_ra[si + 1] = true }; si += 1; continue
+            }
+        }
+        if b - a >= min_frames { ma.push(a); mb.push(b); msl.push(sl); mra.push(ra) }
+        si += 1
+    }
+    // Merge adjacent same-pitch segments separated by <= 25 ms unless split by re_atk or re-articulation.
+    let ca: Vec<u64> = []; let cb: Vec<u64> = []; let csl: Vec<bool> = []
+    for ni in 0..ma.len() {
+        let a = ma[ni]; let b = mb[ni]; let sl = msl[ni]
+        if !mra[ni] && !cb.is_empty() && a <= cb[cb.len() - 1] + bridge_gap {
+            let last = cb.len() - 1; let pa = ca[last]; let pb = cb[last]
+            let m1: Vec<f32> = []; let m2: Vec<f32> = []
+            for k in pa..pb { if voiced[k] { m1.push(midi_f[k]) } }
+            for k in a..b { if voiced[k] { m2.push(midi_f[k]) } }
+            if !m1.is_empty() && !m2.is_empty()
+                && (phd_median_f32(m1.view_of()) - phd_median_f32(m2.view_of())).abs() <= 0.8
+                && !phd_is_tongue_dip(rms_db.view_of(), pb, a, options.kind) {
+                cb[last] = b; continue
+            }
+        }
+        let sl_ok = sl && !cb.is_empty() && a <= cb[cb.len() - 1] + 2; ca.push(a); cb.push(b); csl.push(sl_ok)
+    }
+    let dur_s = frames.to_f64() / rate.hz()
+    let raw_notes: Vec<PhraseNote> = []
+    for ni in 0..ca.len() {
+        let start = ca[ni]; let end_f = cb[ni]
+        let ms: Vec<f32> = []
+        for k in start..end_f { if voiced[k] { ms.push(midi_f[k]) } }
+        if ms.is_empty() { continue }
+        let ns = start.to_f64() * hop_s
+        let ne = std.num.min(dur_s, end_f.to_f64() * hop_s)
+        if !(ne > ns) { continue }
+        // Fill 1-frame unvoiced dips and gently smooth pressure (~18 ms / ~18 Hz) inside each note.
+        let plen = end_f - start
+        let ps: Vec<f32> = Vec.with_capacity(plen)
+        for j in 0..plen {
+            let k = start + j
+            if j > 0 && j + 1 < plen && !voiced[k] && pressure[k] < std.num.min(pressure[k - 1], pressure[k + 1]) {
+                ps.push(0.5 * (pressure[k - 1] + pressure[k + 1]))
+            } else { ps.push(pressure[k]) }
+        }
+        let psm = phd_smooth_zp(ps.view_of(), hop_s, 18.0)
+        for j in 0..plen { pressure[start + j] = sounds.clamp_f32(psm[j], 0.0, 1.0) }
+        let (early_p80, _) = phd_early_pressure(pressure.view_of(), start, end_f, hop_s)
+        let med = phd_median_f32(ms.view_of())
+        let key = std.num.clamp(std.f64.round(med.to_f64()).to_i32(), 12, 108).to_u8()
+        let vel = sounds.clamp_f32(0.15 + 0.85 * early_p80, 0.08, 1.0)
+        raw_notes.push(PhraseNote {
+            start_s: ns, end_s: ne,
+            key, vel, slurred: csl[ni], start_frame: start, end_frame: end_f,
+        })
+    }
+
+    let bend_st: Vec<f32> = Vec.filled(nf, 0.0)
+    for nt in raw_notes {
+        let sf = nt.start_frame; let ef = std.num.min(nf, nt.end_frame)
+        if ef <= sf { continue }
+        let kf = nt.key.to_f32(); let nl = ef - sf
+        let raw_b: Vec<f32> = Vec.with_capacity(nl); let ok_b: Vec<bool> = Vec.with_capacity(nl)
+        for k in sf..ef {
+            ok_b.push(voiced[k])
+            raw_b.push(if voiced[k] { sounds.clamp_f32(midi_f[k] - kf, -12.0, 12.0) } else { 0.0 })
+        }
+        let filled = phd_interp_note_bend(raw_b.view_of(), ok_b.view_of())
+        // 3-point median spike filter + zero-phase ~20 Hz LP (keeps 4-7 Hz vibrato, removes tracker chatter).
+        let med_b = filled.clone()
+        if nl >= 3 { for j in 1..(nl - 1) { med_b[j] = phd_med3(filled[j - 1], filled[j], filled[j + 1]) } }
+        let sm_b = phd_smooth_zp(med_b.view_of(), hop_s, 20.0)
+        for j in 0..nl { bend_st[sf + j] = sounds.clamp_f32(sm_b[j], -12.0, 12.0) }
+    }
+
+    PhraseCurve {
+        kind: options.kind.name(), sample_rate: buf.sample_rate, dur_s: frames.to_f64() / rate.hz(), hop_s,
+        f0_hz: f0_out, voiced, rms_db, bright_norm, air_norm, pressure, bend_st, notes: raw_notes,
+    }
+}
+
+test "phrase_drive v2: octave spike repair, unvoiced bend interp, dropout bridge, onset pressure, presets" {
+    // Instrument presets.
+    let .Some((tk, tlo, thi)) = inst_f0_range("muted_trumpet") else { assert false; return }
+    assert tk is .Horn && tlo == 150.0 && thi == 1250.0
+    let .Some((bk, blo, bhi)) = inst_f0_range("upright_bass") else { assert false; return }
+    assert bk is .Bass && blo == 38.0 && bhi == 350.0
+    assert inst_f0_range("unknown_inst").is_none()
+
+    // Octave (+12, -12) and twelfth (+19) spikes repaired; sustained octave leap preserved.
+    let mf: Vec<f32> = Vec.filled(30, 64.0)
+    mf[6] = 76.0; mf[7] = 76.0; mf[14] = 52.0; mf[20] = 83.02
+    let f0: Vec<f32> = Vec.with_capacity(30)
+    for m in mf { f0.push(sounds.midi_to_hz(m)) }
+    let vc: Vec<bool> = Vec.filled(30, true)
+    let cf: Vec<f32> = Vec.filled(30, 0.7)
+    phd_repair_octaves(mut mf, mut f0, vc.view_of(), cf.view_of(), [], 48000.0, 240, 130.0, 1250.0)
+    for m in mf { assert (m - 64.0).abs() < 0.1 }
+
+    // Internal unvoiced bend frames linearly interpolate and edges hold (never snap to 0.0).
+    let bi = phd_interp_note_bend([0.0, 0.4, 0.0, 0.0, 1.0, 0.0], [false, true, false, false, true, false])
+    assert (bi[0] - 0.4).abs() < 1.0e-5 && (bi[2] - 0.6).abs() < 1.0e-5
+    assert (bi[3] - 0.8).abs() < 1.0e-5 && (bi[5] - 1.0).abs() < 1.0e-5
+
+    // Brief <= 25 ms dropout bridged when RMS stays high; genuine tongue dip+rise kept split.
+    let bv: Vec<bool> = Vec.filled(20, true); bv[8] = false; bv[9] = false; bv[10] = false
+    let bm: Vec<f32> = Vec.filled(20, 67.0); bm[8] = 0.0; bm[9] = 0.0; bm[10] = 0.0
+    let bf: Vec<f32> = Vec.filled(20, 392.0); let rms_flat: Vec<f32> = Vec.filled(20, -14.0); rms_flat[9] = -18.0
+    phd_bridge_dropouts(mut bv, mut bm, mut bf, rms_flat.view_of(), 0.005, .Horn)
+    assert bv[8] && bv[9] && bv[10] && (bm[9] - 67.0).abs() < 0.01
+    let tv: Vec<bool> = Vec.filled(20, true); tv[8] = false; tv[9] = false
+    let tm: Vec<f32> = Vec.filled(20, 67.0); let tf: Vec<f32> = Vec.filled(20, 392.0)
+    let rms_dip: Vec<f32> = Vec.filled(20, -12.0); rms_dip[8] = -22.0; rms_dip[9] = -22.0
+    phd_bridge_dropouts(mut tv, mut tm, mut tf, rms_dip.view_of(), 0.005, .Horn)
+    assert !tv[8] && !tv[9]
+    // Repeated same-pitch bass plucks (decaying A2 re-plucked without silence) stay split.
+    let bp = sounds.AudioBuffer.silent(48000u32, 43200); let bph: f64 = 0.0
+    for i in 0..43200 {
+        let t = i.to_f64() / 48000.0; let lt = t - 0.30 * std.f64.floor(t / 0.30)
+        let env = if lt < 0.005 { 0.18 + 0.82 * (lt / 0.005) } else { std.f64.exp(-(lt - 0.005) / 0.16) }
+        bph += std.f64.TAU * 110.0 / 48000.0
+        let s = (0.35 * env * (std.f64.sin(bph) + 0.5 * std.f64.sin(2.0 * bph))).to_f32()
+        bp.samples[i * 2] = s; bp.samples[i * 2 + 1] = s
+    }
+    let cb = extract_curve(bp, ExtractOptions { kind: .Bass }) catch { sounds.SoundError { .. } => { assert false; return } }
+    assert cb.notes.len() == 3 && cb.notes[0].key == 45u8 && cb.notes[1].key == 45u8 && cb.notes[2].key == 45u8
+    // Bass unvoiced pluck gap with sharp rise (no dip) is not bridged; horn/bass onset pressure.
+    let pv: Vec<bool> = Vec.filled(16, true); pv[8] = false; let pm: Vec<f32> = Vec.filled(16, 45.0); let pf: Vec<f32> = Vec.filled(16, 110.0)
+    let pr: Vec<f32> = Vec.filled(16, -22.0); for k in 8..16 { pr[k] = -12.0 }
+    phd_bridge_dropouts(mut pv, mut pm, mut pf, pr.view_of(), 0.005, .Bass); assert !pv[8]
+    let pc: Vec<f32> = Vec.filled(30, 0.85); pc[0] = 0.10; pc[1] = 0.35; pc[2] = 0.75
+    let (ep_c, rs_c) = phd_early_pressure(pc.view_of(), 0, 30, 0.005); assert ep_c > 0.80 && rs_c <= 0.020
+    let ps: Vec<f32> = Vec.with_capacity(30)
+    for i in 0..30 { ps.push(sounds.clamp_f32(0.05 + 0.80 * (i.to_f32() / 24.0), 0.0, 1.0)) }
+    let (_, rs_s) = phd_early_pressure(ps.view_of(), 0, 30, 0.005); assert rs_s > 0.060
+    // A note marked slurred after a > 60 ms silence must not stretch the prior horn note across the gap.
+    let gc = PhraseCurve { dur_s: 1.5, notes: [PhraseNote { start_s: 0.1, end_s: 0.3, key: 56u8 }, PhraseNote { start_s: 1.0, end_s: 1.2, key: 63u8, slurred: true }] }
+    let ge = curve_to_timeline(gc, .Horn, DriveOptions { kind: .Horn }).to_events(sounds.SampleRate.studio())
+    for ev in ge { if ev.what is .NoteOff { note, .. } { if note.key == 56u8 { assert ev.frame <= 15000 } } }
+}

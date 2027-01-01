@@ -1,0 +1,712 @@
+/// Sample-rate-aware clip-pair acoustic axis extractor for [[ScoreCard]]
+/// (`namespace sounds.verify`, `caps: []`). Independent of the locked `fit/metrics.blood` loss.
+namespace sounds.verify
+priv const AX_ERB_BANDS: u64 = 48
+priv const AX_CEP_ORDER: u64 = 14
+priv const AX_MAX_PARTIALS: u64 = 12
+
+/// Metadata describing one reference/synth clip pair.
+pub struct ClipMeta {
+    pub name: str, pub midi: u8 = 60u8, pub f0_hz: f32 = 0.0, pub vel: f32 = 0.7,
+    pub bucket: Bucket = .All, pub pitched: bool = true, pub is_mono_ref: bool = false,
+}
+
+/// Measured per-clip axis errors and raw summary values (68 bytes; intentionally not `Copy`).
+pub struct ClipAxes {
+    pub onset_20ms_db: f32, pub spectral_env_db: f32, pub tonality_db: f32,
+    pub partial_level_db: f32, pub pitch_cents: f32, pub inharm_err: f32,
+    pub decay_prompt_oct: f32, pub decay_after_oct: f32, pub decay_env_db: f32,
+    pub hnr_db: f32, pub modulation_db: f32, pub stereo_phase: f32,
+    pub ref_centroid_hz: f32, pub syn_centroid_hz: f32,
+    pub ref_rms_db: f32, pub syn_rms_db: f32, pub has_partials: bool,
+    pub has_prompt: bool = false, pub has_after: bool = false,
+}
+
+priv fn ax_sr(buf: sounds.AudioBuffer) -> u32 { if buf.sample_rate == 0u32 { sounds.SR } else { buf.sample_rate } }
+priv fn ax_mid(buf: sounds.AudioBuffer, f: u64) -> f64 { 0.5 * (buf.samples[f * 2].to_f64() + buf.samples[f * 2 + 1].to_f64()) }
+priv fn ax_fft_len(sr: u32, ms: f64, lo: u64, hi: u64) -> u64 {
+    sg_next_pow2((ms * 0.001 * sr.to_f64() + 0.5).to_u64(), lo, hi)
+}
+
+priv fn ax_rms_db(buf: sounds.AudioBuffer) -> f32 {
+    let n = buf.frames()
+    if n == 0 { return -120.0 }
+    let sq: f64 = 0.0
+    for i in 0..n { let m = ax_mid(buf, i); sq += m * m }
+    sounds.lin_to_db(std.f64.sqrt(sq / n.to_f64()))
+}
+
+priv fn ax_p10_tail(v: [f32]) -> f32 {
+    let n = v.len()
+    if n == 0 { return -96.0 }
+    let tn = if n / 4 >= 1 { n / 4 } else { 1 }
+    let s0 = n - tn
+    let tmp: Vec<f32> = Vec.filled(tn, -96.0)
+    for i in 0..tn { tmp[i] = v[s0 + i] }
+    for i in 1..tn {
+        let key = tmp[i]; let j = i
+        while j > 0 && tmp[j - 1] > key { tmp[j] = tmp[j - 1]; j -= 1 }
+        tmp[j] = key
+    }
+    sounds.clamp_f32(tmp[(tn - 1) / 10], -96.0, -24.0)
+}
+
+priv fn ax_erb_layout(sr: u32, n: u64, bands: u64) -> (Vec<u64>, Vec<f32>) {
+    let half = n / 2
+    let f_hi = std.f64.min(18000.0, sr.to_f64() * 0.48)
+    let f_lo = std.f64.min(28.0, f_hi * 0.25)
+    let e0 = et_hz_to_erb(f_lo); let e1 = et_hz_to_erb(f_hi)
+    let edges: Vec<u64> = Vec.filled(bands + 1, 0)
+    let centers: Vec<f32> = Vec.filled(bands, 0.0)
+    let hz_to_bin = n.to_f64() / sr.to_f64()
+    for b in 0..=bands {
+        let hz = et_erb_to_hz(e0 + (e1 - e0) * b.to_f64() / bands.to_f64())
+        edges[b] = sounds.clamp_f64(std.f64.floor(hz * hz_to_bin + 0.5), 1.0, half.to_f64()).to_u64()
+        if b < bands {
+            centers[b] = et_erb_to_hz(e0 + (e1 - e0) * (b.to_f64() + 0.5) / bands.to_f64()).to_f32()
+        }
+    }
+    (edges, centers)
+}
+
+priv fn ax_erb_edges(sr: u32, n: u64) -> Vec<u64> {
+    let (edges, _) = ax_erb_layout(sr, n, AX_ERB_BANDS)
+    edges
+}
+
+priv fn ax_frame_erb(buf: sounds.AudioBuffer, start: i64, plan: sounds.FftPlan, edges: [u64], mut re: Vec<f32>, mut im: Vec<f32>, mut out: Vec<f32>, off: u64) {
+    let n = plan.n; let frames = buf.frames()
+    for i in 0..n {
+        let p = start + i.to_i64()
+        re[i] = if p >= 0 && p.to_u64() < frames { (ax_mid(buf, p.to_u64()).to_f32()) * plan.win[i] } else { 0.0 }
+        im[i] = 0.0
+    }
+    plan.exec(mut re, mut im)
+    let norm = 4.0 / n.to_f64()
+    for b in 0..AX_ERB_BANDS {
+        let k0 = edges[b]
+        let k1 = if edges[b + 1] > k0 { edges[b + 1] } else { k0 + 1 }
+        let sq: f64 = 0.0; let cnt: u64 = 0
+        for k in k0..k1 {
+            if k <= n / 2 {
+                let rr = re[k].to_f64(); let ii = im[k].to_f64()
+                sq += rr * rr + ii * ii; cnt += 1
+            }
+        }
+        let m = if cnt > 0 { std.f64.sqrt(sq / cnt.to_f64()) * norm } else { 0.0 }
+        out[off + b] = sounds.lin_to_db(m)
+    }
+}
+
+priv fn ax_env_signed(buf: sounds.AudioBuffer, start: i64, hop_ms: f64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(count, -120.0)
+    let frames = buf.frames(); let sr = ax_sr(buf).to_f64()
+    let hop = std.num.max(1u64, (hop_ms * 0.001 * sr + 0.5).to_u64())
+    for b in 0..count {
+        let p0 = start + (b * hop).to_i64()
+        let sq: f64 = 0.0
+        for j in 0..hop {
+            let p = p0 + j.to_i64()
+            if p >= 0 && p.to_u64() < frames { let m = ax_mid(buf, p.to_u64()); sq += m * m }
+        }
+        out[b] = sounds.lin_to_db(std.f64.sqrt(sq / hop.to_f64()))
+    }
+    out
+}
+
+priv fn ax_onset_20ms(ref_buf: sounds.AudioBuffer, syn_buf: sounds.AudioBuffer, r_on: u64, s_on: u64, gain_db: f32) -> f32 {
+    let bins: u64 = 40 // 40 * 0.5 ms = 20 ms
+    let r_env = ax_env_signed(ref_buf, r_on.to_i64(), 0.5, bins)
+    let r_pk: f32 = -120.0
+    for i in 0..bins { if r_env[i] > r_pk { r_pk = r_env[i] } }
+    let fl = sounds.clamp_f32(r_pk - 50.0, -96.0, -20.0)
+    let s_sr = ax_sr(syn_buf).to_f64()
+    let best_err: f64 = 1.0e9
+    let best_shift: i64 = 0
+    for step in 0i64..=12i64 {
+        let lag_ms = (step - 6).to_f64() * 0.5 // -3.0 .. +3.0 ms
+        let sh = std.f64.round(lag_ms * 0.001 * s_sr).to_i64()
+        let s_env = ax_env_signed(syn_buf, s_on.to_i64() + sh, 0.5, bins)
+        let acc: f64 = 0.0
+        for i in 0..bins {
+            let rv = if r_env[i] > fl { r_env[i] } else { fl }
+            let sv_r = s_env[i] + gain_db
+            let sv = if sv_r > fl { sv_r } else { fl }
+            acc += (sv - rv).abs().to_f64()
+        }
+        let err = acc / bins.to_f64()
+        if err < best_err { best_err = err; best_shift = sh }
+    }
+
+    // Short ~5 ms 48-band ERB over 0..20 ms (4 frames).
+    let r_sr = ax_sr(ref_buf); let s_sru = ax_sr(syn_buf)
+    let rn = ax_fft_len(r_sr, 5.0, 128, 2048); let sn = ax_fft_len(s_sru, 5.0, 128, 2048)
+    let rp = sounds.FftPlan.new(rn); let sp = sounds.FftPlan.new(sn)
+    let re_e = ax_erb_edges(r_sr, rn); let se_e = ax_erb_edges(s_sru, sn)
+    let rre: Vec<f32> = Vec.filled(rn, 0.0); let rim: Vec<f32> = Vec.filled(rn, 0.0)
+    let sre: Vec<f32> = Vec.filled(sn, 0.0); let sim: Vec<f32> = Vec.filled(sn, 0.0)
+    let rb: Vec<f32> = Vec.filled(AX_ERB_BANDS, -120.0); let sb: Vec<f32> = Vec.filled(AX_ERB_BANDS, -120.0)
+    let erb_acc: f64 = 0.0
+    let e_fl = sounds.clamp_f32(r_pk - 55.0, -96.0, -24.0)
+    for f in 0u64..4u64 {
+        let rt = r_on.to_i64() + (f.to_f64() * 0.005 * r_sr.to_f64()).to_i64()
+        let st = s_on.to_i64() + best_shift + (f.to_f64() * 0.005 * s_sr).to_i64()
+        ax_frame_erb(ref_buf, rt, rp, re_e.view_of(), mut rre, mut rim, mut rb, 0)
+        ax_frame_erb(syn_buf, st, sp, se_e.view_of(), mut sre, mut sim, mut sb, 0)
+        for b in 0..AX_ERB_BANDS {
+            let rv = if rb[b] > e_fl { rb[b] } else { e_fl }
+            let sv_r = sb[b] + gain_db
+            let sv = if sv_r > e_fl { sv_r } else { e_fl }
+            erb_acc += (sv - rv).abs().to_f64()
+        }
+    }
+    (0.5 * best_err + 0.5 * (erb_acc / (4 * AX_ERB_BANDS).to_f64())).to_f32()
+}
+
+priv fn ax_cep_smooth(bands: [f32]) -> Vec<f64> {
+    let m = AX_ERB_BANDS
+    let c: Vec<f64> = Vec.filled(AX_CEP_ORDER, 0.0)
+    let inv_m = 1.0 / m.to_f64()
+    for q in 0..AX_CEP_ORDER {
+        let s: f64 = 0.0
+        for b in 0..m {
+            s += bands[b].to_f64() * std.f64.cos(std.f64.PI * q.to_f64() * (b.to_f64() + 0.5) * inv_m)
+        }
+        c[q] = s * (if q == 0 { inv_m } else { 2.0 * inv_m })
+    }
+    let out: Vec<f64> = Vec.filled(m, 0.0)
+    for b in 0..m {
+        let s: f64 = 0.0
+        for q in 0..AX_CEP_ORDER {
+            s += c[q] * std.f64.cos(std.f64.PI * q.to_f64() * (b.to_f64() + 0.5) * inv_m)
+        }
+        out[b] = s
+    }
+    out
+}
+
+priv fn ax_spectral_env(ref_buf: sounds.AudioBuffer, syn_buf: sounds.AudioBuffer, gain_db: f32) -> f32 {
+    let nf: u64 = 20
+    let r_sr = ax_sr(ref_buf); let s_sr = ax_sr(syn_buf)
+    let rn = ax_fft_len(r_sr, 42.0, 256, 8192); let sn = ax_fft_len(s_sr, 42.0, 256, 8192)
+    let rp = sounds.FftPlan.new(rn); let sp = sounds.FftPlan.new(sn)
+    let re_e = ax_erb_edges(r_sr, rn); let se_e = ax_erb_edges(s_sr, sn)
+    let rre: Vec<f32> = Vec.filled(rn, 0.0); let rim: Vec<f32> = Vec.filled(rn, 0.0)
+    let sre: Vec<f32> = Vec.filled(sn, 0.0); let sim: Vec<f32> = Vec.filled(sn, 0.0)
+    let rg: Vec<f32> = Vec.filled(nf * AX_ERB_BANDS, -120.0)
+    let sg: Vec<f32> = Vec.filled(nf * AX_ERB_BANDS, -120.0)
+    let rf = ref_buf.frames(); let sf = syn_buf.frames()
+    for t in 0..nf {
+        let rc = if rf > 1 { (t * (rf - 1) / (nf - 1)).to_i64() - (rn / 2).to_i64() } else { 0 }
+        let sc = if sf > 1 { (t * (sf - 1) / (nf - 1)).to_i64() - (sn / 2).to_i64() } else { 0 }
+        ax_frame_erb(ref_buf, rc, rp, re_e.view_of(), mut rre, mut rim, mut rg, t * AX_ERB_BANDS)
+        ax_frame_erb(syn_buf, sc, sp, se_e.view_of(), mut sre, mut sim, mut sg, t * AX_ERB_BANDS)
+    }
+    let floors: Vec<f32> = Vec.filled(AX_ERB_BANDS, -96.0)
+    let col: Vec<f32> = Vec.filled(nf, -96.0)
+    for b in 0..AX_ERB_BANDS {
+        for t in 0..nf { col[t] = rg[t * AX_ERB_BANDS + b] }
+        floors[b] = ax_p10_tail(col.view_of()) + 3.0
+    }
+    let erb_sum: f64 = 0.0
+    let r_avg: Vec<f32> = Vec.filled(AX_ERB_BANDS, 0.0)
+    let s_avg: Vec<f32> = Vec.filled(AX_ERB_BANDS, 0.0)
+    for b in 0..AX_ERB_BANDS {
+        let fl = floors[b]; let ra: f64 = 0.0; let sa: f64 = 0.0
+        for t in 0..nf {
+            let rv = std.f32.max(rg[t * AX_ERB_BANDS + b], fl)
+            let sv = std.f32.max(sg[t * AX_ERB_BANDS + b] + gain_db, fl)
+            erb_sum += (sv - rv).abs().to_f64()
+            ra += rv.to_f64(); sa += sv.to_f64()
+        }
+        r_avg[b] = (ra / nf.to_f64()).to_f32()
+        s_avg[b] = (sa / nf.to_f64()).to_f32()
+    }
+    let rc = ax_cep_smooth(r_avg.view_of())
+    let sc = ax_cep_smooth(s_avg.view_of())
+    let cep_sum: f64 = 0.0
+    for b in 0..AX_ERB_BANDS { cep_sum += (sc[b] - rc[b]).abs() }
+    (0.5 * (erb_sum / (nf * AX_ERB_BANDS).to_f64()) + 0.5 * (cep_sum / AX_ERB_BANDS.to_f64())).to_f32()
+}
+
+priv fn ax_tonality_stats(buf: sounds.AudioBuffer) -> (f64, f64) {
+    let frames = buf.frames()
+    if frames < 64 { return (0.0, 0.0) }
+    let sr = ax_sr(buf)
+    let n = ax_fft_len(sr, 42.0, 256, 8192)
+    let plan = sounds.FftPlan.new(n); let half = n / 2
+    let re: Vec<f32> = Vec.filled(n, 0.0); let im: Vec<f32> = Vec.filled(n, 0.0)
+    let pwr: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let nw: u64 = 6
+    for w in 0..nw {
+        let s0 = (w * frames / nw).to_i64()
+        for i in 0..n {
+            let p = s0 + i.to_i64()
+            re[i] = if p.to_u64() < frames { ax_mid(buf, p.to_u64()).to_f32() * plan.win[i] } else { 0.0 }
+            im[i] = 0.0
+        }
+        plan.exec(mut re, mut im)
+        for k in 1..half {
+            let rr = re[k].to_f64(); let ii = im[k].to_f64()
+            pwr[k] = pwr[k] + (rr * rr + ii * ii)
+        }
+    }
+    let log_s: f64 = 0.0; let lin_s: f64 = 0.0; let cnt: u64 = 0
+    let k_hi = std.num.min(half - 1, (16000.0 * n.to_f64() / sr.to_f64()).to_u64())
+    let k_lo = std.num.max(2u64, (80.0 * n.to_f64() / sr.to_f64()).to_u64())
+    if k_hi <= k_lo + 12 { return (0.0, 0.0) }
+    for k in k_lo..=k_hi {
+        let p = pwr[k] / nw.to_f64() + 1.0e-18
+        log_s += std.f64.ln(p); lin_s += p; cnt += 1
+    }
+    let flat_db = 10.0 * std.f64.log10(std.f64.exp(log_s / cnt.to_f64()) / (lin_s / cnt.to_f64() + 1.0e-18))
+    // Peak prominence: strongest local peak above its surrounding 12-bin collar (excluding ±2 bins).
+    let max_prom: f64 = 0.0
+    for k in (k_lo + 8)..(k_hi - 8) {
+        if pwr[k] > pwr[k - 1] && pwr[k] >= pwr[k + 1] {
+            let bg: f64 = 0.0
+            for d in 3u64..=8u64 { bg += pwr[k - d] + pwr[k + d] }
+            let bg_avg = bg / 12.0 + 1.0e-18
+            let prom = 10.0 * std.f64.log10((pwr[k] + 1.0e-18) / bg_avg)
+            if prom > max_prom { max_prom = prom }
+        }
+    }
+    (sounds.clamp_f64(flat_db, -60.0, 0.0), sounds.clamp_f64(max_prom, 0.0, 60.0))
+}
+
+priv fn ax_band_envs_25ms(buf: sounds.AudioBuffer, nb: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let bb: Vec<f32> = Vec.filled(nb, -120.0)
+    let lo: Vec<f32> = Vec.filled(nb, -120.0)
+    let hi: Vec<f32> = Vec.filled(nb, -120.0)
+    let frames = buf.frames()
+    if frames == 0 || nb == 0 { return (bb, lo, hi) }
+    let sr = ax_sr(buf).to_f64()
+    let hop = std.num.max(1u64, (0.025 * sr + 0.5).to_u64())
+    let a_lp = 1.0 - std.f64.exp(-std.f64.TAU * 500.0 / sr)
+    let a_hp = 1.0 - std.f64.exp(-std.f64.TAU * 2000.0 / sr)
+    let z_lp: f64 = 0.0; let z_hp: f64 = 0.0
+    for b in 0..nb {
+        let f0 = b * hop
+        if f0 >= frames { break }
+        let f1 = if f0 + hop < frames { f0 + hop } else { frames }
+        let sb: f64 = 0.0; let sl: f64 = 0.0; let sh: f64 = 0.0
+        for i in f0..f1 {
+            let x = ax_mid(buf, i)
+            z_lp += a_lp * (x - z_lp)
+            z_hp += a_hp * (x - z_hp)
+            let y_hi = x - z_hp
+            sb += x * x; sl += z_lp * z_lp; sh += y_hi * y_hi
+        }
+        let inv = 1.0 / (f1 - f0).to_f64()
+        bb[b] = sounds.lin_to_db(std.f64.sqrt(sb * inv))
+        lo[b] = sounds.lin_to_db(std.f64.sqrt(sl * inv))
+        hi[b] = sounds.lin_to_db(std.f64.sqrt(sh * inv))
+    }
+    (bb, lo, hi)
+}
+
+priv fn ax_masked_l1(r: [f32], s: [f32], gain_db: f32) -> f64 {
+    let n = if r.len() < s.len() { r.len() } else { s.len() }
+    if n == 0 { return 0.0 }
+    let fl = ax_p10_tail(r) + 3.0
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let rv = if r[i] > fl { r[i] } else { fl }
+        let sv_r = s[i] + gain_db
+        let sv = if sv_r > fl { sv_r } else { fl }
+        acc += (sv - rv).abs().to_f64()
+    }
+    acc / n.to_f64()
+}
+
+priv fn ax_mod_depth(env: [f32]) -> f64 {
+    let n = env.len()
+    if n < 6 { return 0.0 }
+    let fl = ax_p10_tail(env) + 6.0
+    let sum_sq: f64 = 0.0; let cnt: u64 = 0
+    for i in 2..(n - 2) {
+        if env[i] <= fl { continue }
+        let trend = 0.2 * (env[i - 2] + env[i - 1] + env[i] + env[i + 1] + env[i + 2]).to_f64()
+        let d = env[i].to_f64() - trend
+        sum_sq += d * d; cnt += 1
+    }
+    if cnt < 2 { 0.0 } else { std.f64.sqrt(sum_sq / cnt.to_f64()) * 2.0 }
+}
+
+priv fn ax_stereo_stats(buf: sounds.AudioBuffer) -> (f64, f64, f64) {
+    let n = buf.frames()
+    if n == 0 { return (0.0, -40.0, 1.0) }
+    let el: f64 = 0.0; let er: f64 = 0.0; let elr: f64 = 0.0
+    let em: f64 = 0.0; let es: f64 = 0.0
+    for i in 0..n {
+        let l = buf.samples[i * 2].to_f64(); let r = buf.samples[i * 2 + 1].to_f64()
+        let m = 0.5 * (l + r); let s = 0.5 * (l - r)
+        el += l * l; er += r * r; elr += l * r; em += m * m; es += s * s
+    }
+    if el + er <= 1.0e-12 { return (0.0, -40.0, 1.0) }
+    let ild = sounds.clamp_f64(10.0 * std.f64.log10((el + 1.0e-12) / (er + 1.0e-12)), -40.0, 40.0)
+    let sm = sounds.clamp_f64(10.0 * std.f64.log10((es + 1.0e-12) / (em + 1.0e-12)), -40.0, 20.0)
+    let den = std.f64.sqrt(el * er)
+    let corr = if den > 1.0e-12 { sounds.clamp_f64(elr / den, -1.0, 1.0) } else { 1.0 }
+    (ild, sm, corr)
+}
+
+priv fn ax_extract_partials(buf: sounds.AudioBuffer, onset: u64, f0: f64) -> (Vec<f64>, Vec<f64>) {
+    let freqs: Vec<f64> = Vec.filled(AX_MAX_PARTIALS, 0.0)
+    let dbs: Vec<f64> = Vec.filled(AX_MAX_PARTIALS, -120.0)
+    let frames = buf.frames()
+    if frames < 128 || f0 <= 15.0 { return (freqs, dbs) }
+    let sr = ax_sr(buf)
+    let n = ax_fft_len(sr, 170.0, 1024, 16384)
+    let plan = sounds.FftPlan.new(n); let half = n / 2
+    let re: Vec<f32> = Vec.filled(n, 0.0); let im: Vec<f32> = Vec.filled(n, 0.0)
+    let s0 = std.num.min(frames - 1, onset + (0.010 * sr.to_f64()).to_u64())
+    for i in 0..n {
+        let p = s0 + i
+        re[i] = if p < frames { ax_mid(buf, p).to_f32() * plan.win[i] } else { 0.0 }
+        im[i] = 0.0
+    }
+    plan.exec(mut re, mut im)
+    let mag: Vec<f64> = Vec.filled(half + 1, 0.0)
+    let norm = 4.0 / n.to_f64()
+    for k in 0..=half {
+        let rr = re[k].to_f64(); let ii = im[k].to_f64()
+        mag[k] = std.f64.sqrt(rr * rr + ii * ii) * norm
+    }
+    let bin_hz = sr.to_f64() / n.to_f64()
+    let nyq = sr.to_f64() * 0.45
+    for p in 0..AX_MAX_PARTIALS {
+        let kf = (p + 1).to_f64()
+        let fc = kf * f0
+        if fc >= nyq { break }
+        let tol = 0.035 + 0.002 * kf
+        let k0 = sounds.clamp_f64(std.f64.floor(fc * (1.0 - tol) / bin_hz), 1.0, (half - 2).to_f64()).to_u64()
+        let k1 = sounds.clamp_f64(std.f64.ceil(fc * (1.0 + tol) / bin_hz), k0.to_f64(), (half - 1).to_f64()).to_u64()
+        let bk = k0
+        for k in k0..=k1 { if mag[k] > mag[bk] { bk = k } }
+        let y0 = std.f64.ln(mag[bk - 1] + 1.0e-12)
+        let y1 = std.f64.ln(mag[bk] + 1.0e-12)
+        let y2 = std.f64.ln(mag[bk + 1] + 1.0e-12)
+        let den = y0 - 2.0 * y1 + y2
+        let sh = if den < -1.0e-12 { sounds.clamp_f64(0.5 * (y0 - y2) / den, -0.5, 0.5) } else { 0.0 }
+        freqs[p] = (bk.to_f64() + sh) * bin_hz
+        dbs[p] = sounds.lin_to_db(mag[bk]).to_f64()
+    }
+    (freqs, dbs)
+}
+
+priv fn ax_est_log10_b(freqs: [f64], dbs: [f64], floor_db: f64) -> f64 {
+    if freqs[0] <= 10.0 || dbs[0] <= floor_db { return -6.0 }
+    let f1 = freqs[0]
+    let num: f64 = 0.0; let den: f64 = 0.0
+    for p in 1..AX_MAX_PARTIALS {
+        if freqs[p] <= 0.0 || dbs[p] <= floor_db { continue }
+        let kf = (p + 1).to_f64()
+        let k2 = kf * kf - 1.0
+        let r = freqs[p] / (kf * f1)
+        let y = r * r - 1.0
+        num += k2 * y; den += k2 * k2
+    }
+    let b = if den > 1.0e-12 { num / den } else { 0.0 }
+    std.f64.log10(sounds.clamp_f64(b, 1.0e-6, 0.1))
+}
+
+priv fn ax_track_t60(tracks: [f32], p: u64, cols: u64, c0: u64, c1: u64, dt: f64, fl: f32) -> Option<f64> {
+    let n: f64 = 0.0; let sx: f64 = 0.0; let sy: f64 = 0.0; let sxx: f64 = 0.0; let sxy: f64 = 0.0
+    for c in c0..c1 {
+        let y = tracks[p * cols + c]
+        if y <= fl { continue }
+        let x = c.to_f64() * dt; let yf = y.to_f64()
+        n += 1.0; sx += x; sy += yf; sxx += x * x; sxy += x * yf
+    }
+    if n < 3.0 { return .None }
+    let den = n * sxx - sx * sx
+    if den <= 1.0e-12 { return .None }
+    let slope = (n * sxy - sx * sy) / den
+    if slope >= -0.2 { return .Some(30.0) }
+    .Some(sounds.clamp_f64(-60.0 / slope, 0.03, 30.0))
+}
+
+priv fn ax_hnr_vec(buf: sounds.AudioBuffer, f0: f64, pitched: bool) -> [f64; 6] {
+    let out: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let frames = buf.frames()
+    if frames < 128 { return out }
+    let sr = ax_sr(buf); let n = ax_fft_len(sr, 42.0, 256, 8192)
+    let plan = sounds.FftPlan.new(n); let half = n / 2
+    let re: Vec<f32> = Vec.filled(n, 0.0); let im: Vec<f32> = Vec.filled(n, 0.0)
+    let bin_hz = sr.to_f64() / n.to_f64()
+    for st in 0u64..2u64 {
+        let s0 = if st == 0 { frames / 10 } else { frames / 2 }
+        for i in 0..n {
+            let p = s0 + i
+            re[i] = if p < frames { ax_mid(buf, p).to_f32() * plan.win[i] } else { 0.0 }
+            im[i] = 0.0
+        }
+        plan.exec(mut re, mut im)
+        let eh: [f64; 3] = [0.0, 0.0, 0.0]; let en: [f64; 3] = [0.0, 0.0, 0.0]
+        for k in 2..(half - 1) {
+            let hz = k.to_f64() * bin_hz
+            let bi: u64 = if hz < 500.0 { 0 } else if hz < 2500.0 { 1 } else { 2 }
+            let p = re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64()
+            let is_h = if pitched && f0 > 20.0 {
+                let q = hz / f0
+                let d = (q - std.f64.round(q)).abs()
+                q >= 0.5 && d * f0 <= std.f64.max(2.0 * bin_hz, 0.03 * hz)
+            } else {
+                let pm = re[k - 1].to_f64() * re[k - 1].to_f64() + im[k - 1].to_f64() * im[k - 1].to_f64()
+                let pp = re[k + 1].to_f64() * re[k + 1].to_f64() + im[k + 1].to_f64() * im[k + 1].to_f64()
+                p > pm * 4.0 && p > pp * 4.0
+            }
+            if is_h { eh[bi] = eh[bi] + p } else { en[bi] = en[bi] + p }
+        }
+        for bi in 0u64..3u64 {
+            out[st * 3 + bi] = sounds.clamp_f64(10.0 * std.f64.log10((eh[bi] + 1.0e-15) / (en[bi] + 1.0e-15)), -10.0, 40.0)
+        }
+    }
+    out
+}
+
+/// Measures all per-clip acoustic axes between `ref_buf` and `syn_buf` (sample-rate-aware,
+/// RMS-aligned for spectral/envelope axes while preserving raw RMS in dBFS).
+pub fn measure_clip_axes(ref_buf: sounds.AudioBuffer, syn_buf: sounds.AudioBuffer, meta: ClipMeta) -> ClipAxes {
+    let ref_rms = ax_rms_db(ref_buf)
+    let syn_rms = ax_rms_db(syn_buf)
+    let gain_db = if ref_rms > -100.0 && syn_rms > -100.0 { ref_rms - syn_rms } else { 0.0 }
+    let r_on = find_onset_frame(ref_buf, 0.08)
+    let s_on = find_onset_frame(syn_buf, 0.08)
+    let r_sr = ax_sr(ref_buf).to_f64(); let s_sr = ax_sr(syn_buf).to_f64()
+
+    let onset_db = ax_onset_20ms(ref_buf, syn_buf, r_on, s_on, gain_db)
+    let spec_db = ax_spectral_env(ref_buf, syn_buf, gain_db)
+
+    let (rf_db, rp_db) = ax_tonality_stats(ref_buf)
+    let (sf_db, sp_db) = ax_tonality_stats(syn_buf)
+    let dp = sp_db - rp_db
+    let prom_err = if dp > 0.0 { dp * 2.5 } else { -dp }
+    let ton_db = (0.5 * (sf_db - rf_db).abs() + 0.5 * prom_err).to_f32()
+
+    let dur_r = ref_buf.frames().to_f64() / r_sr
+    let dur_s = syn_buf.frames().to_f64() / s_sr
+    let dur = std.f64.min(dur_r, dur_s)
+    let nb = std.num.max(1u64, std.num.min(160u64, (dur / 0.025 + 0.5).to_u64()))
+    let (r_bb, r_lo, r_hi) = ax_band_envs_25ms(ref_buf, nb)
+    let (s_bb, s_lo, s_hi) = ax_band_envs_25ms(syn_buf, nb)
+    let env_db = ((ax_masked_l1(r_bb.view_of(), s_bb.view_of(), gain_db)
+        + ax_masked_l1(r_lo.view_of(), s_lo.view_of(), gain_db)
+        + ax_masked_l1(r_hi.view_of(), s_hi.view_of(), gain_db)) / 3.0).to_f32()
+    let mod_db = (ax_mod_depth(s_bb.view_of()) - ax_mod_depth(r_bb.view_of())).abs().to_f32()
+
+    let f0 = if meta.f0_hz > 10.0 {
+        meta.f0_hz.to_f64()
+    } else {
+        440.0 * std.f64.pow(2.0, (meta.midi.to_f64() - 69.0) / 12.0)
+    }
+
+    let p_lvl: f32 = 0.0; let p_cents: f32 = 0.0; let inharm: f32 = 0.0
+    let d_prompt: f32 = 0.0; let d_after: f32 = 0.0; let has_p = false; let has_pr = false; let has_af = false
+    if meta.pitched && ref_rms > -100.0 && syn_rms > -100.0 {
+        let (rf, rd) = ax_extract_partials(ref_buf, r_on, f0)
+        let (sf, sd) = ax_extract_partials(syn_buf, s_on, f0)
+        let pk: f64 = -120.0
+        for p in 0..AX_MAX_PARTIALS { if rd[p] > pk { pk = rd[p] } }
+        let fl = std.f64.max(-85.0, pk - 50.0)
+        let w_sum: f64 = 0.0; let l_sum: f64 = 0.0; let c_sum: f64 = 0.0
+        for p in 0..AX_MAX_PARTIALS {
+            if rf[p] > 0.0 && sf[p] > 0.0 && rd[p] > fl {
+                let w = 1.0 / (p + 1).to_f64()
+                let sdv = std.f64.max(sd[p] + gain_db.to_f64(), fl)
+                l_sum += w * (sdv - rd[p]).abs()
+                c_sum += w * (1200.0 * std.f64.log2(sf[p] / rf[p])).abs()
+                w_sum += w
+            }
+        }
+        if w_sum > 0.0 {
+            has_p = true
+            p_lvl = (l_sum / w_sum).to_f32()
+            p_cents = (c_sum / w_sum).to_f32()
+            inharm = (ax_est_log10_b(sf.view_of(), sd.view_of(), fl - gain_db.to_f64())
+                - ax_est_log10_b(rf.view_of(), rd.view_of(), fl)).abs().to_f32()
+
+            let tcols: u64 = 24; let np: u64 = 6
+            let rt = compute_partial_tracks(ref_buf, f0.to_f32(), np, tcols, 60.0)
+            let st = compute_partial_tracks(syn_buf, f0.to_f32(), np, tcols, 60.0)
+            let dt_r = if dur_r > 0.0 { dur_r / (tcols - 1).to_f64() } else { 0.05 }
+            let dt_s = if dur_s > 0.0 { dur_s / (tcols - 1).to_f64() } else { 0.05 }
+            let split_r = std.num.max(4u64, std.num.min(tcols - 4, (0.35 / std.f64.max(dt_r, 1.0e-4)).to_u64()))
+            let split_s = std.num.max(4u64, std.num.min(tcols - 4, (0.35 / std.f64.max(dt_s, 1.0e-4)).to_u64()))
+            let tfl = (fl - 6.0).to_f32()
+            let ps: f64 = 0.0; let pc: u64 = 0; let as_: f64 = 0.0; let ac: u64 = 0
+            for p in 0..np {
+                if ax_track_t60(rt.view_of(), p, tcols, 1, split_r, dt_r, tfl) is .Some(tr) {
+                    if ax_track_t60(st.view_of(), p, tcols, 1, split_s, dt_s, tfl - gain_db) is .Some(ts) {
+                        ps += std.f64.log2(ts / tr).abs(); pc += 1
+                    }
+                }
+                if ax_track_t60(rt.view_of(), p, tcols, split_r, tcols, dt_r, tfl) is .Some(tr2) {
+                    if ax_track_t60(st.view_of(), p, tcols, split_s, tcols, dt_s, tfl - gain_db) is .Some(ts2) {
+                        as_ += std.f64.log2(ts2 / tr2).abs(); ac += 1
+                    }
+                }
+            }
+            if pc > 0 { d_prompt = (ps / pc.to_f64()).to_f32(); has_pr = true }
+            if ac > 0 { d_after = (as_ / ac.to_f64()).to_f32(); has_af = true }
+        }
+    }
+
+    let rh = ax_hnr_vec(ref_buf, f0, meta.pitched)
+    let sh = ax_hnr_vec(syn_buf, f0, meta.pitched)
+    let h_sum: f64 = 0.0
+    for i in 0u64..6u64 { h_sum += (sh[i] - rh[i]).abs() }
+    let hnr_db = (h_sum / 6.0).to_f32()
+
+    let (ri, rsm, rc) = ax_stereo_stats(ref_buf)
+    let (si, ssm, sc) = ax_stereo_stats(syn_buf)
+    let stereo = ((si - ri).abs() / 8.0 + (ssm - rsm).abs() / 12.0 + (sc - rc).abs()).to_f32()
+
+    let r_cent = compute_centroid_hz(ref_buf, (r_on.to_f64() / r_sr).to_f32(), 0.25)
+    let s_cent = compute_centroid_hz(syn_buf, (s_on.to_f64() / s_sr).to_f32(), 0.25)
+
+    ClipAxes {
+        onset_20ms_db: onset_db, spectral_env_db: spec_db, tonality_db: ton_db,
+        partial_level_db: p_lvl, pitch_cents: p_cents, inharm_err: inharm,
+        decay_prompt_oct: d_prompt, decay_after_oct: d_after, decay_env_db: env_db,
+        hnr_db, modulation_db: mod_db, stereo_phase: stereo,
+        ref_centroid_hz: r_cent, syn_centroid_hz: s_cent,
+        ref_rms_db: ref_rms, syn_rms_db: syn_rms, has_partials: has_p,
+        has_prompt: has_pr, has_after: has_af,
+    }
+}
+
+/// Appends measured rows for one clip to `card`, omitting unmeasured axes (never fake `0.0`).
+pub fn push_clip_axes(mut card: ScoreCard, meta: ClipMeta, a: ClipAxes) {
+    let cid = card.add_clip(meta.name)
+    let bk = if meta.bucket == .All && meta.pitched { Bucket.from_midi(meta.midi) } else { meta.bucket }
+    card.push(cid, bk, .Onset20ms, a.onset_20ms_db)
+    card.push(cid, bk, .SpectralEnv, a.spectral_env_db)
+    card.push(cid, bk, .Tonality, a.tonality_db)
+    card.push(cid, bk, .DecayEnv, a.decay_env_db)
+    card.push(cid, bk, .Hnr, a.hnr_db)
+    card.push(cid, bk, .Modulation, a.modulation_db)
+    if meta.pitched && a.has_partials {
+        card.push(cid, bk, .PartialLevel, a.partial_level_db)
+        card.push(cid, bk, .PitchCents, a.pitch_cents)
+        card.push(cid, bk, .Inharmonicity, a.inharm_err)
+        if a.has_prompt { card.push(cid, bk, .DecayPrompt, a.decay_prompt_oct) }
+        if a.has_after { card.push(cid, bk, .DecayAfter, a.decay_after_oct) }
+    }
+    if !meta.is_mono_ref {
+        card.push(cid, bk, .StereoPhase, a.stereo_phase)
+    }
+}
+
+/// Appends per-velocity `VelBrightness` (`|log2(syn_c / ref_c)|`) and, when `calibrated`,
+/// `VelLoudness` with one global gain offset removed across the pitch's velocity curve.
+pub fn push_velocity_axes(
+    mut card: ScoreCard, pitch_tag: str, bucket: Bucket, vels: [f32],
+    ref_cent: [f32], syn_cent: [f32], ref_rms: [f32], syn_rms: [f32], calibrated: bool,
+) {
+    let n = std.num.min(vels.len(), std.num.min(ref_cent.len(), syn_cent.len()))
+    for i in 0..n {
+        if ref_cent[i] > 1.0 && syn_cent[i] > 1.0 {
+            let cid = card.add_clip("${pitch_tag}_v${(vels[i] * 100.0 + 0.5).to_u64()}")
+            let err = std.f64.log2(syn_cent[i].to_f64() / ref_cent[i].to_f64()).abs().to_f32()
+            card.push(cid, bucket, .VelBrightness, err)
+        }
+    }
+    if calibrated {
+        let nr = std.num.min(vels.len(), std.num.min(ref_rms.len(), syn_rms.len()))
+        if nr >= 2 {
+            let off_s: f64 = 0.0
+            for i in 0..nr { off_s += (syn_rms[i] - ref_rms[i]).to_f64() }
+            let off = (off_s / nr.to_f64()).to_f32()
+            let err_s: f64 = 0.0
+            for i in 0..nr { err_s += ((syn_rms[i] - off) - ref_rms[i]).abs().to_f64() }
+            let cid = card.add_clip("${pitch_tag}_vel_curve")
+            card.push(cid, bucket, .VelLoudness, (err_s / nr.to_f64()).to_f32())
+        }
+    }
+}
+
+/// Appends the maximum adjacent-semitone loudness step as `AxisId.Evenness`.
+pub fn push_evenness_axis(mut card: ScoreCard, midi_rms_db: [f32], start_midi: u8) {
+    if midi_rms_db.len() < 2 { return }
+    let max_step: f32 = 0.0
+    let worst_i: u64 = 0
+    for i in 1..midi_rms_db.len() {
+        let d = (midi_rms_db[i] - midi_rms_db[i - 1]).abs()
+        if d > max_step { max_step = d; worst_i = i }
+    }
+    let m = std.num.min(127u64, start_midi.to_u64() + worst_i).to_u8()
+    let cid = card.add_clip("evenness_m$m")
+    card.push(cid, Bucket.from_midi(m), .Evenness, max_step)
+}
+
+test "verify.axes: identical audio is ~0 at 44.1/48/96 kHz, rumble masked, ring & mono" {
+    let rates: [u32; 3] = [44100u32, 48000u32, 96000u32]
+    for ri in 0..3 {
+        let sr = rates[ri]
+        let frames = (sr.to_f64() * 0.5).to_u64()
+        let b = sounds.AudioBuffer.silent(sr, frames)
+        for i in 0..frames {
+            let t = i.to_f64() / sr.to_f64()
+            let s = (0.4 * std.f64.exp(-4.0 * t) * (std.f64.sin(std.f64.TAU * 261.63 * t)
+                + 0.4 * std.f64.sin(std.f64.TAU * 523.26 * t))).to_f32()
+            b.samples[i * 2] = s; b.samples[i * 2 + 1] = s * 0.9
+        }
+        let meta = ClipMeta { name: "C4", midi: 60u8, f0_hz: 261.63 }
+        let a = measure_clip_axes(b, b, meta)
+        assert a.onset_20ms_db < 1.0e-3 && a.spectral_env_db < 1.0e-3 && a.tonality_db < 1.0e-3
+        assert a.decay_env_db < 1.0e-3 && a.pitch_cents < 1.0e-3 && a.stereo_phase < 1.0e-3
+        assert a.has_partials
+    }
+
+    // Quiet <200 Hz rumble in ref does not blow up decay_env_db.
+    let sr: u32 = 48000u32; let frames: u64 = 24000
+    let clean = sounds.AudioBuffer.silent(sr, frames); let rumb = sounds.AudioBuffer.silent(sr, frames)
+    let noise = sounds.AudioBuffer.silent(sr, frames); let ring = sounds.AudioBuffer.silent(sr, frames)
+    let rng: u64 = 0x1234_5678_9ABC_DEF0
+    for i in 0..frames {
+        let t = i.to_f64() / sr.to_f64()
+        let tone = 0.4 * std.f64.exp(-5.0 * t) * std.f64.sin(std.f64.TAU * 440.0 * t)
+        let rm = 0.0004 * std.f64.sin(std.f64.TAU * 65.0 * t)
+        clean.samples[i * 2] = tone.to_f32(); clean.samples[i * 2 + 1] = tone.to_f32()
+        rumb.samples[i * 2] = (tone + rm).to_f32(); rumb.samples[i * 2 + 1] = (tone + rm).to_f32()
+        let w = sounds.splitmix64_next(mut rng)
+        let nw = (((w & 0xFFFF).to_f64() / 32767.5) - 1.0) * 0.08
+        noise.samples[i * 2] = nw.to_f32(); noise.samples[i * 2 + 1] = nw.to_f32()
+        let rg = nw + 0.35 * std.f64.sin(std.f64.TAU * 1850.0 * t)
+        ring.samples[i * 2] = rg.to_f32(); ring.samples[i * 2 + 1] = rg.to_f32()
+    }
+    let ar = measure_clip_axes(rumb, clean, ClipMeta { name: "A4", midi: 69u8, f0_hz: 440.0, is_mono_ref: true })
+    assert ar.decay_env_db < 0.8
+
+    // Ringing sine spikes tonality_db (anti-ringing 2.5x excess weighting).
+    let at = measure_clip_axes(noise, ring, ClipMeta { name: "fx", pitched: false, is_mono_ref: true })
+    assert at.tonality_db > 10.0
+
+    // Mono ref omits StereoPhase; unpitched omits partials; brightening pp spikes VelBrightness.
+    let card = ScoreCard.new("t", .Val)
+    push_clip_axes(mut card, ClipMeta { name: "fx", pitched: false, is_mono_ref: true }, at)
+    assert !card.has_axis(.StereoPhase) && !card.has_axis(.PartialLevel)
+    push_velocity_axes(mut card, "A1", .Sub, [0.2, 0.9], [173.0, 900.0], [327.0, 910.0], [-28.0, -10.0], [-24.0, -6.0], true)
+    assert card.has_axis(.VelBrightness) && card.has_axis(.VelLoudness)
+    let .Some(vbm) = card.axis_mean(.VelBrightness) else { assert false; return }
+    assert vbm > 0.4
+    push_evenness_axis(mut card, [-12.0, -12.3, -14.8, -14.6], 60u8)
+    let .Some(ev) = card.axis_mean(.Evenness) else { assert false; return }
+    assert (ev - 2.5).abs() < 0.01
+
+    // Different clip lengths (2.0 s vs 4.0 s) of the same decaying harmonic tone agree on decay.
+    let f2 = (sr.to_f64() * 2.0).to_u64(); let f4 = (sr.to_f64() * 4.0).to_u64()
+    let b2 = sounds.AudioBuffer.silent(sr, f2); let b4 = sounds.AudioBuffer.silent(sr, f4)
+    for i in 0..f4 {
+        let t = i.to_f64() / sr.to_f64()
+        let s = (0.4 * std.f64.exp(-1.5 * t) * (std.f64.sin(std.f64.TAU * 440.0 * t)
+            + 0.5 * std.f64.sin(std.f64.TAU * 880.0 * t))).to_f32()
+        if i < f2 { b2.samples[i * 2] = s; b2.samples[i * 2 + 1] = s }
+        b4.samples[i * 2] = s; b4.samples[i * 2 + 1] = s
+    }
+    let ad = measure_clip_axes(b2, b4, ClipMeta { name: "A4_len", midi: 69u8, f0_hz: 440.0, is_mono_ref: true })
+    assert ad.has_prompt && ad.has_after
+    assert ad.decay_prompt_oct < 0.1 && ad.decay_after_oct < 0.1
+}
