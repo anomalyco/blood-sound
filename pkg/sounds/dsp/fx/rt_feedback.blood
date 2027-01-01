@@ -1,0 +1,542 @@
+/// Real-time zero-latency zero-allocation adaptive narrowband feedback,
+/// coil-whine, and tonal-whistle suppressor (`RtFeedbackSuppressor`,
+/// `RtFeedbackSuppressorSpec`). Distinct from fixed-harmonic hum/buzz filters:
+/// runs a feedforward Hann-windowed FFT sidechain analyzer (`N = 1024` at
+/// `44.1 / 48 kHz`, `2048` at `96 kHz`, 50% hop) with smoothed log-magnitude
+/// tracking, trimmed-mean flanking spectral-floor estimation, parabolic sub-bin
+/// peak interpolation, and persistence gating to steer up to 8 cascaded stereo
+/// `f64` high-Q peaking-cut notches (`RateBiquad64`). Zero latency on the audio
+/// path; supports `hold_ms`, `release_ms`, `freeze`, and `mix`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RFB_MAX_NOTCHES: u64 = 8
+priv const RFB_DB_PER_LOG2: f32 = 6.0205999
+priv const RFB_EPS: f32 = 1.0e-20
+priv const RFB_MIN_PEAK_DB: f32 = -65.0
+priv const RFB_PERSIST_HOPS: u32 = 3u32
+
+/// Configuration for [[RtFeedbackSuppressor]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtFeedbackSuppressorSpec {
+    /// Lower detection frequency bound in Hz (`60..=2000`).
+    pub min_hz: f32 = 120.0
+    /// Upper detection frequency bound in Hz (`1000..=20000`).
+    pub max_hz: f32 = 12000.0
+    /// Peak-prominence detection sensitivity in `0..=1` (`0` = off).
+    pub sensitivity: f32 = 0.65
+    /// Maximum attenuation depth per notch in dB (`3..=36`).
+    pub max_depth_db: f32 = 24.0
+    /// Notch filter Q factor (`4..=40`).
+    pub notch_q: f32 = 16.0
+    /// Hold time after a tone disappears before releasing in ms (`0..=5000`).
+    pub hold_ms: f32 = 400.0
+    /// Notch depth release time in milliseconds (`50..=5000`).
+    pub release_ms: f32 = 600.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// Maximum simultaneously active adaptive notches (`1..=8`).
+    pub max_notches: u8 = 6u8
+    /// When true, freezes currently engaged notch frequencies and depths.
+    pub freeze: bool = false
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Fast, focused protection for live vocal microphones and stage monitors.
+pub fn RtFeedbackSuppressorSpec.live_vocal_mic() -> RtFeedbackSuppressorSpec {
+    RtFeedbackSuppressorSpec {
+        min_hz: 180.0, max_hz: 10000.0, sensitivity: 0.68,
+        max_depth_db: 24.0, notch_q: 18.0, hold_ms: 500.0, release_ms: 800.0,
+        max_notches: 6u8,
+    }
+}
+
+/// Targets sustained high-frequency electronic coil whine and PSU whistles.
+pub fn RtFeedbackSuppressorSpec.coil_whine_cut() -> RtFeedbackSuppressorSpec {
+    RtFeedbackSuppressorSpec {
+        min_hz: 1500.0, max_hz: 18000.0, sensitivity: 0.78,
+        max_depth_db: 30.0, notch_q: 24.0, hold_ms: 1200.0, release_ms: 1500.0,
+        max_notches: 8u8,
+    }
+}
+
+/// Ultra-narrow deep notches for stubborn isolated tonal whistles.
+pub fn RtFeedbackSuppressorSpec.surgical_whistle() -> RtFeedbackSuppressorSpec {
+    RtFeedbackSuppressorSpec {
+        min_hz: 250.0, max_hz: 14000.0, sensitivity: 0.72,
+        max_depth_db: 32.0, notch_q: 28.0, hold_ms: 600.0, release_ms: 900.0,
+        max_notches: 4u8,
+    }
+}
+
+/// Conservative room-ring guard leaving natural musical sustain intact.
+pub fn RtFeedbackSuppressorSpec.gentle_room_guard() -> RtFeedbackSuppressorSpec {
+    RtFeedbackSuppressorSpec {
+        min_hz: 200.0, max_hz: 8000.0, sensitivity: 0.45,
+        max_depth_db: 14.0, notch_q: 14.0, hold_ms: 250.0, release_ms: 450.0,
+        max_notches: 4u8,
+    }
+}
+
+@derive(Copy)
+priv struct RfbSlot {
+    hz: f32 = 0.0
+    cur_db: f32 = 0.0
+    tgt_db: f32 = 0.0
+    coeff_hz: f32 = 0.0
+    coeff_db: f32 = 0.0
+    persist: u32 = 0u32
+    hold_rem: u32 = 0u32
+    used: bool = false
+    matched: bool = false
+}
+
+/// Zero-latency adaptive narrowband feedback suppressor (`Module` + `Effect`).
+pub struct RtFeedbackSuppressor {
+    priv spec: RtFeedbackSuppressorSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_m: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv sm_db: Vec<f32>
+    priv prom: Vec<f32>
+    priv slots: [RfbSlot; 8]
+    priv bq_l: [RateBiquad64; 8]
+    priv bq_r: [RateBiquad64; 8]
+    priv k_lo: u64
+    priv k_hi: u64
+    priv inv_norm: f32
+    priv thr_db: f32
+    priv max_depth: f32
+    priv notch_q: f32
+    priv max_n: u64
+    priv hold_hops: u32
+    priv spec_a: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv active_cnt: u8
+    priv detect_on: bool
+    priv q_dirty: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rfb_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 4096 } else if hz >= 72000u32 { 2048 } else { 1024 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rfb_hop_alpha(ms: f32, hop: u64, sr: f64) -> f32 {
+    let tau = (ms.to_f64() * 0.001) * sr
+    let p = std.f64.exp(-(hop.to_f64()) / std.f64.max(tau, 1.0))
+    clamp_f32((1.0 - p).to_f32(), 0.0005, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rfb_recalc(mut e: RtFeedbackSuppressor) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let nyq = (sr * 0.46).to_f32()
+    let f_lo = peq_san_f32(sp.min_hz, 120.0, 60.0, std.f32.min(2000.0, nyq * 0.4))
+    let f_hi = peq_san_f32(sp.max_hz, 12000.0, std.f32.max(1000.0, f_lo * 1.5), std.f32.min(20000.0, nyq))
+
+    let half = if e.n >= 4 { e.n >> 1 } else { 2 }
+    let bin_hz = sr / std.f64.max(e.n.to_f64(), 4.0)
+    let klo = std.f64.ceil(f_lo.to_f64() / bin_hz).to_u64()
+    let khi = std.f64.floor(f_hi.to_f64() / bin_hz).to_u64()
+    e.k_lo = std.num.max(3, std.num.min(klo, half - 3))
+    e.k_hi = std.num.max(e.k_lo, std.num.min(khi, half - 3))
+    e.inv_norm = 4.0 / std.f32.max(e.n.to_f32(), 4.0)
+
+    let sens = peq_san_f32(sp.sensitivity, 0.65, 0.0, 1.0)
+    e.detect_on = sens > 0.001
+    e.thr_db = 22.0 - 12.0 * sens
+    e.max_depth = peq_san_f32(sp.max_depth_db, 24.0, 3.0, 36.0)
+    let nq = peq_san_f32(sp.notch_q, 16.0, 4.0, 40.0)
+    if (nq - e.notch_q).abs() > 1.0e-3 { e.q_dirty = true }
+    e.notch_q = nq
+
+    let mn = sp.max_notches.to_u64()
+    e.max_n = if mn < 1 { 1 } else if mn > RFB_MAX_NOTCHES { RFB_MAX_NOTCHES } else { mn }
+
+    let hop = if e.hop == 0 { 512 } else { e.hop }
+    let hold_ms = peq_san_f32(sp.hold_ms, 400.0, 0.0, 5000.0).to_f64()
+    let hh = std.f64.round((hold_ms * 0.001 * sr) / hop.to_f64()).to_u64()
+    e.hold_hops = std.num.min(hh, 100000).to_u32()
+
+    e.spec_a = rfb_hop_alpha(38.0, hop, sr)
+    e.att_a = rfb_hop_alpha(22.0, hop, sr)
+    e.rel_a = rfb_hop_alpha(peq_san_f32(sp.release_ms, 600.0, 50.0, 5000.0), hop, sr)
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = r.smooth_alpha(10.0, 1)
+}
+
+/// Trimmed-mean flanking floor over `k-8..=k-3` and `k+3..=k+8` (drops top 2).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rfb_local_floor(sm: [f32], k: u64, half: u64) -> f32 {
+    let sum: f32 = 0.0
+    let cnt: u64 = 0
+    let top1: f32 = -200.0
+    let top2: f32 = -200.0
+    for d in 3..=8 {
+        if k > d {
+            let v = sm[k - d]
+            sum = sum + v; cnt += 1
+            if v > top1 { top2 = top1; top1 = v } else if v > top2 { top2 = v }
+        }
+        if k + d < half {
+            let v = sm[k + d]
+            sum = sum + v; cnt += 1
+            if v > top1 { top2 = top1; top1 = v } else if v > top2 { top2 = v }
+        }
+    }
+    if cnt > 4 {
+        (sum - top1 - top2) / (cnt - 2).to_f32()
+    } else if cnt > 0 {
+        sum / cnt.to_f32()
+    } else {
+        -120.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rfb_assign_peak(mut e: RtFeedbackSuppressor, f_est: f32, pr: f32, bin_hz: f32) {
+    let max_n = e.max_n
+    let best_i: u64 = RFB_MAX_NOTCHES
+    let best_df: f32 = 1.0e9
+    for s in 0..max_n {
+        if e.slots[s].used && !e.slots[s].matched {
+            let tol = std.f32.max(1.5 * bin_hz, 0.04 * e.slots[s].hz)
+            let df = (f_est - e.slots[s].hz).abs()
+            if df <= tol && df < best_df {
+                best_df = df; best_i = s
+            }
+        }
+    }
+    if best_i == RFB_MAX_NOTCHES {
+        for s in 0..max_n {
+            if !e.slots[s].used {
+                best_i = s
+                e.slots[s] = RfbSlot { hz: f_est, used: true }
+                break
+            }
+        }
+    }
+    if best_i == RFB_MAX_NOTCHES { return }
+
+    let sl = e.slots[best_i]
+    sl.matched = true
+    sl.hz = if sl.persist == 0u32 { f_est } else { sl.hz + 0.35 * (f_est - sl.hz) }
+    if sl.persist < 1000u32 { sl.persist += 1u32 }
+    if sl.persist >= RFB_PERSIST_HOPS {
+        let want = (pr - e.thr_db * 0.35) * 1.2
+        sl.tgt_db = clamp_f32(want, 0.0, e.max_depth)
+        sl.hold_rem = e.hold_hops
+    }
+    e.slots[best_i] = sl
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rfb_update_notches(mut e: RtFeedbackSuppressor) {
+    let cnt: u8 = 0u8
+    let q = e.notch_q
+    let qd = e.q_dirty
+    let nyq = (e.rate.hz() * 0.46).to_f32()
+    for s in 0..RFB_MAX_NOTCHES {
+        let sl = e.slots[s]
+        if !sl.used { continue }
+        if !e.spec.freeze {
+            if s >= e.max_n || !e.detect_on {
+                sl.tgt_db = 0.0
+                sl.hold_rem = 0u32
+            } else if !sl.matched {
+                if sl.hold_rem > 0u32 {
+                    sl.hold_rem -= 1u32
+                } else {
+                    sl.tgt_db = 0.0
+                    sl.persist = 0u32
+                }
+            }
+            let a = if sl.tgt_db > sl.cur_db { e.att_a } else { e.rel_a }
+            sl.cur_db = sl.cur_db + a * (sl.tgt_db - sl.cur_db)
+            if !sl.matched && sl.hold_rem == 0u32 && sl.cur_db < 0.02 && sl.tgt_db <= 0.0 {
+                e.slots[s] = RfbSlot {}
+                e.bq_l[s].reset(); e.bq_r[s].reset()
+                continue
+            }
+        }
+        sl.matched = false
+        if sl.cur_db >= 0.05 {
+            cnt += 1u8
+            let hz = clamp_f32(sl.hz, 40.0, nyq)
+            if qd || (hz - sl.coeff_hz).abs() > 0.25 || (sl.cur_db - sl.coeff_db).abs() > 0.05 {
+                let c = RateBiquad64.peak(e.rate, hz, q, -sl.cur_db)
+                e.bq_l[s].set_coeffs(c)
+                e.bq_r[s].set_coeffs(c)
+                sl.coeff_hz = hz
+                sl.coeff_db = sl.cur_db
+            }
+        }
+        e.slots[s] = sl
+    }
+    e.q_dirty = false
+    e.active_cnt = cnt
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rfb_analyze(mut e: RtFeedbackSuppressor) {
+    if e.spec.freeze {
+        if e.q_dirty { rfb_update_notches(mut e) }
+        return
+    }
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+    for k in 0..n {
+        e.re[k] = e.in_m[(base + k) & mask] * e.win[k]
+        e.im[k] = 0.0
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    let inv_n2 = e.inv_norm * e.inv_norm
+    let sa = e.spec_a
+    for k in 0..=half {
+        let rk = e.re[k]; let ik = e.im[k]
+        let pwr = (rk * rk + ik * ik) * inv_n2
+        let db = if pwr <= RFB_EPS { -120.0 } else { std.f32.max(-120.0, 0.5 * RFB_DB_PER_LOG2 * fast_log2(pwr)) }
+        e.sm_db[k] = e.sm_db[k] + sa * (db - e.sm_db[k])
+        e.prom[k] = 0.0
+    }
+
+    if e.detect_on {
+        let klo = e.k_lo
+        let khi = e.k_hi
+        let thr = e.thr_db
+        let sm_v = e.sm_db.view_of()
+        for k in klo..=khi {
+            let y1 = sm_v[k]
+            if y1 > RFB_MIN_PEAK_DB && y1 > sm_v[k - 1] && y1 >= sm_v[k + 1] {
+                let fl = rfb_local_floor(sm_v, k, half)
+                let pr = y1 - fl
+                if pr > thr { e.prom[k] = pr }
+            }
+        }
+
+        let bin_hz = (e.rate.hz() / n.to_f64()).to_f32()
+        for _pick in 0..e.max_n {
+            let bk: u64 = 0
+            let bp: f32 = 0.0
+            for k in klo..=khi {
+                if e.prom[k] > bp { bp = e.prom[k]; bk = k }
+            }
+            if bk == 0 || bp <= thr { break }
+            let y0 = e.sm_db[bk - 1]; let y1 = e.sm_db[bk]; let y2 = e.sm_db[bk + 1]
+            let den = y0 - 2.0 * y1 + y2
+            let delta = if den < -1.0e-6 { clamp_f32(0.5 * (y0 - y2) / den, -0.5, 0.5) } else { 0.0 }
+            let f_est = (bk.to_f32() + delta) * bin_hz
+            rfb_assign_peak(mut e, f_est, bp, bin_hz)
+
+            // Suppress immediate neighbor bins so one tone never claims two slots.
+            let c0 = if bk > 3 { bk - 3 } else { 0 }
+            let c1 = std.num.min(bk + 3, half)
+            for j in c0..=c1 { e.prom[j] = 0.0 }
+        }
+    }
+
+    rfb_update_notches(mut e)
+}
+
+/// Creates a new [[RtFeedbackSuppressor]]; call `prepare` before `process`.
+pub fn RtFeedbackSuppressor.new(spec: RtFeedbackSuppressorSpec) -> RtFeedbackSuppressor {
+    let rate = SampleRate.studio()
+    let n = rfb_fft_len(rate)
+    let id = RateBiquad64.identity()
+    let e = RtFeedbackSuppressor {
+        spec, rate, n, mask: n - 1, hop: n >> 1, pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [], in_m: [], re: [], im: [], sm_db: [], prom: [],
+        slots: [RfbSlot {}; 8],
+        bq_l: [id; 8], bq_r: [id; 8],
+        k_lo: 3, k_hi: (n >> 1) - 3, inv_norm: 4.0 / n.to_f32(),
+        thr_db: 14.2, max_depth: 24.0, notch_q: 16.0, max_n: 6, hold_hops: 38u32,
+        spec_a: 0.25, att_a: 0.38, rel_a: 0.02,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        active_cnt: 0u8, detect_on: true, q_dirty: false, ready: false,
+    }
+    rfb_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates feedback-suppressor parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn RtFeedbackSuppressor.set_spec(mut e: RtFeedbackSuppressor, spec: RtFeedbackSuppressorSpec) {
+    e.spec = spec
+    rfb_recalc(mut e)
+}
+
+/// Returns the current [[RtFeedbackSuppressorSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtFeedbackSuppressor.spec(e: RtFeedbackSuppressor) -> RtFeedbackSuppressorSpec {
+    e.spec
+}
+
+/// Returns the number of currently engaged adaptive notches (`0..=8`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtFeedbackSuppressor.active_notches(e: RtFeedbackSuppressor) -> u8 {
+    e.active_cnt
+}
+
+impl Module for RtFeedbackSuppressor {
+    fn prepare(mut e: RtFeedbackSuppressor, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = rfb_fft_len(spec.rate)
+        let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = n >> 1
+        e.plan = FftPlan.new(n)
+        let sw = fft_sqrt_hann(n)
+        for v in mut sw { v = v * v }
+        e.win = sw
+        e.in_m = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.sm_db = Vec.filled(bins, -120.0)
+        e.prom = Vec.filled(bins, 0.0)
+        e.ready = true
+        rfb_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: RtFeedbackSuppressor, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        for v in mut e.in_m { v = 0.0 }
+        for v in mut e.sm_db { v = -120.0 }
+        for v in mut e.prom { v = 0.0 }
+        let id = RateBiquad64.identity()
+        for s in 0..RFB_MAX_NOTCHES {
+            e.slots[s] = RfbSlot {}
+            e.bq_l[s] = id
+            e.bq_r[s] = id
+        }
+        e.active_cnt = 0u8
+        e.q_dirty = false
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: RtFeedbackSuppressor, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "min_hz", label: "Min Hz", lo: 60.0, hi: 2000.0, nominal: s.min_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "max_hz", label: "Max Hz", lo: 1000.0, hi: 20000.0, nominal: s.max_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "max_depth_db", label: "Max Depth", lo: 3.0, hi: 36.0, nominal: s.max_depth_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "notch_q", label: "Notch Q", lo: 4.0, hi: 40.0, nominal: s.notch_q, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "hold_ms", label: "Hold", lo: 0.0, hi: 5000.0, nominal: s.hold_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 50.0, hi: 5000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "max_notches", label: "Max Notches", lo: 1.0, hi: 8.0, nominal: s.max_notches.to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "freeze", label: "Freeze", lo: 0.0, hi: 1.0, nominal: if s.freeze { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: RtFeedbackSuppressor, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.min_hz = v[0]; s.max_hz = v[1]; s.sensitivity = v[2]
+        s.max_depth_db = v[3]; s.notch_q = v[4]
+        s.hold_ms = v[5]; s.release_ms = v[6]; s.mix = v[7]
+        let mn = peq_san_f32(std.f32.floor(v[8] + 0.5), 6.0, 1.0, 8.0)
+        s.max_notches = mn.to_u64().to_u8()
+        s.freeze = v[9] >= 0.5
+        s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtFeedbackSuppressor {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtFeedbackSuppressor, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            for s in 0..RFB_MAX_NOTCHES {
+                if e.slots[s].used {
+                    e.bq_l[s].flush()
+                    e.bq_r[s].flush()
+                }
+            }
+        }
+
+        let mask = e.mask
+        let hop = e.hop
+        let ma = e.mix_a
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            let p = e.pos
+            e.in_m[p] = clamp_f32(0.5 * (xl + xr), -16.0, 16.0)
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                rfb_analyze(mut e)
+            }
+
+            let yl = xl.to_f64()
+            let yr = xr.to_f64()
+            if e.active_cnt > 0u8 {
+                for s in 0..RFB_MAX_NOTCHES {
+                    if e.slots[s].cur_db >= 0.05 {
+                        yl = e.bq_l[s].step_f64(yl)
+                        yr = e.bq_r[s].step_f64(yr)
+                    }
+                }
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let wl = yl.to_f32()
+                let wr = yr.to_f32()
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: RtFeedbackSuppressor) -> u32 { 0u32 }
+    fn tail_s(_e: RtFeedbackSuppressor) -> f32 { 0.04 }
+}

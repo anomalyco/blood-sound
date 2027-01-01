@@ -1,0 +1,463 @@
+/// Real-time zero-allocation STFT frequency-dependent stereo delay and feedback
+/// processor (`SpectralDelay`, `SpectralDelaySpec`). Uses packed-stereo
+/// 75%-overlap square-root-Hann COLA overlap-add with `FftPlan` (`N = 512` at
+/// `44.1 / 48 kHz`, `1024` at `96 kHz`, exact constant latency `N` frames),
+/// per-bin complex hop-ring delays smoothly mapped from low/mid/high delay
+/// times and `tilt_curve`, per-band feedback, unconditionally stable stereo
+/// cross-feedback, per-bin HF damping, and `DryLine`-aligned `mix`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const SPDL_OLA_SCALE: f32 = 0.5
+priv const SPDL_MAX_DELAY_MS: f32 = 600.0
+priv const SPDL_MAX_FB: f32 = 0.88
+priv const SPDL_BIN_CLAMP: f32 = 1.0e4
+
+/// Configuration for [[SpectralDelay]] (52 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SpectralDelaySpec {
+    /// Low-band delay time in milliseconds (`0..=600`).
+    pub low_delay_ms: f32 = 120.0
+    /// Mid-band delay time in milliseconds (`0..=600`).
+    pub mid_delay_ms: f32 = 240.0
+    /// High-band delay time in milliseconds (`0..=600`).
+    pub high_delay_ms: f32 = 380.0
+    /// Interpolation curve bend across log frequency (`-1..=1`, `0` = linear).
+    pub tilt_curve: f32 = 0.0
+    /// Low-band feedback in `0..=0.88`.
+    pub low_fb: f32 = 0.25
+    /// Mid-band feedback in `0..=0.88`.
+    pub mid_fb: f32 = 0.40
+    /// High-band feedback in `0..=0.88`.
+    pub high_fb: f32 = 0.50
+    /// Stereo L/R cross-feedback share within the feedback budget (`0..=0.85`).
+    pub cross_fb: f32 = 0.20
+    /// Feedback high-frequency damping cutoff in Hz (`500..=20000`).
+    pub damp_hz: f32 = 9000.0
+    /// Low / mid anchor frequency in Hz (`80..=1000`).
+    pub cross_low_hz: f32 = 300.0
+    /// Mid / high anchor frequency in Hz (`1000..=10000`).
+    pub cross_high_hz: f32 = 3000.0
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 0.5
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Lows arrive first while highs cascade progressively later.
+pub fn SpectralDelaySpec.rising_cascade() -> SpectralDelaySpec {
+    SpectralDelaySpec {
+        low_delay_ms: 40.0, mid_delay_ms: 190.0, high_delay_ms: 420.0,
+        tilt_curve: 0.15, low_fb: 0.20, mid_fb: 0.42, high_fb: 0.55,
+        cross_fb: 0.30, damp_hz: 11000.0, mix: 0.55,
+    }
+}
+
+/// Crisp high-frequency sparkles arrive first, followed by warm tumbling lows.
+pub fn SpectralDelaySpec.falling_rain() -> SpectralDelaySpec {
+    SpectralDelaySpec {
+        low_delay_ms: 420.0, mid_delay_ms: 210.0, high_delay_ms: 45.0,
+        tilt_curve: -0.20, low_fb: 0.35, mid_fb: 0.45, high_fb: 0.30,
+        cross_fb: 0.35, damp_hz: 9500.0, mix: 0.5,
+    }
+}
+
+/// Strong stereo cross-feedback prism separating frequency bands across L/R.
+pub fn SpectralDelaySpec.ping_pong_prism() -> SpectralDelaySpec {
+    SpectralDelaySpec {
+        low_delay_ms: 160.0, mid_delay_ms: 310.0, high_delay_ms: 480.0,
+        tilt_curve: 0.0, low_fb: 0.30, mid_fb: 0.55, high_fb: 0.62,
+        cross_fb: 0.78, damp_hz: 10500.0, mix: 0.5,
+    }
+}
+
+/// Dark, echoing dub-style tail with damped upper-band repeats.
+pub fn SpectralDelaySpec.dub_shimmer() -> SpectralDelaySpec {
+    SpectralDelaySpec {
+        low_delay_ms: 260.0, mid_delay_ms: 375.0, high_delay_ms: 185.0,
+        tilt_curve: 0.25, low_fb: 0.48, mid_fb: 0.62, high_fb: 0.40,
+        cross_fb: 0.45, damp_hz: 4200.0, mix: 0.48,
+    }
+}
+
+/// Real-time STFT frequency-dependent stereo delay (`Module` + `Effect`).
+pub struct SpectralDelay {
+    priv spec: SpectralDelaySpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv ring_len: u64
+    priv ring_mask: u64
+    priv w_hop: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv buf_lr: Vec<f32>
+    priv buf_li: Vec<f32>
+    priv buf_rr: Vec<f32>
+    priv buf_ri: Vec<f32>
+    priv bin_d: Vec<u64>
+    priv bin_fb: Vec<f32>
+    priv dry: DryLine
+    priv cross_fb: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spdl_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 2048 } else if hz >= 72000u32 { 1024 } else { 512 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spdl_bend(t: f64, curve: f64) -> f64 {
+    let tc = clamp_f64(t, 0.0, 1.0)
+    if curve.abs() < 1.0e-5 { return tc }
+    let p = std.f64.exp(curve * 1.1)
+    if tc <= 0.0 { 0.0 } else if tc >= 1.0 { 1.0 } else { std.f64.exp(p * std.f64.log2(tc) * 0.6931471805599453) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spdl_clean_bin(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(clamp_f32(x, -SPDL_BIN_CLAMP, SPDL_BIN_CLAMP)) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spdl_recalc(mut e: SpectralDelay) {
+    let sp = e.spec
+    let sr = e.rate.hz()
+    let d_lo = peq_san_f32(sp.low_delay_ms, 120.0, 0.0, SPDL_MAX_DELAY_MS).to_f64()
+    let d_mid = peq_san_f32(sp.mid_delay_ms, 240.0, 0.0, SPDL_MAX_DELAY_MS).to_f64()
+    let d_hi = peq_san_f32(sp.high_delay_ms, 380.0, 0.0, SPDL_MAX_DELAY_MS).to_f64()
+    let curve = peq_san_f32(sp.tilt_curve, 0.0, -1.0, 1.0).to_f64()
+
+    let fb_lo = peq_san_f32(sp.low_fb, 0.25, 0.0, SPDL_MAX_FB).to_f64()
+    let fb_mid = peq_san_f32(sp.mid_fb, 0.40, 0.0, SPDL_MAX_FB).to_f64()
+    let fb_hi = peq_san_f32(sp.high_fb, 0.50, 0.0, SPDL_MAX_FB).to_f64()
+    e.cross_fb = peq_san_f32(sp.cross_fb, 0.20, 0.0, 0.85)
+
+    let nyq = (sr * 0.48).to_f32()
+    let damp = peq_san_f32(sp.damp_hz, 9000.0, 500.0, std.f32.min(20000.0, nyq)).to_f64()
+    let f_lo = peq_san_f32(sp.cross_low_hz, 300.0, 80.0, std.f32.min(1000.0, nyq * 0.25)).to_f64()
+    let f_hi = peq_san_f32(sp.cross_high_hz, 3000.0, std.f32.max(1000.0, (f_lo * 1.5).to_f32()), std.f32.min(10000.0, nyq * 0.85)).to_f64()
+    let f_mid = std.f64.sqrt(f_lo * f_hi)
+    let lf_lo = std.f64.log2(f_lo)
+    let lf_mid = std.f64.log2(f_mid)
+    let lf_hi = std.f64.log2(f_hi)
+
+    let hop = if e.hop == 0 { 128 } else { e.hop }
+    let hop_ms = (hop.to_f64() / sr) * 1000.0
+    let max_d = if e.ring_len > 1 { e.ring_len - 1 } else { 0 }
+    let bin_hz = sr / std.f64.max(e.n.to_f64(), 2.0)
+    let nb = e.bin_d.len()
+
+    for k in 0..nb {
+        let f = k.to_f64() * bin_hz
+        let d_ms = d_lo
+        let fb = fb_lo
+        if f >= f_hi {
+            d_ms = d_hi
+            fb = fb_hi
+        } else if f > f_lo {
+            let lf = std.f64.log2(f)
+            if lf <= lf_mid {
+                let u = spdl_bend((lf - lf_lo) / std.f64.max(lf_mid - lf_lo, 1.0e-6), curve)
+                d_ms = d_lo + u * (d_mid - d_lo)
+                fb = fb_lo + u * (fb_mid - fb_lo)
+            } else {
+                let u = spdl_bend((lf - lf_mid) / std.f64.max(lf_hi - lf_mid, 1.0e-6), curve)
+                d_ms = d_mid + u * (d_hi - d_mid)
+                fb = fb_mid + u * (fb_hi - fb_mid)
+            }
+        }
+        let dh = std.f64.round(d_ms / hop_ms).to_u64()
+        e.bin_d[k] = std.num.min(dh, max_d)
+        let ratio = f / damp
+        let dfac = 1.0 / std.f64.sqrt(1.0 + ratio * ratio)
+        e.bin_fb[k] = clamp_f32((fb * dfac).to_f32(), 0.0, SPDL_MAX_FB)
+    }
+
+    e.mix_tgt = peq_san_f32(sp.mix, 0.5, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn spdl_step_bin(mut e: SpectralDelay, k: u64, xlr: f32, xli: f32, xrr: f32, xri: f32) -> (f32, f32, f32, f32) {
+    let bins = e.bins
+    let w_idx = e.w_hop * bins + k
+    let d = e.bin_d[k]
+    if d == 0 {
+        e.buf_lr[w_idx] = spdl_clean_bin(xlr)
+        e.buf_li[w_idx] = spdl_clean_bin(xli)
+        e.buf_rr[w_idx] = spdl_clean_bin(xrr)
+        e.buf_ri[w_idx] = spdl_clean_bin(xri)
+        return (xlr, xli, xrr, xri)
+    }
+    let r_hop = (e.w_hop + e.ring_len - d) & e.ring_mask
+    let r_idx = r_hop * bins + k
+    let dlr = e.buf_lr[r_idx]
+    let dli = e.buf_li[r_idx]
+    let drr = e.buf_rr[r_idx]
+    let dri = e.buf_ri[r_idx]
+
+    let fb = e.bin_fb[k]
+    if fb > 1.0e-6 {
+        let cf = e.cross_fb
+        let sf = 1.0 - cf
+        e.buf_lr[w_idx] = spdl_clean_bin(xlr + fb * (sf * dlr + cf * drr))
+        e.buf_li[w_idx] = spdl_clean_bin(xli + fb * (sf * dli + cf * dri))
+        e.buf_rr[w_idx] = spdl_clean_bin(xrr + fb * (sf * drr + cf * dlr))
+        e.buf_ri[w_idx] = spdl_clean_bin(xri + fb * (sf * dri + cf * dli))
+    } else {
+        e.buf_lr[w_idx] = spdl_clean_bin(xlr)
+        e.buf_li[w_idx] = spdl_clean_bin(xli)
+        e.buf_rr[w_idx] = spdl_clean_bin(xrr)
+        e.buf_ri[w_idx] = spdl_clean_bin(xri)
+    }
+    (dlr, dli, drr, dri)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spdl_process_frame(mut e: SpectralDelay) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let w = e.win[k]
+        e.re[k] = e.in_l[idx] * w
+        e.im[k] = e.in_r[idx] * w
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    // DC and Nyquist bins are purely real in L and R.
+    let (dc_l, _, dc_r, _) = spdl_step_bin(mut e, 0, e.re[0], 0.0, e.im[0], 0.0)
+    e.re[0] = dc_l; e.im[0] = dc_r
+    let (ny_l, _, ny_r, _) = spdl_step_bin(mut e, half, e.re[half], 0.0, e.im[half], 0.0)
+    e.re[half] = ny_l; e.im[half] = ny_r
+
+    for k in 1..half {
+        let mk = n - k
+        let rk = e.re[k]; let ik = e.im[k]
+        let rm = e.re[mk]; let imk = e.im[mk]
+        let xlr = 0.5 * (rk + rm)
+        let xli = 0.5 * (ik - imk)
+        let xrr = 0.5 * (ik + imk)
+        let xri = 0.5 * (rm - rk)
+        let (ylr, yli, yrr, yri) = spdl_step_bin(mut e, k, xlr, xli, xrr, xri)
+        e.re[k] = ylr - yri
+        e.im[k] = yli + yrr
+        e.re[mk] = ylr + yri
+        e.im[mk] = yrr - yli
+    }
+    e.w_hop = (e.w_hop + 1) & e.ring_mask
+
+    e.plan.exec_inv(mut e.re, mut e.im)
+    for k in 0..n {
+        let idx = (base + k) & mask
+        let ws = e.win[k] * SPDL_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.im[k] * ws
+    }
+}
+
+/// Creates a new [[SpectralDelay]]; call `prepare` before `process`.
+pub fn SpectralDelay.new(spec: SpectralDelaySpec) -> SpectralDelay {
+    let rate = SampleRate.studio()
+    let n = spdl_fft_len(rate)
+    let e = SpectralDelay {
+        spec, rate, n, mask: n - 1, hop: n >> 2, bins: (n >> 1) + 1,
+        ring_len: 1, ring_mask: 0, w_hop: 0, pos: 0, hop_cnt: 0,
+        plan: FftPlan.new(2), win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [], re: [], im: [],
+        buf_lr: [], buf_li: [], buf_rr: [], buf_ri: [],
+        bin_d: [], bin_fb: [],
+        dry: DryLine.new(),
+        cross_fb: 0.2, mix_tgt: 0.5, mix_cur: 0.5, mix_a: 0.002,
+        ready: false,
+    }
+    spdl_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates spectral delay parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn SpectralDelay.set_spec(mut e: SpectralDelay, spec: SpectralDelaySpec) {
+    e.spec = spec
+    spdl_recalc(mut e)
+}
+
+/// Returns the current [[SpectralDelaySpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn SpectralDelay.spec(e: SpectralDelay) -> SpectralDelaySpec {
+    e.spec
+}
+
+impl Module for SpectralDelay {
+    fn prepare(mut e: SpectralDelay, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = spdl_fft_len(spec.rate)
+        let hop = n >> 2
+        let bins = (n >> 1) + 1
+        let need_hops = std.f64.ceil((SPDL_MAX_DELAY_MS.to_f64() * 0.001) * spec.rate.hz() / hop.to_f64()).to_u64() + 2
+        let rlen = fft_next_pow2(std.num.max(need_hops, 4))
+        let total = rlen * bins
+
+        e.n = n; e.mask = n - 1; e.hop = hop; e.bins = bins
+        e.ring_len = rlen; e.ring_mask = rlen - 1
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.buf_lr = Vec.filled(total, 0.0)
+        e.buf_li = Vec.filled(total, 0.0)
+        e.buf_rr = Vec.filled(total, 0.0)
+        e.buf_ri = Vec.filled(total, 0.0)
+        e.bin_d = Vec.filled(bins, 0)
+        e.bin_fb = Vec.filled(bins, 0.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        spdl_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: SpectralDelay, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.w_hop = 0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.buf_lr { v = 0.0 }
+        for v in mut e.buf_li { v = 0.0 }
+        for v in mut e.buf_rr { v = 0.0 }
+        for v in mut e.buf_ri { v = 0.0 }
+        e.dry.reset()
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: SpectralDelay, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "low_delay_ms", label: "Low Delay", lo: 0.0, hi: 600.0, nominal: s.low_delay_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mid_delay_ms", label: "Mid Delay", lo: 0.0, hi: 600.0, nominal: s.mid_delay_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "high_delay_ms", label: "High Delay", lo: 0.0, hi: 600.0, nominal: s.high_delay_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_curve", label: "Curve", lo: -1.0, hi: 1.0, nominal: s.tilt_curve, role: .Mix })
+        rows.push(ParamDesc { key: "low_fb", label: "Low FB", lo: 0.0, hi: 0.88, nominal: s.low_fb, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mid_fb", label: "Mid FB", lo: 0.0, hi: 0.88, nominal: s.mid_fb, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "high_fb", label: "High FB", lo: 0.0, hi: 0.88, nominal: s.high_fb, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "cross_fb", label: "Cross FB", lo: 0.0, hi: 0.85, nominal: s.cross_fb, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "HF Damp", lo: 500.0, hi: 20000.0, nominal: s.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "cross_low_hz", label: "Low Hz", lo: 80.0, hi: 1000.0, nominal: s.cross_low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "cross_high_hz", label: "High Hz", lo: 1000.0, hi: 10000.0, nominal: s.cross_high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: SpectralDelay, v: [f32]) {
+        if v.len() < 13 { return }
+        let s = e.spec
+        s.low_delay_ms = v[0]; s.mid_delay_ms = v[1]; s.high_delay_ms = v[2]
+        s.tilt_curve = v[3]
+        s.low_fb = v[4]; s.mid_fb = v[5]; s.high_fb = v[6]
+        s.cross_fb = v[7]; s.damp_hz = v[8]
+        s.cross_low_hz = v[9]; s.cross_high_hz = v[10]
+        s.mix = v[11]; s.bypass = v[12] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SpectralDelay {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SpectralDelay, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mtgt = e.mix_tgt
+        let ma = e.mix_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = xl
+            e.in_r[p] = xr
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                spdl_process_frame(mut e)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: SpectralDelay) -> u32 { e.n.to_u32() }
+    fn tail_s(e: SpectralDelay) -> f32 {
+        let sp = e.spec
+        let dm = std.f32.max(
+            peq_san_f32(sp.low_delay_ms, 120.0, 0.0, SPDL_MAX_DELAY_MS),
+            std.f32.max(
+                peq_san_f32(sp.mid_delay_ms, 240.0, 0.0, SPDL_MAX_DELAY_MS),
+                peq_san_f32(sp.high_delay_ms, 380.0, 0.0, SPDL_MAX_DELAY_MS),
+            ),
+        ) * 0.001
+        let fb = std.f32.max(
+            peq_san_f32(sp.low_fb, 0.25, 0.0, SPDL_MAX_FB),
+            std.f32.max(
+                peq_san_f32(sp.mid_fb, 0.40, 0.0, SPDL_MAX_FB),
+                peq_san_f32(sp.high_fb, 0.50, 0.0, SPDL_MAX_FB),
+            ),
+        )
+        let lat_s = (e.n.to_f64() / e.rate.hz()).to_f32()
+        clamp_f32(lat_s + dm * (1.0 + 3.0 * fb / (1.0 - fb)), lat_s, 8.0)
+    }
+}

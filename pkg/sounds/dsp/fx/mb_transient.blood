@@ -1,0 +1,354 @@
+/// Real-time zero-allocation 3-band phase-coherent Linkwitz-Riley (LR4)
+/// transient shaper (`MultibandTransient`, `MultibandTransientSpec`). Reuses
+/// the shared `f64` `MbsXover3` crossover for flat unity magnitude (`< 0.001 dB`)
+/// when all bands are at `0 dB`, with independent stereo-linked dual-envelope
+/// attack, sustain, and output gain per band, global `sensitivity`, a
+/// C1-continuous `soft_clip` output guard (linear for `|y| <= 0.85`), and
+/// phase-aligned parallel `mix` with zero latency (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const MBT_LN10_OVER_20: f32 = 0.11512925
+priv const MBT_FLOOR: f32 = 1.5e-4
+priv const MBT_CLIP_KNEE: f64 = 0.85
+priv const MBT_CLIP_HEAD: f64 = 0.15
+
+/// Configuration for [[MultibandTransient]] (56 bytes, `Copy`).
+/// Default values pass a flat-magnitude unity LR4 sum with zero latency.
+@derive(Copy, Eq, Show)
+pub struct MultibandTransientSpec {
+    /// Per-band attack shaping in dB (`-18..=18`, low/mid/high).
+    pub attack_db: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Per-band sustain shaping in dB (`-24..=18`, low/mid/high).
+    pub sustain_db: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Per-band static output trim in dB (`-24..=12`, low/mid/high).
+    pub gain_db: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Low / mid LR4 crossover in Hz (`40..=1200`).
+    pub cross_low_hz: f32 = 220.0
+    /// Mid / high LR4 crossover in Hz (`600..=14000`).
+    pub cross_high_hz: f32 = 3000.0
+    /// Differential-envelope detector sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.5
+    /// Phase-aligned dry/wet mix in `0..=1` (`0` passes sanitized dry input).
+    pub mix: f32 = 1.0
+    /// Enables C1-continuous soft-clip output guard above `0.85` (`-1.4 dBFS`).
+    pub soft_clip: bool = true
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Adds punchy kick and snare attack while gently tightening low-end ring.
+pub fn MultibandTransientSpec.punchy_drums() -> MultibandTransientSpec {
+    MultibandTransientSpec {
+        attack_db: [5.0, 7.0, 4.0],
+        sustain_db: [-3.5, -1.5, -2.0],
+        cross_low_hz: 200.0, cross_high_hz: 3200.0, sensitivity: 0.65,
+    }
+}
+
+/// Tightens boomy low-band tails while leaving mids and highs untouched.
+pub fn MultibandTransientSpec.tight_low_end() -> MultibandTransientSpec {
+    MultibandTransientSpec {
+        attack_db: [3.0, 0.0, 0.0],
+        sustain_db: [-10.0, 0.0, 0.0],
+        cross_low_hz: 240.0, cross_high_hz: 3000.0, sensitivity: 0.6,
+    }
+}
+
+/// Sharpens upper-band pick and stick transients without harsh sustain.
+pub fn MultibandTransientSpec.crisp_air_snap() -> MultibandTransientSpec {
+    MultibandTransientSpec {
+        attack_db: [0.0, 2.5, 8.5],
+        sustain_db: [0.0, 0.0, -4.0],
+        cross_low_hz: 220.0, cross_high_hz: 2800.0, sensitivity: 0.7,
+    }
+}
+
+/// Softens sharp hits and lifts mid/high sustain for ambient room bloom.
+pub fn MultibandTransientSpec.room_bloom() -> MultibandTransientSpec {
+    MultibandTransientSpec {
+        attack_db: [-2.0, -4.0, -3.0],
+        sustain_db: [1.5, 6.5, 5.0],
+        cross_low_hz: 200.0, cross_high_hz: 3500.0, sensitivity: 0.6,
+    }
+}
+
+/// Zero-latency 3-band LR4 transient shaper (`Module` + `Effect`).
+pub struct MultibandTransient {
+    priv spec: MultibandTransientSpec
+    priv rate: SampleRate
+    priv xo_l: MbsXover3
+    priv xo_r: MbsXover3
+    priv env_fa: [f32; 3]
+    priv env_sa: [f32; 3]
+    priv env_fs: [f32; 3]
+    priv env_ss: [f32; 3]
+    priv g_db_cur: [f32; 3]
+    priv atk_tgt: [f32; 3]
+    priv atk_cur: [f32; 3]
+    priv sus_tgt: [f32; 3]
+    priv sus_cur: [f32; 3]
+    priv gn_tgt: [f32; 3]
+    priv gn_cur: [f32; 3]
+    priv sens_scale: f32
+    priv a_fa_att: f32
+    priv a_sa_att: f32
+    priv a_a_rel: f32
+    priv a_s_att: f32
+    priv a_fs_rel: f32
+    priv a_ss_rel: f32
+    priv a_gsm: f32
+    priv sm_a: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbt_soft_guard(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax <= MBT_CLIP_KNEE { return x }
+    let y = MBT_CLIP_KNEE + MBT_CLIP_HEAD * arr_tanh_fast((ax - MBT_CLIP_KNEE) / MBT_CLIP_HEAD)
+    if x < 0.0 { -y } else { y }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbt_recalc(mut e: MultibandTransient) {
+    let r = e.rate
+    let sp = e.spec
+    let max_f = (r.hz() * 0.44).to_f32()
+    let f1 = peq_san_f32(sp.cross_low_hz, 220.0, 40.0, std.f32.min(1200.0, max_f * 0.35))
+    let f2 = peq_san_f32(sp.cross_high_hz, 3000.0, std.f32.max(600.0, f1 * 1.4), std.f32.min(14000.0, max_f))
+    mbs_xo3_set(mut e.xo_l, r, f1, f2)
+    mbs_xo3_set(mut e.xo_r, r, f1, f2)
+
+    for b in 0..3 {
+        e.atk_tgt[b] = peq_san_f32(sp.attack_db[b], 0.0, -18.0, 18.0)
+        e.sus_tgt[b] = peq_san_f32(sp.sustain_db[b], 0.0, -24.0, 18.0)
+        e.gn_tgt[b] = peq_san_f32(sp.gain_db[b], 0.0, -24.0, 12.0)
+    }
+    let sens = peq_san_f32(sp.sensitivity, 0.5, 0.0, 1.0)
+    e.sens_scale = 0.6 + 1.8 * sens
+    e.a_fa_att = r.smooth_alpha(0.35, 1)
+    e.a_sa_att = r.smooth_alpha(18.0, 1)
+    e.a_a_rel = r.smooth_alpha(25.0, 1)
+    e.a_s_att = r.smooth_alpha(2.0, 1)
+    e.a_fs_rel = r.smooth_alpha(40.0, 1)
+    e.a_ss_rel = r.smooth_alpha(300.0, 1)
+    e.a_gsm = r.smooth_alpha(0.6, 1)
+    e.sm_a = r.smooth_alpha(10.0, 1)
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbt_snap(mut e: MultibandTransient) {
+    e.atk_cur = e.atk_tgt
+    e.sus_cur = e.sus_tgt
+    e.gn_cur = e.gn_tgt
+    e.g_db_cur = e.gn_tgt
+    e.mix_cur = e.mix_tgt
+}
+
+/// Creates a new [[MultibandTransient]]; call `prepare` before `process`.
+pub fn MultibandTransient.new(spec: MultibandTransientSpec) -> MultibandTransient {
+    let e = MultibandTransient {
+        spec,
+        rate: SampleRate.studio(),
+        xo_l: mbs_xo3_new(),
+        xo_r: mbs_xo3_new(),
+        env_fa: [0.0; 3], env_sa: [0.0; 3],
+        env_fs: [0.0; 3], env_ss: [0.0; 3],
+        g_db_cur: [0.0; 3],
+        atk_tgt: [0.0; 3], atk_cur: [0.0; 3],
+        sus_tgt: [0.0; 3], sus_cur: [0.0; 3],
+        gn_tgt: [0.0; 3], gn_cur: [0.0; 3],
+        sens_scale: 1.5,
+        a_fa_att: 0.05, a_sa_att: 0.001, a_a_rel: 0.0008,
+        a_s_att: 0.01, a_fs_rel: 0.0005, a_ss_rel: 0.00007,
+        a_gsm: 0.03, sm_a: 0.002,
+        mix_tgt: 1.0, mix_cur: 1.0,
+    }
+    mbt_recalc(mut e)
+    mbt_snap(mut e)
+    e
+}
+
+/// Updates transient-shaper parameters live without allocating or clearing state.
+@budget(max_heap_allocs: 0)
+pub fn MultibandTransient.set_spec(mut e: MultibandTransient, spec: MultibandTransientSpec) {
+    e.spec = spec
+    mbt_recalc(mut e)
+}
+
+/// Returns the current [[MultibandTransientSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MultibandTransient.spec(e: MultibandTransient) -> MultibandTransientSpec {
+    e.spec
+}
+
+impl Module for MultibandTransient {
+    fn prepare(mut e: MultibandTransient, spec: StreamSpec) {
+        e.rate = spec.rate
+        mbt_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: MultibandTransient, _seed: u64) {
+        mbs_xo3_reset(mut e.xo_l)
+        mbs_xo3_reset(mut e.xo_r)
+        e.env_fa = [0.0; 3]
+        e.env_sa = [0.0; 3]
+        e.env_fs = [0.0; 3]
+        e.env_ss = [0.0; 3]
+        mbt_snap(mut e)
+    }
+
+    fn describe(e: MultibandTransient, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "cross_low_hz", label: "Xover Low", lo: 40.0, hi: 1200.0, nominal: s.cross_low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "cross_high_hz", label: "Xover High", lo: 600.0, hi: 14000.0, nominal: s.cross_high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "attack_0", label: "Low Attack", lo: -18.0, hi: 18.0, nominal: s.attack_db[0], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_1", label: "Mid Attack", lo: -18.0, hi: 18.0, nominal: s.attack_db[1], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_2", label: "High Attack", lo: -18.0, hi: 18.0, nominal: s.attack_db[2], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sustain_0", label: "Low Sustain", lo: -24.0, hi: 18.0, nominal: s.sustain_db[0], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sustain_1", label: "Mid Sustain", lo: -24.0, hi: 18.0, nominal: s.sustain_db[1], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sustain_2", label: "High Sustain", lo: -24.0, hi: 18.0, nominal: s.sustain_db[2], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gain_0", label: "Low Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db[0], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gain_1", label: "Mid Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db[1], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "gain_2", label: "High Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db[2], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "soft_clip", label: "Soft Clip", lo: 0.0, hi: 1.0, nominal: if s.soft_clip { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: MultibandTransient, v: [f32]) {
+        if v.len() < 15 { return }
+        let s = e.spec
+        s.cross_low_hz = v[0]; s.cross_high_hz = v[1]
+        for b in 0..3 {
+            s.attack_db[b] = v[2 + b]
+            s.sustain_db[b] = v[5 + b]
+            s.gain_db[b] = v[8 + b]
+        }
+        s.sensitivity = v[11]
+        s.mix = v[12]
+        s.soft_clip = v[13] >= 0.5
+        s.bypass = v[14] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MultibandTransient {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MultibandTransient, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            mbs_xo3_flush(mut e.xo_l)
+            mbs_xo3_flush(mut e.xo_r)
+            for b in 0..3 {
+                e.env_fa[b] = cl_flush_f32(e.env_fa[b])
+                e.env_sa[b] = cl_flush_f32(e.env_sa[b])
+                e.env_fs[b] = cl_flush_f32(e.env_fs[b])
+                e.env_ss[b] = cl_flush_f32(e.env_ss[b])
+                e.g_db_cur[b] = cl_flush_f32(e.g_db_cur[b])
+            }
+        }
+
+        let sa = e.sm_a
+        let gsm = e.a_gsm
+        let sens = e.sens_scale
+        let fa_a = e.a_fa_att; let sa_a = e.a_sa_att; let a_r = e.a_a_rel
+        let s_a = e.a_s_att; let fs_r = e.a_fs_rel; let ss_r = e.a_ss_rel
+        let mtgt = e.mix_tgt
+        let do_clip = e.spec.soft_clip
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let bl = mbs_xo3_step(mut e.xo_l, xl.to_f64())
+            let br = mbs_xo3_step(mut e.xo_r, xr.to_f64())
+
+            let sum_l = 0.0
+            let sum_r = 0.0
+            let dry_l = 0.0
+            let dry_r = 0.0
+            for b in 0..3 {
+                let lb = bl[b]
+                let rb = br[b]
+                dry_l = dry_l + lb
+                dry_r = dry_r + rb
+
+                let lv = std.f32.min(std.f64.max(lb.abs(), rb.abs()).to_f32(), 16.0)
+                let c_fa = if lv > e.env_fa[b] { fa_a } else { a_r }
+                let c_sa = if lv > e.env_sa[b] { sa_a } else { a_r }
+                let c_fs = if lv > e.env_fs[b] { s_a } else { fs_r }
+                let c_ss = if lv > e.env_ss[b] { s_a } else { ss_r }
+                let fa = e.env_fa[b] + c_fa * (lv - e.env_fa[b])
+                let sav = e.env_sa[b] + c_sa * (lv - e.env_sa[b])
+                let fs = e.env_fs[b] + c_fs * (lv - e.env_fs[b])
+                let ss = e.env_ss[b] + c_ss * (lv - e.env_ss[b])
+                e.env_fa[b] = fa; e.env_sa[b] = sav
+                e.env_fs[b] = fs; e.env_ss[b] = ss
+
+                e.atk_cur[b] = e.atk_cur[b] + sa * (e.atk_tgt[b] - e.atk_cur[b])
+                e.sus_cur[b] = e.sus_cur[b] + sa * (e.sus_tgt[b] - e.sus_cur[b])
+                e.gn_cur[b] = e.gn_cur[b] + sa * (e.gn_tgt[b] - e.gn_cur[b])
+
+                let ak = e.atk_cur[b]
+                let sk = e.sus_cur[b]
+                let gk = e.gn_cur[b]
+                let tgt_db = gk
+                if ak.abs() > 1.0e-5 && fa > sav + MBT_FLOOR {
+                    let amt = clamp_f32(((fa - sav) / (fa + MBT_FLOOR)) * sens, 0.0, 1.0)
+                    tgt_db = tgt_db + ak * amt
+                }
+                if sk.abs() > 1.0e-5 && ss > fs + MBT_FLOOR {
+                    let amt = clamp_f32(((ss - fs) / (ss + MBT_FLOOR)) * sens, 0.0, 1.0)
+                    tgt_db = tgt_db + sk * amt
+                }
+                let gc = e.g_db_cur[b] + gsm * (tgt_db - e.g_db_cur[b])
+                e.g_db_cur[b] = gc
+
+                if gc.abs() < 1.0e-5 && tgt_db.abs() < 1.0e-5 {
+                    e.g_db_cur[b] = 0.0
+                    sum_l = sum_l + lb
+                    sum_r = sum_r + rb
+                } else {
+                    let gl = fast_exp(clamp_f32(gc, -36.0, 24.0) * MBT_LN10_OVER_20).to_f64()
+                    sum_l = sum_l + lb * gl
+                    sum_r = sum_r + rb * gl
+                }
+            }
+
+            if do_clip {
+                sum_l = mbt_soft_guard(sum_l)
+                sum_r = mbt_soft_guard(sum_r)
+            }
+
+            e.mix_cur = e.mix_cur + sa * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(sum_l.to_f32())
+                    io.r[i] = arr_flush_out(sum_r.to_f32())
+                } else {
+                    let m64 = mx.to_f64()
+                    let dg = 1.0 - m64
+                    io.l[i] = arr_flush_out((dry_l * dg + sum_l * m64).to_f32())
+                    io.r[i] = arr_flush_out((dry_r * dg + sum_r * m64).to_f32())
+                }
+            }
+        }
+    }
+
+    fn latency(_e: MultibandTransient) -> u32 { 0u32 }
+    fn tail_s(_e: MultibandTransient) -> f32 { 0.05 }
+}

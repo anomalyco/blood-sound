@@ -1,0 +1,315 @@
+/// Real-time zero-allocation program-dependent spectral-balance / auto-tilt EQ
+/// (`DynamicTilt`, `DynamicTiltSpec`). Measures smoothed low-vs-high spectral
+/// energy balance around `pivot_hz` against `target_slope_db` and applies a
+/// gentle, quantum-rate-smoothed complementary `f64` low/high-shelf tilt
+/// bounded by `max_tilt_db`. Strictly flat unity when `amount == 0`,
+/// `max_tilt_db == 0`, or the input already matches `target_slope_db`.
+/// Exposes zero-alloc `applied_tilt_db()` with zero latency
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const DTL_SHELF_Q: f32 = 0.5
+priv const DTL_BW_Q: f32 = 0.70710678
+priv const DTL_GATE_LO: f64 = 1.0e-8
+priv const DTL_GATE_HI: f64 = 1.0e-6
+priv const DTL_PWR_EPS: f64 = 1.0e-12
+
+/// Configuration for [[DynamicTilt]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DynamicTiltSpec {
+    /// Analysis and shelving pivot frequency in Hz (`200..=4000`).
+    pub pivot_hz: f32 = 1000.0
+    /// Desired `high_db - low_db` balance around `pivot_hz` in dB (`-18..=18`).
+    pub target_slope_db: f32 = 0.0
+    /// Maximum total applied tilt magnitude in dB (`0..=12`).
+    pub max_tilt_db: f32 = 6.0
+    /// Correction strength in `0..=1` (`0` = exact flat pass-through).
+    pub amount: f32 = 0.75
+    /// Tilt engagement attack time in milliseconds (`5..=500`).
+    pub attack_ms: f32 = 40.0
+    /// Tilt recovery release time in milliseconds (`20..=2000`).
+    pub release_ms: f32 = 250.0
+    /// Dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 1.0
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Subtle mastering-bus auto-tilt keeping overall tonal balance consistent.
+pub fn DynamicTiltSpec.gentle_auto_balance() -> DynamicTiltSpec {
+    DynamicTiltSpec {
+        pivot_hz: 1000.0, target_slope_db: -2.0, max_tilt_db: 3.5,
+        amount: 0.5, attack_ms: 80.0, release_ms: 400.0,
+    }
+}
+
+/// Gently warms overly bright or harsh passages without dulling dark sections.
+pub fn DynamicTiltSpec.tame_bright_mix() -> DynamicTiltSpec {
+    DynamicTiltSpec {
+        pivot_hz: 1400.0, target_slope_db: -5.0, max_tilt_db: 6.0,
+        amount: 0.7, attack_ms: 30.0, release_ms: 260.0,
+    }
+}
+
+/// Lifts muffled or off-axis dialogue and vocals toward clear presence.
+pub fn DynamicTiltSpec.lift_dark_vocal() -> DynamicTiltSpec {
+    DynamicTiltSpec {
+        pivot_hz: 900.0, target_slope_db: 1.5, max_tilt_db: 6.5,
+        amount: 0.75, attack_ms: 35.0, release_ms: 220.0,
+    }
+}
+
+/// Stronger, steady spectral-balance leveling for broadcast and podcasts.
+pub fn DynamicTiltSpec.broadcast_level_tone() -> DynamicTiltSpec {
+    DynamicTiltSpec {
+        pivot_hz: 1100.0, target_slope_db: -1.0, max_tilt_db: 8.0,
+        amount: 0.85, attack_ms: 50.0, release_ms: 320.0,
+    }
+}
+
+/// Zero-latency program-dependent auto-tilt EQ (`Module` + `Effect`).
+pub struct DynamicTilt {
+    priv spec: DynamicTiltSpec
+    priv rate: SampleRate
+    priv det_lp: RateBiquad64
+    priv det_hp: RateBiquad64
+    priv ls_l: RateBiquad64
+    priv ls_r: RateBiquad64
+    priv hs_l: RateBiquad64
+    priv hs_r: RateBiquad64
+    priv p_lo: f64
+    priv p_hi: f64
+    priv p_alpha: f64
+    priv pivot_hz: f32
+    priv target_db: f64
+    priv max_tilt: f64
+    priv amount: f64
+    priv att_a: f64
+    priv rel_a: f64
+    priv cur_tilt_db: f64
+    priv coeff_tilt_db: f64
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv has_tilt: bool
+    priv pivot_dirty: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dtl_apply_coeffs(mut e: DynamicTilt, tilt_db: f64) {
+    if tilt_db.abs() < 1.0e-4 {
+        e.has_tilt = false
+        e.coeff_tilt_db = 0.0
+        e.pivot_dirty = false
+        return
+    }
+    let half = (0.5 * tilt_db).to_f32()
+    let ls = RateBiquad64.low_shelf(e.rate, e.pivot_hz, DTL_SHELF_Q, -half)
+    let hs = RateBiquad64.high_shelf(e.rate, e.pivot_hz, DTL_SHELF_Q, half)
+    e.ls_l.set_coeffs(ls); e.ls_r.set_coeffs(ls)
+    e.hs_l.set_coeffs(hs); e.hs_r.set_coeffs(hs)
+    e.has_tilt = true
+    e.coeff_tilt_db = tilt_db
+    e.pivot_dirty = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dtl_recalc(mut e: DynamicTilt) {
+    let r = e.rate
+    let sp = e.spec
+    let nyq = (r.hz() * 0.42).to_f32()
+    let piv = peq_san_f32(sp.pivot_hz, 1000.0, 200.0, std.f32.min(4000.0, nyq))
+    if (piv - e.pivot_hz).abs() > 1.0e-3 {
+        e.pivot_dirty = true
+    }
+    e.pivot_hz = piv
+    e.det_lp.set_coeffs(RateBiquad64.lowpass(r, piv, DTL_BW_Q))
+    e.det_hp.set_coeffs(RateBiquad64.highpass(r, piv, DTL_BW_Q))
+
+    e.target_db = peq_san_f32(sp.target_slope_db, 0.0, -18.0, 18.0).to_f64()
+    e.max_tilt = peq_san_f32(sp.max_tilt_db, 6.0, 0.0, 12.0).to_f64()
+    e.amount = peq_san_f32(sp.amount, 0.75, 0.0, 1.0).to_f64()
+    let att_ms = peq_san_f32(sp.attack_ms, 40.0, 5.0, 500.0)
+    let rel_ms = peq_san_f32(sp.release_ms, 250.0, 20.0, 2000.0)
+    e.att_a = r.smooth_alpha(att_ms, QUANTUM).to_f64()
+    e.rel_a = r.smooth_alpha(rel_ms, QUANTUM).to_f64()
+    e.p_alpha = r.smooth_alpha(30.0, 1).to_f64()
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = r.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dtl_step_quantum(mut e: DynamicTilt) {
+    e.det_lp.flush(); e.det_hp.flush()
+    e.ls_l.flush(); e.ls_r.flush()
+    e.hs_l.flush(); e.hs_r.flush()
+    e.p_lo = cl_flush_f64(e.p_lo)
+    e.p_hi = cl_flush_f64(e.p_hi)
+
+    let raw = 0.0
+    if e.amount > 1.0e-6 && e.max_tilt > 1.0e-6 {
+        let tot = e.p_lo + e.p_hi
+        if tot > DTL_GATE_LO {
+            let gate = clamp_f64((tot - DTL_GATE_LO) / (DTL_GATE_HI - DTL_GATE_LO), 0.0, 1.0)
+            let ratio = (e.p_hi + DTL_PWR_EPS) / (e.p_lo + DTL_PWR_EPS)
+            let meas_db = clamp_f64(10.0 * std.f64.log10(ratio), -36.0, 36.0)
+            let err_db = e.target_db - meas_db
+            raw = clamp_f64(err_db * e.amount * gate, -e.max_tilt, e.max_tilt)
+        }
+    }
+
+    let a = if raw.abs() > e.cur_tilt_db.abs() { e.att_a } else { e.rel_a }
+    let nxt = e.cur_tilt_db + a * (raw - e.cur_tilt_db)
+    e.cur_tilt_db = if nxt.abs() < 1.0e-6 && raw == 0.0 { 0.0 } else { nxt }
+
+    if e.pivot_dirty || (e.cur_tilt_db - e.coeff_tilt_db).abs() > 0.002
+        || (e.cur_tilt_db.abs() < 1.0e-4 && e.has_tilt) {
+        dtl_apply_coeffs(mut e, e.cur_tilt_db)
+    }
+}
+
+/// Creates a new [[DynamicTilt]]; call `prepare` before `process`.
+pub fn DynamicTilt.new(spec: DynamicTiltSpec) -> DynamicTilt {
+    let id = RateBiquad64.identity()
+    let e = DynamicTilt {
+        spec,
+        rate: SampleRate.studio(),
+        det_lp: id, det_hp: id,
+        ls_l: id, ls_r: id, hs_l: id, hs_r: id,
+        p_lo: 0.0, p_hi: 0.0, p_alpha: 0.0007,
+        pivot_hz: 1000.0, target_db: 0.0, max_tilt: 6.0, amount: 0.75,
+        att_a: 0.03, rel_a: 0.005,
+        cur_tilt_db: 0.0, coeff_tilt_db: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        has_tilt: false, pivot_dirty: true,
+    }
+    dtl_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    dtl_apply_coeffs(mut e, 0.0)
+    e
+}
+
+/// Updates auto-tilt parameters live without allocating or clearing state.
+@budget(max_heap_allocs: 0)
+pub fn DynamicTilt.set_spec(mut e: DynamicTilt, spec: DynamicTiltSpec) {
+    e.spec = spec
+    dtl_recalc(mut e)
+}
+
+/// Returns the current [[DynamicTiltSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn DynamicTilt.spec(e: DynamicTilt) -> DynamicTiltSpec {
+    e.spec
+}
+
+/// Returns the currently applied total tilt in dB (positive = brighter).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn DynamicTilt.applied_tilt_db(e: DynamicTilt) -> f32 {
+    e.cur_tilt_db.to_f32()
+}
+
+impl Module for DynamicTilt {
+    fn prepare(mut e: DynamicTilt, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.pivot_dirty = true
+        dtl_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: DynamicTilt, _seed: u64) {
+        e.det_lp.reset(); e.det_hp.reset()
+        e.ls_l.reset(); e.ls_r.reset()
+        e.hs_l.reset(); e.hs_r.reset()
+        e.p_lo = 0.0
+        e.p_hi = 0.0
+        e.cur_tilt_db = 0.0
+        e.mix_cur = e.mix_tgt
+        dtl_apply_coeffs(mut e, 0.0)
+    }
+
+    fn describe(e: DynamicTilt, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "pivot_hz", label: "Pivot", lo: 200.0, hi: 4000.0, nominal: s.pivot_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "target_slope_db", label: "Target Slope", lo: -18.0, hi: 18.0, nominal: s.target_slope_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "max_tilt_db", label: "Max Tilt", lo: 0.0, hi: 12.0, nominal: s.max_tilt_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "amount", label: "Amount", lo: 0.0, hi: 1.0, nominal: s.amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 5.0, hi: 500.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 20.0, hi: 2000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: DynamicTilt, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = e.spec
+        s.pivot_hz = v[0]
+        s.target_slope_db = v[1]
+        s.max_tilt_db = v[2]
+        s.amount = v[3]
+        s.attack_ms = v[4]
+        s.release_ms = v[5]
+        s.mix = v[6]
+        s.bypass = v[7] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for DynamicTilt {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: DynamicTilt, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            dtl_step_quantum(mut e)
+        }
+
+        let pa = e.p_alpha
+        let has_t = e.has_tilt
+        let ma = e.mix_a
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let l64 = xl.to_f64()
+            let r64 = xr.to_f64()
+
+            let mono = clamp_f64(0.5 * (l64 + r64), -16.0, 16.0)
+            let dl = e.det_lp.step_f64(mono)
+            let dh = e.det_hp.step_f64(mono)
+            e.p_lo = e.p_lo + pa * (dl * dl - e.p_lo)
+            e.p_hi = e.p_hi + pa * (dh * dh - e.p_hi)
+
+            let wl = xl
+            let wr = xr
+            if has_t {
+                wl = e.hs_l.step_f64(e.ls_l.step_f64(l64)).to_f32()
+                wr = e.hs_r.step_f64(e.ls_r.step_f64(r64)).to_f32()
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(_e: DynamicTilt) -> u32 { 0u32 }
+    fn tail_s(_e: DynamicTilt) -> f32 { 0.02 }
+}

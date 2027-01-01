@@ -1,0 +1,375 @@
+/// Real-time zero-allocation 3-band phase-coherent Linkwitz-Riley (LR4)
+/// dynamic gate and downward expander (`MultibandGate`, `MultibandGateSpec`).
+/// Reuses the shared `f64` `MbsXover3` crossover for flat unity magnitude
+/// (`< 0.001 dB`) when `range_db` is zero or all bands are open. Provides
+/// per-band threshold and range, shared downward-expansion ratio, attack,
+/// hold, release, hysteresis, stereo link, phase-aligned `mix`, and a
+/// zero-alloc `band_gr_db()` meter with zero latency
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const MBG_DB_PER_LOG2: f32 = 6.0205999
+priv const MBG_LN10_OVER_20: f32 = 0.11512925
+priv const MBG_ENV_FLOOR: f32 = 1.0e-6
+
+/// Configuration for [[MultibandGate]] (60 bytes, `Copy`).
+/// Default `range_db = [0, 0, 0]` passes a flat-magnitude unity LR4 sum.
+@derive(Copy, Eq, Show)
+pub struct MultibandGateSpec {
+    /// Per-band open threshold in dBFS (`-80..=0`, low/mid/high).
+    pub thresh_db: [f32; 3] = [-42.0, -40.0, -44.0]
+    /// Per-band maximum attenuation range in dB (`0..=60`, `0` = band off).
+    pub range_db: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Low / mid LR4 crossover in Hz (`40..=1200`).
+    pub cross_low_hz: f32 = 200.0
+    /// Mid / high LR4 crossover in Hz (`600..=14000`).
+    pub cross_high_hz: f32 = 3500.0
+    /// Downward expansion ratio (`1..=20`, `1` = off, `20` = steep gate).
+    pub ratio: f32 = 4.0
+    /// Gate-open attack time in milliseconds (`0.1..=50`).
+    pub attack_ms: f32 = 1.5
+    /// Hold time before closing in milliseconds (`0..=500`).
+    pub hold_ms: f32 = 25.0
+    /// Gate-close release time in milliseconds (`5..=2000`).
+    pub release_ms: f32 = 120.0
+    /// Hysteresis gap below `thresh_db` for closing in dB (`0..=12`).
+    pub hysteresis_db: f32 = 4.0
+    /// Phase-aligned dry/wet mix in `0..=1` (`0` passes sanitized dry input).
+    pub mix: f32 = 1.0
+    /// When true, links L/R detection per band; false runs dual-mono.
+    pub stereo_link: bool = true
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Attenuates high-band cymbal bleed between snare/tom hits without cutting body.
+pub fn MultibandGateSpec.cymbal_bleed_tamer() -> MultibandGateSpec {
+    MultibandGateSpec {
+        thresh_db: [-60.0, -55.0, -28.0],
+        range_db: [0.0, 4.0, 22.0],
+        cross_low_hz: 180.0, cross_high_hz: 3800.0,
+        ratio: 6.0, attack_ms: 0.8, hold_ms: 18.0, release_ms: 95.0, hysteresis_db: 4.0,
+    }
+}
+
+/// Cleans low-end stage and mic-stand rumble while leaving mids and highs open.
+pub fn MultibandGateSpec.sub_rumble_gate() -> MultibandGateSpec {
+    MultibandGateSpec {
+        thresh_db: [-32.0, -65.0, -65.0],
+        range_db: [28.0, 0.0, 0.0],
+        cross_low_hz: 160.0, cross_high_hz: 3200.0,
+        ratio: 5.0, attack_ms: 2.0, hold_ms: 35.0, release_ms: 160.0, hysteresis_db: 5.0,
+    }
+}
+
+/// Smoothly expands away high-frequency amplifier hiss during quiet pauses.
+pub fn MultibandGateSpec.amp_hiss_cleaner() -> MultibandGateSpec {
+    MultibandGateSpec {
+        thresh_db: [-50.0, -48.0, -36.0],
+        range_db: [8.0, 12.0, 30.0],
+        cross_low_hz: 220.0, cross_high_hz: 3000.0,
+        ratio: 3.5, attack_ms: 1.5, hold_ms: 30.0, release_ms: 180.0, hysteresis_db: 3.5,
+    }
+}
+
+/// Focused 3-band tightening for live drum shells and percussion buses.
+pub fn MultibandGateSpec.tight_drum_bus() -> MultibandGateSpec {
+    MultibandGateSpec {
+        thresh_db: [-30.0, -34.0, -32.0],
+        range_db: [18.0, 14.0, 20.0],
+        cross_low_hz: 200.0, cross_high_hz: 3600.0,
+        ratio: 5.5, attack_ms: 0.6, hold_ms: 22.0, release_ms: 110.0, hysteresis_db: 4.5,
+    }
+}
+
+@derive(Copy)
+priv struct MbgChan {
+    env: f32 = 0.0
+    gr_db: f32 = 0.0
+    hold_rem: u32 = 0u32
+    open: bool = false
+}
+
+@derive(Copy)
+priv struct MbgConfig {
+    open_thr: f32
+    close_thr: f32
+    range_db: f32
+    slope: f32
+    env_att: f32
+    env_rel: f32
+    gr_att: f32
+    gr_rel: f32
+    hold_samp: u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mbg_step_chan(mut ch: MbgChan, lv: f32, cfg: MbgConfig) -> f32 {
+    let ec = if lv > ch.env { cfg.env_att } else { cfg.env_rel }
+    ch.env = ch.env + ec * (lv - ch.env)
+
+    let tgt_gr: f32 = 0.0
+    if cfg.range_db > 1.0e-4 && cfg.slope > 1.0e-4 {
+        let in_db = MBG_DB_PER_LOG2 * fast_log2(std.f32.max(ch.env, MBG_ENV_FLOOR))
+        if in_db >= cfg.open_thr {
+            ch.open = true
+            ch.hold_rem = cfg.hold_samp
+        } else if in_db < cfg.close_thr {
+            if ch.hold_rem > 0u32 {
+                ch.hold_rem -= 1u32
+            } else {
+                ch.open = false
+            }
+        } else if ch.open {
+            ch.hold_rem = cfg.hold_samp
+        }
+        if !ch.open {
+            let below = std.f32.max(0.0, cfg.open_thr - in_db)
+            tgt_gr = std.f32.min(cfg.range_db, below * cfg.slope)
+        }
+    } else {
+        ch.open = true
+        ch.hold_rem = 0u32
+    }
+
+    // Attack opens the gate (gr decreases); release closes it (gr increases).
+    let ga = if tgt_gr < ch.gr_db { cfg.gr_att } else { cfg.gr_rel }
+    let gr = ch.gr_db + ga * (tgt_gr - ch.gr_db)
+    ch.gr_db = if gr < 1.0e-5 && tgt_gr <= 0.0 { 0.0 } else { gr }
+    ch.gr_db
+}
+
+/// Zero-latency 3-band LR4 gate / downward expander (`Module` + `Effect`).
+pub struct MultibandGate {
+    priv spec: MultibandGateSpec
+    priv rate: SampleRate
+    priv xo_l: MbsXover3
+    priv xo_r: MbsXover3
+    priv ch_l: [MbgChan; 3]
+    priv ch_r: [MbgChan; 3]
+    priv cfg: [MbgConfig; 3]
+    priv last_gr: [f32; 3]
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbg_recalc(mut e: MultibandGate) {
+    let r = e.rate
+    let sr = r.hz()
+    let sp = e.spec
+    let max_f = (sr * 0.44).to_f32()
+    let f1 = peq_san_f32(sp.cross_low_hz, 200.0, 40.0, std.f32.min(1200.0, max_f * 0.35))
+    let f2 = peq_san_f32(sp.cross_high_hz, 3500.0, std.f32.max(600.0, f1 * 1.4), std.f32.min(14000.0, max_f))
+    mbs_xo3_set(mut e.xo_l, r, f1, f2)
+    mbs_xo3_set(mut e.xo_r, r, f1, f2)
+
+    let ratio = peq_san_f32(sp.ratio, 4.0, 1.0, 20.0)
+    let slope = ratio - 1.0
+    let hyst = peq_san_f32(sp.hysteresis_db, 4.0, 0.0, 12.0)
+    let att_ms = peq_san_f32(sp.attack_ms, 1.5, 0.1, 50.0)
+    let hold_ms = peq_san_f32(sp.hold_ms, 25.0, 0.0, 500.0).to_f64()
+    let rel_ms = peq_san_f32(sp.release_ms, 120.0, 5.0, 2000.0)
+
+    let env_att = r.smooth_alpha(0.2, 1)
+    let env_rel = r.smooth_alpha(15.0, 1)
+    let gr_att = r.smooth_alpha(att_ms, 1)
+    let gr_rel = r.smooth_alpha(rel_ms, 1)
+    let hs = std.num.min(std.f64.round(hold_ms * 0.001 * sr).to_u64(), 1_000_000).to_u32()
+
+    for b in 0..3 {
+        let ot = peq_san_f32(sp.thresh_db[b], -40.0, -80.0, 0.0)
+        let rng = peq_san_f32(sp.range_db[b], 0.0, 0.0, 60.0)
+        e.cfg[b] = MbgConfig {
+            open_thr: ot,
+            close_thr: ot - hyst,
+            range_db: rng,
+            slope,
+            env_att, env_rel, gr_att, gr_rel,
+            hold_samp: hs,
+        }
+    }
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = r.smooth_alpha(10.0, 1)
+}
+
+/// Creates a new [[MultibandGate]]; call `prepare` before `process`.
+pub fn MultibandGate.new(spec: MultibandGateSpec) -> MultibandGate {
+    let c0 = MbgConfig {
+        open_thr: -40.0, close_thr: -44.0, range_db: 0.0, slope: 3.0,
+        env_att: 0.1, env_rel: 0.001, gr_att: 0.01, gr_rel: 0.0002, hold_samp: 1200u32,
+    }
+    let e = MultibandGate {
+        spec,
+        rate: SampleRate.studio(),
+        xo_l: mbs_xo3_new(), xo_r: mbs_xo3_new(),
+        ch_l: [MbgChan {}; 3], ch_r: [MbgChan {}; 3],
+        cfg: [c0; 3],
+        last_gr: [0.0; 3],
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+    }
+    mbg_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates multiband gate parameters live without allocating or clearing state.
+@budget(max_heap_allocs: 0)
+pub fn MultibandGate.set_spec(mut e: MultibandGate, spec: MultibandGateSpec) {
+    e.spec = spec
+    mbg_recalc(mut e)
+}
+
+/// Returns the current [[MultibandGateSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MultibandGate.spec(e: MultibandGate) -> MultibandGateSpec {
+    e.spec
+}
+
+/// Returns the latest per-band gain reduction in dB (`>= 0`, low/mid/high).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MultibandGate.band_gr_db(e: MultibandGate) -> [f32; 3] {
+    e.last_gr
+}
+
+impl Module for MultibandGate {
+    fn prepare(mut e: MultibandGate, spec: StreamSpec) {
+        e.rate = spec.rate
+        mbg_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: MultibandGate, _seed: u64) {
+        mbs_xo3_reset(mut e.xo_l)
+        mbs_xo3_reset(mut e.xo_r)
+        e.ch_l = [MbgChan {}; 3]
+        e.ch_r = [MbgChan {}; 3]
+        e.last_gr = [0.0; 3]
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: MultibandGate, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "cross_low_hz", label: "Xover Low", lo: 40.0, hi: 1200.0, nominal: s.cross_low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "cross_high_hz", label: "Xover High", lo: 600.0, hi: 14000.0, nominal: s.cross_high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "thresh_0", label: "Low Thresh", lo: -80.0, hi: 0.0, nominal: s.thresh_db[0], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "thresh_1", label: "Mid Thresh", lo: -80.0, hi: 0.0, nominal: s.thresh_db[1], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "thresh_2", label: "High Thresh", lo: -80.0, hi: 0.0, nominal: s.thresh_db[2], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "range_0", label: "Low Range", lo: 0.0, hi: 60.0, nominal: s.range_db[0], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "range_1", label: "Mid Range", lo: 0.0, hi: 60.0, nominal: s.range_db[1], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "range_2", label: "High Range", lo: 0.0, hi: 60.0, nominal: s.range_db[2], scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, nominal: s.ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.1, hi: 50.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "hold_ms", label: "Hold", lo: 0.0, hi: 500.0, nominal: s.hold_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 5.0, hi: 2000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "hysteresis_db", label: "Hysteresis", lo: 0.0, hi: 12.0, nominal: s.hysteresis_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_link", label: "Stereo Link", lo: 0.0, hi: 1.0, nominal: if s.stereo_link { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: MultibandGate, v: [f32]) {
+        if v.len() < 16 { return }
+        let s = e.spec
+        s.cross_low_hz = v[0]; s.cross_high_hz = v[1]
+        for b in 0..3 { s.thresh_db[b] = v[2 + b]; s.range_db[b] = v[5 + b] }
+        s.ratio = v[8]; s.attack_ms = v[9]; s.hold_ms = v[10]; s.release_ms = v[11]
+        s.hysteresis_db = v[12]; s.mix = v[13]
+        s.stereo_link = v[14] >= 0.5
+        s.bypass = v[15] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MultibandGate {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MultibandGate, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            mbs_xo3_flush(mut e.xo_l)
+            mbs_xo3_flush(mut e.xo_r)
+            for b in 0..3 {
+                e.ch_l[b].env = cl_flush_f32(e.ch_l[b].env)
+                e.ch_r[b].env = cl_flush_f32(e.ch_r[b].env)
+                e.ch_l[b].gr_db = cl_flush_f32(e.ch_l[b].gr_db)
+                e.ch_r[b].gr_db = cl_flush_f32(e.ch_r[b].gr_db)
+            }
+        }
+
+        let linked = e.spec.stereo_link
+        let ma = e.mix_a
+        let mtgt = e.mix_tgt
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let bl = mbs_xo3_step(mut e.xo_l, xl.to_f64())
+            let br = mbs_xo3_step(mut e.xo_r, xr.to_f64())
+
+            let sum_l = 0.0
+            let sum_r = 0.0
+            let dry_l = 0.0
+            let dry_r = 0.0
+            let pk_gr: f32 = 0.0
+
+            for b in 0..3 {
+                let lb = bl[b]; let rb = br[b]
+                dry_l = dry_l + lb; dry_r = dry_r + rb
+                let cfg = e.cfg[b]
+                let lvl = std.f32.min(lb.abs().to_f32(), 16.0)
+                let lvr = std.f32.min(rb.abs().to_f32(), 16.0)
+                let gr_l: f32 = 0.0
+                let gr_r: f32 = 0.0
+                if linked {
+                    let lv = std.f32.max(lvl, lvr)
+                    gr_l = mbg_step_chan(mut e.ch_l[b], lv, cfg)
+                    e.ch_r[b] = e.ch_l[b]
+                    gr_r = gr_l
+                } else {
+                    gr_l = mbg_step_chan(mut e.ch_l[b], lvl, cfg)
+                    gr_r = mbg_step_chan(mut e.ch_r[b], lvr, cfg)
+                }
+                let bgr = std.f32.max(gr_l, gr_r)
+                e.last_gr[b] = bgr
+                if bgr > pk_gr { pk_gr = bgr }
+
+                let gl = if gr_l < 1.0e-4 { 1.0 } else { fast_exp(-gr_l * MBG_LN10_OVER_20).to_f64() }
+                let gr = if gr_r < 1.0e-4 { 1.0 } else { fast_exp(-gr_r * MBG_LN10_OVER_20).to_f64() }
+                sum_l = sum_l + lb * gl
+                sum_r = sum_r + rb * gr
+            }
+
+            if (i & (GR_HOP - 1)) == 0 {
+                m.record(i, pk_gr)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(sum_l.to_f32())
+                    io.r[i] = arr_flush_out(sum_r.to_f32())
+                } else {
+                    let m64 = mx.to_f64()
+                    let dg = 1.0 - m64
+                    io.l[i] = arr_flush_out((dry_l * dg + sum_l * m64).to_f32())
+                    io.r[i] = arr_flush_out((dry_r * dg + sum_r * m64).to_f32())
+                }
+            }
+        }
+    }
+
+    fn latency(_e: MultibandGate) -> u32 { 0u32 }
+    fn tail_s(_e: MultibandGate) -> f32 { 0.05 }
+}
