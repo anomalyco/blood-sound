@@ -1,0 +1,662 @@
+/// Electro-acoustic piezo-bridge strung grand piano (`ElectricGrand`, catalog ID `electric_grand`).
+///
+/// Models 1-string wound bass (with pronounced short-scale inharmonicity and dual-polarization
+/// prompt/aftersound decay), 2-string tenor unisons, and 3-string treble unisons using 4-wide SIMD
+/// damped-phasor packs (48 modes per voice, plain `a * b + c`, zero aliasing at any sample rate).
+/// Includes a crisp percussive felt-hammer attack and keybed thump, piezo-bridge EQ with gentle
+/// asymmetric preamp saturation, optional subtle stereo tremolo, sustain pedal (`PedalKind.Sustain`),
+/// and a dry-bypassable compact room.
+///
+/// Touch lanes: `Bright` tilts hammer/piezo brightness; `Place` scales stereo tremolo depth;
+/// `Pressure` is ignored (percussive struck action); `Bend` smoothly retunes active strings.
+namespace sounds
+
+priv const SKE_MAX_VOICES: u64 = 12
+priv const SKE_PACKS: u64 = 12
+
+/// Declarative, `Copy` configuration for [[ElectricGrand]] (48 bytes).
+@derive(Copy, Eq, Show)
+pub struct ElectricGrandSpec {
+    /// Hammer/piezo brightness (`0..1`).
+    pub brightness: f32 = 0.53
+    /// Unison string detuning spread in cents (`0..8`, nominal `1.8`).
+    pub detune_cents: f32 = 1.45
+    /// Short-scale bass inharmonicity scale (`0.25..2.0`, `1.0` = nominal).
+    pub inharmonicity: f32 = 1.0
+    /// Felt-hammer strike transient level (`0..1.5`).
+    pub hammer_noise: f32 = 0.80
+    /// Gentle piezo-preamp saturation drive (`0..1`).
+    pub drive: f32 = 0.14
+    /// Piezo-bridge midrange presence EQ in dB (`-6..6`).
+    pub mid_db: f32 = 1.0
+    /// Stereo tremolo depth (`0..0.8`, subtle by default for mono safety).
+    pub trem_depth: f32 = 0.07
+    /// Stereo tremolo rate in Hz (`0.5..10.0`).
+    pub trem_rate_hz: f32 = 3.8
+    /// Decay-time scale (`0.3..2.0`, `1.0` = nominal).
+    pub sustain: f32 = 1.0
+    /// Studio room ambience mix (`0..0.5`, bypassed when `dry` is true).
+    pub room_mix: f32 = 0.25
+    /// Output gain trim in dB (`-24..12`).
+    pub gain_db: f32 = 0.0
+    /// Bypasses baked-in room ambience when true.
+    pub dry: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ske_clean_spec(s: ElectricGrandSpec) -> ElectricGrandSpec {
+    ElectricGrandSpec {
+        brightness: skb_fin(s.brightness, 0.0, 1.0, 0.62),
+        detune_cents: skb_fin(s.detune_cents, 0.0, 8.0, 1.8),
+        inharmonicity: skb_fin(s.inharmonicity, 0.25, 2.0, 1.0),
+        hammer_noise: skb_fin(s.hammer_noise, 0.0, 1.5, 0.58),
+        drive: skb_fin(s.drive, 0.0, 1.0, 0.22),
+        mid_db: skb_fin(s.mid_db, -6.0, 6.0, 1.8),
+        trem_depth: skb_fin(s.trem_depth, 0.0, 0.8, 0.16),
+        trem_rate_hz: skb_fin(s.trem_rate_hz, 0.5, 10.0, 3.8),
+        sustain: skb_fin(s.sustain, 0.3, 2.0, 1.0),
+        room_mix: skb_fin(s.room_mix, 0.0, 0.5, 0.16),
+        gain_db: skb_fin(s.gain_db, -24.0, 12.0, 0.0),
+        dry: s.dry,
+    }
+}
+
+/// Returns automatable [[ParamDesc]] metadata for [[ElectricGrand]].
+pub fn electric_grand_param_descs(s: ElectricGrandSpec) -> Vec<ParamDesc> {
+    [
+        ParamDesc { key: "brightness", label: "Brightness", lo: 0.0, hi: 1.0, nominal: s.brightness, role: .Macro },
+        ParamDesc { key: "detune_cents", label: "Unison Detune", lo: 0.0, hi: 8.0, nominal: s.detune_cents, unit: .Cents, role: .Physics },
+        ParamDesc { key: "inharmonicity", label: "Stiffness", lo: 0.25, hi: 2.0, nominal: s.inharmonicity, role: .Physics },
+        ParamDesc { key: "hammer_noise", label: "Hammer Attack", lo: 0.0, hi: 1.5, nominal: s.hammer_noise, role: .Physics },
+        ParamDesc { key: "drive", label: "Preamp Drive", lo: 0.0, hi: 1.0, nominal: s.drive, role: .Physics },
+        ParamDesc { key: "trem_depth", label: "Tremolo Depth", lo: 0.0, hi: 0.8, nominal: s.trem_depth, role: .Macro },
+        ParamDesc { key: "room_mix", label: "Room Mix", lo: 0.0, hi: 0.5, nominal: s.room_mix, role: .Mix },
+        ParamDesc { key: "gain_db", label: "Output Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db, unit: .Db, role: .Mix },
+    ]
+}
+
+priv struct SkeVoice {
+    packs: Vec<SkbPartial4> = []
+    n_packs: u64 = 0
+    active: bool = false
+    held: bool = false
+    sustained: bool = false
+    releasing: bool = false
+    note: NoteRef = NoteRef { key: 0u8 }
+    vel: f32 = 0.7
+    pan_l: f32 = 0.7
+    pan_r: f32 = 0.7
+    atk_env: f32 = 0.0
+    atk_inc: f32 = 0.05
+    // Percussive felt-hammer transient & woody bridge thump.
+    ham_env: f32 = 0.0
+    ham_dec: f32 = 0.99
+    ham_bp: RateBiquad = RateBiquad.identity()
+    thump_env: f32 = 0.0
+    thump_dec: f32 = 0.99
+    thump_ph: f32 = 0.0
+    thump_hz: f32 = 160.0
+    damp_env: f32 = 0.0
+    damp_dec: f32 = 0.99
+    bend: SkbRamp = SkbRamp {}
+    last_ratio: f32 = 1.0
+    last_rel: bool = false
+    energy: f32 = 0.0
+    age: u64 = 0u64
+    last_out: f32 = 0.0
+    steal_tail: f32 = 0.0
+    steal_dec: f32 = 0.98
+    rng: u64 = 1u64
+}
+
+/// Twelve-voice electro-acoustic piezo-bridge strung grand piano.
+pub struct ElectricGrand {
+    priv spec: ElectricGrandSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1u64
+    priv seq: u64 = 0u64
+    priv sustain_down: bool = false
+    priv g_bright: f32 = 0.5
+    priv g_place: f32 = 0.0
+    priv g_bend: f32 = 0.0
+    priv last_bright: f32 = -1.0
+    priv trem_ph: f32 = 0.0
+    priv voices: Vec<SkeVoice> = []
+    // Piezo-bridge EQ & gentle preamp.
+    priv hp_l: RateBiquad = RateBiquad.identity()
+    priv hp_r: RateBiquad = RateBiquad.identity()
+    priv lo_l: RateBiquad = RateBiquad.identity()
+    priv lo_r: RateBiquad = RateBiquad.identity()
+    priv dip_l: RateBiquad = RateBiquad.identity()
+    priv dip_r: RateBiquad = RateBiquad.identity()
+    priv mid_l: RateBiquad = RateBiquad.identity()
+    priv mid_r: RateBiquad = RateBiquad.identity()
+    priv pres_l: RateBiquad = RateBiquad.identity()
+    priv pres_r: RateBiquad = RateBiquad.identity()
+    priv lp_l: RateBiquad = RateBiquad.identity()
+    priv lp_r: RateBiquad = RateBiquad.identity()
+    priv pre_dc_l: RateDc = RateDc.new()
+    priv pre_dc_r: RateDc = RateDc.new()
+    // Subtle wooden bridge-rail resonant modes (4-wide SIMD).
+    priv bridge: SkbMode4 = SkbMode4 {}
+    priv room: SkbRoom = SkbRoom {}
+}
+
+/// Constructs a new [[ElectricGrand]] with `spec`.
+pub fn ElectricGrand.new(spec: ElectricGrandSpec) -> ElectricGrand {
+    ElectricGrand { spec: ske_clean_spec(spec) }
+}
+
+/// Sets the global tuning multiplier (e.g. `2^(cents / 1200)`) without allocating.
+@budget(max_heap_allocs: 0)
+pub fn ElectricGrand.set_pitch(mut p: ElectricGrand, ratio: f64) {
+    if std.f64.is_finite(ratio) && ratio > 0.25 && ratio < 4.0 {
+        p.pitch = ratio
+    }
+}
+
+/// Updates [[ElectricGrandSpec]] live mid-note with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ElectricGrand.set_spec(mut p: ElectricGrand, spec: ElectricGrandSpec) {
+    let cs = ske_clean_spec(spec)
+    p.spec = cs
+    ske_update_eq(mut p)
+    skb_room_set(mut p.room, ske_room_spec(), cs.room_mix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ske_room_spec() -> RoomSpec {
+    RoomSpec { t60_s: 1.18, predelay_ms: 13.0, damp: 0.54, size: 0.78, width: 0.88, hp_hz: 120.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ske_update_eq(mut p: ElectricGrand) {
+    let r = p.rate
+    let s = p.spec
+    let hp = RateBiquad.highpass(r, 44.0, 0.70)
+    let lo = RateBiquad.low_shelf(r, 190.0, 0.72, 2.2)
+    let dip = RateBiquad.peak(r, 420.0, 1.0, -1.4)
+    let mid = RateBiquad.peak(r, 1180.0, 1.05, s.mid_db)
+    let pres = RateBiquad.peak(r, 2950.0, 0.95, 0.4 + 1.6 * s.brightness)
+    p.hp_l.set_coeffs(hp); p.hp_r.set_coeffs(hp)
+    p.lo_l.set_coeffs(lo); p.lo_r.set_coeffs(lo)
+    p.dip_l.set_coeffs(dip); p.dip_r.set_coeffs(dip)
+    p.mid_l.set_coeffs(mid); p.mid_r.set_coeffs(mid)
+    p.pres_l.set_coeffs(pres); p.pres_r.set_coeffs(pres)
+    p.last_bright = -1.0
+    ske_update_lp(mut p, p.g_bright)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ske_update_lp(mut p: ElectricGrand, bright: f32) {
+    let br = clamp_f32(bright, 0.0, 1.0)
+    if (br - p.last_bright).abs() < 0.002 { return }
+    p.last_bright = br
+    let t = clamp_f32(p.spec.brightness * 0.65 + br * 0.48, 0.0, 1.0)
+    let fc = 3600.0 * fast_exp(t * 1.38) // ~3.6 kHz .. 14.3 kHz
+    let lp = RateBiquad.lowpass(p.rate, fc, 0.66)
+    p.lp_l.set_coeffs(lp); p.lp_r.set_coeffs(lp)
+}
+
+priv fn ske_prepare_impl(mut p: ElectricGrand, spec: StreamSpec) {
+    p.rate = spec.rate
+    p.seed = spec.seed
+    p.voices = Vec.with_capacity(SKE_MAX_VOICES)
+    for _ in 0..SKE_MAX_VOICES {
+        let v = SkeVoice {}
+        v.packs = Vec.with_capacity(SKE_PACKS)
+        for _ in 0..SKE_PACKS { v.packs.push(SkbPartial4 {}) }
+        v.ham_bp = RateBiquad.bandpass(spec.rate, 2400.0, 1.6)
+        p.voices.push(move v)
+    }
+    // Piezo-bridge hardwood rail modes: subtle woody body without masking crisp direct string pick-up.
+    skb_mode4_set(mut p.bridge, spec.rate, [148.0, 295.0, 680.0, 1850.0], [6.5, 7.5, 8.0, 6.0], [0.16, 0.14, -0.11, 0.10], [-0.30, 0.25, -0.35, 0.35])
+    p.pre_dc_l.prepare(spec.rate, 14.0)
+    p.pre_dc_r.prepare(spec.rate, 14.0)
+    ske_update_eq(mut p)
+    skb_room_prepare(mut p.room, spec, ske_room_spec(), p.spec.room_mix, 140.0, 14.0)
+    ske_reset_impl(mut p, spec.seed)
+}
+
+priv fn ske_reset_impl(mut p: ElectricGrand, seed: u64) {
+    p.seed = seed
+    p.seq = 0u64
+    p.sustain_down = false
+    p.g_bright = 0.5
+    p.g_place = 0.0
+    p.g_bend = 0.0
+    p.trem_ph = 0.0
+    for i in 0..p.voices.len() {
+        p.voices[i].active = false
+        p.voices[i].held = false
+        p.voices[i].sustained = false
+        p.voices[i].releasing = false
+        p.voices[i].n_packs = 0
+        p.voices[i].ham_env = 0.0
+        p.voices[i].thump_env = 0.0
+        p.voices[i].damp_env = 0.0
+        p.voices[i].last_out = 0.0
+        p.voices[i].steal_tail = 0.0
+        p.voices[i].energy = 0.0
+        p.voices[i].ham_bp.reset()
+        for k in 0..p.voices[i].packs.len() { skb_partial4_zero(mut p.voices[i].packs[k]) }
+    }
+    p.hp_l.reset(); p.hp_r.reset(); p.lo_l.reset(); p.lo_r.reset()
+    p.dip_l.reset(); p.dip_r.reset(); p.mid_l.reset(); p.mid_r.reset()
+    p.pres_l.reset(); p.pres_r.reset(); p.lp_l.reset(); p.lp_r.reset()
+    p.pre_dc_l.reset(); p.pre_dc_r.reset()
+    skb_mode4_reset(mut p.bridge)
+    skb_room_reset(mut p.room, seed)
+    p.last_bright = -1.0
+    ske_update_lp(mut p, 0.5)
+}
+
+/// Short-scale electro-acoustic grand inharmonicity coefficient `B(midi)`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ske_inharm_b(key: u8, scale: f32) -> f64 {
+    let k = key.to_f64()
+    // Elevated in the short-scale wound bass and rising again in the upper treble.
+    let bass = if k < 52.0 { 0.00048 * std.f64.exp(-(k - 28.0) * 0.065) } else { 0.00009 }
+    let treb = 0.00014 * std.f64.exp((k - 58.0) * 0.072)
+    clamp_f64((bass + treb) * scale.to_f64(), 0.00003, 0.008)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ske_alloc_voice(p: ElectricGrand, note: NoteRef) -> u64 {
+    for i in 0..p.voices.len() {
+        if p.voices[i].active && p.voices[i].note == note { return i }
+    }
+    for i in 0..p.voices.len() {
+        if !p.voices[i].active { return i }
+    }
+    let best: u64 = 0
+    let best_score: f32 = 1.0e30
+    for i in 0..p.voices.len() {
+        let sc = p.voices[i].energy * (if p.voices[i].releasing { 0.25 } else { 1.0 })
+        if sc < best_score { best_score = sc; best = i }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct SkeModeConfig {
+    f0: f64
+    b_coef: f64
+    vel: f32
+    bright: f32
+    sustain: f32
+    key: u8
+    nyq: f32
+    inv_sr: f64
+    sr: f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ske_push_partial(
+    mut hz_buf: [f32; 48],
+    mut amp_buf: [f32; 48],
+    mut rad_buf: [f32; 48],
+    mut rel_buf: [f32; 48],
+    mut cnt: u64,
+    cfg: SkeModeConfig,
+    n: u64,
+    det_cents: f32,
+    w_gain: f32,
+    t60_mul: f64,
+) {
+    if cnt >= 48 { return }
+    let nf = n.to_f64()
+    let stretch = std.f64.sqrt(1.0 + cfg.b_coef * nf * nf)
+    let f = (cfg.f0 * nf * stretch * skb_cents_ratio(det_cents).to_f64()).to_f32()
+    if !(f > 12.0 && f < cfg.nyq) { return }
+
+    // Hammer strike-point comb (x_h ~ 0.122, slightly softened so no partial vanishes completely).
+    let xh = 0.122 - 0.018 * clamp_f64((cfg.key.to_f64() - 48.0) / 48.0, 0.0, 1.0)
+    let comb = 0.18 + 0.82 * std.f64.sin(std.f64.PI * nf * xh).abs()
+    // Velocity-dependent felt-hammer cutoff + crisp piezo-bridge high-partial lift.
+    let nc = 2.8 + (7.8 + 6.5 * cfg.bright.to_f64()) * std.f64.pow(cfg.vel.to_f64(), 0.95)
+    let rn = nf / nc
+    let ham_lp = 1.0 / (1.0 + rn * rn * rn)
+    // Deterministic per-key, per-partial bridge-impedance irregularity (breaks synthetic smoothness).
+    let ph_h = hash_event_seed(0xE6B0_4411u64, cfg.key.to_u32(), n.to_u32())
+    let irreg = 0.76 + 0.48 * (((ph_h >> 40).to_f64()) / 16777216.0)
+    let piezo_tilt = std.f64.pow(nf, -1.04) * (1.0 + 0.18 * std.num.min(nf - 1.0, 5.0) / 5.0)
+    let a = (comb * ham_lp * piezo_tilt * irreg).to_f32() * w_gain
+    if a.abs() < 1.0e-5 { return }
+
+    let kn = clamp_f64((cfg.key.to_f64() - 21.0) / 80.0, 0.0, 1.0)
+    let base_t60 = (11.5 * std.f64.exp(-2.15 * kn) + 0.75) * cfg.sustain.to_f64() * t60_mul
+    let part_t60 = clamp_f64(base_t60 / (1.0 + 0.30 * (nf - 1.0) + 0.032 * nf * nf), 0.055, 16.0)
+    // Upper treble (MIDI >= 88) stays undamped like a real strung grand.
+    let rel_t60 = if cfg.key >= 88u8 { part_t60 } else { clamp_f64(0.16 - 0.08 * kn, 0.055, 0.20) / (1.0 + 0.08 * (nf - 1.0)) }
+
+    hz_buf[cnt] = f
+    amp_buf[cnt] = a
+    rad_buf[cnt] = std.f64.exp(-6.907755278982137 / (part_t60 * cfg.sr)).to_f32()
+    rel_buf[cnt] = std.f64.exp(-6.907755278982137 / (rel_t60 * cfg.sr)).to_f32()
+    cnt += 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ske_note_on(mut p: ElectricGrand, note: NoteRef, vel_in: f32) {
+    if p.voices.is_empty() { return }
+    let idx = ske_alloc_voice(p, note)
+    let sr_f = p.rate.hz_f32()
+    let sr = p.rate.hz()
+    let inv_sr = 1.0 / sr
+    let nyq = 0.45 * sr_f
+    let vel = clamp_f32(vel_in, 0.02, 1.0)
+    p.seq = p.seq.wrapping_add(1u64)
+    let s = p.spec
+    if p.voices[idx].active {
+        p.voices[idx].steal_tail += p.voices[idx].last_out
+        p.voices[idx].steal_dec = skb_tau_coef(sr_f, 0.0025)
+    }
+    p.voices[idx].rng = hash_event_seed(p.seed, note.key.to_u32(), p.seq.to_u32())
+    let f0 = midi_to_hz(note.key.to_f32()).to_f64() * p.pitch
+    let b_coef = ske_inharm_b(note.key, s.inharmonicity)
+    let eff_br = clamp_f32(s.brightness * 0.72 + p.g_bright * 0.42, 0.0, 1.0)
+    let cfg = SkeModeConfig { f0, b_coef, vel, bright: eff_br, sustain: s.sustain, key: note.key, nyq, inv_sr, sr }
+
+    let hz_buf: [f32; 48] = [0.0; 48]
+    let amp_buf: [f32; 48] = [0.0; 48]
+    let rad_buf: [f32; 48] = [0.0; 48]
+    let rel_buf: [f32; 48] = [0.0; 48]
+    let cnt: u64 = 0
+    // Deterministic slight per-key tuning character (zero-mean across unison strings).
+    let kh = hash_event_seed(0x5E60_1234u64, note.key.to_u32(), 7u32)
+    let kjit = 0.75 + 0.50 * (((kh >> 40).to_f32()) / 16777216.0)
+    let det = s.detune_cents * kjit
+    let dyn = (0.14 + 0.86 * vel * (0.40 + 0.60 * vel)) * 0.24
+
+    if note.key < 40u8 {
+        // 1 wound bass string: 32 prompt partials + 16 slightly detuned aftersound polarization.
+        for n in 1..33 {
+            ske_push_partial(mut hz_buf, mut amp_buf, mut rad_buf, mut rel_buf, mut cnt, cfg, n, -0.25 * det, dyn * 0.68, 0.62)
+        }
+        for n in 1..17 {
+            ske_push_partial(mut hz_buf, mut amp_buf, mut rad_buf, mut rel_buf, mut cnt, cfg, n, 0.35 * det, dyn * 0.46, 1.38)
+        }
+    } else if note.key < 64u8 {
+        // 2-string unison (classic electro-acoustic grand tenor/midrange shimmer).
+        for n in 1..25 {
+            ske_push_partial(mut hz_buf, mut amp_buf, mut rad_buf, mut rel_buf, mut cnt, cfg, n, -0.65 * det, dyn * 0.56, 0.78)
+            ske_push_partial(mut hz_buf, mut amp_buf, mut rad_buf, mut rel_buf, mut cnt, cfg, n, 0.65 * det, dyn * 0.52, 1.28)
+        }
+    } else {
+        // 3-string unison treble (centered mean pitch, crisp singing shimmer).
+        for n in 1..17 {
+            ske_push_partial(mut hz_buf, mut amp_buf, mut rad_buf, mut rel_buf, mut cnt, cfg, n, -1.05 * det, dyn * 0.36, 0.72)
+            ske_push_partial(mut hz_buf, mut amp_buf, mut rad_buf, mut rel_buf, mut cnt, cfg, n, 0.05 * det, dyn * 0.40, 1.30)
+            ske_push_partial(mut hz_buf, mut amp_buf, mut rad_buf, mut rel_buf, mut cnt, cfg, n, 1.00 * det, dyn * 0.36, 0.92)
+        }
+    }
+
+    let n_packs = (cnt + 3) / 4
+    p.voices[idx].n_packs = n_packs
+    let init_ratio = skb_semi_ratio(p.g_bend)
+    for pk in 0..SKE_PACKS {
+        if pk < n_packs {
+            let base = pk * 4
+            let xa: [f32; 4] = [0.0; 4]
+            let ya: [f32; 4] = [0.0; 4]
+            for j in 0..4 {
+                let m = base + j
+                p.voices[idx].packs[pk].hz[j] = hz_buf[m]
+                p.voices[idx].packs[pk].rad[j] = rad_buf[m]
+                p.voices[idx].packs[pk].rel_rad[j] = rel_buf[m]
+                // Small coherent-to-spread initial phase keeps transient crisp without peaking.
+                let ph = rng_u01(mut p.voices[idx].rng) * (if m < 6 { 0.22 } else { 0.95 })
+                xa[j] = amp_buf[m] * fast_sin01(ph + 0.25)
+                ya[j] = amp_buf[m] * fast_sin01(ph)
+            }
+            p.voices[idx].packs[pk].x = std.simd.f32x4.from_array(xa)
+            p.voices[idx].packs[pk].y = std.simd.f32x4.from_array(ya)
+            skb_partial4_retune(mut p.voices[idx].packs[pk], inv_sr, nyq, init_ratio, false)
+        } else {
+            skb_partial4_zero(mut p.voices[idx].packs[pk])
+        }
+    }
+
+    // Subtle stereo key-panning (mono-safe: keeps L/R correlation high).
+    let pan = clamp_f32((note.key.to_f32() - 60.0) / 44.0, -0.45, 0.45)
+    p.voices[idx].pan_l = 1.0 - 0.52 * pan
+    p.voices[idx].pan_r = 1.0 + 0.52 * pan
+    p.voices[idx].active = true
+    p.voices[idx].held = true
+    p.voices[idx].sustained = false
+    p.voices[idx].releasing = false
+    p.voices[idx].note = note
+    p.voices[idx].vel = vel
+    p.voices[idx].age = p.seq
+    let atk_s = 0.0024 - 0.0014 * vel
+    p.voices[idx].atk_env = 0.0
+    p.voices[idx].atk_inc = 1.0 / std.num.max(8.0, atk_s * sr_f)
+    let h_fc = clamp_f32(1400.0 + f0.to_f32() * 2.2 + 2200.0 * vel, 1100.0, 7800.0)
+    p.voices[idx].ham_bp.set_coeffs(RateBiquad.bandpass(p.rate, h_fc, 1.7))
+    p.voices[idx].ham_bp.reset()
+    p.voices[idx].ham_env = 0.095 * s.hammer_noise * (0.25 + 0.75 * vel * vel)
+    p.voices[idx].ham_dec = skb_tau_coef(sr_f, 0.0055)
+    p.voices[idx].thump_hz = 115.0 + 0.9 * note.key.to_f32()
+    p.voices[idx].thump_ph = 0.0
+    p.voices[idx].thump_env = 0.048 * s.hammer_noise * (0.3 + 0.7 * vel)
+    p.voices[idx].thump_dec = skb_tau_coef(sr_f, 0.011)
+    p.voices[idx].damp_env = 0.0
+    skb_ramp_snap(mut p.voices[idx].bend, p.g_bend)
+    p.voices[idx].last_ratio = init_ratio
+    p.voices[idx].last_rel = false
+    p.voices[idx].energy = dyn * dyn
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ske_release_voice(mut v: SkeVoice, sr: f32, ham_noise: f32) {
+    if !v.releasing {
+        v.releasing = true
+        v.damp_env = 0.012 * ham_noise * (0.3 + 0.7 * v.vel)
+        v.damp_dec = skb_tau_coef(sr, 0.014)
+    }
+}
+
+impl Module for ElectricGrand {
+    fn prepare(mut m: Self, spec: StreamSpec) { ske_prepare_impl(mut m, spec) }
+    fn reset(mut m: Self, seed: u64) { ske_reset_impl(mut m, seed) }
+    fn describe(m: Self, mut rows: Vec<ParamDesc>) {
+        for d in electric_grand_param_descs(m.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut m: Self, v: [f32]) {
+        let s = m.spec
+        if v.len() > 0 { s.brightness = v[0] }
+        if v.len() > 1 { s.detune_cents = v[1] }
+        if v.len() > 2 { s.inharmonicity = v[2] }
+        if v.len() > 3 { s.hammer_noise = v[3] }
+        if v.len() > 4 { s.drive = v[4] }
+        if v.len() > 5 { s.trem_depth = v[5] }
+        if v.len() > 6 { s.room_mix = v[6] }
+        if v.len() > 7 { s.gain_db = v[7] }
+        m.set_spec(s)
+    }
+}
+
+impl Playable for ElectricGrand {
+    fn prepare(mut p: Self, spec: StreamSpec) { ske_prepare_impl(mut p, spec) }
+    fn reset(mut p: Self, seed: u64) { ske_reset_impl(mut p, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut p: Self, g: Gesture, _frame: u64) {
+        let sr = p.rate.hz_f32()
+        match g {
+            .NoteOn { note, vel } => {
+                if vel.raw() <= 0.0 {
+                    for i in 0..p.voices.len() {
+                        if p.voices[i].active && p.voices[i].held && p.voices[i].note == note {
+                            p.voices[i].held = false
+                            if p.sustain_down { p.voices[i].sustained = true }
+                            else { ske_release_voice(mut p.voices[i], sr, p.spec.hammer_noise) }
+                        }
+                    }
+                } else {
+                    ske_note_on(mut p, note, vel.raw())
+                }
+            }
+            .NoteOff { note, .. } => {
+                for i in 0..p.voices.len() {
+                    if p.voices[i].active && p.voices[i].held && p.voices[i].note == note {
+                        p.voices[i].held = false
+                        if p.sustain_down { p.voices[i].sustained = true }
+                        else { ske_release_voice(mut p.voices[i], sr, p.spec.hammer_noise) }
+                    }
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    p.sustain_down = down
+                    if !down {
+                        for i in 0..p.voices.len() {
+                            if p.voices[i].active && p.voices[i].sustained && !p.voices[i].held {
+                                p.voices[i].sustained = false
+                                ske_release_voice(mut p.voices[i], sr, p.spec.hammer_noise)
+                            }
+                        }
+                    }
+                }
+            }
+            .Touch { axis, to, .. } => {
+                match axis {
+                    .Bright => p.g_bright = to.raw()
+                    .Place => p.g_place = to.raw()
+                    _ => {}
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                let st = skb_fin(semitones, -24.0, 24.0, 0.0)
+                if note is .None { p.g_bend = st }
+                for i in 0..p.voices.len() {
+                    if !p.voices[i].active { continue }
+                    let hit = match note { .None => true, .Some(nr) => p.voices[i].note == nr }
+                    if hit { skb_ramp_set(mut p.voices[i].bend, st, over_ms, sr) }
+                }
+            }
+            .AllNotesOff => {
+                p.sustain_down = false
+                for i in 0..p.voices.len() {
+                    if p.voices[i].active {
+                        p.voices[i].held = false
+                        p.voices[i].sustained = false
+                        ske_release_voice(mut p.voices[i], sr, p.spec.hammer_noise)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut p: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let lo = ctx.lo
+        let hi = ctx.hi
+        let sr = p.rate.hz()
+        let inv_sr = 1.0 / sr
+        let dt = p.rate.dt_f32()
+        let nyq = 0.45 * p.rate.hz_f32()
+        let s = p.spec
+
+        if lo == 0 {
+            ske_update_lp(mut p, p.g_bright)
+            for v in mut p.voices {
+                if !v.active { continue }
+                let ratio = skb_semi_ratio(v.bend.cur)
+                if (ratio - v.last_ratio).abs() > 1.0e-5 || v.releasing != v.last_rel {
+                    for pk in 0..v.n_packs {
+                        skb_partial4_retune(mut v.packs[pk], inv_sr, nyq, ratio, v.releasing)
+                    }
+                    v.last_ratio = ratio
+                    v.last_rel = v.releasing
+                }
+            }
+        }
+
+        let drv = 1.0 + s.drive * 2.1
+        let inv_drv = 1.0 / (1.0 + s.drive * 1.05)
+        let bias = s.drive * 0.07
+        let bias0 = tanh7(bias)
+        let trem_d = clamp_f32(s.trem_depth + p.g_place * 0.25, 0.0, 0.65)
+        let trem_inc = s.trem_rate_hz * dt
+
+        for i in lo..hi {
+            let sl: f32 = 0.0
+            let sr_sum: f32 = 0.0
+            for v in mut p.voices {
+                if !v.active { continue }
+                let _ = skb_ramp_tick(mut v.bend)
+                let vs: f32 = 0.0
+                for pk in 0..v.n_packs {
+                    vs += skb_partial4_step(mut v.packs[pk])
+                }
+                if v.atk_env < 1.0 {
+                    v.atk_env = std.num.min(1.0, v.atk_env + v.atk_inc)
+                }
+                let tr: f32 = 0.0
+                if v.ham_env > 1.0e-5 || v.damp_env > 1.0e-5 {
+                    let wn = v.ham_bp.step(rng_bipolar(mut v.rng))
+                    tr += wn * (v.ham_env + v.damp_env)
+                    v.ham_env *= v.ham_dec
+                    v.damp_env *= v.damp_dec
+                }
+                if v.thump_env > 1.0e-5 {
+                    tr += fast_sin01(v.thump_ph) * v.thump_env
+                    v.thump_ph = wrap01(v.thump_ph + v.thump_hz * dt)
+                    v.thump_env *= v.thump_dec
+                }
+                let y = vs * v.atk_env + tr + v.steal_tail
+                v.steal_tail *= v.steal_dec
+                v.last_out = y
+                sl += y * v.pan_l
+                sr_sum += y * v.pan_r
+            }
+            let (bl, br) = skb_mode4_step(mut p.bridge, 0.5 * (sl + sr_sum))
+            let xl = p.pres_l.step(p.mid_l.step(p.dip_l.step(p.lo_l.step(p.hp_l.step(sl + bl * 0.72)))))
+            let xr = p.pres_r.step(p.mid_r.step(p.dip_r.step(p.lo_r.step(p.hp_r.step(sr_sum + br * 0.72)))))
+            let yl = if s.drive > 1.0e-3 { p.pre_dc_l.step((tanh7(xl * drv + bias) - bias0) * inv_drv) } else { xl }
+            let yr = if s.drive > 1.0e-3 { p.pre_dc_r.step((tanh7(xr * drv + bias) - bias0) * inv_drv) } else { xr }
+            let fl = p.lp_l.step(yl)
+            let fr = p.lp_r.step(yr)
+            let lfo = fast_sin01(p.trem_ph)
+            p.trem_ph = wrap01(p.trem_ph + trem_inc)
+            out.l[i] = fl * (1.0 - 0.5 * trem_d + 0.5 * trem_d * lfo)
+            out.r[i] = fr * (1.0 - 0.5 * trem_d - 0.5 * trem_d * lfo)
+        }
+
+        skb_room_process(mut p.room, ctx, mut out, s.dry, db_to_lin(s.gain_db))
+
+        if hi == QUANTUM {
+            for v in mut p.voices {
+                if !v.active { continue }
+                let e: f32 = 0.0
+                for pk in 0..v.n_packs {
+                    e += skb_partial4_energy_flush(mut v.packs[pk])
+                }
+                v.energy = e
+                v.ham_bp.flush()
+                v.ham_env = denorm_guard(v.ham_env)
+                v.thump_env = denorm_guard(v.thump_env)
+                v.damp_env = denorm_guard(v.damp_env)
+                v.steal_tail = denorm_guard(v.steal_tail)
+                if e < 1.0e-11 && v.ham_env < 1.0e-5 && v.damp_env < 1.0e-5 && v.steal_tail.abs() < 1.0e-5 {
+                    v.active = false
+                }
+            }
+            p.hp_l.flush(); p.hp_r.flush(); p.lo_l.flush(); p.lo_r.flush()
+            p.dip_l.flush(); p.dip_r.flush(); p.mid_l.flush(); p.mid_r.flush()
+            p.pres_l.flush(); p.pres_r.flush(); p.lp_l.flush(); p.lp_r.flush()
+            p.pre_dc_l.flush(); p.pre_dc_r.flush()
+            skb_mode4_flush(mut p.bridge)
+        }
+    }
+
+    fn tail_s(p: Self) -> f32 {
+        if p.spec.dry { 0.45 } else { 1.05 }
+    }
+}
