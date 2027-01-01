@@ -1,0 +1,658 @@
+/// Frequency-domain modulation and dynamic filtering: [[RingMod]], true single-sideband
+/// Hilbert IIR [[FreqShifter]] (6-stage-per-branch equiripple phase-difference network),
+/// and ZDF resonant [[AutoFilter]] driven by envelope follower (internal or external key) and LFO.
+namespace sounds
+
+priv const FFQ_HILBERT_STAGES: u64 = 6
+priv const FFQ_FS_MAX_DELAY_S: f64 = 0.52
+priv const FFQ_DEG_TO_TURN: f32 = 1.0 / 360.0
+
+/// Modulation mode for [[RingMod]].
+@derive(Copy, Eq, Show)
+pub enum RingMode {
+    /// Bipolar carrier multiplication (suppresses original input and carrier).
+    Ring
+    /// Unipolar amplitude modulation (retains input fundamental plus sidebands).
+    AmpMod
+}
+
+/// Carrier oscillator waveform for [[RingMod]].
+@derive(Copy, Eq, Show)
+pub enum CarrierShape {
+    Sine
+    Triangle
+    SoftSquare
+    /// Sine on L, cosine (+90 deg) on R for wide stereo modulation.
+    Quadrature
+}
+
+/// Configuration for [[RingMod]].
+@derive(Copy, Eq, Show)
+pub struct RingModSpec {
+    pub mode: RingMode = .Ring
+    pub shape: CarrierShape = .Sine
+    pub freq_hz: f32 = 220.0
+    pub lfo_hz: f32 = 0.0
+    pub lfo_depth_hz: f32 = 0.0
+    pub stereo_detune_hz: f32 = 0.0
+    /// Pre-modulator soft drive in `0..=1`.
+    pub drive: f32 = 0.0
+    pub tone_hz: f32 = 12000.0
+    pub mix: f32 = 1.0
+}
+
+/// Stereo ring and amplitude modulator with LFO FM, stereo detune, and soft drive.
+pub struct RingMod {
+    priv spec: RingModSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv ph_l: f64 = 0.0
+    priv ph_r: f64 = 0.0
+    priv lfo_ph: f64 = 0.0
+    priv tone_l: RatePole = RatePole.new()
+    priv tone_r: RatePole = RatePole.new()
+}
+
+priv fn ffq_ring_recalc(mut r: RingMod) {
+    let fc = clamp_f32(r.spec.tone_hz, 200.0, std.f32.max(r.rate.hz_f32() * 0.46, 200.0))
+    r.tone_l.set_lp(r.rate, fc)
+    r.tone_r.set_lp(r.rate, fc)
+}
+
+pub fn RingMod.new(spec: RingModSpec) -> RingMod {
+    let r = RingMod { spec }
+    ffq_ring_recalc(mut r)
+    r
+}
+
+pub fn RingMod.set_spec(mut r: RingMod, spec: RingModSpec) {
+    r.spec = spec
+    ffq_ring_recalc(mut r)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ffq_carrier(shape: CarrierShape, ph: f64, is_right: bool) -> f32 {
+    let p = if (shape is .Quadrature) && is_right {
+        let q = ph + 0.25
+        if q >= 1.0 { q - 1.0 } else { q }
+    } else { ph }
+    match shape {
+        .Sine => std.f64.sin(std.f64.TAU * p).to_f32()
+        .Quadrature => std.f64.sin(std.f64.TAU * p).to_f32()
+        .Triangle => {
+            let pf = p.to_f32()
+            if pf < 0.25 { 4.0 * pf }
+            else if pf < 0.75 { 2.0 - 4.0 * pf }
+            else { 4.0 * pf - 4.0 }
+        }
+        .SoftSquare => tanh7(3.2 * std.f64.sin(std.f64.TAU * p).to_f32())
+    }
+}
+
+impl Module for RingMod {
+    fn prepare(mut r: Self, spec: StreamSpec) {
+        r.rate = spec.rate
+        ffq_ring_recalc(mut r)
+        r.reset(spec.seed)
+    }
+
+    fn reset(mut r: Self, _seed: u64) {
+        r.ph_l = 0.0
+        r.ph_r = 0.0
+        r.lfo_ph = 0.0
+        r.tone_l.reset()
+        r.tone_r.reset()
+    }
+
+    fn describe(r: Self, mut rows: Vec<ParamDesc>) {
+        let s = r.spec
+        let mv = match s.mode { .Ring => 0.0, .AmpMod => 1.0 }
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 1.0, nominal: mv, scale: .Choice, role: .Mix, choices: "Ring|AmpMod" })
+        rows.push(ParamDesc { key: "freq_hz", label: "Freq", lo: 1.0, hi: 5000.0, nominal: s.freq_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lfo_hz", label: "LFO Rate", lo: 0.0, hi: 20.0, nominal: s.lfo_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lfo_depth_hz", label: "LFO Depth", lo: 0.0, hi: 1000.0, nominal: s.lfo_depth_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_detune_hz", label: "Detune", lo: -50.0, hi: 50.0, nominal: s.stereo_detune_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Tone", lo: 400.0, hi: 18000.0, nominal: s.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut r: Self, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = r.spec
+        s.mode = if v[0] < 0.5 { RingMode.Ring } else { RingMode.AmpMod }
+        s.freq_hz = v[1]; s.lfo_hz = v[2]; s.lfo_depth_hz = v[3]
+        s.stereo_detune_hz = v[4]; s.drive = v[5]; s.tone_hz = v[6]; s.mix = v[7]
+        r.set_spec(s)
+    }
+}
+
+impl Effect for RingMod {
+    @budget(max_heap_allocs: 0)
+    fn process(mut r: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 { r.tone_l.flush(); r.tone_r.flush() }
+        let s = r.spec
+        let dt = r.rate.dt()
+        let nyq = r.rate.hz_f32() * 0.45
+        let base_hz = clamp_f32(s.freq_hz, 0.0, nyq)
+        let lfo_inc = clamp_f32(s.lfo_hz, 0.0, 40.0).to_f64() * dt
+        let lfo_d = clamp_f32(s.lfo_depth_hz, 0.0, 2000.0)
+        let det = clamp_f32(s.stereo_detune_hz, -200.0, 200.0) * 0.5
+        let drv = clamp_f32(s.drive, 0.0, 1.0)
+        let drv_g = 1.0 + 4.0 * drv
+        let mix = clamp_f32(s.mix, 0.0, 1.0)
+        let dry_g = 1.0 - mix
+        let is_am = s.mode is .AmpMod
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let fm = if lfo_d > 0.0 { lfo_d * fast_sin01(r.lfo_ph.to_f32()) } else { 0.0 }
+            r.lfo_ph = fmd_advance(r.lfo_ph, lfo_inc)
+            let fl = clamp_f32(base_hz + fm - det, 0.0, nyq)
+            let fr = clamp_f32(base_hz + fm + det, 0.0, nyq)
+            let cl = ffq_carrier(s.shape, r.ph_l, false)
+            let cr = ffq_carrier(s.shape, r.ph_r, true)
+            r.ph_l = fmd_advance(r.ph_l, fl.to_f64() * dt)
+            r.ph_r = fmd_advance(r.ph_r, fr.to_f64() * dt)
+            let sl = if drv > 0.001 { tanh7(xl * drv_g) } else { xl }
+            let sr_in = if drv > 0.001 { tanh7(xr * drv_g) } else { xr }
+            let ml = if is_am { sl * (0.5 + 0.5 * cl) } else { sl * cl }
+            let mr = if is_am { sr_in * (0.5 + 0.5 * cr) } else { sr_in * cr }
+            let wl = r.tone_l.step_lp(ml)
+            let wr = r.tone_r.step_lp(mr)
+            io.l[i] = dry_g * xl + mix * wl
+            io.r[i] = dry_g * xr + mix * wr
+        }
+    }
+}
+
+/// Computes Jacobi `sc(u_frac * K(k'), k')` via descending AGM for `k_small = sqrt(1 - k'^2)`.
+/// Used once in `FreqShifter.prepare` to place exact equiripple Bedrosian Hilbert poles.
+priv fn ffq_ellip_sc(u_frac: f64, k_small: f64) -> f64 {
+    let a: [f64; 26] = [0.0; 26]
+    let g: [f64; 26] = [0.0; 26]
+    let c: [f64; 26] = [0.0; 26]
+    let ks = clamp_f64(k_small, 1.0e-7, 0.999)
+    a[0] = 1.0
+    g[0] = ks
+    c[0] = std.f64.sqrt(1.0 - ks * ks)
+    let n: u64 = 0
+    while c[n].abs() > 1.0e-15 && n < 24 {
+        a[n + 1] = 0.5 * (a[n] + g[n])
+        g[n + 1] = std.f64.sqrt(a[n] * g[n])
+        c[n + 1] = 0.5 * (a[n] - g[n])
+        n += 1
+    }
+    let kp = std.f64.PI / (2.0 * a[n])
+    let phi = std.f64.pow(2.0, n.to_f64()) * a[n] * (u_frac * kp)
+    let idx = n
+    while idx >= 1 {
+        let arg = clamp_f64((c[idx] / a[idx]) * std.f64.sin(phi), -1.0, 1.0)
+        let asn = std.f64.atan2(arg, std.f64.sqrt(std.f64.max(0.0, 1.0 - arg * arg)))
+        phi = 0.5 * (phi + asn)
+        idx -= 1
+    }
+    std.f64.tan(phi)
+}
+
+/// 6-stage-per-branch `f64` Hilbert 90-degree phase-difference network (single channel).
+priv struct FfqHilbert {
+    ca: [f64; 6] = [0.0; 6]
+    cb: [f64; 6] = [0.0; 6]
+    za: [f64; 6] = [0.0; 6]
+    zb: [f64; 6] = [0.0; 6]
+}
+
+priv fn ffq_hilbert_design(mut h: FfqHilbert, rate: SampleRate) {
+    let sr = rate.hz()
+    let f_lo = 35.0
+    let f_hi = std.f64.min(16000.0, 0.44 * sr)
+    let w_lo = std.f64.tan(std.f64.PI * f_lo / sr)
+    let w_hi = std.f64.tan(std.f64.PI * std.f64.max(f_hi, f_lo * 10.0) / sr)
+    let k_small = w_lo / w_hi
+    for m in 0..12 {
+        let u_frac = (2 * m + 1).to_f64() / 24.0
+        let wp = w_lo * ffq_ellip_sc(u_frac, k_small)
+        let coeff = clamp_f64((wp - 1.0) / (wp + 1.0), -0.999999, 0.999999)
+        if (m & 1) == 0 {
+            h.ca[m / 2] = coeff
+        } else {
+            h.cb[m / 2] = coeff
+        }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ffq_hilbert_reset(mut h: FfqHilbert) {
+    h.za = [0.0; 6]
+    h.zb = [0.0; 6]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ffq_hilbert_flush(mut h: FfqHilbert) {
+    for k in 0..FFQ_HILBERT_STAGES {
+        h.za[k] = cl_flush_f64(h.za[k])
+        h.zb[k] = cl_flush_f64(h.zb[k])
+    }
+}
+
+/// Returns `(in_phase, quad)` where `quad` lags `in_phase` by 90 degrees across ~35 Hz..16 kHz.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ffq_hilbert_step(mut h: FfqHilbert, x: f64) -> (f64, f64) {
+    let ya = x
+    let yb = x
+    for k in 0..FFQ_HILBERT_STAGES {
+        let aa = h.ca[k]
+        let oa = aa * ya + h.za[k]
+        h.za[k] = ya - aa * oa
+        ya = oa
+        let ab = h.cb[k]
+        let ob = ab * yb + h.zb[k]
+        h.zb[k] = yb - ab * ob
+        yb = ob
+    }
+    // Branch A lags branch B by pi/2: (B, A) = (cos, sin).
+    (yb, ya)
+}
+
+/// Configuration for [[FreqShifter]].
+@derive(Copy, Eq, Show)
+pub struct FreqShifterSpec {
+    /// Linear frequency shift in Hz (`-2000..=2000`).
+    pub shift_hz: f32 = 0.0
+    /// Stereo offset in Hz: L shifts by `shift - spread/2`, R by `shift + spread/2`.
+    pub stereo_spread_hz: f32 = 0.0
+    /// Soft-limited feedback in `-0.95..=0.95`.
+    pub feedback: f32 = 0.0
+    /// Optional feedback delay in ms (`0..=500`).
+    pub feedback_delay_ms: f32 = 0.0
+    /// Sideband balance: `-1.0` = down only, `0.0` = both, `+1.0` = up only.
+    pub sideband_mix: f32 = 1.0
+    pub mix: f32 = 1.0
+}
+
+/// Single-sideband Hilbert IIR frequency shifter (> 50 dB opposite-sideband rejection
+/// across 80 Hz..12 kHz at 44.1/48/96 kHz).
+pub struct FreqShifter {
+    priv spec: FreqShifterSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv hl: FfqHilbert = FfqHilbert {}
+    priv hr: FfqHilbert = FfqHilbert {}
+    priv dl: RateDelay = RateDelay.new()
+    priv dr: RateDelay = RateDelay.new()
+    priv fb_l: f32 = 0.0
+    priv fb_r: f32 = 0.0
+    priv ph_l: f64 = 0.0
+    priv ph_r: f64 = 0.0
+}
+
+pub fn FreqShifter.new(spec: FreqShifterSpec) -> FreqShifter {
+    let fs = FreqShifter { spec }
+    ffq_hilbert_design(mut fs.hl, fs.rate)
+    ffq_hilbert_design(mut fs.hr, fs.rate)
+    fs
+}
+
+pub fn FreqShifter.set_spec(mut fs: FreqShifter, spec: FreqShifterSpec) {
+    fs.spec = spec
+}
+
+impl Module for FreqShifter {
+    fn prepare(mut fs: Self, spec: StreamSpec) {
+        fs.rate = spec.rate
+        ffq_hilbert_design(mut fs.hl, fs.rate)
+        ffq_hilbert_design(mut fs.hr, fs.rate)
+        fs.dl.prepare(fs.rate, FFQ_FS_MAX_DELAY_S)
+        fs.dr.prepare(fs.rate, FFQ_FS_MAX_DELAY_S)
+        fs.reset(spec.seed)
+    }
+
+    fn reset(mut fs: Self, _seed: u64) {
+        ffq_hilbert_reset(mut fs.hl)
+        ffq_hilbert_reset(mut fs.hr)
+        fs.dl.reset(); fs.dr.reset()
+        fs.fb_l = 0.0; fs.fb_r = 0.0
+        fs.ph_l = 0.0; fs.ph_r = 0.0
+    }
+
+    fn describe(fs: Self, mut rows: Vec<ParamDesc>) {
+        let s = fs.spec
+        rows.push(ParamDesc { key: "shift_hz", label: "Shift", lo: -2000.0, hi: 2000.0, nominal: s.shift_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_spread_hz", label: "Spread", lo: -50.0, hi: 50.0, nominal: s.stereo_spread_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: -0.95, hi: 0.95, nominal: s.feedback, role: .Mix })
+        rows.push(ParamDesc { key: "feedback_delay_ms", label: "FB Delay", lo: 0.0, hi: 500.0, nominal: s.feedback_delay_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "sideband_mix", label: "Sideband", lo: -1.0, hi: 1.0, nominal: s.sideband_mix, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut fs: Self, v: [f32]) {
+        if v.len() < 6 { return }
+        fs.spec = FreqShifterSpec {
+            shift_hz: v[0], stereo_spread_hz: v[1], feedback: v[2],
+            feedback_delay_ms: v[3], sideband_mix: v[4], mix: v[5],
+        }
+    }
+}
+
+impl Effect for FreqShifter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut fs: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            ffq_hilbert_flush(mut fs.hl)
+            ffq_hilbert_flush(mut fs.hr)
+            fs.fb_l = cl_flush_f32(fs.fb_l)
+            fs.fb_r = cl_flush_f32(fs.fb_r)
+        }
+        let s = fs.spec
+        let dt = fs.rate.dt()
+        let sr = fs.rate.hz_f32()
+        let sh = clamp_f32(s.shift_hz, -2000.0, 2000.0)
+        let half_sp = 0.5 * clamp_f32(s.stereo_spread_hz, -500.0, 500.0)
+        let inc_l = (sh - half_sp).to_f64() * dt
+        let inc_r = (sh + half_sp).to_f64() * dt
+        let fb = clamp_f32(s.feedback, -0.95, 0.95)
+        let d_samp = clamp_f32(s.feedback_delay_ms, 0.0, 500.0) * sr * 0.001
+        let use_dly = d_samp >= 1.0
+        let sb = clamp_f32(s.sideband_mix, -1.0, 1.0)
+        let g_up = (0.5 * (1.0 + sb)).to_f64()
+        let g_dn = (0.5 * (1.0 - sb)).to_f64()
+        let mix = clamp_f32(s.mix, 0.0, 1.0)
+        let dry_g = 1.0 - mix
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let fbl = if use_dly { fs.dl.read_hermite(d_samp - 1.0) } else { fs.fb_l }
+            let fbr = if use_dly { fs.dr.read_hermite(d_samp - 1.0) } else { fs.fb_r }
+            let in_l = if fb.abs() > 1.0e-5 { tanh7(xl + fb * fbl) } else { xl }
+            let in_r = if fb.abs() > 1.0e-5 { tanh7(xr + fb * fbr) } else { xr }
+
+            let (il, ql) = ffq_hilbert_step(mut fs.hl, in_l.to_f64())
+            let (ir, qr) = ffq_hilbert_step(mut fs.hr, in_r.to_f64())
+            let (sn_l, cs_l) = std.f64.sin_cos(std.f64.TAU * fs.ph_l)
+            let (sn_r, cs_r) = std.f64.sin_cos(std.f64.TAU * fs.ph_r)
+            fs.ph_l = fmd_advance(fs.ph_l, inc_l)
+            fs.ph_r = fmd_advance(fs.ph_r, inc_r)
+
+            let up_l = il * cs_l - ql * sn_l
+            let dn_l = il * cs_l + ql * sn_l
+            let up_r = ir * cs_r - qr * sn_r
+            let dn_r = ir * cs_r + qr * sn_r
+            let wl = (g_up * up_l + g_dn * dn_l).to_f32()
+            let wr = (g_up * up_r + g_dn * dn_r).to_f32()
+            fs.fb_l = wl
+            fs.fb_r = wr
+            fs.dl.write(wl)
+            fs.dr.write(wr)
+            io.l[i] = dry_g * xl + mix * wl
+            io.r[i] = dry_g * xr + mix * wr
+        }
+    }
+
+    fn tail_s(fs: Self) -> f32 {
+        let fb = clamp_f32(fs.spec.feedback.abs(), 0.0, 0.95)
+        let d_s = clamp_f32(fs.spec.feedback_delay_ms, 0.0, 500.0) * 0.001 + 0.01
+        if fb < 0.01 { 0.01 } else { d_s * (1.0 + 6.9 / std.f32.max(-std.f32.ln(fb), 0.05)) }
+    }
+}
+
+/// Filter response mode for [[AutoFilter]].
+@derive(Copy, Eq, Show)
+pub enum FilterMode {
+    LowPass
+    BandPass
+    HighPass
+    Notch
+    Peak
+    /// 24 dB/oct cascaded dual-SVF resonant lowpass.
+    Ladder24
+}
+
+/// Configuration for [[AutoFilter]].
+@derive(Copy, Eq, Show)
+pub struct AutoFilterSpec {
+    pub mode: FilterMode = .LowPass
+    pub cutoff_hz: f32 = 600.0
+    /// Resonance in `0..=1`.
+    pub resonance: f32 = 0.5
+    /// Pre-filter soft drive in `0..=1`.
+    pub drive: f32 = 0.1
+    /// Bipolar envelope modulation depth in `-1..=1` (maps to `+-4` octaves).
+    pub env_amount: f32 = 0.6
+    pub attack_ms: f32 = 5.0
+    pub release_ms: f32 = 120.0
+    /// Envelope detector input gain multiplier (`0.1..=8.0`).
+    pub sensitivity: f32 = 1.5
+    pub key: KeySource = .Internal
+    pub lfo_shape: LfoShape = .Sine
+    pub lfo_hz: f32 = 0.5
+    /// LFO cutoff modulation depth in `0..=1` (maps to `0..=3` octaves).
+    pub lfo_amount: f32 = 0.0
+    pub stereo_phase_deg: f32 = 0.0
+    pub mix: f32 = 1.0
+}
+
+pub fn AutoFilterSpec.auto_wah() -> AutoFilterSpec {
+    AutoFilterSpec {
+        mode: .BandPass, cutoff_hz: 420.0, resonance: 0.72, drive: 0.2,
+        env_amount: 0.65, attack_ms: 4.0, release_ms: 95.0, sensitivity: 2.2,
+        key: .Internal, lfo_shape: .Sine, lfo_hz: 0.0, lfo_amount: 0.0,
+        stereo_phase_deg: 0.0, mix: 1.0,
+    }
+}
+
+pub fn AutoFilterSpec.touch_wah_bass() -> AutoFilterSpec {
+    AutoFilterSpec {
+        mode: .LowPass, cutoff_hz: 180.0, resonance: 0.68, drive: 0.25,
+        env_amount: 0.72, attack_ms: 6.0, release_ms: 140.0, sensitivity: 2.0,
+        key: .Internal, lfo_shape: .Sine, lfo_hz: 0.0, lfo_amount: 0.0,
+        stereo_phase_deg: 0.0, mix: 0.9,
+    }
+}
+
+pub fn AutoFilterSpec.slow_sweep() -> AutoFilterSpec {
+    AutoFilterSpec {
+        mode: .Ladder24, cutoff_hz: 900.0, resonance: 0.55, drive: 0.15,
+        env_amount: 0.0, attack_ms: 10.0, release_ms: 150.0, sensitivity: 1.0,
+        key: .Internal, lfo_shape: .Sine, lfo_hz: 0.18, lfo_amount: 0.65,
+        stereo_phase_deg: 90.0, mix: 1.0,
+    }
+}
+
+pub fn AutoFilterSpec.dub_filter() -> AutoFilterSpec {
+    AutoFilterSpec {
+        mode: .Ladder24, cutoff_hz: 520.0, resonance: 0.78, drive: 0.45,
+        env_amount: 0.45, attack_ms: 12.0, release_ms: 260.0, sensitivity: 1.8,
+        key: .Internal, lfo_shape: .Triangle, lfo_hz: 0.35, lfo_amount: 0.30,
+        stereo_phase_deg: 45.0, mix: 1.0,
+    }
+}
+
+pub fn AutoFilterSpec.sidechain_pump() -> AutoFilterSpec {
+    AutoFilterSpec {
+        mode: .LowPass, cutoff_hz: 2400.0, resonance: 0.42, drive: 0.1,
+        env_amount: -0.75, attack_ms: 3.0, release_ms: 180.0, sensitivity: 2.0,
+        key: .External, lfo_shape: .Sine, lfo_hz: 0.0, lfo_amount: 0.0,
+        stereo_phase_deg: 0.0, mix: 1.0,
+    }
+}
+
+/// Zero-delay-feedback resonant stereo SVF driven by envelope follower and LFO.
+pub struct AutoFilter {
+    priv spec: AutoFilterSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv s1_l: RateSvf = RateSvf.new()
+    priv s1_r: RateSvf = RateSvf.new()
+    priv s2_l: RateSvf = RateSvf.new()
+    priv s2_r: RateSvf = RateSvf.new()
+    priv env: f32 = 0.0
+    priv att_a: f32 = 0.01
+    priv rel_a: f32 = 0.001
+    priv ph: f64 = 0.0
+    priv rng: u64 = 1
+    priv sh_val: f32 = 0.0
+}
+
+priv fn ffq_af_recalc(mut f: AutoFilter) {
+    f.att_a = f.rate.smooth_alpha(clamp_f32(f.spec.attack_ms, 0.2, 500.0), 1)
+    f.rel_a = f.rate.smooth_alpha(clamp_f32(f.spec.release_ms, 2.0, 2000.0), 1)
+}
+
+pub fn AutoFilter.new(spec: AutoFilterSpec) -> AutoFilter {
+    let f = AutoFilter { spec }
+    ffq_af_recalc(mut f)
+    f
+}
+
+pub fn AutoFilter.set_spec(mut f: AutoFilter, spec: AutoFilterSpec) {
+    f.spec = spec
+    ffq_af_recalc(mut f)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ffq_af_step_ch(
+    mode: FilterMode, rate: SampleRate, fc: f32, q: f32,
+    mut s1: RateSvf, mut s2: RateSvf, x: f32,
+) -> f32 {
+    if mode is .Ladder24 {
+        let q1 = 0.54 + 0.35 * q
+        let q2 = 0.70 + 0.85 * q
+        s1.set(rate, fc, q1)
+        s2.set(rate, fc, q2)
+        let mid = tanh7(s1.step_lp(x))
+        return s2.step_lp(mid)
+    }
+    s1.set(rate, fc, q)
+    let (lp, bp, hp) = s1.step(x)
+    match mode {
+        .LowPass => lp
+        .BandPass => bp
+        .HighPass => hp
+        .Notch => lp + hp
+        .Peak => lp - hp
+        .Ladder24 => lp
+    }
+}
+
+impl Module for AutoFilter {
+    fn prepare(mut f: Self, spec: StreamSpec) {
+        f.rate = spec.rate
+        ffq_af_recalc(mut f)
+        f.reset(spec.seed)
+    }
+
+    fn reset(mut f: Self, seed: u64) {
+        f.s1_l.reset(); f.s1_r.reset()
+        f.s2_l.reset(); f.s2_r.reset()
+        f.env = 0.0
+        f.ph = 0.0
+        f.rng = seed ^ 0x2C9A_44B1_8F03_771Du64
+        f.sh_val = rng_bipolar(mut f.rng)
+    }
+
+    fn describe(f: Self, mut rows: Vec<ParamDesc>) {
+        let s = f.spec
+        let mv = match s.mode {
+            .LowPass => 0.0, .BandPass => 1.0, .HighPass => 2.0,
+            .Notch => 3.0, .Peak => 4.0, .Ladder24 => 5.0,
+        }
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 5.0, nominal: mv, scale: .Choice, role: .Mix, choices: "LP|BP|HP|Notch|Peak|Ladder24" })
+        rows.push(ParamDesc { key: "cutoff_hz", label: "Cutoff", lo: 30.0, hi: 16000.0, nominal: s.cutoff_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "resonance", label: "Resonance", lo: 0.0, hi: 1.0, nominal: s.resonance, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "env_amount", label: "Env Amt", lo: -1.0, hi: 1.0, nominal: s.env_amount, role: .Mix })
+        rows.push(ParamDesc { key: "lfo_hz", label: "LFO Rate", lo: 0.0, hi: 20.0, nominal: s.lfo_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "lfo_amount", label: "LFO Amt", lo: 0.0, hi: 1.0, nominal: s.lfo_amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut f: Self, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = f.spec
+        s.mode = if v[0] < 0.5 { FilterMode.LowPass }
+            else if v[0] < 1.5 { FilterMode.BandPass }
+            else if v[0] < 2.5 { FilterMode.HighPass }
+            else if v[0] < 3.5 { FilterMode.Notch }
+            else if v[0] < 4.5 { FilterMode.Peak }
+            else { FilterMode.Ladder24 }
+        s.cutoff_hz = v[1]; s.resonance = v[2]; s.env_amount = v[3]
+        s.lfo_hz = v[4]; s.lfo_amount = v[5]; s.drive = v[6]; s.mix = v[7]
+        f.set_spec(s)
+    }
+}
+
+impl Effect for AutoFilter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut f: Self, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            f.s1_l.flush(); f.s1_r.flush()
+            f.s2_l.flush(); f.s2_r.flush()
+            f.env = cl_flush_f32(f.env)
+        }
+        let s = f.spec
+        let nyq = std.f32.max(f.rate.hz_f32() * 0.44, 100.0)
+        let base_fc = clamp_f32(s.cutoff_hz, 25.0, nyq)
+        let res = clamp_f32(s.resonance, 0.0, 1.0)
+        let q = 0.55 + res * res * 11.5
+        let drv = clamp_f32(s.drive, 0.0, 1.0)
+        let drv_g = 1.0 + 3.5 * drv
+        let env_oct = clamp_f32(s.env_amount, -1.0, 1.0) * 4.0
+        let sens = clamp_f32(s.sensitivity, 0.1, 8.0)
+        let lfo_oct = clamp_f32(s.lfo_amount, 0.0, 1.0) * 3.0
+        let lfo_inc = clamp_f32(s.lfo_hz, 0.0, 25.0).to_f64() * f.rate.dt()
+        let r_off = clamp_f32(s.stereo_phase_deg, -360.0, 360.0) * FFQ_DEG_TO_TURN
+        let ext = s.key is .External
+        let mix = clamp_f32(s.mix, 0.0, 1.0)
+        let dry_g = 1.0 - mix
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let kl = if ext { fmd_safe(key.l[i]) } else { xl }
+            let kr = if ext { fmd_safe(key.r[i]) } else { xr }
+            let det = clamp_f32(std.f32.max(kl.abs(), kr.abs()) * sens, 0.0, 1.5)
+            let a = if det > f.env { f.att_a } else { f.rel_a }
+            f.env += a * (det - f.env)
+
+            let cur = f.ph
+            let nxt = cur + lfo_inc
+            if nxt >= 1.0 {
+                f.ph = nxt - std.f64.floor(nxt)
+                f.sh_val = rng_bipolar(mut f.rng)
+            } else {
+                f.ph = nxt
+            }
+            let ml = if lfo_oct > 0.0 { lfo_oct * fmd_lfo_eval(s.lfo_shape, cur.to_f32(), f.sh_val) } else { 0.0 }
+            let mr = if lfo_oct > 0.0 { lfo_oct * fmd_lfo_eval(s.lfo_shape, cur.to_f32() + r_off, f.sh_val) } else { 0.0 }
+            let e_oct = env_oct * clamp_f32(f.env, 0.0, 1.0)
+            let fc_l = clamp_f32(base_fc * fast_exp2(e_oct + ml), 25.0, nyq)
+            let fc_r = clamp_f32(base_fc * fast_exp2(e_oct + mr), 25.0, nyq)
+
+            let dl = if drv > 0.001 { tanh7(xl * drv_g) } else { xl }
+            let dr = if drv > 0.001 { tanh7(xr * drv_g) } else { xr }
+            let wl = tanh7(ffq_af_step_ch(s.mode, f.rate, fc_l, q, mut f.s1_l, mut f.s2_l, dl) * 0.5) * 2.0
+            let wr = tanh7(ffq_af_step_ch(s.mode, f.rate, fc_r, q, mut f.s1_r, mut f.s2_r, dr) * 0.5) * 2.0
+            io.l[i] = dry_g * xl + mix * wl
+            io.r[i] = dry_g * xr + mix * wr
+        }
+    }
+
+    fn tail_s(f: Self) -> f32 {
+        let r = clamp_f32(f.spec.resonance, 0.0, 1.0)
+        0.01 + 0.12 * r * r
+    }
+}
