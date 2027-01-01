@@ -1,0 +1,370 @@
+/// Unit, rate-invariance (44.1/48/96 kHz), zero-allocation, sub-block bit-identity
+/// (7/19/13/25 vs 64), reset determinism, dry-vs-wet tail stripping, palm-mute and touch lanes,
+/// dynamic range, tuning, live `set_spec` / `NaN` / extreme MIDI safety, and catalog-adapter tests
+/// for the 8 standalone `pkg/sounds/synth/luthier/` guitars.
+namespace sounds
+
+priv const LTHT_IDS: [str; 8] = [
+    "flamenco_guitar", "parlor_guitar", "manouche_guitar",
+    "twelve_string_electric", "soapbar_guitar", "octave_bass_guitar",
+    "surf_trem_guitar", "doom_fuzz_guitar",
+]
+priv const LTHT_KEYS: [u8; 8] = [60u8, 60u8, 60u8, 60u8, 60u8, 48u8, 60u8, 56u8]
+
+/// Returns `(peak, rms, abs_dc, stereo_corr)` while asserting every sample is finite.
+priv fn ltht_stats(buf: AudioBuffer) -> (f32, f32, f32, f32) {
+    let nf = buf.frames()
+    if nf == 0 { return (0.0, 0.0, 0.0, 1.0) }
+    let pk: f32 = 0.0
+    let sq_l: f64 = 0.0
+    let sq_r: f64 = 0.0
+    let dot: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..nf {
+        let l = buf.samples[i * 2]
+        let r = buf.samples[i * 2 + 1]
+        assert std.f32.is_finite(l)
+        assert std.f32.is_finite(r)
+        let al = l.abs(); let ar = r.abs()
+        if al > pk { pk = al }
+        if ar > pk { pk = ar }
+        let dl = l.to_f64(); let dr = r.to_f64()
+        sq_l += dl * dl; sq_r += dr * dr; dot += dl * dr
+        sum += dl + dr
+    }
+    let n2 = (nf * 2).to_f64()
+    let rms = std.f64.sqrt((sq_l + sq_r) / n2).to_f32()
+    let dc = (sum / n2).abs().to_f32()
+    let den = std.f64.sqrt(sq_l * sq_r)
+    let corr = if den < 1.0e-18 { 1.0 } else { (dot / den).to_f32() }
+    (pk, rms, dc, corr)
+}
+
+priv fn ltht_rms_range(buf: AudioBuffer, f0: u64, f1: u64) -> f32 {
+    let nf = buf.frames()
+    let lo = std.num.min(f0, nf)
+    let hi = std.num.min(f1, nf)
+    if lo >= hi { return 0.0 }
+    let sq: f64 = 0.0
+    for i in lo..hi {
+        let l = buf.samples[i * 2].to_f64()
+        let r = buf.samples[i * 2 + 1].to_f64()
+        sq += 0.5 * (l * l + r * r)
+    }
+    std.f64.sqrt(sq / (hi - lo).to_f64()).to_f32()
+}
+
+priv fn ltht_centroid(buf: AudioBuffer, start: u64, n: u64) -> f32 {
+    let plan = FftPlan.new(n)
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let nf = buf.frames()
+    for i in 0..n {
+        let idx = start + i
+        let s = if idx < nf { 0.5 * (buf.samples[idx * 2] + buf.samples[idx * 2 + 1]) } else { 0.0 }
+        re[i] = s * plan.win[i]
+    }
+    plan.exec(mut re, mut im)
+    let sr = buf.sample_rate.to_f64()
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for k in 1..(n / 2) {
+        let mag = std.f64.sqrt((re[k] * re[k] + im[k] * im[k]).to_f64())
+        num += k.to_f64() * sr / n.to_f64() * mag
+        den += mag
+    }
+    if den < 1.0e-12 { 0.0 } else { (num / den).to_f32() }
+}
+
+priv fn ltht_render_ok(id: str, tl: Timeline, dur_s: f64, spec: CatalogRenderSpec, cents: f64) -> AudioBuffer {
+    render_luthier(id, tl, dur_s, spec, cents) catch {
+        SoundError { .. } => { assert false; AudioBuffer.silent(48000u32, 0) }
+    }
+}
+
+priv fn ltht_check_module<M: Module>(mut m: M, expected_min: u64) {
+    let rows: Vec<ParamDesc> = []
+    m.describe(mut rows)
+    assert rows.len() >= expected_min
+    let vals: Vec<f32> = []
+    for r in rows { vals.push(r.nominal) }
+    m.configure(vals.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ltht_zero_alloc_step<P: Playable>(mut p: P, key: u8) -> f32 {
+    let nr = NoteRef { key, channel: 0u8 }
+    p.send(.NoteOn { note: nr, vel: Norm.of(0.82) }, 0u64)
+    let blk = StereoBlock {}
+    p.run(ProcessContext { frame: 0u64, lo: 0, hi: QUANTUM, bpm: 120.0 }, mut blk)
+    p.send(.NoteOff { note: nr, vel: Norm.of(0.5) }, QUANTUM)
+    p.run(ProcessContext { frame: QUANTUM, lo: 0, hi: QUANTUM, bpm: 120.0 }, mut blk)
+    blk.l[0] + blk.r[0]
+}
+
+priv fn ltht_check_split_and_reset<P: Playable>(mut a: P, mut b: P, key: u8, rate: SampleRate) {
+    let sp = StreamSpec { rate, taps: .Off, seed: 42u64, trace_s: 0.0 }
+    a.prepare(sp); b.prepare(sp)
+    let nr = NoteRef { key, channel: 0u8 }
+    a.send(.NoteOn { note: nr, vel: Norm.of(0.82) }, 0u64)
+    b.send(.NoteOn { note: nr, vel: Norm.of(0.82) }, 0u64)
+    // 7 + 19 + 13 + 25 = 64
+    let spans: [u64; 5] = [0u64, 7u64, 26u64, 39u64, 64u64]
+    let ba = StereoBlock {}
+    let bb = StereoBlock {}
+    let first_l: Vec<f32> = Vec.with_capacity(12 * QUANTUM)
+    let first_r: Vec<f32> = Vec.with_capacity(12 * QUANTUM)
+    for q in 0..12u64 {
+        let frame = q * QUANTUM
+        if q == 7u64 {
+            a.send(.NoteOff { note: nr, vel: Norm.of(0.5) }, frame)
+            b.send(.NoteOff { note: nr, vel: Norm.of(0.5) }, frame)
+        }
+        ba.clear(); bb.clear()
+        a.run(ProcessContext { frame, lo: 0, hi: QUANTUM, bpm: 120.0 }, mut ba)
+        for s in 0..4 {
+            b.run(ProcessContext { frame, lo: spans[s], hi: spans[s + 1], bpm: 120.0 }, mut bb)
+        }
+        for i in 0..QUANTUM {
+            assert ba.l[i].to_bits() == bb.l[i].to_bits()
+            assert ba.r[i].to_bits() == bb.r[i].to_bits()
+            first_l.push(ba.l[i])
+            first_r.push(ba.r[i])
+        }
+    }
+    // Reset determinism with the same seed.
+    a.reset(42u64)
+    a.send(.NoteOn { note: nr, vel: Norm.of(0.82) }, 0u64)
+    for q in 0..12u64 {
+        let frame = q * QUANTUM
+        if q == 7u64 {
+            a.send(.NoteOff { note: nr, vel: Norm.of(0.5) }, frame)
+        }
+        ba.clear()
+        a.run(ProcessContext { frame, lo: 0, hi: QUANTUM, bpm: 120.0 }, mut ba)
+        for i in 0..QUANTUM {
+            let idx = q * QUANTUM + i
+            assert ba.l[i].to_bits() == first_l[idx].to_bits()
+            assert ba.r[i].to_bits() == first_r[idx].to_bits()
+        }
+    }
+}
+
+priv fn ltht_max_diff(a: AudioBuffer, b: AudioBuffer) -> f32 {
+    let n = std.num.min(a.samples.len(), b.samples.len())
+    let md: f32 = 0.0
+    for i in 0..n {
+        let d = (a.samples[i] - b.samples[i]).abs()
+        if d > md { md = d }
+    }
+    md
+}
+
+test "luthier: catalog adapter, spec Copy <= 64B, no ID overlap, and Module" {
+    assert std.mem.size_of<LuthierAcousticSpec>() <= 64
+    assert std.mem.size_of<LuthierElectricSpec>() <= 64
+    let entries = luthier_catalog_entries()
+    assert entries.len() == 8
+    let existing = all_instrument_entries()
+    for i in 0..8 {
+        let id = LTHT_IDS[i]
+        assert entries[i].id == id
+        assert catalog_is_luthier(id)
+        assert !catalog_is_guitar_family(id)
+        assert luthier_param_descs(id).len() == 8
+        for e in existing { assert e.id != id }
+    }
+    assert !catalog_is_luthier("nylon_guitar")
+    assert !catalog_is_luthier("single_coil_clean")
+    assert !catalog_is_luthier("bogus")
+    assert luthier_param_descs("bogus").is_empty()
+
+    let failed = try {
+        let _ = render_luthier("bogus", Timeline.new(), 0.2, CatalogRenderSpec { rate: SampleRate.studio() }, 0.0)?
+        false
+    } catch {
+        SoundError { .. } => true
+    }
+    assert failed
+
+    let empty = ltht_render_ok("flamenco_guitar", Timeline.new(), 0.0, CatalogRenderSpec { rate: SampleRate.studio() }, 0.0)
+    assert empty.frames() == 0
+
+    let ac = LuthierAcoustic.new(LuthierAcousticSpec.for_kind(.Flamenco, false))
+    assert ac.spec().kind is .Flamenco
+    ltht_check_module(mut ac, 8)
+    let el = LuthierElectric.new(LuthierElectricSpec.for_kind(.Soapbar, false))
+    assert el.spec().kind is .Soapbar
+    ltht_check_module(mut el, 8)
+
+    // dry + mono_seat produces identical L and R samples.
+    let tl = Timeline.new(); tl.note(0.01, 0.20, 60u8, 0.78)
+    let mb = ltht_render_ok("parlor_guitar", tl, 0.30, CatalogRenderSpec { rate: SampleRate.studio(), dry: true, mono_seat: true }, 0.0)
+    for i in 0..mb.frames() {
+        assert mb.samples[i * 2].to_bits() == mb.samples[i * 2 + 1].to_bits()
+    }
+}
+
+test "luthier: all 8 across 44.1 / 48 / 96 kHz QA, DC, peak, and stereo correlation" {
+    let rates: [u32; 3] = [44100u32, 48000u32, 96000u32]
+    for ri in 0..3 {
+        let rate = SampleRate.from_hz(rates[ri]) catch {
+            RateError { .. } => { assert false; SampleRate.studio() }
+        }
+        let sp = CatalogRenderSpec { rate, seed: 2027u64 }
+        for i in 0..8 {
+            let tl = Timeline.new()
+            tl.note(0.02, 0.28, LTHT_KEYS[i], 0.82)
+            let buf = ltht_render_ok(LTHT_IDS[i], tl, 0.45, sp, 0.0)
+            let (pk, rms, dc, corr) = ltht_stats(buf)
+            assert rms > 0.005
+            assert pk <= 0.80
+            assert dc <= 0.0005
+            assert corr >= 0.50
+        }
+    }
+}
+
+test "luthier: sub-block 7/19/13/25 vs 64 bit-identity and reset determinism" {
+    let r = SampleRate.studio()
+    let ak: [LuthierAcousticKind; 3] = [.Flamenco, .Parlor, .Manouche]
+    for i in 0..3 {
+        let a = LuthierAcoustic.new(LuthierAcousticSpec.for_kind(ak[i], false))
+        let b = LuthierAcoustic.new(LuthierAcousticSpec.for_kind(ak[i], false))
+        ltht_check_split_and_reset(mut a, mut b, 60u8, r)
+    }
+    let ek: [LuthierElectricKind; 5] = [.TwelveStringElectric, .Soapbar, .OctaveBass, .SurfTrem, .DoomFuzz]
+    let ekeys: [u8; 5] = [52u8, 60u8, 40u8, 60u8, 48u8]
+    for i in 0..5 {
+        let a = LuthierElectric.new(LuthierElectricSpec.for_kind(ek[i], false))
+        let b = LuthierElectric.new(LuthierElectricSpec.for_kind(ek[i], false))
+        ltht_check_split_and_reset(mut a, mut b, ekeys[i], r)
+    }
+}
+
+test "luthier: dry=true strips room and spring tails across all 8" {
+    let r = SampleRate.studio()
+    let sp_wet = CatalogRenderSpec { rate: r, seed: 77u64, dry: false }
+    let sp_dry = CatalogRenderSpec { rate: r, seed: 77u64, dry: true }
+    let f0 = r.frames(0.45)
+    let f1 = r.frames(0.95)
+    for i in 0..8 {
+        let tl = Timeline.new()
+        tl.note(0.02, 0.14, LTHT_KEYS[i], 0.86)
+        let bw = ltht_render_ok(LTHT_IDS[i], tl, 1.0, sp_wet, 0.0)
+        let tl2 = Timeline.new()
+        tl2.note(0.02, 0.14, LTHT_KEYS[i], 0.86)
+        let bd = ltht_render_ok(LTHT_IDS[i], tl2, 1.0, sp_dry, 0.0)
+        let rw = ltht_rms_range(bw, f0, f1)
+        let rd = ltht_rms_range(bd, f0, f1)
+        assert rw > rd * 1.15
+    }
+}
+
+test "luthier: dynamic range >= 6 dB and tuning accuracy within 10 cents" {
+    let r = SampleRate.studio()
+    let sp = CatalogRenderSpec { rate: r, seed: 20261226u64 }
+    for i in 0..8 {
+        let k = LTHT_KEYS[i]
+        let tl_pp = Timeline.new(); tl_pp.note(0.02, 0.70, k, 0.22)
+        let tl_mf = Timeline.new(); tl_mf.note(0.02, 0.70, k, 0.58)
+        let tl_ff = Timeline.new(); tl_ff.note(0.02, 0.70, k, 0.92)
+        let b_pp = ltht_render_ok(LTHT_IDS[i], tl_pp, 1.0, sp, 0.0)
+        let b_mf = ltht_render_ok(LTHT_IDS[i], tl_mf, 1.0, sp, 0.0)
+        let b_ff = ltht_render_ok(LTHT_IDS[i], tl_ff, 1.0, sp, 0.0)
+        let (_, r_pp, _, _) = ltht_stats(b_pp)
+        let (_, r_ff, _, _) = ltht_stats(b_ff)
+        let dyn_db = 20.0 * std.f64.log10((r_ff / std.num.max(r_pp, 1.0e-9)).to_f64()).to_f32()
+        assert dyn_db >= 6.0
+
+        let mono = voice_mono_input(b_mf)
+        let tr = track_pitch(mono.view_of(), r, PitchSpec { min_hz: 30.0, max_hz: 2400.0, hop_ms: 5.0, voiced_max: 0.45 })
+        let f0 = tr.median_hz()
+        assert f0 > 1.0
+        let cents = (hz_to_midi(f0) - k.to_f32()) * 100.0
+        assert cents.abs() <= 10.0
+    }
+    // Verify cents offset shifts pitch cleanly.
+    let tl0 = Timeline.new(); tl0.note(0.02, 0.40, 60u8, 0.72)
+    let tl1 = Timeline.new(); tl1.note(0.02, 0.40, 60u8, 0.72)
+    let b0 = ltht_render_ok("soapbar_guitar", tl0, 0.55, sp, 0.0)
+    let b1 = ltht_render_ok("soapbar_guitar", tl1, 0.55, sp, 35.0)
+    assert ltht_max_diff(b0, b1) > 0.01
+}
+
+test "luthier: Touch.Pressure palm mute, Bright strangle, and SurfTrem Speed/Place" {
+    let r = SampleRate.studio()
+    let sp = CatalogRenderSpec { rate: r, seed: 99u64, dry: true }
+    let f0 = r.frames(0.16)
+    let f1 = r.frames(0.45)
+    for i in 0..8 {
+        let k = LTHT_KEYS[i]
+        let tlo = Timeline.new(); tlo.note(0.01, 0.45, k, 0.82)
+        let tlm = Timeline.new(); tlm.touch_all(.Pressure, 0.0, 0.0, 0.88); tlm.note(0.01, 0.45, k, 0.82)
+        let bo = ltht_render_ok(LTHT_IDS[i], tlo, 0.50, sp, 0.0)
+        let bm = ltht_render_ok(LTHT_IDS[i], tlm, 0.50, sp, 0.0)
+        let ro = ltht_rms_range(bo, f0, f1)
+        let rm = ltht_rms_range(bm, f0, f1)
+        assert rm < ro * 0.75
+    }
+    // Octave bass strangle / Bright lifts spectral centroid.
+    let tld = Timeline.new(); tld.touch_all(.Bright, 0.0, 0.0, 0.10); tld.note(0.02, 0.35, 40u8, 0.82)
+    let tlb = Timeline.new(); tlb.touch_all(.Bright, 0.0, 0.0, 0.95); tlb.note(0.02, 0.35, 40u8, 0.82)
+    let bd = ltht_render_ok("octave_bass_guitar", tld, 0.42, sp, 0.0)
+    let bb = ltht_render_ok("octave_bass_guitar", tlb, 0.42, sp, 0.0)
+    assert ltht_centroid(bb, r.frames(0.03), 4096) > ltht_centroid(bd, r.frames(0.03), 4096) * 1.15
+
+    // SurfTrem Speed/Place modulates harmonic tremolo output.
+    let tls = Timeline.new(); tls.touch_all(.Speed, 0.0, 0.0, 0.10); tls.note(0.02, 0.40, 60u8, 0.80)
+    let tlf = Timeline.new(); tlf.touch_all(.Speed, 0.0, 0.0, 0.95); tlf.touch_all(.Place, 0.0, 0.0, 0.70); tlf.note(0.02, 0.40, 60u8, 0.80)
+    let bs = ltht_render_ok("surf_trem_guitar", tls, 0.45, sp, 0.0)
+    let bf = ltht_render_ok("surf_trem_guitar", tlf, 0.45, sp, 0.0)
+    assert ltht_max_diff(bs, bf) > 0.01
+}
+
+test "luthier: zero-alloc, live set_spec, NaN/extreme MIDI, golpe, and 12-string octave pair" {
+    let r = SampleRate.studio()
+    let ssp = StreamSpec { rate: r, taps: .Off, seed: 11u64, trace_s: 0.0 }
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+
+    let ac = LuthierAcoustic.new(LuthierAcousticSpec.for_kind(.Flamenco, false))
+    Playable.prepare(mut ac, ssp)
+    let s0 = ltht_zero_alloc_step(mut ac, 0u8)
+    assert std.f32.is_finite(s0)
+    ac.set_spec(LuthierAcousticSpec { kind: .Flamenco, body_mix: nan, bright: inf, gain_db: nan })
+    ac.set_pitch(nan.to_f64())
+    let s1 = ltht_zero_alloc_step(mut ac, 127u8)
+    assert std.f32.is_finite(s1)
+
+    let el = LuthierElectric.new(LuthierElectricSpec.for_kind(.DoomFuzz, false))
+    Playable.prepare(mut el, ssp)
+    let s2 = ltht_zero_alloc_step(mut el, 0u8)
+    assert std.f32.is_finite(s2)
+    el.set_spec(LuthierElectricSpec { kind: .DoomFuzz, gain: nan, tone: inf, gain_db: -inf })
+    el.set_pitch(inf.to_f64())
+    let s3 = ltht_zero_alloc_step(mut el, 127u8)
+    assert std.f32.is_finite(s3)
+
+    // Flamenco golpe fires on vel >= 0.94 when golpe > 0.
+    let g_on = LuthierAcousticSpec.for_kind(.Flamenco, true)
+    let g_off = g_on; g_off.golpe = 0.0
+    let tlg = Timeline.new(); tlg.note(0.01, 0.18, 52u8, 0.98)
+    let tlg2 = Timeline.new(); tlg2.note(0.01, 0.18, 52u8, 0.98)
+    let st_on = Stream.open(LuthierAcoustic.new(g_on), ssp) catch { RateError { .. } => { assert false; return } }
+    let st_off = Stream.open(LuthierAcoustic.new(g_off), ssp) catch { RateError { .. } => { assert false; return } }
+    let bo = st_on.bounce(tlg, 0.22).audio
+    let bf = st_off.bounce(tlg2, 0.22).audio
+    assert ltht_max_diff(bo, bf) > 0.005
+
+    // Twelve-string electric companion octave course lifts brightness on low A2 (45).
+    let tw_on = LuthierElectricSpec.for_kind(.TwelveStringElectric, true)
+    let tw_off = tw_on; tw_off.character = 0.0
+    let tlt1 = Timeline.new(); tlt1.note(0.01, 0.30, 45u8, 0.82)
+    let tlt2 = Timeline.new(); tlt2.note(0.01, 0.30, 45u8, 0.82)
+    let st1 = Stream.open(LuthierElectric.new(tw_on), ssp) catch { RateError { .. } => { assert false; return } }
+    let st2 = Stream.open(LuthierElectric.new(tw_off), ssp) catch { RateError { .. } => { assert false; return } }
+    let bt1 = st1.bounce(tlt1, 0.35).audio
+    let bt2 = st2.bounce(tlt2, 0.35).audio
+    assert ltht_max_diff(bt1, bt2) > 0.01
+}
