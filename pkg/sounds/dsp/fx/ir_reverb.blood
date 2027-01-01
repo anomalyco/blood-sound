@@ -1,0 +1,206 @@
+/// Zero-latency stereo convolution reverb ([[IrReverb]]) exposing the embedded CC-BY
+/// [[MeasuredIr]] spaces through [[StereoConvolver]] as a first-class [[Chain]] [[Effect]],
+/// with live predelay, wet low/high cuts, M/S width, rate-compensated gain, and decay trim.
+namespace sounds
+
+priv const IRV_MAX_PRE_MS: f32 = 200.0
+priv const IRV_MAX_PRE_S: f64 = 0.21
+priv const IRV_LN1000: f64 = 6.907755278982137
+
+/// Configuration for [[IrReverb]] (`Copy`, 32 bytes).
+@derive(Copy, Eq, Show)
+pub struct IrReverbSpec {
+    /// Embedded measured stereo impulse response (`apply: .Rebuild`).
+    pub ir: MeasuredIr = .MaidaVale5
+    /// Live predelay in ms (`0..200`).
+    pub predelay_ms: f32 = 0.0
+    /// Tail-shortening decay multiplier (`0.25..1.0`, `apply: .Rebuild`).
+    pub decay_scale: f32 = 1.0
+    /// Wet-path 12 dB/oct highpass in Hz (`0` = off, `20..1000`).
+    pub low_cut_hz: f32 = 80.0
+    /// Wet-path 12 dB/oct analog-matched lowpass in Hz (`0` = off, `1000..22000`).
+    pub high_cut_hz: f32 = 14000.0
+    /// Wet-path stereo M/S width (`0..2.0`, `1.0` = native stereo).
+    pub width: f32 = 1.0
+    /// Wet-path trim in dB on top of calibrated rate-compensated IR gain (`-24..+12`).
+    pub gain_db: f32 = 0.0
+    /// Dry/wet blend (`0..1`).
+    pub mix: f32 = 0.3
+}
+
+/// Zero-latency stereo measured-IR convolution reverb (`Module` + `Effect`).
+pub struct IrReverb {
+    priv spec: IrReverbSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv conv: StereoConvolver = StereoConvolver.new()
+    priv pre_l: RateDelay = RateDelay.new()
+    priv pre_r: RateDelay = RateDelay.new()
+    priv hp_l: RateBiquad64 = RateBiquad64.identity()
+    priv hp_r: RateBiquad64 = RateBiquad64.identity()
+    priv lp_l: RateBiquad64 = RateBiquad64.identity()
+    priv lp_r: RateBiquad64 = RateBiquad64.identity()
+    priv loaded_ir: MeasuredIr = .MaidaVale5
+    priv loaded_decay: f32 = 1.0
+    priv loaded: bool = false
+    priv has_hp: bool = true
+    priv has_lp: bool = true
+    priv pre_samp: u64 = 0
+    priv width: f32 = 1.0
+    priv wet_gain: f32 = 1.0
+    priv mix: f32 = 0.3
+}
+
+priv fn irv_recalc_live(mut r: IrReverb) {
+    let pms = peq_san_f32(r.spec.predelay_ms, 0.0, 0.0, IRV_MAX_PRE_MS)
+    let want = if pms <= 0.0 { 0u64 } else { r.rate.frames_ms(pms) }
+    let cap = r.pre_l.cap()
+    r.pre_samp = if cap > 2 { std.num.min(want, cap - 2) } else { 0u64 }
+
+    let lc = if std.f32.is_finite(r.spec.low_cut_hz) { r.spec.low_cut_hz } else { 0.0 }
+    r.has_hp = lc >= 20.0
+    let hp = if r.has_hp { RateBiquad64.highpass(r.rate, clamp_f32(lc, 20.0, 1000.0), 0.70710678) } else { RateBiquad64.identity() }
+    r.hp_l.set_coeffs(hp); r.hp_r.set_coeffs(hp)
+
+    let hc = if std.f32.is_finite(r.spec.high_cut_hz) { r.spec.high_cut_hz } else { 0.0 }
+    let nyq = r.rate.hz_f32() * 0.46
+    r.has_lp = hc >= 100.0 && hc < r.rate.hz_f32() * 0.48
+    let lp = if r.has_lp { RateBiquad64.matched_lowpass(r.rate, clamp_f32(hc, 1000.0, std.f32.min(22000.0, nyq)), 0.70710678) } else { RateBiquad64.identity() }
+    r.lp_l.set_coeffs(lp); r.lp_r.set_coeffs(lp)
+
+    r.width = peq_san_f32(r.spec.width, 1.0, 0.0, 2.0)
+    let trim = peq_san_f32(r.spec.gain_db, 0.0, -24.0, 12.0)
+    let cal = r.loaded_ir.room_gain_db() + 10.0 + rir_rate_comp_db(r.rate) + trim
+    r.wet_gain = db_to_lin(cal)
+    r.mix = peq_san_f32(r.spec.mix, 0.3, 0.0, 1.0)
+}
+
+/// Creates an [[IrReverb]] from `spec` (call `prepare` before `process`).
+pub fn IrReverb.new(spec: IrReverbSpec) -> IrReverb {
+    let r = IrReverb { spec, loaded_ir: spec.ir, loaded_decay: peq_san_f32(spec.decay_scale, 1.0, 0.25, 1.0) }
+    irv_recalc_live(mut r)
+    r
+}
+
+/// Updates live parameters (`predelay_ms`, cuts, `width`, `gain_db`, `mix`) with zero heap allocations.
+/// Changing `ir` or `decay_scale` takes effect on the next `prepare()` (see [[IrReverb.needs_rebuild]]).
+pub fn IrReverb.set_spec(mut r: IrReverb, spec: IrReverbSpec) {
+    r.spec = spec
+    irv_recalc_live(mut r)
+}
+
+/// Returns `true` when `ir` or `decay_scale` changed since the last `prepare()`.
+pub fn IrReverb.needs_rebuild(r: IrReverb) -> bool {
+    let ds = peq_san_f32(r.spec.decay_scale, 1.0, 0.25, 1.0)
+    !r.loaded || r.spec.ir != r.loaded_ir || (ds - r.loaded_decay).abs() > 1.0e-4
+}
+
+impl Module for IrReverb {
+    fn prepare(mut r: Self, spec: StreamSpec) {
+        r.rate = spec.rate
+        r.pre_l.prepare(spec.rate, IRV_MAX_PRE_S)
+        r.pre_r.prepare(spec.rate, IRV_MAX_PRE_S)
+        let ds = peq_san_f32(r.spec.decay_scale, 1.0, 0.25, 1.0)
+        let ir = load_measured_ir(r.spec.ir, spec.rate)
+        rir_condition_room_ir(mut ir, spec.rate)
+        if ds < 0.999 {
+            let rt = std.f64.max(r.spec.ir.nominal_rt60_s().to_f64(), 0.1)
+            let k = IRV_LN1000 * (1.0 / ds.to_f64() - 1.0) / (rt * spec.rate.hz())
+            let n = ir.frames()
+            for i in 0..n {
+                let env = std.f64.exp(-k * i.to_f64()).to_f32()
+                ir.samples[i * 2] *= env
+                ir.samples[i * 2 + 1] *= env
+            }
+        }
+        r.conv.prepare_buffer(ir, ConvolveSpec { block_size: 1024, normalize: true, trim_db: -110.0 })
+        r.loaded_ir = r.spec.ir
+        r.loaded_decay = ds
+        r.loaded = true
+        irv_recalc_live(mut r)
+        r.reset(spec.seed)
+    }
+
+    fn reset(mut r: Self, _seed: u64) {
+        r.conv.clear()
+        r.pre_l.reset(); r.pre_r.reset()
+        r.hp_l.reset(); r.hp_r.reset()
+        r.lp_l.reset(); r.lp_r.reset()
+    }
+
+    fn describe(r: Self, mut rows: Vec<ParamDesc>) {
+        let s = r.spec
+        let iv = match s.ir { .MaidaVale5 => 0.0, .StMargarets => 1.0, .Guildhall => 2.0, .Heslington => 3.0 }
+        rows.push(ParamDesc { key: "ir", label: "Space", lo: 0.0, hi: 3.0, nominal: iv, scale: .Choice, role: .Mix, apply: .Rebuild, choices: "MaidaVale5|StMargarets|Guildhall|Heslington" })
+        rows.push(ParamDesc { key: "predelay_ms", label: "Predelay", lo: 0.0, hi: IRV_MAX_PRE_MS, nominal: s.predelay_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "decay_scale", label: "Decay", lo: 0.25, hi: 1.0, nominal: s.decay_scale, unit: .Percent, role: .Mix, apply: .Rebuild })
+        rows.push(ParamDesc { key: "low_cut_hz", label: "Low Cut", lo: 0.0, hi: 1000.0, nominal: s.low_cut_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_cut_hz", label: "High Cut", lo: 0.0, hi: 22000.0, nominal: s.high_cut_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 2.0, nominal: s.width, role: .Mix })
+        rows.push(ParamDesc { key: "gain_db", label: "Wet Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut r: Self, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = r.spec
+        s.ir = if v[0] < 0.5 { .MaidaVale5 }
+            else if v[0] < 1.5 { .StMargarets }
+            else if v[0] < 2.5 { .Guildhall }
+            else { .Heslington }
+        s.predelay_ms = v[1]; s.decay_scale = v[2]; s.low_cut_hz = v[3]
+        s.high_cut_hz = v[4]; s.width = v[5]; s.gain_db = v[6]; s.mix = v[7]
+        r.set_spec(s)
+    }
+}
+
+impl Effect for IrReverb {
+    @budget(max_heap_allocs: 0)
+    fn process(mut r: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            r.hp_l.flush(); r.hp_r.flush()
+            r.lp_l.flush(); r.lp_r.flush()
+        }
+        let mx = r.mix
+        if mx <= 0.0 || !r.loaded {
+            for i in lo..hi {
+                io.l[i] = fmd_safe(io.l[i])
+                io.r[i] = fmd_safe(io.r[i])
+            }
+            return
+        }
+        let dry_g = 1.0 - mx
+        let ps = r.pre_samp
+        let hhp = r.has_hp
+        let hlp = r.has_lp
+        let w = r.width
+        let wg = r.wet_gain
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            r.pre_l.write(xl)
+            r.pre_r.write(xr)
+            let pl = if ps == 0 { xl } else { r.pre_l.read_int(ps) }
+            let pr = if ps == 0 { xr } else { r.pre_r.read_int(ps) }
+            let (cl, cr) = r.conv.step(pl, pr)
+            let wl = if hhp { r.hp_l.step(cl) } else { cl }
+            let wr = if hhp { r.hp_r.step(cr) } else { cr }
+            let fl = if hlp { r.lp_l.step(wl) } else { wl }
+            let fr = if hlp { r.lp_r.step(wr) } else { wr }
+            let mid = 0.5 * (fl + fr)
+            let side = 0.5 * (fl - fr) * w
+            let ol = (mid + side) * wg
+            let or_v = (mid - side) * wg
+            io.l[i] = arr_flush_out(dry_g * xl + mx * ol)
+            io.r[i] = arr_flush_out(dry_g * xr + mx * or_v)
+        }
+    }
+
+    fn tail_s(r: Self) -> f32 {
+        if r.mix <= 0.0 { return 0.0 }
+        let pre = peq_san_f32(r.spec.predelay_ms, 0.0, 0.0, IRV_MAX_PRE_MS) * 0.001
+        pre + r.loaded_ir.nominal_rt60_s() * r.loaded_decay
+    }
+}

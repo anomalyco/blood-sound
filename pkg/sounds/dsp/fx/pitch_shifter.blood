@@ -1,0 +1,246 @@
+/// Real-time zero-allocation stereo Hann-windowed delay-line pitch shifter ([[PitchShifter]]):
+/// dual-grain, quad-grain, and wide stereo-detune modes (`-24..+24` st, `-100..+100` ct),
+/// damped feedback, exact reported `latency()`, and latency-aligned dry blend via [[DryLine]].
+namespace sounds
+
+priv const FPS_MIN_WIN_MS: f32 = 10.0
+priv const FPS_MAX_WIN_MS: f32 = 120.0
+priv const FPS_MAX_BUF_S: f64 = 0.14
+
+/// Grain topology and stereo mode for [[PitchShifter]].
+@derive(Copy, Eq, Show)
+pub enum PitchShiftMode {
+    /// Two overlapping Hann-windowed grains (180 deg apart) per channel.
+    Dual
+    /// Four overlapping Hann-windowed grains (90 deg apart) per channel for smoother chords.
+    Quad
+    /// Dual-grain stereo widening: L shifted down and R shifted up by `detune_cents`.
+    StereoDetune
+}
+
+/// Configuration for [[PitchShifter]] (`Copy`, 32 bytes).
+@derive(Copy, Eq, Show)
+pub struct PitchShifterSpec {
+    pub mode: PitchShiftMode = .Dual
+    /// Coarse pitch shift in semitones (`-24..+24`).
+    pub semitones: f32 = 0.0
+    /// Fine pitch shift in cents (`-100..+100`).
+    pub cents: f32 = 0.0
+    /// Opposite L/R detune in cents for `.StereoDetune` (`0..50`).
+    pub detune_cents: f32 = 0.0
+    /// Grain window length in ms (`10..120`; changes reported `latency()` on `prepare`).
+    pub window_ms: f32 = 40.0
+    /// Damped, soft-limited feedback (`0..0.85`).
+    pub feedback: f32 = 0.0
+    /// Feedback and wet damping lowpass in Hz (`400..20000`).
+    pub damp_hz: f32 = 14000.0
+    /// Latency-aligned dry/wet blend (`0..1`).
+    pub mix: f32 = 1.0
+}
+
+/// Subtle `+-9` cent stereo doubling preset for vocals, keys, and guitars.
+pub fn PitchShifterSpec.wide_double() -> PitchShifterSpec {
+    PitchShifterSpec {
+        mode: .StereoDetune, detune_cents: 9.0, window_ms: 36.0,
+        damp_hz: 13000.0, mix: 0.45,
+    }
+}
+
+/// Clean octave-up quad-grain preset.
+pub fn PitchShifterSpec.octave_up() -> PitchShifterSpec {
+    PitchShifterSpec { mode: .Quad, semitones: 12.0, window_ms: 42.0, damp_hz: 14000.0, mix: 0.5 }
+}
+
+/// Clean octave-down quad-grain preset.
+pub fn PitchShifterSpec.octave_down() -> PitchShifterSpec {
+    PitchShifterSpec { mode: .Quad, semitones: -12.0, window_ms: 56.0, damp_hz: 9000.0, mix: 0.5 }
+}
+
+/// Fifth-up harmony preset.
+pub fn PitchShifterSpec.fifth_up() -> PitchShifterSpec {
+    PitchShifterSpec { mode: .Quad, semitones: 7.0, window_ms: 48.0, damp_hz: 12000.0, mix: 0.45 }
+}
+
+/// Stereo Hann-windowed delay-line pitch shifter (`Module` + `Effect`).
+pub struct PitchShifter {
+    priv spec: PitchShifterSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv dl_l: RateDelay = RateDelay.new()
+    priv dl_r: RateDelay = RateDelay.new()
+    priv dry: DryLine = DryLine.new()
+    priv lp_l: RatePole = RatePole.new()
+    priv lp_r: RatePole = RatePole.new()
+    priv ph_l: f64 = 0.5
+    priv ph_r: f64 = 0.5
+    priv fb_l: f32 = 0.0
+    priv fb_r: f32 = 0.0
+    priv win_samp: f64 = 1920.0
+    priv lat: u32 = 962u32
+    priv ratio_l: f64 = 1.0
+    priv ratio_r: f64 = 1.0
+    priv fb: f32 = 0.0
+    priv mix: f32 = 1.0
+}
+
+@inline
+priv fn fps_win_frames(rate: SampleRate, ms: f32) -> u64 {
+    let w = peq_san_f32(ms, 40.0, FPS_MIN_WIN_MS, FPS_MAX_WIN_MS)
+    let raw = std.num.max(rate.frames_ms(w), 64u64)
+    // Keep window even so `win / 2 + 2` lands on an exact integer sample.
+    (raw / 2) * 2
+}
+
+priv fn fps_recalc_live(mut p: PitchShifter) {
+    let st = peq_san_f32(p.spec.semitones, 0.0, -24.0, 24.0)
+    let ct = peq_san_f32(p.spec.cents, 0.0, -100.0, 100.0)
+    let det = if p.spec.mode is .StereoDetune {
+        peq_san_f32(p.spec.detune_cents, 0.0, 0.0, 50.0)
+    } else { 0.0 }
+    let base_ct = st.to_f64() * 100.0 + ct.to_f64()
+    p.ratio_l = std.f64.pow(2.0, (base_ct - det.to_f64()) / 1200.0)
+    p.ratio_r = std.f64.pow(2.0, (base_ct + det.to_f64()) / 1200.0)
+    p.fb = peq_san_f32(p.spec.feedback, 0.0, 0.0, 0.85)
+    p.mix = peq_san_f32(p.spec.mix, 1.0, 0.0, 1.0)
+    let nyq = std.f32.max(p.rate.hz_f32() * 0.46, 400.0)
+    let fc = peq_san_f32(p.spec.damp_hz, 14000.0, 400.0, std.f32.min(20000.0, nyq))
+    p.lp_l.set_lp(p.rate, fc)
+    p.lp_r.set_lp(p.rate, fc)
+}
+
+/// Creates a [[PitchShifter]] from `spec` (call `prepare` before `process`).
+pub fn PitchShifter.new(spec: PitchShifterSpec) -> PitchShifter {
+    let p = PitchShifter { spec }
+    let wf = fps_win_frames(p.rate, spec.window_ms)
+    p.win_samp = wf.to_f64()
+    p.lat = (wf / 2 + 2).to_u32()
+    fps_recalc_live(mut p)
+    p
+}
+
+/// Updates live pitch-shifter parameters with zero heap allocations.
+/// Note: `window_ms` updates reported `latency()` on the next `prepare()`.
+pub fn PitchShifter.set_spec(mut p: PitchShifter, spec: PitchShifterSpec) {
+    p.spec = spec
+    fps_recalc_live(mut p)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fps_wrap01(x: f64) -> f64 { x - std.f64.floor(x) }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fps_hann(p: f64) -> f64 { 0.5 - 0.5 * arr_sin01(p + 0.25) }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn fps_read_grains(dl: RateDelay, ph: f64, win: f64, quad: bool) -> f32 {
+    let p0 = fps_wrap01(ph)
+    let p1 = fps_wrap01(ph + 0.5)
+    let s0 = dl.read_lagrange3(2.0 + p0 * win).to_f64() * fps_hann(p0)
+    let s1 = dl.read_lagrange3(2.0 + p1 * win).to_f64() * fps_hann(p1)
+    if !quad {
+        return (s0 + s1).to_f32()
+    }
+    let p2 = fps_wrap01(ph + 0.25)
+    let p3 = fps_wrap01(ph + 0.75)
+    let s2 = dl.read_lagrange3(2.0 + p2 * win).to_f64() * fps_hann(p2)
+    let s3 = dl.read_lagrange3(2.0 + p3 * win).to_f64() * fps_hann(p3)
+    (0.5 * (s0 + s1 + s2 + s3)).to_f32()
+}
+
+impl Module for PitchShifter {
+    fn prepare(mut p: Self, spec: StreamSpec) {
+        p.rate = spec.rate
+        p.dl_l.prepare(spec.rate, FPS_MAX_BUF_S)
+        p.dl_r.prepare(spec.rate, FPS_MAX_BUF_S)
+        let wf = fps_win_frames(spec.rate, p.spec.window_ms)
+        let max_w = if p.dl_l.cap() > 16 { ((p.dl_l.cap() - 8) / 2) * 2 } else { 64u64 }
+        let use_w = std.num.min(wf, max_w)
+        p.win_samp = use_w.to_f64()
+        p.lat = (use_w / 2 + 2).to_u32()
+        p.dry.prepare(p.lat)
+        fps_recalc_live(mut p)
+        p.reset(spec.seed)
+    }
+
+    fn reset(mut p: Self, _seed: u64) {
+        p.dl_l.reset(); p.dl_r.reset()
+        p.dry.reset()
+        p.lp_l.reset(); p.lp_r.reset()
+        p.ph_l = 0.5; p.ph_r = 0.5
+        p.fb_l = 0.0; p.fb_r = 0.0
+    }
+
+    fn describe(p: Self, mut rows: Vec<ParamDesc>) {
+        let s = p.spec
+        let mv = match s.mode { .Dual => 0.0, .Quad => 1.0, .StereoDetune => 2.0 }
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 2.0, nominal: mv, scale: .Choice, role: .Mix, choices: "Dual|Quad|StereoDetune" })
+        rows.push(ParamDesc { key: "semitones", label: "Semitones", lo: -24.0, hi: 24.0, nominal: s.semitones, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "cents", label: "Cents", lo: -100.0, hi: 100.0, nominal: s.cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "detune_cents", label: "Detune", lo: 0.0, hi: 50.0, nominal: s.detune_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "window_ms", label: "Window", lo: FPS_MIN_WIN_MS, hi: FPS_MAX_WIN_MS, nominal: s.window_ms, unit: .Ms, role: .Mix, apply: .Rebuild })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: 0.0, hi: 0.85, nominal: s.feedback, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "Damp", lo: 400.0, hi: 20000.0, nominal: s.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut p: Self, v: [f32]) {
+        if v.len() < 8 { return }
+        let s = p.spec
+        s.mode = if v[0] < 0.5 { .Dual } else if v[0] < 1.5 { .Quad } else { .StereoDetune }
+        s.semitones = v[1]; s.cents = v[2]; s.detune_cents = v[3]
+        s.window_ms = v[4]; s.feedback = v[5]; s.damp_hz = v[6]; s.mix = v[7]
+        p.set_spec(s)
+    }
+}
+
+impl Effect for PitchShifter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut p: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || p.dl_l.cap() < 16 { return }
+        if lo == 0 {
+            p.lp_l.flush(); p.lp_r.flush()
+            p.fb_l = cl_flush_f32(p.fb_l)
+            p.fb_r = cl_flush_f32(p.fb_r)
+        }
+        let win = p.win_samp
+        let inc_l = (1.0 - p.ratio_l) / win
+        let inc_r = (1.0 - p.ratio_r) / win
+        let quad = p.spec.mode is .Quad
+        let fb = p.fb
+        let mx = p.mix
+        let dry_g = 1.0 - mx
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let (dl, dr) = p.dry.step(xl, xr)
+            p.dl_l.write(xl + p.fb_l * fb)
+            p.dl_r.write(xr + p.fb_r * fb)
+            let rl = fps_read_grains(p.dl_l, p.ph_l, win, quad)
+            let rr = fps_read_grains(p.dl_r, p.ph_r, win, quad)
+            p.ph_l = fps_wrap01(p.ph_l + inc_l)
+            p.ph_r = fps_wrap01(p.ph_r + inc_r)
+            let wl = p.lp_l.step_lp(rl)
+            let wr = p.lp_r.step_lp(rr)
+            p.fb_l = tanh7(wl * 0.5) * 2.0
+            p.fb_r = tanh7(wr * 0.5) * 2.0
+            if mx <= 0.0 {
+                io.l[i] = dl; io.r[i] = dr
+            } else {
+                io.l[i] = arr_flush_out(dry_g * dl + mx * wl)
+                io.r[i] = arr_flush_out(dry_g * dr + mx * wr)
+            }
+        }
+    }
+
+    fn latency(p: Self) -> u32 { p.lat }
+
+    fn tail_s(p: Self) -> f32 {
+        let w_s = peq_san_f32(p.spec.window_ms, 40.0, FPS_MIN_WIN_MS, FPS_MAX_WIN_MS) * 0.001
+        if p.fb < 0.01 { w_s } else { w_s * (1.0 + 6.9 / std.f32.max(-std.f32.ln(p.fb), 0.12)) }
+    }
+}
