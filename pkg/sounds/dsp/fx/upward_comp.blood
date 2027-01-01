@@ -1,0 +1,370 @@
+/// Real-time zero-allocation 3-band simultaneous upward and downward multiband
+/// dynamics processor (`UpwardComp`, `UpwardCompSpec`). Uses phase-coherent
+/// 24 dB/oct Linkwitz-Riley (LR4) crossovers in `f64` (reusing `MbcLr4` and
+/// `mbc_ap2`), stereo-linked per-band RMS detectors, and a gated noise floor so
+/// silence is never boosted (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const UDC_DOWN_THR: [f32; 3] = [-20.0, -18.0, -20.0]
+priv const UDC_DOWN_SLOPE: [f32; 3] = [0.80, 0.8333333, 0.8571429]
+priv const UDC_UP_THR: [f32; 3] = [-24.0, -22.0, -24.0]
+priv const UDC_UP_SLOPE: [f32; 3] = [0.75, 0.75, 0.75]
+priv const UDC_ATT_MS: [f32; 3] = [24.0, 12.0, 7.0]
+priv const UDC_REL_MS: [f32; 3] = [180.0, 120.0, 80.0]
+priv const UDC_KNEE_DB: f32 = 4.0
+priv const UDC_MAX_UP_DB: f32 = 24.0
+priv const UDC_MAX_DOWN_DB: f32 = 36.0
+priv const UDC_GATE_SPAN_DB: f32 = 12.0
+priv const UDC_EPS: f64 = 1.0e-24
+
+/// Configuration for [[UpwardComp]] (56 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct UpwardCompSpec {
+    /// Low/mid LR4 crossover frequency in Hz (`30..=400`).
+    pub low_hz: f32 = 88.0
+    /// Mid/high LR4 crossover frequency in Hz (`500..=10000`).
+    pub high_hz: f32 = 2500.0
+    /// Overall upward and downward compression depth in `0..=1`.
+    pub depth: f32 = 0.75
+    /// Upward compression amount scaling in `0..=1`.
+    pub up_amount: f32 = 1.0
+    /// Downward compression amount scaling in `0..=1`.
+    pub down_amount: f32 = 1.0
+    /// Attack/release time-constant multiplier (`0.1..=4.0`).
+    pub time_scale: f32 = 1.0
+    /// Input gain in dB (`-24..=24`).
+    pub in_gain_db: f32 = 0.0
+    /// Output gain in dB (`-24..=24`).
+    pub out_gain_db: f32 = 0.0
+    /// Low-band output trim in dB (`-18..=18`).
+    pub low_gain_db: f32 = 0.0
+    /// Mid-band output trim in dB (`-18..=18`).
+    pub mid_gain_db: f32 = 0.0
+    /// High-band output trim in dB (`-18..=18`).
+    pub high_gain_db: f32 = 0.0
+    /// Noise-floor gate threshold in dBFS (`-80..=-30`); below this, upward boost tapers to 0 dB.
+    pub floor_db: f32 = -60.0
+    /// Phase-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs the dry signal unchanged with zero latency.
+    pub bypass: bool = false
+}
+
+/// Forward, energetic 3-band dynamics preset.
+pub fn UpwardCompSpec.punchy() -> UpwardCompSpec {
+    UpwardCompSpec {
+        low_hz: 88.0, high_hz: 2500.0, depth: 0.85, up_amount: 1.0, down_amount: 1.0,
+        time_scale: 0.85, low_gain_db: 1.0, high_gain_db: 1.5, floor_db: -60.0,
+    }
+}
+
+/// Gentle parallel-style multiband density preset.
+pub fn UpwardCompSpec.subtle_glue() -> UpwardCompSpec {
+    UpwardCompSpec {
+        low_hz: 100.0, high_hz: 2800.0, depth: 0.35, up_amount: 0.7, down_amount: 0.7,
+        time_scale: 1.4, floor_db: -62.0,
+    }
+}
+
+/// Full-depth dense upward and downward shaping preset.
+pub fn UpwardCompSpec.aggressive() -> UpwardCompSpec {
+    UpwardCompSpec {
+        low_hz: 88.0, high_hz: 2500.0, depth: 1.0, up_amount: 1.0, down_amount: 1.0,
+        time_scale: 0.6, out_gain_db: 2.0, floor_db: -58.0,
+    }
+}
+
+/// Vocal detail-lift preset emphasizing quiet articulation with restrained highs.
+pub fn UpwardCompSpec.vocal_lift() -> UpwardCompSpec {
+    UpwardCompSpec {
+        low_hz: 140.0, high_hz: 3200.0, depth: 0.5, up_amount: 0.9, down_amount: 0.6,
+        time_scale: 1.2, low_gain_db: -1.0, mid_gain_db: 1.0, floor_db: -52.0,
+    }
+}
+
+/// Mono 3-way phase-coherent LR4 crossover (`lo + mid + hi == AP2(f1) * AP2(f2)`).
+priv struct UdcXover3 {
+    lo: MbcLr4
+    hi: MbcLr4
+    ap_lo: RateBiquad64
+}
+
+priv fn udc_xo3_new() -> UdcXover3 {
+    UdcXover3 { lo: mbc_lr4_new(), hi: mbc_lr4_new(), ap_lo: RateBiquad64.identity() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn udc_xo3_set(mut x: UdcXover3, rate: SampleRate, f_lo: f32, f_hi: f32) {
+    mbc_lr4_set(mut x.lo, rate, f_lo)
+    mbc_lr4_set(mut x.hi, rate, f_hi)
+    x.ap_lo.set_coeffs(mbc_ap2(rate, f_hi))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn udc_xo3_reset(mut x: UdcXover3) {
+    mbc_lr4_reset(mut x.lo)
+    mbc_lr4_reset(mut x.hi)
+    x.ap_lo.reset()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn udc_xo3_flush(mut x: UdcXover3) {
+    mbc_lr4_flush(mut x.lo)
+    mbc_lr4_flush(mut x.hi)
+    x.ap_lo.flush()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn udc_xo3_step(mut x: UdcXover3, s: f64) -> [f64; 3] {
+    let (lo, mh) = mbc_lr4_step(mut x.lo, s)
+    let lo_p = x.ap_lo.step_f64(lo)
+    let (mid, hi) = mbc_lr4_step(mut x.hi, mh)
+    [lo_p, mid, hi]
+}
+
+/// 3-band simultaneous upward and downward dynamics processor (`Module` + `Effect`).
+pub struct UpwardComp {
+    priv spec: UpwardCompSpec
+    priv rate: SampleRate
+    priv xo_l: UdcXover3
+    priv xo_r: UdcXover3
+    priv env_p: [f64; 3]
+    priv gr_db: [f32; 3]
+    priv a_att: [f32; 3]
+    priv a_rel: [f32; 3]
+    priv a_rms: [f64; 3]
+    priv band_trim_db: [f32; 3]
+    priv in_g: f64
+    priv out_g: f64
+    priv depth: f32
+    priv up_amt: f32
+    priv dn_amt: f32
+    priv floor_db: f32
+    priv mix: f64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn udc_soft_over(over: f32, knee: f32) -> f32 {
+    if knee <= 0.01 {
+        if over > 0.0 { over } else { 0.0 }
+    } else if 2.0 * over < -knee {
+        0.0
+    } else if 2.0 * over <= knee {
+        let t = over + 0.5 * knee
+        t * t / (2.0 * knee)
+    } else {
+        over
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn udc_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn udc_recalc(mut e: UpwardComp) {
+    let nyq = e.rate.hz_f32() * 0.44
+    let f_lo = peq_san_f32(e.spec.low_hz, 88.0, 30.0, std.f32.min(400.0, nyq * 0.4))
+    let f_hi_raw = peq_san_f32(e.spec.high_hz, 2500.0, 500.0, std.f32.min(10000.0, nyq))
+    let f_hi = if f_hi_raw < f_lo * 2.0 { std.f32.min(f_lo * 2.0, nyq) } else { f_hi_raw }
+    udc_xo3_set(mut e.xo_l, e.rate, f_lo, f_hi)
+    udc_xo3_set(mut e.xo_r, e.rate, f_lo, f_hi)
+
+    let ts = peq_san_f32(e.spec.time_scale, 1.0, 0.1, 4.0)
+    let rms_ms: [f32; 3] = [14.0, 8.0, 5.0]
+    for b in 0..3 {
+        e.a_att[b] = e.rate.smooth_alpha(UDC_ATT_MS[b] * ts, 1)
+        e.a_rel[b] = e.rate.smooth_alpha(UDC_REL_MS[b] * ts, 1)
+        e.a_rms[b] = e.rate.smooth_alpha(rms_ms[b], 1).to_f64()
+    }
+    e.depth = peq_san_f32(e.spec.depth, 0.75, 0.0, 1.0)
+    e.up_amt = peq_san_f32(e.spec.up_amount, 1.0, 0.0, 1.0)
+    e.dn_amt = peq_san_f32(e.spec.down_amount, 1.0, 0.0, 1.0)
+    e.floor_db = peq_san_f32(e.spec.floor_db, -60.0, -80.0, -30.0)
+    let in_db = peq_san_f32(e.spec.in_gain_db, 0.0, -24.0, 24.0)
+    let out_db = peq_san_f32(e.spec.out_gain_db, 0.0, -24.0, 24.0)
+    e.in_g = if in_db == 0.0 { 1.0 } else { db_to_lin(in_db).to_f64() }
+    e.out_g = if out_db == 0.0 { 1.0 } else { db_to_lin(out_db).to_f64() }
+    e.band_trim_db[0] = peq_san_f32(e.spec.low_gain_db, 0.0, -18.0, 18.0)
+    e.band_trim_db[1] = peq_san_f32(e.spec.mid_gain_db, 0.0, -18.0, 18.0)
+    e.band_trim_db[2] = peq_san_f32(e.spec.high_gain_db, 0.0, -18.0, 18.0)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0).to_f64()
+}
+
+/// Creates a new [[UpwardComp]] instance; call `prepare` before processing.
+pub fn UpwardComp.new(spec: UpwardCompSpec) -> UpwardComp {
+    let e = UpwardComp {
+        spec,
+        rate: SampleRate.studio(),
+        xo_l: udc_xo3_new(),
+        xo_r: udc_xo3_new(),
+        env_p: [0.0; 3],
+        gr_db: [0.0; 3],
+        a_att: [0.01; 3],
+        a_rel: [0.001; 3],
+        a_rms: [0.003; 3],
+        band_trim_db: [0.0; 3],
+        in_g: 1.0,
+        out_g: 1.0,
+        depth: 0.75,
+        up_amt: 1.0,
+        dn_amt: 1.0,
+        floor_db: -60.0,
+        mix: 1.0,
+    }
+    udc_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing state, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn UpwardComp.set_spec(mut e: UpwardComp, spec: UpwardCompSpec) {
+    e.spec = spec
+    udc_recalc(mut e)
+}
+
+impl Module for UpwardComp {
+    fn prepare(mut e: UpwardComp, spec: StreamSpec) {
+        e.rate = spec.rate
+        udc_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: UpwardComp, _seed: u64) {
+        udc_xo3_reset(mut e.xo_l)
+        udc_xo3_reset(mut e.xo_r)
+        e.env_p = [0.0; 3]
+        e.gr_db = [0.0; 3]
+    }
+
+    fn describe(e: UpwardComp, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "low_hz", label: "Low Split", lo: 30.0, hi: 400.0, nominal: e.spec.low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_hz", label: "High Split", lo: 500.0, hi: 10000.0, nominal: e.spec.high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "depth", label: "Depth", lo: 0.0, hi: 1.0, nominal: e.spec.depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "up_amount", label: "Upward", lo: 0.0, hi: 1.0, nominal: e.spec.up_amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "down_amount", label: "Downward", lo: 0.0, hi: 1.0, nominal: e.spec.down_amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "time_scale", label: "Time", lo: 0.1, hi: 4.0, nominal: e.spec.time_scale, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "in_gain_db", label: "In Gain", lo: -24.0, hi: 24.0, nominal: e.spec.in_gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "out_gain_db", label: "Out Gain", lo: -24.0, hi: 24.0, nominal: e.spec.out_gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "low_gain_db", label: "Low Gain", lo: -18.0, hi: 18.0, nominal: e.spec.low_gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mid_gain_db", label: "Mid Gain", lo: -18.0, hi: 18.0, nominal: e.spec.mid_gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "high_gain_db", label: "High Gain", lo: -18.0, hi: 18.0, nominal: e.spec.high_gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "floor_db", label: "Floor", lo: -80.0, hi: -30.0, nominal: e.spec.floor_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: UpwardComp, v: [f32]) {
+        if v.len() < 14 { return }
+        let s = e.spec
+        s.low_hz = v[0]; s.high_hz = v[1]; s.depth = v[2]
+        s.up_amount = v[3]; s.down_amount = v[4]; s.time_scale = v[5]
+        s.in_gain_db = v[6]; s.out_gain_db = v[7]
+        s.low_gain_db = v[8]; s.mid_gain_db = v[9]; s.high_gain_db = v[10]
+        s.floor_db = v[11]; s.mix = v[12]; s.bypass = v[13] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for UpwardComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: UpwardComp, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if e.spec.bypass {
+            for i in lo..hi {
+                if !std.f32.is_finite(io.l[i]) { io.l[i] = 0.0 }
+                if !std.f32.is_finite(io.r[i]) { io.r[i] = 0.0 }
+            }
+            return
+        }
+        let in_g = e.in_g
+        let out_g = e.out_g
+        let depth = e.depth
+        let up_amt = e.up_amt
+        let dn_amt = e.dn_amt
+        let fl_db = e.floor_db
+        let gate_lo = fl_db - UDC_GATE_SPAN_DB
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i].to_f64() } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i].to_f64() } else { 0.0 }
+            let bl = udc_xo3_step(mut e.xo_l, xl * in_g)
+            let br = udc_xo3_step(mut e.xo_r, xr * in_g)
+
+            let sum_l: f64 = 0.0
+            let sum_r: f64 = 0.0
+            let dry_l: f64 = 0.0
+            let dry_r: f64 = 0.0
+            let max_cut: f32 = 0.0
+
+            for b in 0..3 {
+                let sl = bl[b]
+                let sr = br[b]
+                dry_l += sl
+                dry_r += sr
+                let p = 0.5 * (sl * sl + sr * sr)
+                let ep = e.env_p[b] + e.a_rms[b] * (p - e.env_p[b])
+                e.env_p[b] = if ep < 1.0e-30 { 0.0 } else { ep }
+                let lvl_db = if ep <= UDC_EPS { -120.0 } else { (10.0 * std.f64.log10(ep)).to_f32() }
+
+                let dn_over = udc_soft_over(lvl_db - UDC_DOWN_THR[b], UDC_KNEE_DB)
+                let dn_db = std.f32.min(dn_over * UDC_DOWN_SLOPE[b], UDC_MAX_DOWN_DB) * dn_amt
+
+                let up_db: f32 = if lvl_db <= gate_lo || up_amt <= 0.0 {
+                    0.0
+                } else {
+                    let clamped_lvl = if lvl_db < fl_db { fl_db } else { lvl_db }
+                    let up_under = udc_soft_over(UDC_UP_THR[b] - clamped_lvl, UDC_KNEE_DB)
+                    let raw_up = std.f32.min(up_under * UDC_UP_SLOPE[b], UDC_MAX_UP_DB)
+                    let u = clamp_f32((lvl_db - gate_lo) / UDC_GATE_SPAN_DB, 0.0, 1.0)
+                    let gate_w = u * u * (3.0 - 2.0 * u)
+                    raw_up * gate_w * up_amt
+                }
+
+                let tgt_db = depth * (up_db - dn_db)
+                let cur = e.gr_db[b]
+                let a = if tgt_db < cur { e.a_att[b] } else { e.a_rel[b] }
+                let next = cur + a * (tgt_db - cur)
+                e.gr_db[b] = if next.abs() < 1.0e-9 { 0.0 } else { next }
+                if -next > max_cut { max_cut = -next }
+
+                let tot_db = e.gr_db[b] + e.band_trim_db[b]
+                let g = if tot_db == 0.0 { 1.0 } else { db_to_lin(tot_db).to_f64() }
+                sum_l += sl * g
+                sum_r += sr * g
+            }
+
+            let wl = sum_l * out_g
+            let wr = sum_r * out_g
+            if mix <= 0.0 {
+                io.l[i] = udc_flush(xl.to_f32())
+                io.r[i] = udc_flush(xr.to_f32())
+            } else if mix >= 1.0 {
+                io.l[i] = udc_flush(wl.to_f32())
+                io.r[i] = udc_flush(wr.to_f32())
+            } else {
+                let inv_in = if in_g > 1.0e-6 { 1.0 / in_g } else { 0.0 }
+                io.l[i] = udc_flush((dry_l * inv_in * dry_g + wl * mix).to_f32())
+                io.r[i] = udc_flush((dry_r * inv_in * dry_g + wr * mix).to_f32())
+            }
+            if max_cut > 0.0 {
+                m.record(i, max_cut * mix.to_f32())
+            }
+        }
+        if hi == QUANTUM {
+            udc_xo3_flush(mut e.xo_l)
+            udc_xo3_flush(mut e.xo_r)
+        }
+    }
+
+    fn latency(_e: UpwardComp) -> u32 { 0u32 }
+    fn tail_s(_e: UpwardComp) -> f32 { 0.02 }
+}
