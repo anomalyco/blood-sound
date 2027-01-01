@@ -60,6 +60,12 @@ when the hit sets `zone` above 0.55.
 `Snare` in `orchestral` is a concert snare drum, made for rolls: see `roll` in
 [first-piece.md](first-piece.md#write-a-drum-roll). `RopeSnare` is a field drum.
 
+The `orchestral` kit has concert cymbals: `Crash` is a clash pair (GM 49 and 57, choked when `decay`
+is below 0.6, see `clash_choke_decay`, or with GM 52, where a note of 0.15 s or more sets the ring),
+`Ride` is a large suspended cymbal with a stick (GM 51 and 59), and `Splash` is the same cymbal with
+soft mallets (GM 55). Repeat `Splash` 12 to 14 times a second with rising velocity, or use
+`push_drum_roll`, for a roll that swells from nothing.
+
 ```sh
 ./scripts/sounds drums --style jazz_brush --out target/brushes.wav
 ```

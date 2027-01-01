@@ -31,6 +31,16 @@ All notable changes to `blood-sound` are documented in this file.
   lets the pressure follow a new velocity in 0.12 s (`breath_lag_s`). Trills no longer alternate
   between two tone colors, and no two turns are alike. Separated notes are unchanged, and so are
   the instruments built on `woodwind_profile`, which can opt in.
+- **Concert cymbals in the `orchestral` kit:** `Crash` is now a pair of clash cymbals, `Ride` a
+  large suspended cymbal struck with a stick, and `Splash` the same cymbal with soft mallets, fitted
+  from CC0 recordings. They ring on two persistent `CyPlate`s instead of one voice per hit, so a
+  mallet roll swells from nothing and gets brighter as the metal moves more. The highs of a clash
+  arrive 20 to 60 ms after the contact and leave first, and no two clashes are alike. The pair can
+  be choked (`decay` below 0.6, or GM 52, where the note length says how long it rings): two hands
+  close at their own moment and firmness, the highs stop first, and a little of the metal rings on.
+  `CyPlate` gained a build-up per frequency (`CyBloom`) and those hands. `drum-jazz-lab fit-cym`
+  gained a `:clash` and `:mallet` build-up, `--cut-floor`, and `--ring`, which leaves the late decay
+  to the partials. All other kits render bit for bit as before.
 - **Livelier `piccolo` held notes:** a breath vibrato whose depth wanders within a note, a fuller
   swell, and a softer release (52 to 85 ms).
 - **Concert harp rings like an open harp:** `concert_harp` adds the 64 tones that the recorded harp adds
