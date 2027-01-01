@@ -1,0 +1,524 @@
+/// Validation, latency-compensated FX application, `"speak"` cue rendering, note fades,
+/// stem bus processing, and rate-aware sidechain ducking for [[CueSheet]]
+/// (`namespace sounds`, `caps: []`, `priv` prefix `cue_` / `CUE_`).
+namespace sounds
+
+priv const CUE_LN10_OVER_20: f32 = 0.11512925465
+
+@inline
+priv fn cue_has_fx(preset_id: str, chain_spec: str) -> bool {
+    !preset_id.is_empty() || !chain_spec.is_empty()
+}
+
+priv fn cue_default_bus(kind: str) -> str {
+    if kind == "sfx" {
+        "sfx"
+    } else if kind == "note" || kind == "notes" {
+        "music"
+    } else if kind == "drum" {
+        "drums"
+    } else if kind == "speak" {
+        "voice"
+    } else {
+        ""
+    }
+}
+
+priv fn cue_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn cue_has_dotdot(s: str) -> bool {
+    let n = s.len()
+    if n < 2 { return false }
+    for i in 0..(n - 1) {
+        if s.byte(i) == '.' && s.byte(i + 1) == '.' { return true }
+    }
+    false
+}
+
+/// Validates a [[CueBus]] name: non-empty, `<= 64` bytes, no `/`, `\`, `..`, or NUL.
+priv fn cue_validate_bus_name(name: str, lbl: str) fails { SoundError } {
+    if name.is_empty() || name.trim().is_empty() {
+        fail sound_err("${lbl}: bus name must not be empty")
+    }
+    if name.len() > CUE_MAX_BUS_NAME_BYTES {
+        fail sound_err("${lbl}: bus name exceeds ${CUE_MAX_BUS_NAME_BYTES} bytes")
+    }
+    if name == "." || cue_has_dotdot(name) || cue_has_nul(name) {
+        fail sound_err("${lbl}: bus name '${name}' contains disallowed path characters")
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' {
+            fail sound_err("${lbl}: bus name '${name}' must not contain '/' or '\\'")
+        }
+    }
+}
+
+/// Validates an optional [[Cue.bus]] name against traversal (`..`, `\`, NUL, leading `/`, `> 64` bytes).
+/// Interior `/` (e.g. `"ui/fx"`) remains allowed for backward compatibility and is sanitized on export.
+priv fn cue_validate_cue_bus(name: str, lbl: str) fails { SoundError } {
+    if name.is_empty() { return }
+    if name.len() > CUE_MAX_BUS_NAME_BYTES {
+        fail sound_err("${lbl}: bus name exceeds ${CUE_MAX_BUS_NAME_BYTES} bytes")
+    }
+    if name == "." || cue_has_dotdot(name) || cue_has_nul(name) || name.byte(0) == '/' {
+        fail sound_err("${lbl}: bus name '${name}' contains disallowed path characters")
+    }
+    for i in 0..name.len() {
+        if name.byte(i) == '\\' {
+            fail sound_err("${lbl}: bus name '${name}' must not contain '\\'")
+        }
+    }
+}
+
+priv fn cue_validate_fades(fade_in_s: f64, fade_out_s: f64, lbl: str) fails { SoundError } {
+    if !std.f64.is_finite(fade_in_s) || fade_in_s < 0.0 || fade_in_s > CUE_MAX_DUR_S {
+        fail sound_err("${lbl}: fade_in_s must be finite in [0, ${CUE_MAX_DUR_S}]")
+    }
+    if !std.f64.is_finite(fade_out_s) || fade_out_s < 0.0 || fade_out_s > CUE_MAX_DUR_S {
+        fail sound_err("${lbl}: fade_out_s must be finite in [0, ${CUE_MAX_DUR_S}]")
+    }
+}
+
+priv fn cue_validate_fx(preset_id: str, chain_spec: str, mix: f32, tail_s: f64, lbl: str) fails { SoundError } {
+    if !std.f32.is_finite(mix) || mix < 0.0 || mix > 1.0 {
+        fail sound_err("${lbl}: fx_mix must be finite in [0.0, 1.0]")
+    }
+    if !std.f64.is_finite(tail_s) || tail_s < 0.0 || tail_s > CUE_MAX_FX_TAIL_S {
+        fail sound_err("${lbl}: fx_tail_s must be finite in [0.0, ${CUE_MAX_FX_TAIL_S}]")
+    }
+    if !preset_id.is_empty() && FxRackPreset.from_id(preset_id) is .None {
+        fail sound_err("${lbl}: unknown fx_preset '${preset_id}'")
+    }
+    if !chain_spec.is_empty() {
+        let _ = parse_fx_chain(chain_spec) catch {
+            SoundError { detail } => fail sound_err("${lbl}: invalid fx_chain: ${detail}")
+        }
+    }
+}
+
+priv fn cue_resolve_persona(name: str, lbl: str) -> VoicePersona fails { SoundError } {
+    let key = if name.is_empty() { "neutral" } else { name }
+    let .Some(p) = VoicePersona.from_name(key) else {
+        fail sound_err("${lbl}: unknown voice persona '${name}'")
+    }
+    p
+}
+
+priv fn cue_validate_speak(c: Cue, lbl: str) -> VoicePersona fails { SoundError } {
+    if c.text.trim().is_empty() {
+        fail sound_err("${lbl}: speak cue requires non-empty text")
+    }
+    if c.text.len() > CUE_MAX_SPEAK_BYTES {
+        fail sound_err("${lbl}: speak text exceeds ${CUE_MAX_SPEAK_BYTES} bytes")
+    }
+    if !std.f64.is_finite(c.max_dur_s) || c.max_dur_s < 0.0 || c.max_dur_s > CUE_MAX_DUR_S {
+        fail sound_err("${lbl}: max_dur_s must be finite in [0, ${CUE_MAX_DUR_S}]")
+    }
+    cue_resolve_persona(c.persona, lbl)?
+}
+
+priv fn cue_is_known_bus(sheet: CueSheet, target: str) -> bool {
+    for i in 0..sheet.buses.len() {
+        if sheet.buses.view_of()[i].name == target { return true }
+    }
+    for i in 0..sheet.cues.len() {
+        let c = sheet.cues.view_of()[i]
+        let eff = if c.bus.is_empty() { cue_default_bus(c.kind) } else { c.bus }
+        if !eff.is_empty() && eff == target { return true }
+    }
+    false
+}
+
+priv fn cue_validate_bus(b: CueBus, sheet: CueSheet, idx: u64) fails { SoundError } {
+    let lbl = "bus[${idx}]"
+    cue_validate_bus_name(b.name, lbl)?
+    for j in 0..idx {
+        if sheet.buses.view_of()[j].name == b.name {
+            fail sound_err("${lbl}: duplicate bus name '${b.name}'")
+        }
+    }
+    if !std.f32.is_finite(b.gain_db) || b.gain_db < -120.0 || b.gain_db > 36.0 {
+        fail sound_err("${lbl}: gain_db must be finite in [-120.0, 36.0]")
+    }
+    if !std.f32.is_finite(b.pan) || b.pan < -1.0 || b.pan > 1.0 {
+        fail sound_err("${lbl}: pan must be finite in [-1.0, 1.0]")
+    }
+    cue_validate_fx(b.fx_preset, b.fx_chain, b.fx_mix, b.fx_tail_s, lbl)?
+    if !std.f32.is_finite(b.duck_db) || b.duck_db < 0.0 || b.duck_db > 48.0 {
+        fail sound_err("${lbl}: duck_db must be finite in [0.0, 48.0]")
+    }
+    if !std.f32.is_finite(b.duck_threshold_db) || b.duck_threshold_db < -80.0 || b.duck_threshold_db > 0.0 {
+        fail sound_err("${lbl}: duck_threshold_db must be finite in [-80.0, 0.0]")
+    }
+    if !std.f32.is_finite(b.duck_attack_ms) || b.duck_attack_ms < 0.5 || b.duck_attack_ms > 500.0 {
+        fail sound_err("${lbl}: duck_attack_ms must be finite in [0.5, 500.0]")
+    }
+    if !std.f32.is_finite(b.duck_release_ms) || b.duck_release_ms < 5.0 || b.duck_release_ms > 3000.0 {
+        fail sound_err("${lbl}: duck_release_ms must be finite in [5.0, 3000.0]")
+    }
+    if !b.duck_from.is_empty() {
+        if b.duck_from == b.name {
+            fail sound_err("${lbl}: bus '${b.name}' cannot duck from itself")
+        }
+        if !cue_is_known_bus(sheet, b.duck_from) {
+            fail sound_err("${lbl}: duck_from references unknown bus '${b.duck_from}'")
+        }
+    }
+}
+
+/// Validates optional FX, `speed`, fade, `speak`, bus, and master FX fields on `sheet`.
+priv fn cue_validate_sheet_ext(sheet: CueSheet) fails { SoundError } {
+    cue_validate_fx(sheet.master_fx_preset, sheet.master_fx_chain, sheet.master_fx_mix, 0.0, "cue_sheet.master")?
+    for i in 0..sheet.cues.len() {
+        let c = sheet.cues.view_of()[i]
+        let lbl = "cue[${i}]"
+        cue_validate_cue_bus(c.bus, lbl)?
+        cue_validate_fades(c.fade_in_s, c.fade_out_s, lbl)?
+        cue_check_opt_01(c.speed, "${lbl}.speed")?
+        for ni in 0..c.notes.len() {
+            cue_check_opt_01(c.notes.view_of()[ni].speed, "${lbl}.notes[${ni}].speed")?
+        }
+        cue_validate_fx(c.fx_preset, c.fx_chain, c.fx_mix, c.fx_tail_s, lbl)?
+        if c.kind == "speak" {
+            let _ = cue_validate_speak(c, lbl)?
+        }
+    }
+    for i in 0..sheet.buses.len() {
+        cue_validate_bus(sheet.buses.view_of()[i], sheet, i)?
+    }
+}
+
+/// Applies `fx_preset` then `fx_chain` (when both are set) in one lag-0 latency-compensated pass.
+priv fn cue_apply_fx(
+    move buf: AudioBuffer,
+    preset_id: str,
+    chain_spec: str,
+    mix: f32,
+    tail_s: f64,
+    lbl: str,
+) -> AudioBuffer fails { SoundError } {
+    if !cue_has_fx(preset_id, chain_spec) || buf.frames() == 0 {
+        return buf
+    }
+    if !preset_id.is_empty() && chain_spec.is_empty() {
+        let .Some(p) = FxRackPreset.from_id(preset_id) else {
+            fail sound_err("${lbl}: unknown fx_preset '${preset_id}'")
+        }
+        return apply_fx_rack(buf, p, mix, tail_s)
+    }
+    if preset_id.is_empty() {
+        let chain = parse_fx_chain(chain_spec) catch {
+            SoundError { detail } => fail sound_err("${lbl}: invalid fx_chain: ${detail}")
+        }
+        return apply_chain_mix(buf, mut chain, mix, tail_s)
+    }
+    let .Some(p) = FxRackPreset.from_id(preset_id) else {
+        fail sound_err("${lbl}: unknown fx_preset '${preset_id}'")
+    }
+    let _ = parse_fx_chain(chain_spec) catch {
+        SoundError { detail } => fail sound_err("${lbl}: invalid fx_chain: ${detail}")
+    }
+    let chain = p.build()
+    let parts = chain_spec.trim().split(",")
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if !chain_push_by_name(mut chain, tok) {
+            fail sound_err("${lbl}: invalid fx_chain: unknown effect '${tok}'")
+        }
+    }
+    apply_chain_mix(buf, mut chain, mix, tail_s)
+}
+
+/// Trims a clip to `max_dur_s` before applying optional per-cue FX so `fx_tail_s` rings out cleanly.
+/// Returns `(clip, remaining_max_dur_s)`.
+priv fn cue_finish_clip_fx(
+    move clip: AudioBuffer,
+    c: Cue,
+    rate: SampleRate,
+    lbl: str,
+) -> (AudioBuffer, f64) fails { SoundError } {
+    if !cue_has_fx(c.fx_preset, c.fx_chain) {
+        return (clip, c.max_dur_s)
+    }
+    let trimmed = if c.max_dur_s > 0.0 {
+        let keep = std.num.min(clip.frames(), rate.frames(c.max_dur_s))
+        smx_fit_frames(move clip, rate, keep)
+    } else {
+        clip
+    }
+    let wet = cue_apply_fx(move trimmed, c.fx_preset, c.fx_chain, c.fx_mix, c.fx_tail_s, lbl)?
+    (wet, 0.0)
+}
+
+priv fn cue_render_speak_clip(
+    c: Cue,
+    rate: SampleRate,
+    base_seed: u64,
+    idx: u64,
+    lbl: str,
+) -> (AudioBuffer, str) fails { SoundError } {
+    let persona = cue_validate_speak(c, lbl)?
+    let pname = persona.name()
+    if c.vel <= 0.0 {
+        return (AudioBuffer.silent(rate.hz_u32(), 0), pname)
+    }
+    let spec = TalkSpec.for_persona(persona)
+    spec.seed = if c.seed is .Some(s) { s } else { cue_mix_seed(base_seed, 3000 + idx) }
+    let raw = speak_text(c.text, spec, rate)
+    let buf = if raw.sample_rate != rate.hz_u32() && raw.frames() > 0 {
+        resample_buffer(raw, rate)
+    } else {
+        raw
+    }
+    if c.vel < 1.0 && buf.frames() > 0 {
+        smx_scale_f32(mut buf, clamp_f32(c.vel, 0.0, 1.0))
+    }
+    (buf, pname)
+}
+
+/// Applies raised-cosine fade-in (from frame 0) and/or fade-out (ending at `active_frames`,
+/// silencing any release tail past `active_frames` when `fade_out_s > 0`).
+@budget(max_heap_allocs: 0)
+priv fn cue_apply_fades(mut buf: AudioBuffer, rate: SampleRate, active_frames: u64, fade_in_s: f64, fade_out_s: f64) {
+    let n = buf.frames()
+    if n == 0 || (fade_in_s <= 0.0 && fade_out_s <= 0.0) { return }
+    let fi = if fade_in_s > 0.0 { std.num.min(n, rate.frames(fade_in_s)) } else { 0 }
+    for i in 0..fi {
+        let e = smx_raised_cos_in(i, fi)
+        let si = i * 2
+        buf.samples[si] = buf.samples[si] * e
+        buf.samples[si + 1] = buf.samples[si + 1] * e
+    }
+    if fade_out_s > 0.0 {
+        let end = std.num.min(n, active_frames)
+        let fo = std.num.min(end, rate.frames(fade_out_s))
+        if fo > 0 {
+            let start = end - fo
+            for i in start..end {
+                let e = smx_raised_cos_in(end - 1 - i, fo)
+                let si = i * 2
+                buf.samples[si] = buf.samples[si] * e
+                buf.samples[si + 1] = buf.samples[si + 1] * e
+            }
+        }
+        for i in end..n {
+            let si = i * 2
+            buf.samples[si] = 0.0
+            buf.samples[si + 1] = 0.0
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cue_scale_stereo(mut buf: AudioBuffer, gl: f32, gr: f32) {
+    let n = buf.frames()
+    for i in 0..n {
+        let si = i * 2
+        buf.samples[si] = smx_finite_f32(buf.samples[si]) * gl
+        buf.samples[si + 1] = smx_finite_f32(buf.samples[si + 1]) * gr
+    }
+}
+
+/// Rate-aware, zero-allocation sidechain ducker with a 6 dB soft knee and smoothed dB gain reduction.
+/// Returns the maximum attenuation applied in dB (`>= 0.0`).
+@budget(max_heap_allocs: 0)
+priv fn cue_apply_duck(
+    mut dst: AudioBuffer,
+    key: AudioBuffer,
+    rate: SampleRate,
+    duck_db: f32,
+    threshold_db: f32,
+    attack_ms: f32,
+    release_ms: f32,
+) -> f32 {
+    let n = std.num.min(dst.frames(), key.frames())
+    if n == 0 || !(duck_db > 0.0) { return 0.0 }
+    let thr = db_to_lin(threshold_db)
+    let inv_thr = 1.0 / std.num.max(thr, 1.0e-9)
+    let det_att = rate.smooth_alpha(std.num.min(attack_ms, 0.5), 1)
+    let det_rel = rate.smooth_alpha(std.num.min(release_ms, 25.0), 1)
+    let att_a = rate.smooth_alpha(attack_ms, 1)
+    let rel_a = rate.smooth_alpha(release_ms, 1)
+    let env: f32 = 0.0
+    let gr_db: f32 = 0.0
+    let max_gr: f32 = 0.0
+    for i in 0..n {
+        let si = i * 2
+        let kl = smx_finite_f32(key.samples[si]).abs()
+        let kr = smx_finite_f32(key.samples[si + 1]).abs()
+        let kp = if kl > kr { kl } else { kr }
+        let da = if kp > env { det_att } else { det_rel }
+        env = env + da * (kp - env)
+        if env < 1.0e-12 { env = 0.0 }
+        let tgt_db = if env > thr {
+            clamp_f32((env - thr) * inv_thr, 0.0, 1.0) * duck_db
+        } else {
+            0.0
+        }
+        let ga = if tgt_db > gr_db { att_a } else { rel_a }
+        gr_db = gr_db + ga * (tgt_db - gr_db)
+        if gr_db <= 1.0e-7 {
+            gr_db = 0.0
+        } else {
+            if gr_db > max_gr { max_gr = gr_db }
+            let g = clamp_f32(fast_exp(-gr_db * CUE_LN10_OVER_20), 0.0, 1.0)
+            dst.samples[si] = dst.samples[si] * g
+            dst.samples[si + 1] = dst.samples[si + 1] * g
+        }
+    }
+    max_gr
+}
+
+priv fn cue_find_bus_cfg(buses: [CueBus], name: str) -> Option<u64> {
+    for i in 0..buses.len() {
+        if buses[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cue_find_bus_idx(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cue_max_bus_fx_tail(buses: [CueBus]) -> f64 {
+    let m: f64 = 0.0
+    for i in 0..buses.len() {
+        if buses[i].fx_tail_s > m { m = buses[i].fx_tail_s }
+    }
+    m
+}
+
+/// Runs optional pre-FX stem capture, bus FX + gain/pan, pre-duck-keyed sidechain ducking,
+/// mute/solo summing into `pre_mix`, and builds `(stems, pre_fx_stems, stem_reports)`.
+priv fn cue_process_buses(
+    bus_names: [str],
+    mut bus_bufs: Vec<AudioBuffer>,
+    buses: [CueBus],
+    rate: SampleRate,
+    total_frames: u64,
+    want_stems: bool,
+    options: CueRenderOptions,
+    mut pre_mix: AudioBuffer,
+) -> (Vec<CueStem>, Vec<CueStem>, Vec<StemReport>) fails { SoundError } {
+    let nb = bus_names.len()
+    let sr = rate.hz_u32()
+    let pre_fx_stems: Vec<CueStem> = []
+    if options.pre_fx_stems {
+        for bi in 0..nb {
+            pre_fx_stems.push(CueStem { name: bus_names[bi].clone(), audio: smx_clone_buf(bus_bufs[bi]) })
+        }
+    }
+    let cfg_of: Vec<Option<u64>> = Vec.with_capacity(nb)
+    let is_key: Vec<bool> = Vec.with_capacity(nb)
+    let any_solo = false
+    let any_duck = false
+    for bi in 0..nb {
+        let ci = cue_find_bus_cfg(buses, bus_names[bi])
+        if ci is .Some(k) {
+            if buses[k].solo { any_solo = true }
+            if !buses[k].duck_from.is_empty() && buses[k].duck_db > 0.0 { any_duck = true }
+        }
+        cfg_of.push(ci)
+        is_key.push(false)
+    }
+    // Pass 1: bus FX (lag-0, fitted to total_frames) and post-FX gain/pan.
+    for bi in 0..nb {
+        if cfg_of[bi] is .Some(k) {
+            let b = buses[k]
+            if cue_has_fx(b.fx_preset, b.fx_chain) && total_frames > 0 {
+                let src = smx_clone_buf(bus_bufs[bi])
+                let wet = cue_apply_fx(move src, b.fx_preset, b.fx_chain, b.fx_mix, 0.0, "bus[${k}]")?
+                bus_bufs[bi] = smx_fit_frames(move wet, rate, total_frames)
+            }
+            if b.gain_db != 0.0 || b.pan != 0.0 {
+                let (gl, gr) = smx_pan_gains(.EqualPower, smx_gain_db_lin(b.gain_db), b.pan)
+                cue_scale_stereo(mut bus_bufs[bi], gl, gr)
+            }
+            if !b.duck_from.is_empty() && b.duck_db > 0.0 {
+                if cue_find_bus_idx(bus_names, b.duck_from) is .Some(ki) {
+                    is_key[ki] = true
+                }
+            }
+        }
+    }
+    // Pass 2: snapshot pre-duck, post-FX key buses so ducking is deterministic and cycle-free.
+    let max_ducks: Vec<f32> = Vec.with_capacity(nb)
+    for _bi in 0..nb { max_ducks.push(0.0) }
+    if any_duck && total_frames > 0 {
+        let keys: Vec<AudioBuffer> = Vec.with_capacity(nb)
+        for bi in 0..nb {
+            if is_key[bi] {
+                keys.push(smx_clone_buf(bus_bufs[bi]))
+            } else {
+                keys.push(AudioBuffer.silent(sr, 0))
+            }
+        }
+        for bi in 0..nb {
+            if cfg_of[bi] is .Some(k) {
+                let b = buses[k]
+                if !b.duck_from.is_empty() && b.duck_db > 0.0 {
+                    if cue_find_bus_idx(bus_names, b.duck_from) is .Some(ki) {
+                        max_ducks[bi] = cue_apply_duck(
+                            mut bus_bufs[bi], keys[ki], rate,
+                            b.duck_db, b.duck_threshold_db, b.duck_attack_ms, b.duck_release_ms,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    // Pass 3: mute/solo routing into pre_mix, stem export, and StemReport summary.
+    let stems: Vec<CueStem> = []
+    let reports: Vec<StemReport> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        let muted = false
+        let soloed = false
+        let duck_from = ""
+        let has_fx = false
+        if cfg_of[bi] is .Some(k) {
+            let b = buses[k]
+            muted = b.mute
+            soloed = b.solo
+            duck_from = b.duck_from.clone()
+            has_fx = cue_has_fx(b.fx_preset, b.fx_chain)
+        }
+        let in_mix = !muted && (!any_solo || soloed)
+        if in_mix {
+            smx_sum_into(mut pre_mix, bus_bufs[bi], 1.0)
+        }
+        let pk_db = if total_frames > 0 {
+            cue_safe_db(lin_to_db(smx_peak_lin(bus_bufs[bi]).to_f64()))
+        } else {
+            -120.0
+        }
+        let lufs = if total_frames > 0 {
+            cue_safe_db(measure_lufs(bus_bufs[bi].samples.view_of(), sr).integrated_lufs)
+        } else {
+            -120.0
+        }
+        reports.push(StemReport {
+            name: bus_names[bi].clone(),
+            peak_dbfs: pk_db,
+            lufs,
+            muted,
+            soloed,
+            in_mix,
+            duck_from,
+            max_duck_db: max_ducks[bi],
+            has_fx,
+        })
+        if want_stems {
+            stems.push(CueStem { name: bus_names[bi].clone(), audio: smx_clone_buf(bus_bufs[bi]) })
+        }
+    }
+    (stems, pre_fx_stems, reports)
+}
