@@ -1,0 +1,681 @@
+/// AR10 procedural physical rain, wind, and dispersive distant-thunder engine (`RainThunderFoley`):
+/// rate-aware (`44.1/48/96 kHz`), zero-allocation (`@budget(max_heap_allocs: 0)`),
+/// sub-block bit-identical (`ctx.lo == 0` / `ctx.hi == QUANTUM`), deterministic, zero PCM samples.
+///
+/// Layers:
+///   1. Stereo-decorrelated multi-band rain sheet wash (gust-modulated, balanced mid/high).
+///   2. 12-voice stochastic individual droplet impacts (`Roof`, `Foliage`, `StonePuddle`) with
+///      crisp splash-noise bursts and Minnaert-like upward-chirping bubble/surface pings.
+///   3. Soft wind-gust layer (low-Q sweeping draft + airy foliage rustle).
+///   4. 3-slot overlapping rolling dispersive thunder (multi-segment lightning-channel
+///      shock-arrival envelope, per-sample envelope ramping, quietest/oldest voice-steal
+///      with a rate-aware decaying residual, distance-dependent atmospheric LP, cascaded
+///      2nd-order allpass dispersion, boiling 26-140 Hz mono-locked sub-rumble, and stereo
+///      horizon spread above 130 Hz).
+///
+/// Exact `0.0` silence (when no thunderclap is active) requires `intensity <= 0.0` AND
+/// `wind: 0.0` (pass `drop_gain: 0.0` as well for thunder-only instances). The default
+/// `wind = 0.25` stays audible by design when `intensity == 0.0`.
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const ARXF_DROPS: u64 = 20
+priv const ARXF_TH_SEGS: u64 = 18
+priv const ARXF_TH_SLOTS: u64 = 3
+
+/// Surface character for individual raindrop impacts.
+@derive(Copy, Eq, Show)
+pub enum RainSurface {
+    Roof,
+    Foliage,
+    StonePuddle,
+    /// Intimate indoor rain pattering on a glass windowpane (warm muffled exterior sheet).
+    Window,
+}
+
+/// Continuous configuration for `RainThunderFoley` (28 bytes, `<= 64`, `Copy`).
+/// For exact `0.0` silence between thunderclaps, set `intensity: 0.0`, `drop_gain: 0.0`,
+/// and `wind: 0.0` (`wind` is not gated by `intensity`, so its `0.25` default stays audible).
+@derive(Copy, Eq, Show)
+pub struct RainConfig {
+    /// Rain density/heaviness (`<= 0.0` = silent rain sheet & drops, `0.5` = steady, `1.0` = downpour).
+    pub intensity: f32 = 0.55
+    /// Individual close droplet prominence (`0..=1.5`; set `0.0` alongside `intensity: 0.0` for thunder-only).
+    pub drop_gain: f32 = 1.0
+    /// Wind-gust strength (`0..=1`). Ungated by `intensity`; set `0.0` for exact-zero silence.
+    pub wind: f32 = 0.25
+    /// Stereo width above 130 Hz (`0..=1`).
+    pub stereo_width: f32 = 0.80
+    /// Surface type for close droplets.
+    pub surface: RainSurface = .StonePuddle
+    /// Brightness / closeness (`0..=1`).
+    pub closeness: f32 = 0.65
+}
+
+priv struct ArxfDrop {
+    active: bool = false
+    age: u32 = 0u32
+    atk_n: u32 = 8u32
+    life: u32 = 0u32
+    amp: f32 = 0.0
+    nz_env: f32 = 0.0
+    nz_dec: f32 = 0.9
+    ph: f32 = 0.0
+    dt: f32 = 0.0
+    chirp: f32 = 1.0
+    t_del: u32 = 0u32
+    t_env: f32 = 0.0
+    t_dec: f32 = 0.99
+    t_mix: f32 = 0.0
+    pan_l: f32 = 0.707
+    pan_r: f32 = 0.707
+    bp: RateSvf = RateSvf.new()
+}
+
+@derive(Copy)
+priv struct ArxfThunderSeg {
+    delay_s: f32 = 0.0
+    amp: f32 = 0.0
+    rise_s: f32 = 0.02
+    dec_s: f32 = 0.35
+    pan: f32 = 0.0
+    bright: f32 = 0.5
+}
+
+/// One independent overlapping thunderclap voice (fixed-size segment array, zero heap alloc).
+priv struct ArxfThunderSlot {
+    active: bool = false
+    seq: u64 = 0u64
+    t: f32 = 0.0
+    end_s: f32 = 0.0
+    dist: f32 = 0.5
+    gain: f32 = 0.0
+    ou_boil: f32 = 0.0
+    ou_roll: f32 = 0.0
+    br_th: f32 = 0.0
+    segs: [ArxfThunderSeg; 18] = [ArxfThunderSeg {}; 18]
+    sub: RateSvf = RateSvf.new()
+    body_l: RateSvf = RateSvf.new()
+    body_r: RateSvf = RateSvf.new()
+    crack: RateSvf = RateSvf.new()
+    ap1: RateAllpass2 = RateAllpass2.new()
+    ap2: RateAllpass2 = RateAllpass2.new()
+    ap3: RateAllpass2 = RateAllpass2.new()
+    ap4: RateAllpass2 = RateAllpass2.new()
+    env_l: f32 = 0.0
+    env_r: f32 = 0.0
+    env_c: f32 = 0.0
+    dl: f32 = 0.0
+    dr: f32 = 0.0
+    dc: f32 = 0.0
+    last_l: f32 = 0.0
+    last_r: f32 = 0.0
+}
+
+/// Rate-aware, zero-allocation rain, wind, and 3-slot overlapping rolling thunder engine.
+/// Produces exact `0.0` silence (once any thunderclap tail ends) when `intensity <= 0.0`,
+/// `drop_gain: 0.0`, and `wind: 0.0`.
+pub struct RainThunderFoley {
+    priv rate: SampleRate = SampleRate.studio()
+    priv config: RainConfig = RainConfig {}
+    priv rng: u64 = 0x570A_2026_1231u64
+    priv started: bool = false
+    priv inten_sm: f32 = 0.55
+    priv ou_gust: f32 = 0.0
+    priv ou_swirl: f32 = 0.0
+    priv ou_wind: f32 = 0.0
+    priv ou_pat_l: f32 = 0.0
+    priv ou_pat_r: f32 = 0.0
+    priv gust_l: f32 = 1.0
+    priv gust_r: f32 = 1.0
+    priv pat_l: f32 = 1.0
+    priv pat_r: f32 = 1.0
+    priv drop_cd: f32 = 0.02
+    priv pk_l: [f32; 3] = [0.0; 3]
+    priv pk_r: [f32; 3] = [0.0; 3]
+    // Rain sheet filters.
+    priv sh_mid_l: RateSvf = RateSvf.new()
+    priv sh_mid_r: RateSvf = RateSvf.new()
+    priv sh_hi_l: RateSvf = RateSvf.new()
+    priv sh_hi_r: RateSvf = RateSvf.new()
+    priv sh_lo: RateSvf = RateSvf.new()
+    priv sh_lm: RateSvf = RateSvf.new()
+    // Wind filters.
+    priv wd_l: RateSvf = RateSvf.new()
+    priv wd_r: RateSvf = RateSvf.new()
+    // 3-slot overlapping thunder pool + rate-aware steal-fade residual.
+    priv th_slots: Vec<ArxfThunderSlot> = []
+    priv th_seq: u64 = 0u64
+    priv th_res_l: f32 = 0.0
+    priv th_res_r: f32 = 0.0
+    priv th_res_dec: f32 = 0.99
+    // Output conditioning.
+    priv mid_hp: RateSvf = RateSvf.new()
+    priv side_hp1: RateSvf = RateSvf.new()
+    priv side_hp2: RateSvf = RateSvf.new()
+    priv air_l: RateSvf = RateSvf.new()
+    priv air_r: RateSvf = RateSvf.new()
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv drops: Vec<ArxfDrop> = []
+    // Cached quantum gains.
+    priv q_sh_mid: f32 = 0.1
+    priv q_sh_hi: f32 = 0.1
+    priv q_sh_lo: f32 = 0.03
+    priv q_sh_lm: f32 = 0.04
+    priv q_wind: f32 = 0.02
+    priv q_drop: f32 = 1.0
+    priv q_width: f32 = 0.8
+}
+
+/// Creates a `RainThunderFoley` prepared at `SampleRate.studio()`.
+pub fn RainThunderFoley.new(config: RainConfig) -> RainThunderFoley {
+    let r = RainThunderFoley { config, inten_sm: clamp_f32(config.intensity, 0.0, 1.0) }
+    r.prepare(SampleRate.studio(), 771122u64)
+    r
+}
+
+/// Allocates voice pools for `rate` and resets deterministic state.
+pub fn RainThunderFoley.prepare(mut r: RainThunderFoley, rate: SampleRate, seed: u64) {
+    r.rate = rate
+    r.drops = Vec.with_capacity(ARXF_DROPS)
+    for _ in 0..ARXF_DROPS { r.drops.push(ArxfDrop {}) }
+    r.th_slots = Vec.with_capacity(ARXF_TH_SLOTS)
+    for _ in 0..ARXF_TH_SLOTS { r.th_slots.push(ArxfThunderSlot {}) }
+    r.reset(seed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arxf_th_slot_reset(mut s: ArxfThunderSlot, fs: f64) {
+    s.active = false; s.seq = 0u64; s.t = 0.0; s.end_s = 0.0
+    s.ou_boil = 0.0; s.ou_roll = 0.0; s.br_th = 0.0
+    s.env_l = 0.0; s.env_r = 0.0; s.env_c = 0.0
+    s.dl = 0.0; s.dr = 0.0; s.dc = 0.0
+    s.last_l = 0.0; s.last_r = 0.0
+    s.sub.reset(); s.body_l.reset(); s.body_r.reset(); s.crack.reset()
+    s.ap1.reset(); s.ap2.reset(); s.ap3.reset(); s.ap4.reset()
+    // 4-stage rate-aware 2nd-order allpass dispersion (58/115/235/440 Hz): crack-to-boom smear.
+    let r1 = std.f64.exp(-std.f64.TAU * 38.0 / fs); let w1 = std.f64.TAU * 58.0 / fs
+    let r2 = std.f64.exp(-std.f64.TAU * 72.0 / fs); let w2 = std.f64.TAU * 115.0 / fs
+    let r3 = std.f64.exp(-std.f64.TAU * 125.0 / fs); let w3 = std.f64.TAU * 235.0 / fs
+    let r4 = std.f64.exp(-std.f64.TAU * 220.0 / fs); let w4 = std.f64.TAU * 440.0 / fs
+    s.ap1.set((-2.0 * r1 * std.f64.cos(w1)).to_f32(), (r1 * r1).to_f32())
+    s.ap2.set((-2.0 * r2 * std.f64.cos(w2)).to_f32(), (r2 * r2).to_f32())
+    s.ap3.set((-2.0 * r3 * std.f64.cos(w3)).to_f32(), (r3 * r3).to_f32())
+    s.ap4.set((-2.0 * r4 * std.f64.cos(w4)).to_f32(), (r4 * r4).to_f32())
+}
+
+/// Resets state deterministically without reallocating.
+pub fn RainThunderFoley.reset(mut r: RainThunderFoley, seed: u64) {
+    r.rng = if seed == 0u64 { 0x570A_2026_1231u64 } else { seed ^ 0xBF58_476D_1CE4_E5B9u64 }
+    r.started = false
+    r.inten_sm = clamp_f32(r.config.intensity, 0.0, 1.0)
+    r.ou_gust = 0.0; r.ou_swirl = 0.0; r.ou_wind = 0.0; r.ou_pat_l = 0.0; r.ou_pat_r = 0.0
+    r.gust_l = 1.0; r.gust_r = 1.0; r.pat_l = 1.0; r.pat_r = 1.0
+    r.drop_cd = 0.01; r.pk_l = [0.0; 3]; r.pk_r = [0.0; 3]
+    r.sh_mid_l.reset(); r.sh_mid_r.reset(); r.sh_hi_l.reset(); r.sh_hi_r.reset(); r.sh_lo.reset(); r.sh_lm.reset()
+    r.wd_l.reset(); r.wd_r.reset()
+    let fs = r.rate.hz()
+    for si in 0..r.th_slots.len() { arxf_th_slot_reset(mut r.th_slots[si], fs) }
+    r.th_seq = 0u64; r.th_res_l = 0.0; r.th_res_r = 0.0
+    r.th_res_dec = r.rate.radius(0.024)
+    r.mid_hp.reset(); r.mid_hp.set(r.rate, 42.0, 0.72)
+    r.side_hp1.reset(); r.side_hp2.reset()
+    r.side_hp1.set(r.rate, 138.0, 0.707); r.side_hp2.set(r.rate, 138.0, 0.707)
+    r.air_l.reset(); r.air_r.reset()
+    r.dc_l.prepare(r.rate, 32.0); r.dc_r.prepare(r.rate, 32.0)
+    r.dc_l.reset(); r.dc_r.reset()
+    for i in 0..r.drops.len() { r.drops[i].active = false; r.drops[i].bp.reset() }
+}
+
+/// Updates continuous rain/wind parameters (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn RainThunderFoley.set_config(mut r: RainThunderFoley, config: RainConfig) {
+    r.config = config
+    if !r.started { r.inten_sm = clamp_f32(config.intensity, 0.0, 1.0) }
+}
+
+/// Triggers a rolling dispersive thunderclap (`distance`: `0.0` = close crack, `1.0` = far horizon).
+/// Optionally bounds the roll tail to `max_dur_s` (`<= 0.0` uses natural length).
+/// Up to 3 claps overlap cleanly; a 4th steals the quietest (tie-break oldest) slot and latches
+/// its last stereo sample into a rate-aware 24 ms T60 decaying residual (zero 1-sample cut).
+@budget(max_heap_allocs: 0)
+pub fn RainThunderFoley.trigger_thunder(mut r: RainThunderFoley, distance: f32, strength: f32, pan: f32, max_dur_s: f32 = 0.0) {
+    if r.th_slots.len() == 0 { return }
+    let d = clamp_f32(distance, 0.0, 1.0)
+    let st = clamp_f32(strength, 0.05, 1.5)
+    let pn = clamp_f32(pan, -0.85, 0.85)
+    let slot: u64 = 0; let best_sc: f32 = 1.0e9; let best_seq: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let found_free = for si in 0..r.th_slots.len() {
+        if !r.th_slots[si].active { slot = si; break true }
+        // Protect a freshly triggered strike (< 120 ms) whose first shock is still rising.
+        let guard: f32 = if r.th_slots[si].t < 0.12 { 4.0 } else { 0.0 }
+        let sc = guard + r.th_slots[si].env_l + r.th_slots[si].env_r + 0.5 * r.th_slots[si].env_c
+        let sq = r.th_slots[si].seq
+        if sc < best_sc - 1.0e-4 || ((sc - best_sc).abs() <= 1.0e-4 && sq < best_seq) {
+            best_sc = sc; best_seq = sq; slot = si
+        }
+    } else { false }
+    if !found_free {
+        r.th_res_l += r.th_slots[slot].last_l
+        r.th_res_r += r.th_slots[slot].last_r
+    }
+    arxf_th_slot_reset(mut r.th_slots[slot], r.rate.hz())
+    r.th_seq += 1u64
+    let s = r.th_slots[slot]
+    // Physical distance attenuation and compact horizon roll (no 10 s late-swelling sub drone at d -> 1).
+    s.active = true; s.seq = r.th_seq; s.t = 0.0; s.dist = d; s.gain = st * (1.0 - 0.48 * d)
+    let cap_s = if max_dur_s > 0.25 { clamp_f32(max_dur_s, 0.5, 10.5) } else { 10.5 }
+    let nat_span = 1.30 + 0.95 * d
+    let span = if max_dur_s > 0.25 { std.num.min(nat_span, cap_s * 0.56) } else { nat_span }
+    let d_sc = span / nat_span
+    let drift_dir: f32 = if rng_u01(mut r.rng) < 0.5 { -1.0 } else { 1.0 }
+    let max_end: f32 = 0.0
+    for i in 0..ARXF_TH_SEGS {
+        let u = i.to_f32() / ARXF_TH_SEGS.to_f32()
+        // Primary return stroke (0..1), forked branch (2..4), and decaying multi-path echoes (5..17).
+        let del = if i == 0 { 0.018 }
+            else if i == 1 { (0.042 + 0.058 * d + rng_u01(mut r.rng) * 0.038) * d_sc }
+            else if i == 6 { u * span * 0.85 + rng_u01(mut r.rng) * 0.12 * d_sc }
+            else { u * u * span + rng_u01(mut r.rng) * 0.16 * d_sc }
+        let base_a = if i == 0 { 1.00 - 0.34 * d }
+            else if i <= 3 { (0.60 + 0.34 * rng_u01(mut r.rng)) * (1.0 - 0.18 * d) }
+            else if i == 6 { (0.48 + 0.26 * rng_u01(mut r.rng)) * (0.86 - 0.22 * d) }
+            else { (1.0 - 0.80 * u) * (0.28 + 0.52 * rng_u01(mut r.rng)) }
+        let rise = (if i == 0 { 0.003 + 0.062 * d }
+            else if i == 1 { 0.006 + 0.072 * d }
+            else { (0.014 + 0.072 * d) * (0.85 + 1.25 * u) }) * d_sc
+        let dec = (if i <= 1 { 0.13 + 0.20 * d } else { (0.14 + 0.16 * d) * (0.68 + 0.62 * u) }) * d_sc
+        let sp = clamp_f32(pn + drift_dir * u * 0.28 + (u - 0.25) * 0.48 * rng_bipolar(mut r.rng), -0.9, 0.9)
+        let br = clamp_f32((1.0 - d * 0.76) * (if i <= 1 { 1.0 - 0.25 * u } else { 0.82 * (1.0 - 0.76 * u) }), 0.08, 1.0)
+        s.segs[i] = ArxfThunderSeg { delay_s: del, amp: base_a, rise_s: rise, dec_s: dec, pan: sp, bright: br }
+        let e = del + rise + dec * 4.4
+        if e > max_end { max_end = e }
+    }
+    // Cap total clap tail <= cap_s (<= 10.5 s) so thunder-only stems settle cleanly to exact silence.
+    s.end_s = std.num.min(max_end, cap_s)
+    r.th_slots[slot] = s
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arxf_spawn_drop(mut r: RainThunderFoley, inten: f32, width: f32) {
+    let slot: u64 = 0; let best: f32 = 1.0e9
+    for i in 0..r.drops.len() {
+        if !r.drops[i].active { slot = i; break }
+        let sc = r.drops[i].nz_env + r.drops[i].t_env
+        if sc < best { best = sc; slot = i }
+    }
+    let fs = r.rate.hz_f32(); let nyq = fs * 0.44
+    let u = rng_u01(mut r.rng)
+    let amp = clamp_f32(fast_exp2(clamp_f32(-0.52 * std.f32.log2(1.0 - 0.95 * u), 0.0, 2.6)) * 0.031 * (0.50 + 0.64 * inten), 0.008, 0.23)
+    let (pl, pr) = equal_power_pan(rng_bipolar(mut r.rng) * width * 0.92)
+    let d = r.drops[slot]
+    d.active = true; d.age = 0u32; d.t_del = 0u32; d.pan_l = pl; d.pan_r = pr; d.amp = amp
+    d.atk_n = std.num.max(9u32, (0.00022 * fs).to_u32())
+    d.bp.reset(); d.ph = 0.0; d.nz_env = 1.0
+    match r.config.surface {
+        .Roof => {
+            let fc = clamp_f32(1400.0 * fast_exp2(rng_u01(mut r.rng) * 2.3), 800.0, nyq)
+            d.bp.set(r.rate, fc, 0.9 + rng_u01(mut r.rng) * 0.8)
+            let nt = 0.0018 + rng_u01(mut r.rng) * 0.0035
+            d.nz_dec = fast_exp(-6.907755 / (nt * fs))
+            let f0 = 320.0 + rng_u01(mut r.rng) * 680.0
+            d.dt = f0 / fs; d.chirp = 0.9997
+            d.t_env = 0.55; d.t_dec = fast_exp(-6.907755 / (0.006 * fs)); d.t_mix = 0.45
+            d.life = std.num.max(64u32, (0.009 * fs).to_u32())
+        }
+        .Foliage => {
+            let fc = clamp_f32(2200.0 * fast_exp2(rng_u01(mut r.rng) * 2.1), 1500.0, nyq)
+            d.bp.set(r.rate, fc, 0.8 + rng_u01(mut r.rng) * 1.1)
+            let nt = 0.0012 + rng_u01(mut r.rng) * 0.0030
+            d.nz_dec = fast_exp(-6.907755 / (nt * fs))
+            d.t_env = 0.0; d.t_mix = 0.0; d.chirp = 1.0
+            d.life = std.num.max(48u32, (nt * 1.6 * fs).to_u32())
+        }
+        .StonePuddle => {
+            // Crisp wet-stone splash micro-impact (focused Q avoids static hiss).
+            let fc = clamp_f32(1650.0 * fast_exp2(rng_u01(mut r.rng) * 2.25), 1100.0, std.num.min(10500.0, nyq))
+            d.bp.set(r.rate, fc, 1.15 + rng_u01(mut r.rng) * 1.35)
+            let nt = 0.0010 + rng_u01(mut r.rng) * 0.0026
+            d.nz_dec = fast_exp(-6.907755 / (nt * fs))
+            let rk = rng_u01(mut r.rng)
+            if rk < 0.22 {
+                // Delayed Minnaert-like puddle-cavity bubble chirp (1.2-3.0 ms after splash).
+                let f0 = 760.0 + rng_u01(mut r.rng) * 1750.0
+                let bt = 0.0038 + rng_u01(mut r.rng) * 0.0062
+                let td = (0.0012 + rng_u01(mut r.rng) * 0.0018) * fs
+                d.t_del = td.to_u32(); d.dt = f0 / fs
+                d.chirp = fast_exp(0.22 / (bt * fs))
+                d.t_env = 0.36; d.t_dec = fast_exp(-6.907755 / (bt * fs)); d.t_mix = 0.28
+                d.life = d.t_del + std.num.max(64u32, (bt * 1.4 * fs).to_u32())
+            } else if rk < 0.52 {
+                // Damped wet-stone micro-tap body (no upward chirp).
+                let f0 = 420.0 + rng_u01(mut r.rng) * 780.0
+                let bt = 0.0024 + rng_u01(mut r.rng) * 0.0028
+                d.dt = f0 / fs; d.chirp = fast_exp(-0.08 / (bt * fs))
+                d.t_env = 0.30; d.t_dec = fast_exp(-6.907755 / (bt * fs)); d.t_mix = 0.22
+                d.life = std.num.max(56u32, (bt * 1.5 * fs).to_u32())
+            } else {
+                d.t_env = 0.0; d.t_mix = 0.0; d.chirp = 1.0
+                d.life = std.num.max(48u32, (nt * 1.6 * fs).to_u32())
+            }
+        }
+        .Window => {
+            // Soft, intimate glass-pane tap: warm damped 1.4-6.2 kHz patter + subtle 260-760 Hz pane thud.
+            let fc = clamp_f32(1500.0 * fast_exp2(rng_u01(mut r.rng) * 2.0), 1000.0, std.num.min(7500.0, nyq))
+            d.bp.set(r.rate, fc, 0.95 + rng_u01(mut r.rng) * 0.9)
+            let nt = 0.0014 + rng_u01(mut r.rng) * 0.0032
+            d.nz_dec = fast_exp(-6.907755 / (nt * fs))
+            if rng_u01(mut r.rng) < 0.45 {
+                let f0 = 260.0 + rng_u01(mut r.rng) * 520.0
+                let bt = 0.0035 + rng_u01(mut r.rng) * 0.0055
+                d.dt = f0 / fs; d.chirp = 1.0
+                d.t_env = 0.36; d.t_dec = fast_exp(-6.907755 / (bt * fs)); d.t_mix = 0.30
+                d.life = std.num.max(64u32, (bt * 1.4 * fs).to_u32())
+            } else {
+                d.t_env = 0.0; d.t_mix = 0.0; d.chirp = 1.0
+                d.life = std.num.max(48u32, (nt * 1.6 * fs).to_u32())
+            }
+        }
+    }
+    r.drops[slot] = d
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arxf_rain_quantum(mut r: RainThunderFoley) {
+    let fs = r.rate.hz_f32()
+    let q_dt = QUANTUM.to_f32() / fs
+    let tgt = clamp_f32(r.config.intensity, 0.0, 1.0)
+    let close = clamp_f32(r.config.closeness, 0.0, 1.0)
+    let width = clamp_f32(r.config.stereo_width, 0.0, 1.0)
+    let wind = clamp_f32(r.config.wind, 0.0, 1.0)
+    if !r.started { r.inten_sm = tgt; r.started = true }
+    else {
+        r.inten_sm += (1.0 - fast_exp(-q_dt / 0.12)) * (tgt - r.inten_sm)
+        if tgt <= 0.0 && r.inten_sm < 1.0e-5 { r.inten_sm = 0.0 }
+    }
+    let inten = r.inten_sm
+    let is_win = r.config.surface == .Window
+
+    let ag = 1.0 - fast_exp(-q_dt / 0.95)
+    let asw = 1.0 - fast_exp(-q_dt / 0.28)
+    let aw = 1.0 - fast_exp(-q_dt / 1.9)
+    let ab = 1.0 - fast_exp(-q_dt / 0.09)
+    r.ou_gust = clamp_f32(r.ou_gust * (1.0 - ag) + rng_bipolar(mut r.rng) * std.f32.sqrt(ag) * 1.55, -1.5, 1.5)
+    r.ou_swirl = clamp_f32(r.ou_swirl * (1.0 - asw) + rng_bipolar(mut r.rng) * std.f32.sqrt(asw) * 1.45, -1.5, 1.5)
+    r.ou_wind = clamp_f32(r.ou_wind * (1.0 - aw) + rng_bipolar(mut r.rng) * std.f32.sqrt(aw) * 1.4, -1.4, 1.4)
+    let ap_m = 1.0 - fast_exp(-q_dt / 0.022)
+    let sq_ap = std.f32.sqrt(ap_m)
+    r.ou_pat_l = clamp_f32(r.ou_pat_l * (1.0 - ap_m) + rng_bipolar(mut r.rng) * sq_ap * 1.65, -1.4, 1.4)
+    r.ou_pat_r = clamp_f32(r.ou_pat_r * (1.0 - ap_m) + rng_bipolar(mut r.rng) * sq_ap * 1.65, -1.4, 1.4)
+    let g_mod = clamp_f32((0.98 + 0.24 * r.ou_gust) * (0.99 + 0.14 * r.ou_swirl), 0.48, 1.68)
+    r.gust_l = clamp_f32(1.0 + 0.15 * r.ou_swirl * width, 0.72, 1.32)
+    r.gust_r = clamp_f32(1.0 - 0.15 * r.ou_swirl * width, 0.72, 1.32)
+    // Fast organic micro-patter modulation breaks up flat stationary hiss into dense distant drops.
+    r.pat_l = clamp_f32(0.96 + 0.24 * r.ou_pat_l, 0.58, 1.42)
+    r.pat_r = clamp_f32(0.96 + 0.24 * r.ou_pat_r, 0.58, 1.42)
+
+    // Rain sheet v7: warm 120-320 Hz wet-ground body, organic mid (1.4-2.2 kHz), pink-tilted upper sheen.
+    let m_hz = clamp_f32((if is_win { 1000.0 } else { 1320.0 } + 560.0 * inten) * (0.92 + 0.12 * r.ou_gust), 620.0, 3000.0)
+    let h_hz = clamp_f32((if is_win { 2750.0 } else { 3750.0 } + 1750.0 * close) * (0.93 + 0.11 * r.ou_swirl), 2200.0, fs * 0.42)
+    r.sh_mid_l.set(r.rate, m_hz, 0.48); r.sh_mid_r.set(r.rate, m_hz * 1.07, 0.48)
+    r.sh_hi_l.set(r.rate, h_hz, 0.58); r.sh_hi_r.set(r.rate, h_hz * 1.06, 0.58)
+    r.sh_lo.set(r.rate, 108.0 + 32.0 * inten, 0.72)
+    r.sh_lm.set(r.rate, 240.0 + 50.0 * inten, 0.78)
+    let w_hz = clamp_f32(250.0 + 330.0 * wind + 185.0 * r.ou_wind, 130.0, 1150.0)
+    r.wd_l.set(r.rate, w_hz, 1.42); r.wd_r.set(r.rate, w_hz * 1.14, 1.36)
+    let air_hz = if is_win {
+        clamp_f32(4100.0 + 2700.0 * close, 3100.0, fs * 0.42)
+    } else {
+        clamp_f32(6600.0 + 4200.0 * close, 4800.0, fs * 0.44)
+    }
+    r.air_l.set(r.rate, air_hz, 0.64); r.air_r.set(r.rate, air_hz, 0.64)
+
+    // Smooth C1 gate over [0, 0.04] so intensity <= 0.0 silences rain sheet and drops
+    // (pair with wind: 0.0 for exact 0.0 output during thunder-only windows).
+    let rain_g: f32 = if inten <= 0.0 { 0.0 } else if inten >= 0.04 { 1.0 } else {
+        let u = inten * 25.0; u * u * (3.0 - 2.0 * u)
+    }
+    let ip = (0.06 + 0.94 * inten) * rain_g
+    r.q_sh_mid = ip * (if is_win { 0.225 } else { 0.305 }) * g_mod
+    r.q_sh_hi = ip * (if is_win { 0.072 } else { 0.112 }) * g_mod * (0.55 + 0.55 * close)
+    r.q_sh_lo = ip * (if is_win { 0.105 } else { 0.056 }) * g_mod
+    r.q_sh_lm = ip * (if is_win { 0.125 } else { 0.084 }) * g_mod
+    r.q_wind = wind * (0.04 + 0.058 * clamp_f32(0.7 + 0.5 * r.ou_wind, 0.1, 1.6))
+    r.q_drop = clamp_f32(r.config.drop_gain, 0.0, 2.0)
+    r.q_width = width
+
+    // Stochastic droplet arrivals (0 at intensity <= 0.0; 18..163 drops/sec above gate).
+    let d_rate = (16.0 + 122.0 * inten) * rain_g * (if r.q_drop > 0.01 { 1.0 } else { 0.0 })
+    if d_rate > 0.1 {
+        r.drop_cd -= q_dt * d_rate
+        while r.drop_cd <= 0.0 {
+            arxf_spawn_drop(mut r, inten, width)
+            let u = clamp_f32(rng_u01(mut r.rng), 0.005, 0.999)
+            r.drop_cd += -std.f32.ln(u)
+            if r.drop_cd < -3.0 { r.drop_cd = 0.2; break }
+        }
+    }
+
+    // Update each active overlapping thunder slot's envelope targets & atmospheric LP.
+    let inv_q = 1.0 / QUANTUM.to_f32()
+    let sq_ab = std.f32.sqrt(ab)
+    let ar = 1.0 - fast_exp(-q_dt / 0.36)
+    let sq_ar = std.f32.sqrt(ar)
+    for si in 0..r.th_slots.len() {
+        if !r.th_slots[si].active { continue }
+        let s = r.th_slots[si]
+        let t = s.t
+        s.t = t + q_dt
+        s.ou_boil = clamp_f32(s.ou_boil * (1.0 - ab) + rng_bipolar(mut r.rng) * sq_ab * 1.75, -1.6, 1.6)
+        s.ou_roll = clamp_f32(s.ou_roll * (1.0 - ar) + rng_bipolar(mut r.rng) * sq_ar * 1.45, -1.3, 1.3)
+        if t >= s.end_s {
+            if s.env_l + s.env_r + s.env_c < 1.0e-6 {
+                arxf_th_slot_reset(mut s, r.rate.hz())
+            } else {
+                s.dl = -s.env_l * inv_q; s.dr = -s.env_r * inv_q; s.dc = -s.env_c * inv_q
+            }
+            r.th_slots[si] = s
+            continue
+        }
+        let el: f32 = 0.0; let er: f32 = 0.0; let ec: f32 = 0.0; let br_w: f32 = 0.0; let a_sum: f32 = 0.0
+        for i in 0..ARXF_TH_SEGS {
+            let sg = s.segs[i]
+            if t >= sg.delay_s {
+                let dt = t - sg.delay_s
+                let e = if dt < sg.rise_s {
+                    let u = dt / sg.rise_s; u * u * (3.0 - 2.0 * u)
+                } else {
+                    fast_exp(-(dt - sg.rise_s) / sg.dec_s)
+                }
+                let v = e * sg.amp
+                if v > 1.0e-4 {
+                    let (pl, pr) = equal_power_pan(sg.pan * width)
+                    el += v * pl; er += v * pr
+                    ec += v * sg.bright * (0.20 + 0.80 * fast_exp(-dt / std.num.max(0.015, sg.rise_s * 2.8)))
+                    br_w += v * sg.bright; a_sum += v
+                }
+            }
+        }
+        // Smooth 0.65 s tail taper so the slot ends at exact zero without a step.
+        let rem = s.end_s - t
+        let tail_g: f32 = if rem < 0.65 { let u = clamp_f32(rem / 0.65, 0.0, 1.0); u * u * (3.0 - 2.0 * u) } else { 1.0 }
+        let boil = clamp_f32((0.80 + 0.32 * s.ou_boil) * (0.94 + 0.24 * s.ou_roll), 0.24, 1.62)
+        let tgt_l = clamp_f32(el * 0.38 * boil * s.gain * tail_g, 0.0, 1.4)
+        let tgt_r = clamp_f32(er * 0.38 * boil * s.gain * tail_g, 0.0, 1.4)
+        let near_c = 1.0 - 0.60 * s.dist
+        let tgt_c = clamp_f32(ec * 0.30 * near_c * s.gain * tail_g, 0.0, 0.95)
+        s.dl = (tgt_l - s.env_l) * inv_q
+        s.dr = (tgt_r - s.env_r) * inv_q
+        s.dc = (tgt_c - s.env_c) * inv_q
+        let br = if a_sum > 1.0e-4 { br_w / a_sum } else { 0.08 }
+        // Focused 64-126 Hz chest bandpass (no infrasonic K-weight/RMS overshoot) + warm 185-1665 Hz roll.
+        let sub_hz = clamp_f32(64.0 + 62.0 * br, 54.0, 132.0)
+        let body_hz = clamp_f32(185.0 + 1480.0 * br * (1.0 - 0.50 * s.dist), 135.0, 2100.0)
+        let cr_hz = clamp_f32(880.0 + 3800.0 * br, 580.0, fs * 0.40)
+        s.sub.set(r.rate, sub_hz, 0.74)
+        s.body_l.set(r.rate, body_hz, 0.72)
+        s.body_r.set(r.rate, body_hz * 1.12, 0.72)
+        s.crack.set(r.rate, cr_hz, 0.78)
+        r.th_slots[si] = s
+    }
+}
+
+/// Renders `ctx.lo..ctx.hi` into `out` (zero-alloc, sub-block bit-identical).
+@budget(max_heap_allocs: 0)
+pub fn RainThunderFoley.process(mut r: RainThunderFoley, ctx: ProcessContext, mut out: StereoBlock) {
+    if ctx.lo == 0 { arxf_rain_quantum(mut r) }
+    let br_leak = r.rate.pole(56.0)
+    let br_in = 1.0 - br_leak
+    for i in ctx.lo..ctx.hi {
+        let wm = rng_bipolar(mut r.rng)
+        let wl = rng_bipolar(mut r.rng)
+        let wr = rng_bipolar(mut r.rng)
+        let pl = arxf_pink3(mut r.pk_l, 0.30 * wm + 0.95 * wl)
+        let pr = arxf_pink3(mut r.pk_r, 0.30 * wm + 0.95 * wr)
+
+        // 1. Pink-weighted micro-patter rain sheet wash + 2. Wind.
+        let pm = 0.5 * (pl + pr)
+        let lo = r.sh_lo.step_lp(pm) * r.q_sh_lo + r.sh_lm.step_bp(pm) * r.q_sh_lm
+        let l = lo + (r.sh_mid_l.step_bp(pl) * r.q_sh_mid + r.sh_hi_l.step_bp(0.72 * pl + 0.28 * wl) * r.q_sh_hi * r.pat_l) * r.gust_l
+            + r.wd_l.step_bp(pl) * r.q_wind
+        let rr = lo + (r.sh_mid_r.step_bp(pr) * r.q_sh_mid + r.sh_hi_r.step_bp(0.72 * pr + 0.28 * wr) * r.q_sh_hi * r.pat_r) * r.gust_r
+            + r.wd_r.step_bp(pr) * r.q_wind
+
+        // 3. Individual droplets.
+        for di in 0..r.drops.len() {
+            if r.drops[di].active {
+                let age = r.drops[di].age
+                if age >= r.drops[di].life {
+                    r.drops[di].active = false
+                } else {
+                    let atk = if age < r.drops[di].atk_n { (age + 1u32).to_f32() / r.drops[di].atk_n.to_f32() } else { 1.0 }
+                    let nz = r.drops[di].bp.step_bp(rng_bipolar(mut r.rng)) * r.drops[di].nz_env * 1.28
+                    if age >= r.drops[di].atk_n {
+                        r.drops[di].nz_env = r.drops[di].nz_env * r.drops[di].nz_dec + DENORM_BIAS
+                    }
+                    let tn: f32 = if r.drops[di].t_mix > 0.0 && age >= r.drops[di].t_del && r.drops[di].t_env > 1.0e-5 {
+                        let ph = r.drops[di].ph
+                        let v = fast_sin01(ph) * r.drops[di].t_env * r.drops[di].t_mix
+                        r.drops[di].ph = wrap01(ph + r.drops[di].dt)
+                        r.drops[di].dt = std.num.min(0.40, r.drops[di].dt * r.drops[di].chirp)
+                        r.drops[di].t_env *= r.drops[di].t_dec
+                        v
+                    } else { 0.0 }
+                    let s = (nz + tn) * atk * r.drops[di].amp * r.q_drop
+                    l += s * r.drops[di].pan_l
+                    rr += s * r.drops[di].pan_r
+                    r.drops[di].age = age + 1u32
+                }
+            }
+        }
+
+        // 4. 3-slot overlapping rolling dispersive thunder + steal-fade residual.
+        for si in 0..r.th_slots.len() {
+            if !r.th_slots[si].active { continue }
+            let tw = if si == 0 { wm } else { rng_bipolar(mut r.rng) }
+            let el = std.num.max(0.0, r.th_slots[si].env_l + r.th_slots[si].dl)
+            let er = std.num.max(0.0, r.th_slots[si].env_r + r.th_slots[si].dr)
+            let ec = std.num.max(0.0, r.th_slots[si].env_c + r.th_slots[si].dc)
+            r.th_slots[si].env_l = el; r.th_slots[si].env_r = er; r.th_slots[si].env_c = ec
+            let bt = r.th_slots[si].br_th * br_leak + tw * br_in * 6.8 + DENORM_BIAS
+            r.th_slots[si].br_th = bt
+            let d12 = r.th_slots[si].ap2.step(r.th_slots[si].ap1.step(bt + 0.55 * tw))
+            let disp = r.th_slots[si].ap4.step(r.th_slots[si].ap3.step(d12))
+            let em = 0.5 * (el + er)
+            let sub = tanh7(r.th_slots[si].sub.step_bp(disp) * 1.05) * em * 0.52
+            let bl = r.th_slots[si].body_l.step_lp(0.92 * pl + 0.52 * disp) * el * 1.15
+            let br = r.th_slots[si].body_r.step_lp(0.92 * pr + 0.52 * disp) * er * 1.15
+            let cr = r.th_slots[si].crack.step_bp(tw) * ec * (0.48 + 0.68 * wl.abs())
+            let es = el + er + 1.0e-5
+            let sl = sub + bl + cr * (0.35 + 0.75 * (el / es))
+            let sr_o = sub + br + cr * (0.35 + 0.75 * (er / es))
+            r.th_slots[si].last_l = sl; r.th_slots[si].last_r = sr_o
+            l += sl; rr += sr_o
+        }
+        if r.th_res_l != 0.0 || r.th_res_r != 0.0 {
+            r.th_res_l *= r.th_res_dec; r.th_res_r *= r.th_res_dec
+            l += r.th_res_l; rr += r.th_res_r
+        }
+
+        l = r.air_l.step_lp(l); rr = r.air_r.step_lp(rr)
+        let mid = r.mid_hp.step_hp(0.5 * (l + rr))
+        let side = r.side_hp2.step_hp(r.side_hp1.step_hp(0.5 * (l - rr))) * r.q_width
+        out.l[i] = r.dc_l.step(mid + side)
+        out.r[i] = r.dc_r.step(mid - side)
+    }
+    if ctx.hi == QUANTUM {
+        r.sh_mid_l.flush(); r.sh_mid_r.flush(); r.sh_hi_l.flush(); r.sh_hi_r.flush(); r.sh_lo.flush(); r.sh_lm.flush()
+        r.wd_l.flush(); r.wd_r.flush()
+        for si in 0..r.th_slots.len() {
+            if r.th_slots[si].active {
+                r.th_slots[si].sub.flush(); r.th_slots[si].body_l.flush(); r.th_slots[si].body_r.flush()
+                r.th_slots[si].crack.flush(); r.th_slots[si].ap1.flush(); r.th_slots[si].ap2.flush()
+                r.th_slots[si].ap3.flush(); r.th_slots[si].ap4.flush()
+                r.th_slots[si].br_th = denorm_guard(r.th_slots[si].br_th)
+            }
+        }
+        if !(r.th_res_l.abs() > 1.0e-18) { r.th_res_l = 0.0 }
+        if !(r.th_res_r.abs() > 1.0e-18) { r.th_res_r = 0.0 }
+        r.mid_hp.flush(); r.side_hp1.flush(); r.side_hp2.flush(); r.air_l.flush(); r.air_r.flush()
+        r.dc_l.flush(); r.dc_r.flush()
+    }
+}
+
+/// Renders `dur_s` seconds of steady rain (no thunder) with a 0.4 s warm-up.
+pub fn render_rain(rate: SampleRate, config: RainConfig, dur_s: f64, seed: u64) -> AudioBuffer {
+    let eng = RainThunderFoley.new(config)
+    eng.prepare(rate, seed)
+    let blk = StereoBlock {}
+    for q in 0..(rate.frames(0.4) / QUANTUM) {
+        eng.process(ProcessContext { frame: q * QUANTUM, lo: 0, hi: QUANTUM }, mut blk)
+    }
+    let total = rate.frames(dur_s)
+    let buf = AudioBuffer.silent(rate.hz_u32(), total)
+    let pos: u64 = 0
+    while pos < total {
+        let n = if total - pos < QUANTUM { total - pos } else { QUANTUM }
+        eng.process(ProcessContext { frame: pos, lo: 0, hi: n }, mut blk)
+        for i in 0..n { buf.samples[(pos + i) * 2] = blk.l[i]; buf.samples[(pos + i) * 2 + 1] = blk.r[i] }
+        pos += n
+    }
+    buf
+}
+
+/// Curated cozy indoor rain-on-window preset (pairs with `render_rain_loop`).
+pub fn rain_window_config() -> RainConfig {
+    RainConfig { intensity: 0.48, drop_gain: 1.25, wind: 0.22, stereo_width: 0.72, surface: .Window, closeness: 0.62 }
+}
+
+/// Renders a seamlessly loopable `dur_s`-second steady rain buffer using a pre-warmed
+/// equal-power tail-wrap crossfade (`out[0]` immediately follows `out[total - 1]`).
+pub fn render_rain_loop(rate: SampleRate, config: RainConfig, dur_s: f64, seed: u64) -> AudioBuffer {
+    let xfade_s = if dur_s * 0.18 < 0.85 { dur_s * 0.18 } else { 0.85 }
+    let total = rate.frames(dur_s)
+    let xf = std.num.min(total / 2, std.num.max(64u64, rate.frames(xfade_s)))
+    let raw = render_rain(rate, config, dur_s + xfade_s + 0.30, seed)
+    let scan = std.num.min(rate.frames(0.20), raw.frames() - total - xf - 1)
+    let off: u64 = 0; let best_d: f32 = 1.0e9
+    for s in 0..scan {
+        let a = s + total - 1; let b = s + total
+        let dl = (raw.samples[b * 2] - raw.samples[a * 2]).abs()
+        let dr = (raw.samples[b * 2 + 1] - raw.samples[a * 2 + 1]).abs()
+        let dm = if dl > dr { dl } else { dr }
+        if dm < best_d { best_d = dm; off = s }
+    }
+    let out = AudioBuffer.silent(rate.hz_u32(), total)
+    for i in 0..total {
+        if i < xf {
+            let u = (i.to_f64() / xf.to_f64()) * (0.5 * std.f64.PI)
+            let w_head = std.f64.sin(u).to_f32()
+            let w_tail = std.f64.cos(u).to_f32()
+            let ti = off + total + i
+            out.samples[i * 2] = raw.samples[(off + i) * 2] * w_head + raw.samples[ti * 2] * w_tail
+            out.samples[i * 2 + 1] = raw.samples[(off + i) * 2 + 1] * w_head + raw.samples[ti * 2 + 1] * w_tail
+        } else {
+            out.samples[i * 2] = raw.samples[(off + i) * 2]
+            out.samples[i * 2 + 1] = raw.samples[(off + i) * 2 + 1]
+        }
+    }
+    out
+}
