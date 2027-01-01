@@ -40,7 +40,8 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
 - `examples/` (`sounds_examples`): `runner.blood`, `scores/` (including `iron_vesper/`),
   `pianos/`, `sfx/`. Every file with `pub fn main` is listed by `./scripts/sounds list`.
 - `labs/` (`sounds_labs`): `ear_lab`, `tone_lab`, `hit_lab`, `horn_lab`, `bass_lab`,
-  `drum_jazz_lab`, `drum_harness`, `smf`, `phrase_drive`, `patch/`, `piano/`, `sfx/`.
+  `drum_jazz_lab`, `tanpura_lab`, `drum_harness`, `smf`, `phrase_drive`, `patch/`, `piano/`,
+  `sfx/`.
 - `live/` (`sounds.live`, `namespace sounds.live`, `caps: []`): zero-alloc, zero-`unsafe` C ABI
   live MIDI piano engine (`ffi:` `@export` list in `live/package.blood` only), macOS C11 host
   `blood-piano` (`live/macos/`), and freestanding `wasm32` `AudioWorklet`
