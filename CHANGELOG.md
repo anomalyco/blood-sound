@@ -13,6 +13,10 @@ All notable changes to `blood-sound` are documented in this file.
   added `Bright`, `Pressure` (palm mute), and `Bend` (up to 2 semitones of tension glide) plus six
   automatable `tanpura.*` parameters (`sa_key`, `first`, `jawari`, `pluck_at`, `body`, `gain_db`),
   and tightened CLI argument validation in `labs/tanpura_lab.blood`.
+- **Concert bass drum and a wooden stick on it:** `ConcertBass`, which is also the `Kick` of the
+  `orchestral` kit, is refitted from seven recorded strengths, so its deep notes ring on longer, closer
+  to the real drum. A `zone` above 0.55 strikes it with a wooden snare stick instead of the soft beater: a hard
+  click on the head, then the same drum.
 
 ### Changed
 - **One breath over slurs and trills:** on `concert_flute`, `clarinet`, `oboe`, and `piccolo`, a
