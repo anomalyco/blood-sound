@@ -23,9 +23,9 @@ result and draw it as a PNG without playing it.
 - **Instruments.** 210 catalog entries in 11 families (59 synths with 49 playable in `Piece` and
   10 `Score` synths, 59 strings, 19 woodwinds, 18 mallets, 16 keys and organs, 14 horns, 10 voices,
   7 pianos, and 8 hybrids, plates and found objects), defaulting to promoted studio engines
-  (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 5 standalone engines outside the main
-  catalog (`banjo`, `tabla`, `steelpan`, `glass_armonica`, `gamelan`), and 41 drum pieces in 16 kit
-  styles.
+  (`EngineGen.Studio`, with `--classic` for `0.1.0` A/B), plus 8 standalone engines outside the main
+  catalog (`banjo`, `tabla`, `steelpan`, `glass_armonica`, `gamelan`, `Blackwater`, `Fault`,
+  `Shear`), and 41 drum pieces in 16 kit styles.
 - **Foley and SFX.** 240 named presets in `sfx_catalog` across 27 categories (explosions, impacts,
   shatter, liquids, footsteps, cloth, mechanical, ambience, body foley, fire, weather, combat,
   fauna, vehicles, everyday props, sci-fi, cinema, arcane, workshop, household, earth elements,
@@ -85,6 +85,10 @@ spectrum and loudness. Neither opens an audio device.
 ./scripts/sounds band still_brass target/still_brass.wav
 ./scripts/sounds qa target/combo.wav --lufs -16.5 --json
 ```
+
+Try [Blackwater, FAULT, SHEAR and Chassis](docs/blackwater.md) with
+`./scripts/sounds render blackwater target/blackwater.wav`. The first two strikes compare
+small and large drumheads at the same pitch.
 
 ## Use as a library
 
