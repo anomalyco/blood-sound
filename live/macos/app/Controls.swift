@@ -223,7 +223,7 @@ final class AudioPill: Panel {
     override func accessibilityPerformPress() -> Bool { action(); return true }
 }
 
-/// One of the six pianos. The lit cell carries a brass rule on the divider below it.
+/// One of the seven pianos. The lit cell carries a brass rule on the divider below it.
 final class InstrumentCell: Panel {
     let index: Int
     var chosen = false { didSet { if chosen != oldValue { needsDisplay = true; setAccessibilityValue(chosen ? 1 : 0) } } }

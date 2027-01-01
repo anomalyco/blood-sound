@@ -358,7 +358,7 @@ static int run_live(Config *cfg) {
     }
 
     bool tty = !cfg->no_tty && enable_raw_tty();
-    if (tty) printf("  keys: [1-6] piano  [r] room  [[/]] gain  [p] panic  [a-k] play  [z/x] oct  [q] quit\n");
+    if (tty) printf("  keys: [1-7] piano  [r] room  [[/]] gain  [p] panic  [a-k] play  [z/x] oct  [q] quit\n");
 
     int octave = 4, exit_code = 0;
     uint64_t qwerty_off_ns[128] = {0};
@@ -419,7 +419,7 @@ static int run_live(Config *cfg) {
             char ch = 0;
             while (read(STDIN_FILENO, &ch, 1) == 1) {
                 if (ch == 'q' || ch == 'Q') { g_quit = 1; break; }
-                else if (ch >= '1' && ch <= '6') {
+                else if (ch >= '1' && ch <= '7') {
                     uint32_t m = (uint32_t)(ch - '1');
                     if (m != cfg->model) { cfg->model = m; need_swap = true; }
                 } else if (ch == 'r' || ch == 'R') {

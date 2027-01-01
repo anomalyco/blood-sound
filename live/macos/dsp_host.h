@@ -64,7 +64,7 @@ enum {
 };
 
 enum {
-    MODEL_COUNT = 6,
+    MODEL_COUNT = 7,
     PRESET_COUNT = 9,
     ROOM_COUNT = 6,
     KNOB_COUNT = 16,

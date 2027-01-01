@@ -66,7 +66,7 @@ const proc = new RegisteredCtor({
   processorOptions: { module: mod, model: 0, preset: 1, room: 1, seed: 7 },
 });
 assert.equal(posted.length, 1);
-assert.deepEqual(posted[0], { type: "ready", models: 6, knobs: 16, sampleRate: 48000 });
+assert.deepEqual(posted[0], { type: "ready", models: 7, knobs: 16, sampleRate: 48000 });
 
 const outL = new Float32Array(128);
 const outR = new Float32Array(128);
@@ -245,12 +245,35 @@ assert.equal(rawMeterRefs[rawMeterRefs.length - 1], rawMeterRefs[0], "meterMsg r
 const postInitMeter = posted.filter((m) => m.type === "meter").pop();
 assert.ok(postInitMeter.peak < 1e-5, `expected silent post-init peak, got ${postInitMeter.peak}`);
 
-// 8. Model switch + CC120 + dispose.
+// 8. Model switch (including model 6 close_grand) + CC120 + dispose.
 send({ type: "switch", model: 4, preset: 7, room: 0 });
 send({ type: "event", kind: 2, data1: 120, data2: 0 });
 assert.equal(proc.panicPending, true);
 assert.equal(proc.process([], outputs), true);
 checkFinite("after switch + CC120");
+
+const metersBeforeClose = posted.filter((m) => m.type === "meter").length;
+const dropsBeforeClose = proc.dropped;
+send({ type: "switch", model: 6, preset: 0, room: 1, seed: 13 });
+send({ type: "event", offset: 0, kind: 2, data1: 7, data2: 127 });
+send({ type: "event", offset: 4, kind: 1, data1: 60, data2: 100 });
+let closePeak = 0;
+for (let b = 0; b < proc.reportEvery + 2; b++) {
+  assert.equal(proc.process([], outputs), true);
+  checkFinite(`close_grand block ${b}`);
+  for (let i = 0; i < 128; i++) {
+    const a = Math.max(Math.abs(outL[i]), Math.abs(outR[i]));
+    if (a > closePeak) closePeak = a;
+  }
+}
+assert.ok(closePeak > 0.02 && closePeak <= 0.945, `expected audible close_grand peak, got ${closePeak}`);
+const closeMeters = posted.filter((m) => m.type === "meter").slice(metersBeforeClose);
+assert.ok(closeMeters.length >= 1, "expected meter message for close_grand");
+for (const m of closeMeters) {
+  assert.equal(m.heapAllocs, 0, "expected 0 heapAllocs on close_grand");
+  assert.equal(m.bufferCopies, 0, "expected 0 bufferCopies on close_grand");
+  assert.equal(m.dropped, dropsBeforeClose, "expected 0 new drops on close_grand");
+}
 send({ type: "dispose" });
 assert.equal(proc.process([], outputs), false);
 
@@ -303,6 +326,7 @@ console.log(JSON.stringify({
   imports: imports.length,
   exports: exportsList.length,
   maxPeak: Number(maxPeak.toFixed(4)),
+  closePeak: Number(closePeak.toFixed(4)),
   meterCount: rawMeterRefs.length,
   meterReused: rawMeterRefs.every((ref) => ref === rawMeterRefs[0]),
   finalDropped: proc.dropped,
