@@ -1,0 +1,605 @@
+/// Bus glue compression (`GlueMode`, `GlueSpec`, `GlueComp`), rate-aware 8-phase
+/// zero-overshoot true-peak lookahead limiter (`TruePeakLimiterSpec`, `TruePeakLimiter`), and
+/// integrated mastering chain (`MasterPreset`, `MasterSpec`, `MasterBus`).
+/// Pure Blood, `caps: []`, zero-alloc inner loops, exact `t = 0` snap, sub-block bit-identical.
+namespace sounds
+
+priv const ARR_TP_TAPS: u64 = 32
+priv const ARR_TP_HALF: u64 = 16
+priv const ARR_TP_GD: u64 = 16
+priv const ARR_TP_MASK: u64 = 31
+
+/// Bus glue compressor topology.
+@derive(Copy, Eq, Show)
+pub enum GlueMode {
+    /// Wide soft-knee progressive-ratio tube-style bus glue (RMS-weighted, lush breathing).
+    VariMu
+    /// Punchy console-style VCA bus glue with crest-driven dual-stage auto-release.
+    Vca
+    /// Smooth optical-style leveling with two-stage release (fast initial + slow memory tail).
+    Opto
+}
+
+/// Configuration for [[GlueComp]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct GlueSpec {
+    pub enabled: bool = true
+    pub mode: GlueMode = .Vca
+    pub thresh_db: f32 = -16.0
+    pub ratio: f32 = 2.5
+    pub knee_db: f32 = 4.0
+    pub attack_ms: f32 = 15.0
+    pub release_ms: f32 = 120.0
+    /// Enables dual-time-constant program-dependent auto-release (always active in `Opto`).
+    pub auto_release: bool = true
+    /// Sidechain 12 dB/oct highpass cutoff in Hz (`0` = off; typical `60..180`).
+    pub sc_hp_hz: f32 = 110.0
+    /// Stereo detector link (`0.0` = dual-mono, `1.0` = fully linked).
+    pub stereo_link: f32 = 0.85
+    /// Detector blend (`0.0` = pure RMS, `1.0` = pure peak).
+    pub peak_blend: f32 = 0.35
+    pub makeup_db: f32 = 0.0
+    /// Phase-aligned parallel wet/dry mix (`0..1`; `1.0` = 100% compressed).
+    pub mix: f32 = 1.0
+}
+
+/// Warm progressive-ratio `VariMuGlue` preset for jazz, acoustic, and orchestral buses.
+pub fn GlueSpec.vari_mu_glue() -> GlueSpec {
+    GlueSpec {
+        mode: .VariMu, thresh_db: -18.0, ratio: 2.2, knee_db: 10.0,
+        attack_ms: 20.0, release_ms: 190.0, auto_release: true,
+        sc_hp_hz: 120.0, stereo_link: 0.90, peak_blend: 0.20, makeup_db: 0.8, mix: 0.85,
+    }
+}
+
+/// Punchy `VcaGlue` preset with auto-release and 130 Hz HP sidechain for drums and metal.
+pub fn GlueSpec.vca_glue() -> GlueSpec {
+    GlueSpec {
+        mode: .Vca, thresh_db: -15.0, ratio: 4.0, knee_db: 3.0,
+        attack_ms: 22.0, release_ms: 100.0, auto_release: true,
+        sc_hp_hz: 130.0, stereo_link: 0.88, peak_blend: 0.45, makeup_db: 1.5, mix: 0.80,
+    }
+}
+
+/// Silky two-stage `OptoGlue` preset for horns, solo acoustic, and gentle chamber cohesion.
+pub fn GlueSpec.opto_glue() -> GlueSpec {
+    GlueSpec {
+        mode: .Opto, thresh_db: -19.0, ratio: 2.0, knee_db: 8.5,
+        attack_ms: 16.0, release_ms: 240.0, auto_release: true,
+        sc_hp_hz: 100.0, stereo_link: 0.92, peak_blend: 0.15, makeup_db: 0.6, mix: 0.75,
+    }
+}
+
+/// Stereo rate-aware, zero-latency, phase-aligned parallel bus glue compressor.
+pub struct GlueComp {
+    priv spec: GlueSpec
+    priv rate: SampleRate
+    priv host_seed: u64
+    priv sc_hp_l: RateBiquad64, priv sc_hp_r: RateBiquad64, priv has_sc_hp: bool,
+    priv rms_l: f64, priv rms_r: f64, priv rms_a: f64,
+    priv pk_l: f64, priv pk_r: f64, priv pk_rel: f64,
+    priv gr_fast_l: f64, priv gr_fast_r: f64,
+    priv gr_slow_l: f64, priv gr_slow_r: f64,
+    priv att_c: f64, priv rel_fast_c: f64, priv rel_slow_c: f64, priv slow_att_c: f64,
+    priv thresh: f64, priv ratio: f64, priv knee: f64,
+    priv link: f64, priv pk_w: f64, priv makeup: f64, priv mix: f64,
+    priv last_gr_db: f32, priv ready: bool,
+}
+
+/// Creates an unprepared [[GlueComp]].
+pub fn GlueComp.new(spec: GlueSpec) -> GlueComp {
+    let id = RateBiquad64.identity()
+    GlueComp {
+        spec, rate: SampleRate.studio(), host_seed: 1,
+        sc_hp_l: id, sc_hp_r: id, has_sc_hp: true,
+        rms_l: 0.0, rms_r: 0.0, rms_a: 0.002,
+        pk_l: 0.0, pk_r: 0.0, pk_rel: 0.999,
+        gr_fast_l: 0.0, gr_fast_r: 0.0, gr_slow_l: 0.0, gr_slow_r: 0.0,
+        att_c: 0.999, rel_fast_c: 0.9998, rel_slow_c: 0.99995, slow_att_c: 0.9995,
+        thresh: -16.0, ratio: 2.5, knee: 4.0, link: 0.85, pk_w: 0.35, makeup: 1.0, mix: 1.0,
+        last_gr_db: 0.0, ready: false,
+    }
+}
+
+priv fn arr_glue_recalc(mut c: GlueComp) {
+    let rate = c.rate; let sr = rate.hz(); let s = c.spec
+    let shp = if std.f32.is_finite(s.sc_hp_hz) { clamp_f32(s.sc_hp_hz, 0.0, 400.0) } else { 0.0 }
+    c.has_sc_hp = shp >= 20.0
+    let hpf = if c.has_sc_hp { RateBiquad64.highpass(rate, shp, 0.70710678) } else { RateBiquad64.identity() }
+    c.sc_hp_l.set_coeffs(hpf); c.sc_hp_r.set_coeffs(hpf)
+
+    let rms_ms: f64 = match s.mode { .VariMu => 22.0, .Vca => 12.0, .Opto => 30.0 }
+    c.rms_a = 1.0 - std.f64.exp(-1.0 / (rms_ms * 0.001 * sr))
+    c.pk_rel = std.f64.exp(-1.0 / (0.015 * sr))
+
+    let att_ms = clamp_f64(if std.f32.is_finite(s.attack_ms) { s.attack_ms.to_f64() } else { 15.0 }, 0.15, 120.0)
+    let rel_ms = clamp_f64(if std.f32.is_finite(s.release_ms) { s.release_ms.to_f64() } else { 120.0 }, 15.0, 2000.0)
+    c.att_c = std.f64.exp(-1.0 / (att_ms * 0.001 * sr))
+    let (rf_ms, rs_ms, sa_ms): (f64, f64, f64) = match s.mode {
+        .VariMu => (if s.auto_release { rel_ms * 0.65 } else { rel_ms }, rel_ms * 2.8, 120.0)
+        .Vca => (if s.auto_release { std.f64.min(rel_ms, 70.0) } else { rel_ms }, std.f64.max(rel_ms * 3.8, 380.0), 140.0)
+        .Opto => (std.f64.min(rel_ms * 0.30, 75.0), std.f64.max(rel_ms * 3.0, 620.0), 90.0)
+    }
+    c.rel_fast_c = std.f64.exp(-1.0 / (rf_ms * 0.001 * sr))
+    c.rel_slow_c = std.f64.exp(-1.0 / (rs_ms * 0.001 * sr))
+    c.slow_att_c = std.f64.exp(-1.0 / (sa_ms * 0.001 * sr))
+
+    c.thresh = clamp_f64(if std.f32.is_finite(s.thresh_db) { s.thresh_db.to_f64() } else { -16.0 }, -60.0, 6.0)
+    c.ratio = clamp_f64(if std.f32.is_finite(s.ratio) { s.ratio.to_f64() } else { 2.0 }, 1.0, 20.0)
+    c.knee = clamp_f64(if std.f32.is_finite(s.knee_db) { s.knee_db.to_f64() } else { 4.0 }, 0.0, 24.0)
+    c.link = clamp_f64(if std.f32.is_finite(s.stereo_link) { s.stereo_link.to_f64() } else { 0.85 }, 0.0, 1.0)
+    c.pk_w = clamp_f64(if std.f32.is_finite(s.peak_blend) { s.peak_blend.to_f64() } else { 0.35 }, 0.0, 1.0)
+    c.makeup = db_to_lin(clamp_f32(if std.f32.is_finite(s.makeup_db) { s.makeup_db } else { 0.0 }, -24.0, 24.0)).to_f64()
+    c.mix = clamp_f64(if std.f32.is_finite(s.mix) { s.mix.to_f64() } else { 1.0 }, 0.0, 1.0)
+}
+
+/// Updates compressor parameters with immediate `t = 0` snap (zero allocation).
+pub fn GlueComp.set_spec(mut c: GlueComp, spec: GlueSpec) {
+    c.spec = spec
+    if c.ready { arr_glue_recalc(mut c) }
+}
+
+/// Most recent gain reduction in dB (`>= 0.0`).
+pub fn GlueComp.gain_reduction_db(c: GlueComp) -> f32 { c.last_gr_db }
+
+/// Flushes subnormals.
+@budget(max_heap_allocs: 0)
+pub fn GlueComp.flush(mut c: GlueComp) {
+    c.sc_hp_l.flush(); c.sc_hp_r.flush()
+    if c.rms_l < 1.0e-30 { c.rms_l = 0.0 }
+    if c.rms_r < 1.0e-30 { c.rms_r = 0.0 }
+    if c.pk_l < 1.0e-30 { c.pk_l = 0.0 }
+    if c.pk_r < 1.0e-30 { c.pk_r = 0.0 }
+    if c.gr_fast_l < 1.0e-12 { c.gr_fast_l = 0.0 }
+    if c.gr_fast_r < 1.0e-12 { c.gr_fast_r = 0.0 }
+    if c.gr_slow_l < 1.0e-12 { c.gr_slow_l = 0.0 }
+    if c.gr_slow_r < 1.0e-12 { c.gr_slow_r = 0.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arr_glue_curve(lvl_db: f64, thresh: f64, ratio: f64, knee: f64, mode: GlueMode) -> f64 {
+    let over = lvl_db - thresh
+    let hk = 0.5 * knee
+    if over <= -hk { return 0.0 }
+    // VariMu progressively steepens ratio on louder peaks; Vca and Opto use fixed target ratio.
+    let eff_r = if mode is .VariMu {
+        let u = clamp_f64((over + hk) / 18.0, 0.0, 1.0)
+        1.0 + (ratio - 1.0) * (0.55 + 0.95 * u)
+    } else { ratio }
+    let slope = 1.0 - 1.0 / eff_r
+    if knee > 1.0e-4 && over < hk {
+        let d = over + hk
+        slope * d * d / (2.0 * knee)
+    } else {
+        slope * over
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arr_glue_env(tgt: f64, mut gf: f64, mut gs: f64, att: f64, rf: f64, rs: f64, sa: f64, mode: GlueMode, auto_r: bool) -> f64 {
+    gf = if tgt > gf { tgt + att * (gf - tgt) } else { tgt + rf * (gf - tgt) }
+    if mode is .Opto {
+        // Two-stage optical cell: 50% fast recovery + 50% slow memory tail.
+        let half_t = 0.52 * tgt
+        gs = if half_t > gs { half_t + sa * (gs - half_t) } else { half_t + rs * (gs - half_t) }
+        std.f64.max(gf, gs)
+    } else if auto_r {
+        // Sustained GR charges the slow stage; isolated transients snap back on `gf`.
+        let st = 0.72 * gf
+        gs = if st > gs { st + sa * (gs - st) } else { st + rs * (gs - st) }
+        std.f64.max(gf, gs)
+    } else {
+        gf
+    }
+}
+
+/// Processes one stereo frame (zero-alloc, zero-latency, phase-aligned parallel mix).
+@budget(max_heap_allocs: 0)
+pub fn GlueComp.step_stereo(mut c: GlueComp, l_in: f32, r_in: f32) -> (f32, f32) {
+    let dl = arr_clean(l_in); let dr = arr_clean(r_in)
+    if !c.spec.enabled || c.mix <= 1.0e-6 { return (arr_flush_out(dl), arr_flush_out(dr)) }
+    let sl = (if c.has_sc_hp { c.sc_hp_l.step(dl) } else { dl }).to_f64()
+    let sr = (if c.has_sc_hp { c.sc_hp_r.step(dr) } else { dr }).to_f64()
+    c.rms_l += c.rms_a * (sl * sl - c.rms_l)
+    c.rms_r += c.rms_a * (sr * sr - c.rms_r)
+    let al = sl.abs(); let ar = sr.abs()
+    c.pk_l = if al > c.pk_l { al } else { c.pk_l * c.pk_rel }
+    c.pk_r = if ar > c.pk_r { ar } else { c.pk_r * c.pk_rel }
+
+    let rl = std.f64.sqrt(std.f64.max(0.0, c.rms_l))
+    let rr = std.f64.sqrt(std.f64.max(0.0, c.rms_r))
+    let el = (1.0 - c.pk_w) * rl + c.pk_w * c.pk_l
+    let er = (1.0 - c.pk_w) * rr + c.pk_w * c.pk_r
+    let em = std.f64.max(el, er)
+    let dl_v = (1.0 - c.link) * el + c.link * em
+    let dr_v = (1.0 - c.link) * er + c.link * em
+
+    let db_l = if dl_v > 1.0e-6 { 20.0 * std.f64.log10(dl_v) } else { -120.0 }
+    let db_r = if dr_v > 1.0e-6 { 20.0 * std.f64.log10(dr_v) } else { -120.0 }
+    // Subtle feedback-style feel for VariMu (dampens detector by 18% of current GR).
+    let fb_l = if c.spec.mode is .VariMu { 0.18 * c.gr_fast_l } else { 0.0 }
+    let fb_r = if c.spec.mode is .VariMu { 0.18 * c.gr_fast_r } else { 0.0 }
+    let tl = arr_glue_curve(db_l - fb_l, c.thresh, c.ratio, c.knee, c.spec.mode)
+    let tr = arr_glue_curve(db_r - fb_r, c.thresh, c.ratio, c.knee, c.spec.mode)
+    let gr_l = arr_glue_env(tl, mut c.gr_fast_l, mut c.gr_slow_l, c.att_c, c.rel_fast_c, c.rel_slow_c, c.slow_att_c, c.spec.mode, c.spec.auto_release)
+    let gr_r = arr_glue_env(tr, mut c.gr_fast_r, mut c.gr_slow_r, c.att_c, c.rel_fast_c, c.rel_slow_c, c.slow_att_c, c.spec.mode, c.spec.auto_release)
+    c.last_gr_db = std.f64.max(gr_l, gr_r).to_f32()
+
+    let gl = fast_exp((-0.1151292546 * gr_l).to_f32()).to_f64() * c.makeup
+    let gr = fast_exp((-0.1151292546 * gr_r).to_f32()).to_f64() * c.makeup
+    let mx = c.mix; let dry = 1.0 - mx
+    let ol = dl.to_f64() * (dry + mx * gl)
+    let or = dr.to_f64() * (dry + mx * gr)
+    (arr_flush_out(ol.to_f32()), arr_flush_out(or.to_f32()))
+}
+
+/// Offline stereo buffer helper.
+pub fn GlueComp.process_buffer(mut c: GlueComp, input: AudioBuffer) -> AudioBuffer {
+    let rate = SampleRate.from_hz(input.sample_rate) ?? SampleRate.studio()
+    let need = !c.ready || rate.hz_u32() != c.rate.hz_u32()
+    arr_process_buf_fx(mut c, input, rate, need, c.host_seed)
+}
+
+impl Module for GlueComp {
+    fn prepare(mut c: GlueComp, spec: StreamSpec) {
+        c.rate = spec.rate; c.host_seed = spec.seed
+        arr_glue_recalc(mut c); c.reset(spec.seed); c.ready = true
+    }
+    fn reset(mut c: GlueComp, _seed: u64) {
+        c.sc_hp_l.reset(); c.sc_hp_r.reset()
+        c.rms_l = 0.0; c.rms_r = 0.0; c.pk_l = 0.0; c.pk_r = 0.0
+        c.gr_fast_l = 0.0; c.gr_fast_r = 0.0; c.gr_slow_l = 0.0; c.gr_slow_r = 0.0
+        c.last_gr_db = 0.0
+    }
+}
+
+impl Effect for GlueComp {
+    @budget(max_heap_allocs: 0)
+    fn process(mut c: GlueComp, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 { c.flush() }
+        for i in lo..hi {
+            let (l, r) = c.step_stereo(io.l[i], io.r[i])
+            io.l[i] = l; io.r[i] = r
+        }
+    }
+    fn tail_s(_c: GlueComp) -> f32 { 0.0 }
+}
+
+// ============================================================================
+// TruePeakLimiter: rate-aware 8-phase (+ 4x BS.1770) zero-overshoot TP limiter
+// ============================================================================
+
+/// Configuration for [[TruePeakLimiter]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct TruePeakLimiterSpec {
+    pub enabled: bool = true
+    /// Input gain drive in dB (applied before true-peak detection).
+    pub drive_db: f32 = 0.0
+    /// Hard true-peak ceiling in dBTP (e.g. `-1.0`).
+    pub ceiling_dbtp: f32 = -1.0
+    /// Lookahead window in ms (`2.0..12.0`; `>= 5.0` holds a full 110 Hz half-cycle for ~0% LF THD).
+    pub lookahead_ms: f32 = 5.2
+    /// Fast transient release in ms (`20..250`).
+    pub release_fast_ms: f32 = 55.0
+    /// Slow sustained-program release in ms (`100..1000`).
+    pub release_slow_ms: f32 = 260.0
+    /// Internal ISP safety margin in dB (`0.04` absorbs sub-8x sinc ripple while preserving loudness).
+    pub margin_db: f32 = 0.04
+}
+
+/// Rate-aware, zero-overshoot 8-phase polyphase true-peak lookahead brickwall limiter.
+/// Uses exact FIR group-delay alignment, O(1) monotonic-deque sliding minimum with `+-pad`
+/// flat-top hold across the entire sinc support, C1 dual-boxcar gain smoothing, and dual-stage
+/// fast/slow program-dependent release.
+pub struct TruePeakLimiter {
+    priv spec: TruePeakLimiterSpec
+    priv rate: SampleRate
+    priv host_seed: u64
+    // Exact even/odd-folded 8-phase 32-tap (256-tap) Blackman-Harris sinc in f32x4:
+    // lanes 0..3 hold phases 1/8..4/8; phases 7/8..5/8 follow from coef[8-p][j] == coef[p][31-j].
+    priv c8_sym: [simd<f32, 4>; 16], priv c8_anti: [simd<f32, 4>; 16],
+    // Exact 4x 12-tap BS.1770-4 FIR (lanes 0..2 = P1..P3, lane 3 = 0) sharing the mirrored ring.
+    priv c4_fir: [simd<f32, 4>; 12],
+    // Mirrored 32-sample ring: writing hp and hp+32 keeps [hp+1 .. hp+33] contiguous.
+    priv hist_l: [f32; 64], priv hist_r: [f32; 64], priv h_pos: u64, priv hot_cnt: u64,
+    // Audio lookahead delay ring (f64 for transparent gain multiplication).
+    priv dly_l: Vec<f64>, priv dly_r: Vec<f64>, priv dly_mask: u64,
+    // O(1) monotonic-deque sliding minimum over `win` samples.
+    priv dq_idx: Vec<u64>, priv dq_val: Vec<f64>, priv dq_mask: u64, priv dq_head: u64, priv dq_len: u64,
+    // C1 dual-boxcar smoother of length `ma_len`.
+    priv ma1: Vec<f64>, priv ma2: Vec<f64>, priv ma1_sum: f64, priv ma2_sum: f64,
+    priv ma_len: u64, priv inv_ma: f64, priv ma_pos: u64,
+    priv win: u64, priv pad: u64, priv latency: u64,
+    priv g_fast: f64, priv g_slow: f64,
+    priv rel_fast_c: f64, priv rel_slow_c: f64, priv slow_att_c: f64,
+    priv drive_g: f64, priv ceil_lin: f64, priv gate_lin: f64,
+    priv t: u64, priv seeded: bool, priv last_g_sm: f64, priv ready: bool,
+}
+
+priv fn arr_build_tp8_simd() -> ([simd<f32, 4>; 16], [simd<f32, 4>; 16]) {
+    let raw: [f64; 128] = [0.0; 128]
+    let taps = ARR_TP_TAPS
+    let half = ARR_TP_HALF.to_f64()
+    for p in 0..4 {
+        let frac = (p + 1).to_f64() / 8.0
+        let base = p * taps
+        let sum: f64 = 0.0
+        for j in 0..taps {
+            let u = j.to_f64() - (half - 1.0) - frac
+            let sc = if u.abs() < 1.0e-12 { 1.0 } else { std.f64.sin(std.f64.PI * u) / (std.f64.PI * u) }
+            let wn = clamp_f64((u + half) / (2.0 * half), 0.0, 1.0)
+            let tw = std.f64.TAU * wn
+            let w = 0.35875 - 0.48829 * std.f64.cos(tw) + 0.14128 * std.f64.cos(2.0 * tw) - 0.01168 * std.f64.cos(3.0 * tw)
+            let v = sc * w
+            raw[base + j] = v; sum += v
+        }
+        let inv = if sum.abs() > 1.0e-12 { 1.0 / sum } else { 1.0 }
+        for j in 0..taps { raw[base + j] = raw[base + j] * inv }
+    }
+    let z = std.simd.f32x4.splat(0.0)
+    let cs: [simd<f32, 4>; 16] = [z; 16]
+    let ca: [simd<f32, 4>; 16] = [z; 16]
+    for j in 0..ARR_TP_HALF {
+        let jr = taps - 1 - j
+        let sa: [f32; 4] = [0.0; 4]; let aa: [f32; 4] = [0.0; 4]
+        for p in 0..4 {
+            let c0 = raw[p * taps + j]; let c1 = raw[p * taps + jr]
+            sa[p] = (0.5 * (c0 + c1)).to_f32()
+            aa[p] = (0.5 * (c0 - c1)).to_f32()
+        }
+        cs[j] = std.simd.f32x4.from_array(sa)
+        ca[j] = std.simd.f32x4.from_array(aa)
+    }
+    (cs, ca)
+}
+
+priv fn arr_build_tp4_simd() -> [simd<f32, 4>; 12] {
+    let out: [simd<f32, 4>; 12] = [std.simd.f32x4.splat(0.0); 12]
+    for k in 0..12 {
+        out[k] = std.simd.f32x4.from_array([TP_FIR_P1[k].to_f32(), TP_FIR_P2[k].to_f32(), TP_FIR_P3[k].to_f32(), 0.0])
+    }
+    out
+}
+
+/// Creates an unprepared [[TruePeakLimiter]].
+pub fn TruePeakLimiter.new(spec: TruePeakLimiterSpec) -> TruePeakLimiter {
+    let (cs, ca) = arr_build_tp8_simd()
+    TruePeakLimiter {
+        spec, rate: SampleRate.studio(), host_seed: 1,
+        c8_sym: cs, c8_anti: ca, c4_fir: arr_build_tp4_simd(),
+        hist_l: [0.0; 64], hist_r: [0.0; 64], h_pos: 0, hot_cnt: 0,
+        dly_l: [], dly_r: [], dly_mask: 0,
+        dq_idx: [], dq_val: [], dq_mask: 0, dq_head: 0, dq_len: 0,
+        ma1: [], ma2: [], ma1_sum: 0.0, ma2_sum: 0.0, ma_len: 64, inv_ma: 1.0 / 64.0, ma_pos: 0,
+        win: 160, pad: 14, latency: 160,
+        g_fast: 1.0, g_slow: 1.0, rel_fast_c: 0.999, rel_slow_c: 0.9999, slow_att_c: 0.9995,
+        drive_g: 1.0, ceil_lin: 0.887, gate_lin: 0.35,
+        t: 0, seeded: false, last_g_sm: 1.0, ready: false,
+    }
+}
+
+priv fn arr_lim_recalc_gains(mut l: TruePeakLimiter) {
+    let sr = l.rate.hz(); let s = l.spec
+    let drv = clamp_f64(if std.f32.is_finite(s.drive_db) { s.drive_db.to_f64() } else { 0.0 }, -48.0, 36.0)
+    let cdb = clamp_f64(if std.f32.is_finite(s.ceiling_dbtp) { s.ceiling_dbtp.to_f64() } else { -1.0 }, -36.0, 0.0)
+    let mdb = clamp_f64(if std.f32.is_finite(s.margin_db) { s.margin_db.to_f64() } else { 0.04 }, 0.0, 0.5)
+    l.drive_g = std.f64.pow(10.0, drv / 20.0)
+    l.ceil_lin = std.f64.pow(10.0, (cdb - mdb) / 20.0)
+    // Exact L1-norm gate: max ||c8||_1 = 2.262, max ||c4||_1 = 1.867 => 1/2.262 = 0.442.
+    // When all 32 ring samples satisfy |x| < 0.40 * ceil_lin, no 4x/8x ISP can reach ceil_lin.
+    l.gate_lin = l.ceil_lin * 0.40
+    let rf = clamp_f64(if std.f32.is_finite(s.release_fast_ms) { s.release_fast_ms.to_f64() } else { 55.0 }, 10.0, 500.0)
+    let rs = clamp_f64(if std.f32.is_finite(s.release_slow_ms) { s.release_slow_ms.to_f64() } else { 260.0 }, 40.0, 2000.0)
+    l.rel_fast_c = std.f64.exp(-1.0 / (rf * 0.001 * sr))
+    l.rel_slow_c = std.f64.exp(-1.0 / (rs * 0.001 * sr))
+    l.slow_att_c = std.f64.exp(-1.0 / (0.140 * sr))
+}
+
+/// Updates drive, ceiling, and release with immediate `t = 0` snap (zero allocation).
+pub fn TruePeakLimiter.set_drive_db(mut l: TruePeakLimiter, drive_db: f32) {
+    l.spec.drive_db = drive_db
+    if l.ready { arr_lim_recalc_gains(mut l) }
+}
+
+/// Streaming latency in samples (`0` when disabled or unprepared; `process_buffer` compensates automatically).
+pub fn TruePeakLimiter.latency_samples(l: TruePeakLimiter) -> u64 {
+    if l.spec.enabled && l.ready { l.latency } else { 0 }
+}
+
+/// Most recent gain reduction in dB (`>= 0.0`; `0.0` when disabled).
+pub fn TruePeakLimiter.gain_reduction_db(l: TruePeakLimiter) -> f32 {
+    if !l.spec.enabled { return 0.0 }
+    if l.last_g_sm < 0.999999 { (-20.0 * std.f64.log10(std.f64.max(l.last_g_sm, 1.0e-6))).to_f32() } else { 0.0 }
+}
+
+/// Advances the limiter by one stereo sample (streaming, zero-alloc, delayed by `latency_samples()`).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn TruePeakLimiter.step_stereo(mut l: TruePeakLimiter, l_in: f32, r_in: f32) -> (f32, f32) {
+    if !l.spec.enabled || !l.ready { return (arr_flush_out(arr_clean(l_in)), arr_flush_out(arr_clean(r_in))) }
+    let xl = arr_clean(l_in).to_f64() * l.drive_g
+    let xr = arr_clean(r_in).to_f64() * l.drive_g
+    let t = l.t
+    let ds = t & l.dly_mask
+    l.dly_l[ds] = xl; l.dly_r[ds] = xr
+
+    // Push into mirrored 32-slot f32 ring: [hp+1 .. hp+33] holds [x[t-31] .. x[t]] contiguously.
+    let hp = l.h_pos & ARR_TP_MASK
+    let end = hp + 32
+    let xl32 = xl.to_f32(); let xr32 = xr.to_f32()
+    l.hist_l[hp] = xl32; l.hist_l[end] = xl32
+    l.hist_r[hp] = xr32; l.hist_r[end] = xr32
+    l.h_pos += 1
+
+    let ax = std.f64.max(xl.abs(), xr.abs())
+    if ax >= l.gate_lin { l.hot_cnt = ARR_TP_TAPS }
+    let g_raw: f64 = if l.hot_cnt > 0 {
+        l.hot_cnt -= 1
+        let base = hp + 1
+        let z = std.simd.f32x4.splat(0.0)
+        // 8-phase 32-tap symmetric-folded sinc: 16 x 4 = 64 f32x4 FMAs for all 7 phases, L & R.
+        let sl_e = z; let sl_o = z; let sr_e = z; let sr_o = z
+        for j in 0..ARR_TP_HALF {
+            let i0 = base + j; let i1 = end - j
+            let l0 = l.hist_l[i0]; let l1 = l.hist_l[i1]
+            let r0 = l.hist_r[i0]; let r1 = l.hist_r[i1]
+            let cs = l.c8_sym[j]; let ca = l.c8_anti[j]
+            sl_e = std.simd.f32x4.fma(std.simd.f32x4.splat(l0 + l1), cs, sl_e)
+            sl_o = std.simd.f32x4.fma(std.simd.f32x4.splat(l0 - l1), ca, sl_o)
+            sr_e = std.simd.f32x4.fma(std.simd.f32x4.splat(r0 + r1), cs, sr_e)
+            sr_o = std.simd.f32x4.fma(std.simd.f32x4.splat(r0 - r1), ca, sr_o)
+        }
+        // Exact 4x 12-tap BS.1770-4 FIR (centered at t - 6; inside +-pad of t - 16).
+        let t4l = z; let t4r = z
+        for k in 0..12 {
+            let ik = end - k; let ck = l.c4_fir[k]
+            t4l = std.simd.f32x4.fma(std.simd.f32x4.splat(l.hist_l[ik]), ck, t4l)
+            t4r = std.simd.f32x4.fma(std.simd.f32x4.splat(l.hist_r[ik]), ck, t4r)
+        }
+        let ml8 = std.simd.f32x4.max(std.simd.f32x4.abs(sl_e + sl_o), std.simd.f32x4.abs(sl_e - sl_o))
+        let mr8 = std.simd.f32x4.max(std.simd.f32x4.abs(sr_e + sr_o), std.simd.f32x4.abs(sr_e - sr_o))
+        let m4 = std.simd.f32x4.max(std.simd.f32x4.abs(t4l), std.simd.f32x4.abs(t4r))
+        let mc = std.simd.f32x4.abs(std.simd.f32x4.from_array([l.hist_l[base + 15], l.hist_r[base + 15], l.hist_l[base + 16], l.hist_r[base + 16]]))
+        let mx = std.simd.f32x4.max(std.simd.f32x4.max(ml8, mr8), std.simd.f32x4.max(m4, mc))
+        // Tiny 2e-6 (+0.000017 dB) factor covers f32 FIR rounding even when margin_db == 0.
+        let tp = std.f64.max(ax, std.simd.f32x4.reduce_max(mx).to_f64() * 1.000002)
+        if tp > l.ceil_lin { l.ceil_lin / tp } else { 1.0 }
+    } else { 1.0 }
+
+    // O(1) monotonic-deque sliding minimum over `win` = `2*(ma_len - 1) + 2*pad + 1`.
+    let w = l.win; let dm = l.dq_mask
+    if t >= w && l.dq_len > 0 && l.dq_idx[l.dq_head] <= t - w {
+        l.dq_head = (l.dq_head + 1) & dm
+        l.dq_len -= 1
+    }
+    while l.dq_len > 0 {
+        let back = (l.dq_head + l.dq_len - 1) & dm
+        if l.dq_val[back] >= g_raw { l.dq_len -= 1 } else { break }
+    }
+    let pp = (l.dq_head + l.dq_len) & dm
+    l.dq_idx[pp] = t; l.dq_val[pp] = g_raw; l.dq_len += 1
+    let g_min = l.dq_val[l.dq_head]
+
+    // Seed smoother cleanly on first output-aligned frame (or start) so t=0 transients never overshoot.
+    let ml = l.ma_len; let inv_m = l.inv_ma
+    if !l.seeded {
+        if t >= l.latency {
+            l.g_fast = g_min; l.g_slow = g_min
+            for k in 0..ml { l.ma1[k] = g_min; l.ma2[k] = g_min }
+            l.ma1_sum = g_min * ml.to_f64(); l.ma2_sum = g_min * ml.to_f64()
+            l.seeded = true
+        } else {
+            l.t = t + 1
+            return (0.0, 0.0)
+        }
+    } else {
+        // Dual-stage release: fast snaps back on isolated transients, slow prevents pumping on dense audio.
+        l.g_fast = if g_min < l.g_fast { g_min } else { g_min + l.rel_fast_c * (l.g_fast - g_min) }
+        let s_tgt = 0.35 + 0.65 * l.g_fast
+        l.g_slow = if s_tgt < l.g_slow { s_tgt + l.slow_att_c * (l.g_slow - s_tgt) } else { s_tgt + l.rel_slow_c * (l.g_slow - s_tgt) }
+    }
+    let g_env = std.f64.min(l.g_fast, l.g_slow)
+
+    // C1 dual-boxcar smoother (guaranteed <= g_raw[k] across [k - pad, k + pad]!).
+    let mp = l.ma_pos
+    l.ma1_sum = l.ma1_sum - l.ma1[mp] + g_env
+    l.ma1[mp] = g_env
+    let s1 = l.ma1_sum * inv_m
+    l.ma2_sum = l.ma2_sum - l.ma2[mp] + s1
+    l.ma2[mp] = s1
+    l.ma_pos = if mp + 1 >= ml { 0 } else { mp + 1 }
+
+    // Periodic exact re-sum prevents floating-point drift on long renders (deterministic via `t`).
+    if (t & 4095) == 4095 {
+        let r1: f64 = 0.0; let r2: f64 = 0.0
+        for k in 0..ml { r1 += l.ma1[k]; r2 += l.ma2[k] }
+        l.ma1_sum = r1; l.ma2_sum = r2
+    }
+    let g_sm = clamp_f64(l.ma2_sum * inv_m, 0.0, 1.0)
+    l.last_g_sm = g_sm
+
+    let os = (t - l.latency) & l.dly_mask
+    l.t = t + 1
+    (arr_flush_out((l.dly_l[os] * g_sm).to_f32()), arr_flush_out((l.dly_r[os] * g_sm).to_f32()))
+}
+
+/// Offline latency-compensated stereo buffer limiting (exact length & `t = 0` alignment).
+pub fn TruePeakLimiter.process_buffer(mut l: TruePeakLimiter, input: AudioBuffer) -> AudioBuffer {
+    let rate = SampleRate.from_hz(input.sample_rate) ?? SampleRate.studio()
+    if !l.ready || rate.hz_u32() != l.rate.hz_u32() {
+        l.prepare(StreamSpec { rate, seed: l.host_seed })
+    } else {
+        l.reset(l.host_seed)
+    }
+    let n = input.frames()
+    let out = AudioBuffer.silent(rate.hz_u32(), n)
+    if !l.spec.enabled || n == 0 {
+        for i in 0..input.samples.len() { out.samples[i] = input.samples[i] }
+        return out
+    }
+    let lat = l.latency
+    let total = n + lat
+    for i in 0..total {
+        let xl = if i < n { input.samples[i * 2] } else { 0.0 }
+        let xr = if i < n { input.samples[i * 2 + 1] } else { 0.0 }
+        let (yl, yr) = l.step_stereo(xl, xr)
+        if i >= lat {
+            let oi = (i - lat) * 2
+            out.samples[oi] = yl; out.samples[oi + 1] = yr
+        }
+    }
+    out
+}
+
+impl Module for TruePeakLimiter {
+    fn prepare(mut l: TruePeakLimiter, spec: StreamSpec) {
+        l.rate = spec.rate; l.host_seed = spec.seed
+        let sr = spec.rate.hz()
+        let la_ms = clamp_f64(if std.f32.is_finite(l.spec.lookahead_ms) { l.spec.lookahead_ms.to_f64() } else { 5.2 }, 1.5, 15.0)
+        // `pad >= 18` covers both the 32-tap 8x sinc half-width (16) and the 10-sample offset to 4x FIR!
+        let pad: u64 = std.num.max(18u64, (0.00038 * sr + 0.5).to_u64())
+        let la_s = std.num.max(32u64, (la_ms * 0.001 * sr + 0.5).to_u64())
+        let ml = std.num.max(8u64, (la_s - std.num.min(la_s / 3, pad)) / 2)
+        let win = 2 * (ml - 1) + 2 * pad + 1
+        let lat = 2 * (ml - 1) + pad + ARR_TP_GD
+        let dcap = arr_pow2(lat + 32)
+        let qcap = arr_pow2(win + 16)
+        l.pad = pad; l.ma_len = ml; l.inv_ma = 1.0 / ml.to_f64(); l.win = win; l.latency = lat
+        l.dly_l = Vec.filled(dcap, 0.0); l.dly_r = Vec.filled(dcap, 0.0); l.dly_mask = dcap - 1
+        l.dq_idx = Vec.filled(qcap, 0); l.dq_val = Vec.filled(qcap, 1.0); l.dq_mask = qcap - 1
+        l.ma1 = Vec.filled(ml, 1.0); l.ma2 = Vec.filled(ml, 1.0)
+        arr_lim_recalc_gains(mut l)
+        l.reset(spec.seed)
+        l.ready = true
+    }
+
+    fn reset(mut l: TruePeakLimiter, _seed: u64) {
+        l.hist_l = [0.0; 64]; l.hist_r = [0.0; 64]; l.h_pos = 0; l.hot_cnt = 0
+        for x in mut l.dly_l { x = 0.0 }
+        for x in mut l.dly_r { x = 0.0 }
+        l.dq_head = 0; l.dq_len = 0
+        for x in mut l.ma1 { x = 1.0 }
+        for x in mut l.ma2 { x = 1.0 }
+        l.ma1_sum = l.ma_len.to_f64(); l.ma2_sum = l.ma_len.to_f64(); l.ma_pos = 0
+        l.g_fast = 1.0; l.g_slow = 1.0; l.t = 0; l.seeded = false; l.last_g_sm = 1.0
+    }
+}
+
+impl Effect for TruePeakLimiter {
+    @budget(max_heap_allocs: 0)
+    fn process(mut l: TruePeakLimiter, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        for i in lo..hi {
+            let (yl, yr) = l.step_stereo(io.l[i], io.r[i])
+            io.l[i] = yl; io.r[i] = yr
+        }
+    }
+    fn tail_s(l: TruePeakLimiter) -> f32 {
+        if l.spec.enabled && l.ready { (l.latency.to_f64() / l.rate.hz()).to_f32() } else { 0.0 }
+    }
+}

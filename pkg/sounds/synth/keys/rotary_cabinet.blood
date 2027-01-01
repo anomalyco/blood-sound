@@ -1,0 +1,342 @@
+/// Research tonewheel organ (`DrawbarOrgan`) and 3D dual-rotor cabinet (`RotaryCabinet`,
+/// AR9). Upgrades the 91-wheel engine with:
+/// - True 4th-order Linkwitz-Riley (LR4) 800 Hz crossover (eliminates the 2nd-order Butterworth
+///   180-degree phase-cancellation null at crossover);
+/// - Non-sine machined-wheel 2nd/3rd harmonics (band-limited), complex odd-harmonic bass wheels
+///   (0..11: h1/h3/h5/h7), per-wheel vintage calibration taper, and compartment/transformer leak;
+/// - 8-section dispersive LC-line scanner vibrato/chorus (`V1..V3`, `C1..C3`) with 9-tap rotary
+///   crossfade and 6.2 kHz LC roll-off;
+/// - Expression/swell-pedal loudness contour (warm bass/treble retention at low swell);
+/// - 2x oversampled asymmetric 2-stage tube preamp/power-amp with subtle sag (rate-independent
+///   normalized 4th-order Butterworth anti-alias filter, zero aliasing at 44.1/48/96 kHz);
+/// - 3D dual-rotor cabinet with 4-path horn reflections, 2-path drum reflections, woofer/driver
+///   voicing, organic motor drift, and `t = 0` parameter snapping. Zero heap allocs in `run`.
+namespace sounds
+
+priv const ARK_RY_SLOW: f32 = 0.118
+priv const ARK_RY_HORN_S: f32 = 0.00056
+priv const ARK_RY_DRUM_S: f32 = 0.00022
+priv const ARK_RY_BASE_S: f32 = 0.00115
+priv const ARK_RY_HPATHS: [[f32; 3]; 4] = [
+    [0.0, 0.0, 1.0],
+    [0.27, 0.0016, 0.44],
+    [0.53, 0.0029, 0.31],
+    [0.79, 0.0043, 0.22],
+]
+priv const ARK_RY_DPATHS: [[f32; 3]; 2] = [
+    [0.0, 0.0, 1.0],
+    [0.46, 0.0024, 0.32],
+]
+
+@derive(Copy, Eq, Show)
+pub struct RotaryCabinetSpec {
+    /// `0` = chorale (slow), `1` = tremolo (fast).
+    pub speed: f32 = 0.0
+    /// When true, coasts both rotors to a stop (brake).
+    pub brake: bool = false
+    pub horn_hz: f32 = 6.8
+    pub drum_hz: f32 = 5.7
+    pub crossover_hz: f32 = 800.0
+    pub depth: f32 = 1.0
+    pub width: f32 = 0.88
+    /// Horn driver upper roll-off corner (Hz), HF shelf tilt at 3.8 kHz (dB), and 2.75 kHz presence (dB).
+    pub horn_roof_hz: f32 = 10500.0
+    pub horn_tilt_db: f32 = 1.5
+    pub horn_honk_db: f32 = 1.4
+    /// Rear-of-horn HF beaming attenuation depth (`0.3..0.95`).
+    pub horn_beam: f32 = 0.78
+    /// Woofer 92 Hz cabinet-resonance lift (dB).
+    pub drum_sub_db: f32 = 2.0
+    /// Asymmetric 0-to-90% rotor spin-up / coast-down ramp times in seconds.
+    pub horn_up_s: f32 = 0.80
+    pub horn_down_s: f32 = 1.25
+    pub drum_up_s: f32 = 4.50
+    pub drum_down_s: f32 = 3.60
+    /// When true, bypasses driver/woofer voicing & cabinet reflections for pure LR4 crossover check.
+    pub flat_xover: bool = false
+}
+
+@derive(Copy)
+priv struct ArkRotor {
+    turn: f64 = 0.0
+    hz: f64 = 0.0
+    up: f64 = 0.0
+    down: f64 = 0.0
+}
+
+pub struct RotaryCabinet {
+    priv spec: RotaryCabinetSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv horn: ArkRotor = ArkRotor {}
+    priv drum: ArkRotor = ArkRotor {}
+    priv drift_ph: f64 = 0.0
+    priv horn_line: RateDelay = RateDelay.new()
+    priv drum_line: RateDelay = RateDelay.new()
+    // True LR4 crossover: two cascaded Q = 1/sqrt(2) Butterworth sections per band (0 deg sum!).
+    priv hp1: RateBiquad = RateBiquad.identity()
+    priv hp2: RateBiquad = RateBiquad.identity()
+    priv lp1: RateBiquad = RateBiquad.identity()
+    priv lp2: RateBiquad = RateBiquad.identity()
+    priv h_mid: RateBiquad = RateBiquad.identity()
+    priv h_honk: RateBiquad = RateBiquad.identity()
+    priv h_tilt: RateBiquad = RateBiquad.identity()
+    priv h_roof: RateBiquad = RateBiquad.identity()
+    priv d_sub: RateBiquad = RateBiquad.identity()
+    priv d_box: RateBiquad = RateBiquad.identity()
+    priv ear_l: [RatePole; 4] = [RatePole.new(); 4]
+    priv ear_r: [RatePole; 4] = [RatePole.new(); 4]
+    priv sub_l: [RatePole; 2] = [RatePole.new(); 2]
+    priv sub_r: [RatePole; 2] = [RatePole.new(); 2]
+    priv er_h_lp: RatePole = RatePole.new()
+    priv er_d_lp: RatePole = RatePole.new()
+    priv er_d_hp: RatePole = RatePole.new()
+    priv er_ht: [u64; 2] = [1, 1]
+    priv er_dt: [u64; 2] = [1, 1]
+    priv mic_er: f32 = 0.0
+}
+
+/// Sets the mono-safe (pure M/S side-only) 2-band cabinet-to-mic early-reflection mix (`0..0.8`).
+/// Kept on [[RotaryCabinet]] so [[RotaryCabinetSpec]] stays within the 64-byte `Copy` budget.
+@budget(max_heap_allocs: 0)
+pub fn RotaryCabinet.set_mic_er(mut r: RotaryCabinet, mix: f32) {
+    r.mic_er = if std.f32.is_finite(mix) { clamp_f32(mix, 0.0, 0.8) } else { 0.0 }
+}
+
+pub fn RotaryCabinet.new(spec: RotaryCabinetSpec) -> RotaryCabinet { RotaryCabinet { spec } }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_ry_goal(fast: f32, speed: f32, brake: bool) -> f64 {
+    if brake { return 0.0 }
+    let f = if std.f32.is_finite(fast) { clamp_f32(fast, 0.0, 20.0) } else { 6.0 }
+    let s = if std.f32.is_finite(speed) { clamp_f32(speed, 0.0, 1.0) } else { 0.0 }
+    (f * (ARK_RY_SLOW + (1.0 - ARK_RY_SLOW) * s)).to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RotaryCabinet.set_speed(mut r: RotaryCabinet, speed: f32) {
+    r.spec.speed = if std.f32.is_finite(speed) { clamp_f32(speed, 0.0, 1.0) } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RotaryCabinet.snap_speed(mut r: RotaryCabinet, speed: f32) {
+    r.set_speed(speed)
+    r.horn.hz = ark_ry_goal(r.spec.horn_hz, r.spec.speed, r.spec.brake)
+    r.drum.hz = ark_ry_goal(r.spec.drum_hz, r.spec.speed, r.spec.brake)
+}
+
+pub fn RotaryCabinet.horn_hz(r: RotaryCabinet) -> f32 { r.horn.hz.to_f32() }
+pub fn RotaryCabinet.drum_hz(r: RotaryCabinet) -> f32 { r.drum.hz.to_f32() }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_ry_spin(mut m: ArkRotor, goal: f64, dt: f64) -> f32 {
+    m.hz += (if goal > m.hz { m.up } else { m.down }) * (goal - m.hz)
+    m.turn += m.hz * dt
+    if m.turn >= 1.0 || m.turn < 0.0 { m.turn -= std.f64.floor(m.turn) }
+    m.turn.to_f32()
+}
+
+priv fn ark_ry_voice(mut r: RotaryCabinet) {
+    let hz = clamp_f32(if std.f32.is_finite(r.spec.crossover_hz) { r.spec.crossover_hz } else { 800.0 }, 300.0, 1800.0)
+    let q: f32 = 0.70710678
+    let hp = RateBiquad.highpass(r.rate, hz, q)
+    let lp = RateBiquad.lowpass(r.rate, hz, q)
+    r.hp1.set_coeffs(hp); r.hp2.set_coeffs(hp)
+    r.lp1.set_coeffs(lp); r.lp2.set_coeffs(lp)
+    let roof = std.num.min(clamp_f32(r.spec.horn_roof_hz, 3500.0, 18000.0), 0.42 * r.rate.hz_f32())
+    r.h_mid.set_coeffs(RateBiquad.peak(r.rate, 1450.0, 0.9, 1.0))
+    r.h_honk.set_coeffs(RateBiquad.peak(r.rate, 2750.0, 0.95, clamp_f32(r.spec.horn_honk_db, -6.0, 6.0)))
+    r.h_tilt.set_coeffs(RateBiquad.high_shelf(r.rate, 3800.0, 0.7, clamp_f32(r.spec.horn_tilt_db, -9.0, 9.0)))
+    r.h_roof.set_coeffs(RateBiquad.lowpass(r.rate, roof, 0.68))
+    r.d_sub.set_coeffs(RateBiquad.peak(r.rate, 92.0, 1.0, clamp_f32(r.spec.drum_sub_db, -6.0, 6.0)))
+    r.d_box.set_coeffs(RateBiquad.peak(r.rate, 230.0, 1.0, 1.1))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_ry_horn(line: RateDelay, mut ear: [RatePole; 4], sr: f32, turn: f32, depth: f32, beam: f32) -> f32 {
+    let y: f32 = 0.0
+    for p in 0..4 {
+        let c = fast_sin01(wrap01(turn + ARK_RY_HPATHS[p][0] + 0.25))
+        let v = line.read_hermite(sr * (ARK_RY_BASE_S + ARK_RY_HPATHS[p][1] - ARK_RY_HORN_S * depth * c))
+        let q = 0.5 + 0.5 * c
+        let lo = ear[p].step_lp(v)
+        let hi_k = if p == 0 { 1.0 } else { 0.82 - 0.14 * p.to_f32() }
+        let beam_lo = 1.0 - 0.50 * depth * (1.0 - q)
+        let beam_hi = (1.0 - beam * depth * (1.0 - q * q)) * hi_k
+        y += ARK_RY_HPATHS[p][2] * (lo * beam_lo + (v - lo) * beam_hi)
+    }
+    y * 0.76
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_ry_drum(line: RateDelay, mut sub: [RatePole; 2], sr: f32, turn: f32, depth: f32) -> f32 {
+    let y: f32 = 0.0
+    for p in 0..2 {
+        let c = fast_sin01(wrap01(turn + ARK_RY_DPATHS[p][0] + 0.25))
+        let v = line.read_hermite(sr * (ARK_RY_BASE_S + ARK_RY_DPATHS[p][1] - ARK_RY_DRUM_S * depth * c))
+        let lo = sub[p].step_lp(v)
+        y += ARK_RY_DPATHS[p][2] * (lo + (v - lo) * (1.0 - 0.56 * depth * (0.5 - 0.5 * c)))
+    }
+    y * 0.88
+}
+
+impl Module for RotaryCabinet {
+    fn prepare(mut r: Self, spec: StreamSpec) {
+        r.rate = spec.rate
+        r.horn_line.prepare(r.rate, 0.015)
+        r.drum_line.prepare(r.rate, 0.019)
+        let srf = r.rate.hz()
+        r.er_ht = [std.num.max(1u64, (0.0063 * srf).to_u64()), std.num.max(2u64, (0.0117 * srf).to_u64())]
+        r.er_dt = [std.num.max(1u64, (0.0091 * srf).to_u64()), std.num.max(2u64, (0.0153 * srf).to_u64())]
+        r.er_h_lp.set_lp(r.rate, 5200.0)
+        r.er_d_lp.set_lp(r.rate, 680.0)
+        r.er_d_hp.set_lp(r.rate, 130.0)
+        // Convert 0-to-90% ramp time (2.3026 * tau) into 1-pole time constant in ms.
+        let k_ms: f32 = 1000.0 / 2.302585
+        r.horn.up = r.rate.smooth_alpha(clamp_f32(r.spec.horn_up_s, 0.08, 6.0) * k_ms, 1).to_f64()
+        r.horn.down = r.rate.smooth_alpha(clamp_f32(r.spec.horn_down_s, 0.08, 8.0) * k_ms, 1).to_f64()
+        r.drum.up = r.rate.smooth_alpha(clamp_f32(r.spec.drum_up_s, 0.2, 12.0) * k_ms, 1).to_f64()
+        r.drum.down = r.rate.smooth_alpha(clamp_f32(r.spec.drum_down_s, 0.2, 12.0) * k_ms, 1).to_f64()
+        for p in 0..4 { r.ear_l[p].set_lp(r.rate, 1950.0); r.ear_r[p].set_lp(r.rate, 1950.0) }
+        for p in 0..2 { r.sub_l[p].set_lp(r.rate, 155.0); r.sub_r[p].set_lp(r.rate, 155.0) }
+        ark_ry_voice(mut r)
+        r.reset(spec.seed)
+    }
+    fn reset(mut r: Self, _seed: u64) {
+        r.horn.turn = 0.0; r.drum.turn = 0.37; r.drift_ph = 0.0
+        r.horn.hz = ark_ry_goal(r.spec.horn_hz, r.spec.speed, r.spec.brake)
+        r.drum.hz = ark_ry_goal(r.spec.drum_hz, r.spec.speed, r.spec.brake)
+        r.horn_line.reset(); r.drum_line.reset()
+        r.hp1.reset(); r.hp2.reset(); r.lp1.reset(); r.lp2.reset()
+        r.h_mid.reset(); r.h_honk.reset(); r.h_tilt.reset(); r.h_roof.reset(); r.d_sub.reset(); r.d_box.reset()
+        for p in 0..4 { r.ear_l[p].reset(); r.ear_r[p].reset() }
+        for p in 0..2 { r.sub_l[p].reset(); r.sub_r[p].reset() }
+        r.er_h_lp.reset(); r.er_d_lp.reset(); r.er_d_hp.reset()
+    }
+}
+
+impl Effect for RotaryCabinet {
+    @budget(max_heap_allocs: 0)
+    fn process(mut r: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            r.hp1.flush(); r.hp2.flush(); r.lp1.flush(); r.lp2.flush()
+            r.h_mid.flush(); r.h_honk.flush(); r.h_tilt.flush(); r.h_roof.flush(); r.d_sub.flush(); r.d_box.flush()
+            for p in 0..4 { r.ear_l[p].flush(); r.ear_r[p].flush() }
+            for p in 0..2 { r.sub_l[p].flush(); r.sub_r[p].flush() }
+            r.er_h_lp.flush(); r.er_d_lp.flush(); r.er_d_hp.flush()
+            r.horn.hz = cl_flush_f64(r.horn.hz); r.drum.hz = cl_flush_f64(r.drum.hz)
+        }
+        let s = r.spec
+        let depth = clamp_f32(s.depth, 0.0, 1.0)
+        let beam = clamp_f32(s.horn_beam, 0.2, 0.96)
+        let ear = 0.24 * clamp_f32(s.width, 0.0, 1.0)
+        let hg0 = ark_ry_goal(s.horn_hz, s.speed, s.brake)
+        let dg0 = ark_ry_goal(s.drum_hz, s.speed, s.brake)
+        let sr = r.rate.hz_f32(); let dt = r.rate.dt()
+        for i in lo..hi {
+            let x0 = 0.5 * (io.l[i] + io.r[i])
+            let x = if std.f32.is_finite(x0) { x0 } else { 0.0 }
+            let top = r.hp2.step(r.hp1.step(x))
+            let bot = r.lp2.step(r.lp1.step(x))
+            if s.flat_xover {
+                let sm = top + bot
+                io.l[i] = sm; io.r[i] = sm
+                continue
+            }
+            let hw = r.h_roof.step(r.h_tilt.step(r.h_honk.step(r.h_mid.step(top))))
+            let dw = r.d_box.step(r.d_sub.step(bot))
+            r.horn_line.write(if std.f32.is_finite(hw) { hw } else { 0.0 })
+            r.drum_line.write(if std.f32.is_finite(dw) { dw } else { 0.0 })
+            r.drift_ph += 0.23 * dt; if r.drift_ph >= 1.0 { r.drift_ph -= 1.0 }
+            let md = 1.0 + 0.006 * fast_sin01(r.drift_ph.to_f32()).to_f64()
+            let h = ark_ry_spin(mut r.horn, hg0 * md, dt)
+            let d = 1.0 - ark_ry_spin(mut r.drum, dg0 / md, dt)
+            let ol = ark_ry_horn(r.horn_line, mut r.ear_l, sr, h + ear, depth, beam) + ark_ry_drum(r.drum_line, mut r.sub_l, sr, d + ear * 0.75, depth)
+            let or_ = ark_ry_horn(r.horn_line, mut r.ear_r, sr, h + 1.0 - ear, depth, beam) + ark_ry_drum(r.drum_line, mut r.sub_r, sr, d + 1.0 - ear * 0.75, depth)
+            let mer = r.mic_er
+            if mer > 0.0005 {
+                // Pure side-only 2-band cab-to-mic reflection (HP > 130 Hz on drum band; cancels exactly in mono).
+                let eh = r.er_h_lp.step_lp(0.55 * r.horn_line.read_int(r.er_ht[0]) - 0.38 * r.horn_line.read_int(r.er_ht[1]))
+                let ed0 = 0.48 * r.drum_line.read_int(r.er_dt[0]) - 0.34 * r.drum_line.read_int(r.er_dt[1])
+                let ed = r.er_d_lp.step_lp(r.er_d_hp.step_hp(ed0))
+                let es = mer * (eh * 0.42 + ed * 0.32)
+                io.l[i] = ol + es; io.r[i] = or_ - es
+            } else {
+                io.l[i] = ol; io.r[i] = or_
+            }
+        }
+    }
+    fn tail_s(_r: Self) -> f32 { 0.025 }
+}
+
+/// Fixed normalized-frequency 2nd-order Butterworth LP at `fc = 0.20 * fs_2x` (`0.40 * fs_1x`)
+/// for rate-independent 2x oversampling anti-aliasing (works identically at 44.1/48/96 kHz).
+@derive(Copy)
+priv struct ArkOs2Bq {
+    b0: f32 = 0.20657208
+    b1: f32 = 0.41314417
+    b2: f32 = 0.20657208
+    a1: f32 = -0.36952738
+    a2: f32 = 0.19581571
+    z1: f32 = 0.0
+    z2: f32 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_os2_step(mut b: ArkOs2Bq, x: f32) -> f32 {
+    let y = b.b0 * x + b.z1
+    b.z1 = b.b1 * x - b.a1 * y + b.z2 + ARK_DENORM
+    b.z2 = b.b2 * x - b.a2 * y + ARK_DENORM
+    y
+}
+
+/// 2x oversampled asymmetric 2-stage tube preamp + push-pull power-amp with subtle sag.
+priv struct ArkTube2x {
+    prev: f32 = 0.0
+    // True 4th-order Butterworth (Q = 0.5412, 1.3066) at fc = 0.20 * fs_2x for both up & down.
+    up1: ArkOs2Bq = ArkOs2Bq { b0: 0.18390299, b1: 0.36780599, b2: 0.18390299, a1: -0.32897568, a2: 0.06458765 }
+    up2: ArkOs2Bq = ArkOs2Bq { b0: 0.25330151, b1: 0.50660302, b2: 0.25330151, a1: -0.45311952, a2: 0.46632557 }
+    dn1: ArkOs2Bq = ArkOs2Bq { b0: 0.18390299, b1: 0.36780599, b2: 0.18390299, a1: -0.32897568, a2: 0.06458765 }
+    dn2: ArkOs2Bq = ArkOs2Bq { b0: 0.25330151, b1: 0.50660302, b2: 0.25330151, a1: -0.45311952, a2: 0.46632557 }
+    sag: f32 = 0.0
+    sag_a: f32 = 0.002
+    sag_r: f32 = 0.0002
+    dc: RateDc = RateDc.new()
+    tone: RatePole = RatePole.new()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_tube_shape(x: f32, drv: f32, sag_k: f32) -> f32 {
+    // Stage 1: asymmetric triode (warm 2nd + 3rd harmonic, zero harsh discontinuity).
+    let u = x * drv
+    let bias = u + 0.14 * u * u / (1.0 + 0.35 * u * u)
+    let s1 = std.f32.tanh(bias * 0.85)
+    // Stage 2: soft push-pull output stage with gentle supply-sag compression.
+    let g2 = 1.18 * (1.0 - 0.16 * sag_k)
+    let s2 = std.f32.tanh(s1 * g2 + 0.04 * s1 * s1)
+    s2 / std.num.max(0.55, std.f32.sqrt(drv) * 0.72)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ark_tube2x_step(mut t: ArkTube2x, x: f32, drv: f32) -> f32 {
+    let ax = x.abs() * drv
+    let sa = if ax > t.sag { t.sag_a } else { t.sag_r }
+    t.sag += sa * (clamp_f32(ax * 0.35, 0.0, 1.0) - t.sag)
+    // 2x zero-stuff + Butterworth interpolation -> nonlinear shape -> 4th-order decimation LP.
+    let u0 = ark_os2_step(mut t.up2, ark_os2_step(mut t.up1, 2.0 * x))
+    let y0 = ark_tube_shape(u0, drv, t.sag)
+    let _ = ark_os2_step(mut t.dn2, ark_os2_step(mut t.dn1, y0))
+    let u1 = ark_os2_step(mut t.up2, ark_os2_step(mut t.up1, 0.0))
+    let y1 = ark_tube_shape(u1, drv, t.sag)
+    let out = ark_os2_step(mut t.dn2, ark_os2_step(mut t.dn1, y1))
+    t.prev = x
+    t.dc.step(t.tone.step_lp(out))
+}

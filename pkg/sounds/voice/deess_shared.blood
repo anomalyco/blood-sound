@@ -1,0 +1,199 @@
+/// Shared spectral baseline, soft-knee, morphological gate, and voiced-anchor helpers
+/// plus `AdaptiveDeessReport` for `adaptive_deess`. (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const ARXV_POW_FLOOR: f64 = 1.0e-20
+priv const ARXV_MIN_DB: f32 = -120.0
+
+/// Summary diagnostics returned by `adaptive_deess_report`.
+@derive(Copy, Eq, Show)
+pub struct AdaptiveDeessReport {
+    pub max_cut_db: f32 = 0.0
+    pub max_ridge_db: f32 = 0.0
+    pub active_frames: u32 = 0u32
+    pub total_frames: u32 = 0u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arxv_pow_db(p: f64) -> f32 {
+    if p > ARXV_POW_FLOOR { (10.0 * std.f64.log10(p)).to_f32() } else { ARXV_MIN_DB }
+}
+
+/// C1-continuous quadratic soft-knee excess: exact `0.0` for `u <= -w`, linear `u` for `u >= w`,
+/// and derivative strictly in `[0, 1]` everywhere (guarantees monotonic output decay!).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arxv_quad_knee(u: f32, half_w: f32) -> f32 {
+    if half_w <= 1.0e-4 { return if u > 0.0 { u } else { 0.0 } }
+    if u <= -half_w { return 0.0 }
+    if u >= half_w { return u }
+    let t = u + half_w
+    (t * t) / (4.0 * half_w)
+}
+
+/// Morphological opening (sliding min then sliding max of width `w`) on `[0, 1]` gate `src`.
+/// Keeps values belonging to a sustained run of length `>= w` at full height right up to
+/// both edges (onset and offset), while suppressing isolated bursts shorter than `w`.
+@budget(max_heap_allocs: 0)
+priv fn arxv_morph_open(src: [f32], w: u64, mut tmp: Vec<f32>, mut dst: Vec<f32>) {
+    let n = src.len()
+    if n == 0 { return }
+    if w <= 1 {
+        for i in 0..n { dst[i] = src[i] }
+        return
+    }
+    let half = w / 2
+    for i in 0..n {
+        let a = if i > half { i - half } else { 0 }
+        let b = if i + w - half < n { i + w - half } else { n }
+        let mn: f32 = 1.0
+        for j in a..b { if src[j] < mn { mn = src[j] } }
+        tmp[i] = mn
+    }
+    for i in 0..n {
+        let a = if i + half >= w { i + half - w + 1 } else { 0 }
+        let b = if i + half + 1 < n { i + half + 1 } else { n }
+        let mx: f32 = 0.0
+        for j in a..b { if tmp[j] > mx { mx = tmp[j] } }
+        dst[i] = mx
+    }
+}
+
+/// Smooths a linear-power row across frequency using precomputed `[lo[k], hi[k])` bin spans.
+@budget(max_heap_allocs: 0)
+priv fn arxv_smooth_pow_db(
+    pow_row: [f64], lo: [u64], hi: [u64],
+    k_start: u64, k_end: u64,
+    mut pref: Vec<f64>, mut dst: Vec<f32>,
+) {
+    let bins = pow_row.len()
+    pref[0] = 0.0
+    for k in 0..bins { pref[k + 1] = pref[k] + pow_row[k] }
+    for k in k_start..=k_end {
+        let a = lo[k]
+        let b = if hi[k] > a { hi[k] } else { a + 1 }
+        let bb = if b <= bins { b } else { bins }
+        let avg = (pref[bb] - pref[a]) / (bb - a).to_f64()
+        dst[k] = arxv_pow_db(avg)
+    }
+}
+
+/// Smooths a dB row across frequency using precomputed `[lo[k], hi[k])` spans (clamped to `[c0, c1]`).
+@budget(max_heap_allocs: 0)
+priv fn arxv_smooth_db_clamped(
+    src: [f32], lo: [u64], hi: [u64],
+    c0: u64, c1: u64,
+    mut pref: Vec<f64>, mut dst: Vec<f32>,
+) {
+    let bins = src.len()
+    pref[0] = 0.0
+    for k in 0..bins { pref[k + 1] = pref[k] + src[k].to_f64() }
+    for k in c0..=c1 {
+        let a = if lo[k] < c0 { c0 } else { lo[k] }
+        let b0 = if hi[k] > c1 + 1 { c1 + 1 } else { hi[k] }
+        let b = if b0 > a { b0 } else { a + 1 }
+        dst[k] = ((pref[b] - pref[a]) / (b - a).to_f64()).to_f32()
+    }
+}
+
+/// Two-pass upper-trimmed wide dB baseline so a +10 dB resonant whistle ridge cannot pull
+/// its own reference floor upward (and deep spectral nulls below `-12 dB` cannot pull it down).
+@budget(max_heap_allocs: 0)
+priv fn arxv_trimmed_baseline(
+    p_fine: [f32], lo: [u64], hi: [u64],
+    c0: u64, c1: u64,
+    mut pref: Vec<f64>, mut clip: Vec<f32>, mut dst: Vec<f32>,
+) {
+    arxv_smooth_db_clamped(p_fine, lo, hi, c0, c1, mut pref, mut dst)
+    for k in c0..=c1 {
+        let ref_v = dst[k]
+        clip[k] = clamp_f32(p_fine[k], ref_v - 10.0, ref_v + 1.5)
+    }
+    arxv_smooth_db_clamped(clip.view_of(), lo, hi, c0, c1, mut pref, mut dst)
+}
+
+/// Builds `[lo, hi)` bin index ranges for a symmetric fractional-octave window around each bin.
+priv fn arxv_oct_ranges(bins: u64, bin_hz: f64, oct: f64) -> (Vec<u64>, Vec<u64>) {
+    let lo: Vec<u64> = Vec.filled(bins, 0)
+    let hi: Vec<u64> = Vec.filled(bins, 1)
+    let r = std.f64.pow(2.0, 0.5 * oct)
+    for k in 0..bins {
+        let hz = k.to_f64() * bin_hz
+        let a = std.f64.floor((hz / r) / bin_hz).to_u64()
+        let b = std.f64.ceil((hz * r) / bin_hz).to_u64() + 1
+        let aa = if a < bins { a } else { bins - 1 }
+        let bb = if b > bins { bins } else if b <= aa { aa + 1 } else { b }
+        lo[k] = aa; hi[k] = bb
+    }
+    (lo, hi)
+}
+
+/// Applies precomputed non-negative dB cuts `[k_start..=k_end]` to one STFT frame (zero-alloc).
+@budget(max_heap_allocs: 0)
+priv fn arxv_apply_cut_row(
+    mut re: Vec<f32>, mut im: Vec<f32>, row: u64,
+    cut_db: [f32], k_start: u64, k_end: u64, max_cut: f32,
+) {
+    for k in k_start..=k_end {
+        let c = cut_db[k - k_start]
+        if c > 1.0e-4 {
+            let cc = if c > max_cut { max_cut } else { c }
+            let g = db_to_lin(-cc)
+            re[row + k] = re[row + k] * g
+            im[row + k] = im[row + k] * g
+        }
+    }
+}
+
+/// Computes dual-anchor voiced-RMS reference `anchor[f]` (dB) across all STFT frames.
+priv fn arxv_voiced_anchor(body_e: [f32], body_db: [f32], sib_db: [f32], hop_ms: f64) -> Vec<f32> {
+    let nf = body_db.len()
+    let max_b: f32 = ARXV_MIN_DB
+    for f in 0..nf {
+        if body_db[f] > sib_db[f] + 2.0 && body_db[f] > max_b { max_b = body_db[f] }
+    }
+    if max_b <= -110.0 {
+        for f in 0..nf { if body_db[f] > max_b { max_b = body_db[f] } }
+    }
+    let act: Vec<f32> = []
+    for f in 0..nf {
+        if body_db[f] > max_b - 24.0 && body_db[f] > sib_db[f] + 3.0 {
+            act.push(body_db[f])
+        }
+    }
+    let g_ref = if act.len() >= 3 { percentile_f32(act.view_of(), 78.0) } else { max_b }
+    let g_pow = std.f64.pow(10.0, g_ref.to_f64() / 10.0)
+
+    let alpha = 1.0 - std.f64.exp(-hop_ms / 380.0)
+    let fwd: Vec<f64> = Vec.filled(nf, g_pow)
+    let bwd: Vec<f64> = Vec.filled(nf, g_pow)
+    let cur = g_pow
+    for f in 0..nf {
+        let w = smooth_gate(body_db[f], g_ref - 20.0, g_ref - 10.0)
+            * smooth_gate(body_db[f] - sib_db[f], 2.0, 10.0)
+        if w > 0.01 {
+            let a = alpha * w.to_f64()
+            cur = cur + a * (body_e[f].to_f64() - cur)
+        }
+        fwd[f] = cur
+    }
+    cur = g_pow
+    let fi = nf
+    while fi > 0 {
+        fi -= 1
+        let w = smooth_gate(body_db[fi], g_ref - 20.0, g_ref - 10.0)
+            * smooth_gate(body_db[fi] - sib_db[fi], 2.0, 10.0)
+        if w > 0.01 {
+            let a = alpha * w.to_f64()
+            cur = cur + a * (body_e[fi].to_f64() - cur)
+        }
+        bwd[fi] = cur
+    }
+    let out: Vec<f32> = Vec.filled(nf, g_ref)
+    for f in 0..nf {
+        let l_db = clamp_f32(arxv_pow_db(0.5 * (fwd[f] + bwd[f])), g_ref - 6.0, g_ref + 4.0)
+        out[f] = 0.55 * g_ref + 0.45 * l_db
+    }
+    out
+}

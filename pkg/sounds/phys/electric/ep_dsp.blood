@@ -1,0 +1,364 @@
+/// Real-time zero-allocation event handling and 2x-oversampled DSP kernel for [[ArkpEpCore]]
+/// (AR9, `phys` layer). Sub-block bit-identical: control updates gate on `ctx.lo == 0`, voice
+/// retirement and denormal flush gate on `ctx.hi == QUANTUM`.
+namespace sounds
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_ep_reset(mut c: ArkpEpCore, seed: u64) {
+    for i in 0..88 {
+        c.keys[i].live = false; c.keys[i].held = false; c.keys[i].needs_step = false
+        c.keys[i].up = 0.0; c.keys[i].go = 0.0
+        c.keys[i].b1u = 0.0; c.keys[i].b1g = 0.0; c.keys[i].b2u = 0.0; c.keys[i].b2g = 0.0
+        c.keys[i].su = 0.0; c.keys[i].sg = 0.0
+        c.keys[i].push_at = 0; c.keys[i].push_len = 0; c.keys[i].click_len = 0
+        c.keys[i].damp = 0.0; c.keys[i].damp_to = 0.0; c.keys[i].voice = 1.0; c.keys[i].voice_to = 1.0
+    }
+    let z = std.simd.f32x4.splat(0.0)
+    for q in 0..4 { c.frame_x[q] = z; c.frame_y[q] = z }
+    c.frame_live = false
+    c.dn1.z1 = 0.0; c.dn1.z2 = 0.0; c.dn2.z1 = 0.0; c.dn2.z2 = 0.0
+    for q in 0..8 { c.wire[q].reset() }
+    c.wire_lp1.reset(); c.wire_hp1.reset(); c.cab_lp.reset(); c.cab_body.reset(); c.dc.reset()
+    c.tip_env = 0.0; c.tip_hi = 0.0; c.tip_bp.reset(); c.tip_hp.reset()
+    c.dmp_r = 0.0; c.dmp_i = 0.0; c.dmp_n = 0.0; c.dmp_lp.reset()
+    c.air_lp.reset(); c.air_env = 0.0
+    c.trem_ph = 0.0; c.sustain = 0.0; c.una_corda = 0.0; c.strikes = 0
+    c.seed = if seed == 0 { 1977u64 } else { seed }
+    c.room.reset(c.seed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_ep_set_key_tuning(mut c: ArkpEpCore, midi: u8, cents: f32) {
+    if midi >= 128u8 { return }
+    let v = if std.f32.is_finite(cents) { clamp_f32(cents, -1200.0, 1200.0) } else { 0.0 }
+    c.key_cents[midi.to_u64()] = v
+    if midi >= 21u8 && midi <= 108u8 {
+        let i = midi.to_u64() - 21
+        arkp_ep_set_key_freq(mut c.keys[i], midi.to_u64(), c.rate.hz(), c.pitch, v, c.spec.is_reed, c.spec.bell_decay_oct)
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_ep_felt(c: ArkpEpCore, i: u64, contact: f32) -> f32 {
+    let t60 = std.num.max(0.05, 0.30 - 0.0022 * i.to_f32())
+    let sr2 = 2.0 * c.rate.hz_f32()
+    6.9077553 / (t60 * sr2) * contact * contact * (0.35 + 0.65 * contact)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_ep_note_on(mut c: ArkpEpCore, midi: u8, vel: f32) {
+    if midi < 21u8 || midi > 108u8 { return }
+    let i = midi.to_u64() - 21
+    let v = clamp_f32(vel, 0.01, 1.0) * (1.0 - 0.16 * c.una_corda)
+    let s = c.spec
+    let sr2 = 2.0 * c.rate.hz_f32()
+    c.strikes += 1
+    let st = pg_strike_seed(c.seed, c.strikes)
+    let faint = if v < 0.12 { std.f32.sqrt(v / 0.12) } else { 1.0 }
+    let want = c.keys[i].swing * fast_exp(c.keys[i].touch * (v - ARKP_EP_MF)) * faint * (1.0 + 0.025 * (pv_unit(mut st) - 0.5))
+    let period2 = std.f32.TAU / std.num.max(1.0e-5, c.keys[i].turn2)
+    let soft = 1.25 - 0.45 * v
+    // Rate-aware contact duration in 2x samples (2.7 ms at E2 for tine; <= 8.5 ms for reed).
+    let most2 = if s.is_reed {
+        std.num.min(0.0085 * sr2, 0.90 * period2)
+    } else {
+        std.num.min(0.0031 * sr2, 0.0027 * sr2 * fast_exp2((40.0 - midi.to_f32()) / 24.0))
+    }
+    let len2 = std.num.clamp(std.num.min(most2 * soft, 1.25 * period2).to_u64(), 12u64, (0.020 * sr2).to_u64())
+    let clk2 = std.num.max(8u64, (0.00045 * sr2).to_u64())
+    c.keys[i].push = want * ec_push_gain(c.keys[i].turn2, len2)
+    c.keys[i].push_at = 0; c.keys[i].push_len = len2; c.keys[i].click_len = clk2
+    let ringing = std.f32.sqrt(c.keys[i].up * c.keys[i].up + c.keys[i].go * c.keys[i].go) > 0.02 * c.keys[i].swing
+    c.keys[i].choke = if ringing { fast_exp(-0.45 / len2.to_f32()) } else { 1.0 }
+    let disp = s.pickup_mode != 0u8
+    let b_sl = clamp_f32(s.bell_hi_slope, -0.5, 2.5)
+    let b1_base = (if s.is_reed { -54.0 } else { -44.0 }) - b_sl * std.num.max(midi.to_f32() - 66.0, 0.0) + s.bell1_db + clamp_f32(s.bell_vel_db, 0.0, 36.0) * (v - 0.6)
+    let b1_lin = pv_db(b1_base)
+    if c.keys[i].b1_on {
+        let wb1 = c.keys[i].turn2 * c.keys[i].b1r
+        let sc = if disp { 1.0 } else { 1.0 / c.keys[i].b1r }
+        c.keys[i].b1_push = want * b1_lin * sc * ec_push_gain(wb1, clk2)
+    } else { c.keys[i].b1_push = 0.0 }
+    if c.keys[i].b2_on && s.bell2_db > -39.5 {
+        let b2_lin = pv_db(b1_base + s.bell2_db + 3.0 * (v - 0.6))
+        let wb2 = c.keys[i].turn2 * c.keys[i].b2r
+        let sc = if disp { 1.0 } else { 1.0 / c.keys[i].b2r }
+        c.keys[i].b2_push = want * b2_lin * sc * ec_push_gain(wb2, std.num.max(6u64, clk2 / 2))
+    } else { c.keys[i].b2_push = 0.0 }
+    let lean = if v < ARKP_EP_MF { c.keys[i].soft_db * (ARKP_EP_MF - v) / 0.4 } else { c.keys[i].hard_db * (v - ARKP_EP_MF) / 0.35 }
+    c.keys[i].voice_to = pv_db(lean - 2.2 * c.una_corda)
+    if !c.keys[i].live { c.keys[i].voice = c.keys[i].voice_to }
+    c.keys[i].sw_push = want * pv_db(if s.is_reed { -54.0 } else { -41.0 }) * 2.0 / len2.to_f32()
+    // 16-mode frame/rail thump.
+    let thump = pv_db(s.gain_db - 24.0 + s.frame_db + clamp_f32(s.frame_vel_db, 8.0, 52.0) * (v - ARKP_EP_MF) + 0.16 * std.num.max(midi.to_f32() - 62.0, 0.0))
+    for q in 0..4 {
+        let g: [f32; 4] = [0.0; 4]
+        for j in 0..4 {
+            let m = 3 * (4 * q + j)
+            let z = 2.0 * pv_unit(mut st) - 1.0
+            let db = if s.is_reed { EC_RAIL[m + 1] } else { EC_FRAME[m + 1] }
+            g[j] = thump * pv_db(db + 2.5 * z) * (if ((i + m) & 1) == 0 { 1.0 } else { -1.0 })
+        }
+        c.frame_y[q] = c.frame_y[q] + std.simd.f32x4.from_array(g)
+    }
+    c.frame_live = true
+    // Hammer-tip neoprene/felt contact burst (tactile attack + delicate HF presence).
+    let g_ref = s.gain_db - (if s.is_reed { 3.5 } else { 4.5 })
+    if s.tip_db > -79.5 {
+        let tspan = clamp_f32(s.tip_vel_db, 0.0, 64.0)
+        let ta = pv_db(s.tip_db + g_ref + tspan * (v - 0.6)) * (0.65 + 0.35 * clamp_f32((midi.to_f32() - 28.0) / 60.0, 0.0, 1.0))
+        let hm = clamp_f32(s.tip_hi_mul, 0.0, 3.0)
+        c.tip_env = std.num.min(0.12, c.tip_env + ta)
+        c.tip_hi = std.num.min(0.08, c.tip_hi + ta * hm * (if s.is_reed { 0.25 } else { 0.45 }))
+        c.tip_bp.set(c.rate, clamp_f32((if s.is_reed { 1600.0 } else { 2400.0 }) + midi.to_f32() * 38.0, 1200.0, 9000.0), 1.0)
+    }
+    c.keys[i].live = true; c.keys[i].held = true; c.keys[i].needs_step = true
+    c.keys[i].damp = 0.0; c.keys[i].damp_to = 0.0; c.keys[i].last_vel = v
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_ep_note_off(mut c: ArkpEpCore, midi: u8, rel_vel: f32) {
+    if midi < 21u8 || midi > 108u8 { return }
+    let i = midi.to_u64() - 21
+    if !c.keys[i].held { return }
+    c.keys[i].held = false
+    c.keys[i].damp_to = arkp_ep_felt(c, i, pg_contact(c.sustain))
+    if c.spec.damper_db > -79.5 && c.sustain < 0.5 {
+        let g_ref = c.spec.gain_db - (if c.spec.is_reed { 3.5 } else { 4.5 })
+        let g = pv_db(c.spec.damper_db + g_ref) * (0.45 + 0.85 * clamp_f32(rel_vel, 0.0, 1.0))
+        let sgn = if rng_bipolar(mut c.seed) >= 0.0 { 1.0 } else { -1.0 }
+        c.dmp_r += sgn * g * 0.65
+        c.dmp_n = std.num.min(0.02, c.dmp_n + g * 0.45)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_ep_set_sustain(mut c: ArkpEpCore, value: f32) {
+    c.sustain = clamp_f32(value, 0.0, 1.0)
+    let ct = pg_contact(c.sustain)
+    for i in 0..88 {
+        if c.keys[i].live && !c.keys[i].held { c.keys[i].damp_to = arkp_ep_felt(c, i, ct) }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arkp_ep_key_ctrl(mut k: ArkpEpKey, damp_a: f32, voice_a: f32, bvd_rate: f32) {
+    k.needs_step = false
+    k.damp = pv_flush(k.damp + damp_a * (k.damp_to - k.damp))
+    k.voice += voice_a * (k.voice_to - k.voice)
+    let a = std.f32.sqrt(k.up * k.up + k.go * k.go)
+    let ratio = a / std.num.max(1.0e-5, k.swing)
+    let bend = k.glide * std.num.min(ratio * ratio, 8.0) * k.turn2
+    let keep = fast_exp(-k.loss2 * (1.0 + k.drag * a) - k.damp) / std.f32.sqrt(1.0 + bend * bend)
+    k.qc = (k.tc - bend * k.ts) * keep
+    k.qs = (k.ts + bend * k.tc) * keep
+    let bv_d = if bvd_rate > 0.0 { bvd_rate * std.num.max(0.0, k.last_vel - 0.35) } else { 0.0 }
+    k.q_bkeep = fast_exp(-(k.damp + bv_d))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arkp_ep_run(mut c: ArkpEpCore, ctx: ProcessContext, mut out: StereoBlock) {
+    let hi = std.num.min(ctx.hi, QUANTUM)
+    if ctx.lo >= hi { return }
+    // Once-per-quantum updates gated strictly on ctx.lo == 0 (or fresh mid-quantum NoteOn).
+    let bvd_r = if c.spec.bell_vel_damp > 0.001 {
+        clamp_f32(c.spec.bell_vel_damp, 0.0, 60.0) * 0.11512925 / (2.0 * c.rate.hz_f32())
+    } else { 0.0 }
+    if ctx.lo == 0 {
+        for i in 0..88 {
+            if c.keys[i].live { arkp_ep_key_ctrl(mut c.keys[i], c.damp_a, c.voice_a, bvd_r) }
+        }
+        for q in 0..8 { c.wire[q].flush() }
+        if c.use_cab { c.cab_lp.flush(); c.cab_body.flush() }
+        c.wire_lp1.flush(); c.wire_hp1.flush(); c.dc.flush(); c.tip_bp.flush(); c.tip_hp.flush(); c.dmp_lp.flush(); c.air_lp.flush()
+        if c.tip_env < ARKP_DENORM { c.tip_env = 0.0 }
+        if c.tip_hi < ARKP_DENORM { c.tip_hi = 0.0 }
+        if c.dmp_r.abs() < ARKP_DENORM && c.dmp_i.abs() < ARKP_DENORM { c.dmp_r = 0.0; c.dmp_i = 0.0 }
+        if c.dmp_n < ARKP_DENORM { c.dmp_n = 0.0 }
+    } else {
+        for i in 0..88 {
+            if c.keys[i].live && c.keys[i].needs_step { arkp_ep_key_ctrl(mut c.keys[i], 0.0, 0.0, bvd_r) }
+        }
+    }
+    let s = c.spec
+    let disp = s.pickup_mode != 0u8
+    let n = hi - ctx.lo
+    let x2: [f32; 128] = [0.0; 128]
+    let lv = c.lut.view_of()
+    let any_live = false
+    for ki in 0..88 {
+        if !c.keys[ki].live { continue }
+        any_live = true
+        let k = c.keys[ki]
+        let base = ki * ARKP_EP_NODES
+        let up = k.up; let go = k.go
+        let b1u = k.b1u; let b1g = k.b1g; let b2u = k.b2u; let b2g = k.b2g
+        let su = k.su; let sg = k.sg
+        let qc = k.qc; let qs = k.qs
+        let bk = k.q_bkeep
+        let b1c = k.b1c * bk; let b1s = k.b1s * bk
+        let b2c = k.b2c * bk; let b2s = k.b2s * bk
+        let swc = k.swc * bk; let sws = k.sws * bk
+        let gain = k.gain * k.voice
+        let pat = k.push_at; let plen = k.push_len; let clen = k.click_len
+        let clen2 = std.num.max(6u64, clen / 2)
+        let pmax = std.num.max(plen, clen)
+        let n2 = n * 2
+        for m in 0..n2 {
+            let chk: f32 = 1.0
+            if pat < pmax {
+                let at = pat.to_f64() + 0.5
+                if pat < plen {
+                    let f = (0.5 - 0.5 * std.f64.cos(std.f64.TAU * at / plen.to_f64())).to_f32()
+                    go += k.push * f; sg += k.sw_push * f; chk = k.choke
+                }
+                if pat < clen {
+                    b1g += k.b1_push * (0.5 - 0.5 * std.f64.cos(std.f64.TAU * at / clen.to_f64())).to_f32()
+                }
+                if pat < clen2 {
+                    b2g += k.b2_push * (0.5 - 0.5 * std.f64.cos(std.f64.TAU * at / clen2.to_f64())).to_f32()
+                }
+                pat += 1
+            }
+            let pos = k.rest + up + b1u + b2u + su
+            let pv = arkp_ep_read(lv, base, pos)
+            let sample = if disp {
+                (pv - k.rest_val) * gain
+            } else {
+                pv * (go + k.b1r * b1g + k.b2r * b2g + k.swr * sg) * gain
+            }
+            x2[m] += sample
+            let ng = (go * qc - up * qs) * chk; up = (up * qc + go * qs) * chk; go = ng
+            let nb1 = b1g * b1c - b1u * b1s; b1u = b1u * b1c + b1g * b1s; b1g = nb1
+            let nb2 = b2g * b2c - b2u * b2s; b2u = b2u * b2c + b2g * b2s; b2g = nb2
+            let ns = sg * swc - su * sws; su = su * swc + sg * sws; sg = ns
+        }
+        c.keys[ki].up = up; c.keys[ki].go = go
+        c.keys[ki].b1u = b1u; c.keys[ki].b1g = b1g
+        c.keys[ki].b2u = b2u; c.keys[ki].b2g = b2g
+        c.keys[ki].su = su; c.keys[ki].sg = sg
+        c.keys[ki].push_at = pat
+    }
+    // 16-mode frame/rail thump at 1x rate.
+    let fx: [f32; 64] = [0.0; 64]
+    if c.frame_live {
+        let z0 = std.simd.f32x4.splat(0.0)
+        for q in 0..4 {
+            let x = c.frame_x[q]; let y = c.frame_y[q]; let cc = c.frame_c[q]; let ss = c.frame_s[q]
+            let ns = z0 - ss
+            for j in 0..n {
+                fx[j] += std.simd.f32x4.reduce_add(x)
+                let ny = std.simd.f32x4.fma(y, cc, x * ns)
+                x = std.simd.f32x4.fma(x, cc, y * ss); y = ny
+            }
+            c.frame_x[q] = x; c.frame_y[q] = y
+        }
+    }
+    let drv = clamp_f32(s.drive, 0.0, 1.0)
+    let push = 1.0 + 3.6 * drv
+    let pull = 3.125 / (1.0 + 1.35 * drv)
+    let depth = clamp_f32(s.trem_depth, 0.0, 1.0)
+    let tstep = clamp_f32(s.trem_hz, 0.2, 14.0).to_f64() * c.rate.dt()
+    let wide = clamp_f32(s.stereo_width, 0.0, 1.4)
+    let g_ref = s.gain_db - (if s.is_reed { 3.5 } else { 4.5 })
+    let air_lvl = if s.preamp_air_db <= -119.0 { 0.0 } else { pv_db(s.preamp_air_db + g_ref) }
+    let pol: f32 = if s.polarity < 0.0 { -1.0 } else { 1.0 }
+    for j in 0..n {
+        let s0 = x2[2 * j]; let s1 = x2[2 * j + 1]
+        // Optional 2x-oversampled asymmetric preamp drive (before decimation LP!).
+        let brk = clamp_f32(s.bark, 0.0, 1.0)
+        if drv > 0.0005 || brk > 0.0005 {
+            let d0 = s0 * 0.32 * push; let d1 = s1 * 0.32 * push
+            let asy = 0.14 * drv + 0.36 * brk
+            let od = 0.55 * brk
+            s0 = std.f32.tanh(d0 + (asy * d0 * d0 + od * d0 * d0 * d0) / (1.0 + d0 * d0)) * pull
+            s1 = std.f32.tanh(d1 + (asy * d1 * d1 + od * d1 * d1 * d1) / (1.0 + d1 * d1)) * pull
+        }
+        let _ = arkp_os2_step(mut c.dn2, arkp_os2_step(mut c.dn1, s0))
+        let y = arkp_os2_step(mut c.dn2, arkp_os2_step(mut c.dn1, s1)) * pol + fx[j]
+        if c.use_wire_lp1 { y = c.wire_lp1.step_lp(y) }
+        if c.use_wire_hp1 { y = c.wire_hp1.step_hp(y) }
+        for q in 0..8 { y = c.wire[q].step(y) }
+        if c.use_cab { y = c.cab_lp.step(c.cab_body.step(y)) }
+        // Hammer-tip transient burst + damper-release felt thump.
+        if c.tip_env > 1.0e-6 || c.tip_hi > 1.0e-6 {
+            let wn = rng_bipolar(mut c.seed)
+            y += c.tip_bp.step_bp(wn) * c.tip_env + c.tip_hp.step_hp(wn) * c.tip_hi
+            c.tip_env *= c.tip_fall; c.tip_hi *= c.tip_hfall
+        }
+        let ndr = c.dmp_r * c.dmp_cr - c.dmp_i * c.dmp_ci
+        let ndi = c.dmp_r * c.dmp_ci + c.dmp_i * c.dmp_cr
+        c.dmp_r = ndr; c.dmp_i = ndi
+        y += ndr
+        if c.dmp_n > 1.0e-6 {
+            y += c.dmp_lp.step_lp(rng_bipolar(mut c.seed)) * c.dmp_n
+            c.dmp_n *= c.dmp_fall
+        }
+        y = c.dc.step(y)
+        if air_lvl > 0.0 {
+            let tgt = if any_live { 1.0 } else { 0.0 }
+            let aa = if tgt > c.air_env { c.air_a } else { c.air_r }
+            c.air_env += aa * (tgt - c.air_env)
+            if c.air_env > 1.0e-5 {
+                y += c.air_lp.step_lp(rng_bipolar(mut c.seed)) * air_lvl * c.air_env
+            }
+        }
+        let a = y; let b = y
+        if depth > 0.0005 {
+            let ph = c.trem_ph.to_f32()
+            if s.is_reed {
+                let lag = wrap01(ph + 0.08 * wide)
+                let os = clamp_f32(s.opto_shape, 0.0, 1.0)
+                let r0 = fast_sin01(ph) + (0.14 + 0.10 * os) * fast_sin01(wrap01(2.0 * ph))
+                let r1 = fast_sin01(lag) + (0.14 + 0.10 * os) * fast_sin01(wrap01(2.0 * lag))
+                let m0 = 0.45 + 0.48 * (if os > 0.001 { r0 + os * (std.f32.tanh(1.4 * r0) * 1.05 - r0) } else { r0 })
+                let m1 = 0.45 + 0.48 * (if os > 0.001 { r1 + os * (std.f32.tanh(1.4 * r1) * 1.05 - r1) } else { r1 })
+                a = y * clamp_f32(1.0 - 0.42 * depth * m0, 0.2, 1.25)
+                b = y * clamp_f32(1.0 - 0.42 * depth * m1, 0.2, 1.25)
+            } else {
+                // Dual-lamp stereo suitcase pan-vibrato.
+                let lamp = std.f32.tanh(1.35 * fast_sin01(ph)) * 1.144
+                let span = clamp_f32(0.55 * depth * wide, 0.0, 0.72)
+                a = y * (1.0 + span * lamp); b = y * (1.0 - span * lamp)
+            }
+            c.trem_ph += tstep; if c.trem_ph >= 1.0 { c.trem_ph -= 1.0 }
+        }
+        out.l[ctx.lo + j] = a; out.r[ctx.lo + j] = b
+    }
+    // End-of-quantum flush & voice retirement (strictly gated on hi == QUANTUM!).
+    if hi == QUANTUM {
+        for ki in 0..88 {
+            if !c.keys[ki].live { continue }
+            let up = pv_flush(c.keys[ki].up); let go = pv_flush(c.keys[ki].go)
+            let b1u = pv_flush(c.keys[ki].b1u); let b1g = pv_flush(c.keys[ki].b1g)
+            let b2u = pv_flush(c.keys[ki].b2u); let b2g = pv_flush(c.keys[ki].b2g)
+            let su = pv_flush(c.keys[ki].su); let sg = pv_flush(c.keys[ki].sg)
+            c.keys[ki].up = up; c.keys[ki].go = go
+            c.keys[ki].b1u = b1u; c.keys[ki].b1g = b1g
+            c.keys[ki].b2u = b2u; c.keys[ki].b2g = b2g
+            c.keys[ki].su = su; c.keys[ki].sg = sg
+            let done_push = c.keys[ki].push_at >= std.num.max(c.keys[ki].push_len, c.keys[ki].click_len)
+            let mag = up.abs() + go.abs() + b1u.abs() + b1g.abs() + b2u.abs() + b2g.abs() + su.abs() + sg.abs()
+            if done_push && !c.keys[ki].held && mag * c.keys[ki].gain < 1.0e-6 {
+                c.keys[ki].live = false; c.keys[ki].damp = 0.0
+            }
+        }
+        if c.frame_live {
+            let left: f32 = 0.0
+            for q in 0..4 {
+                c.frame_x[q] = pv_flush4(c.frame_x[q]); c.frame_y[q] = pv_flush4(c.frame_y[q])
+                left += std.simd.f32x4.reduce_add(c.frame_x[q] * c.frame_x[q] + c.frame_y[q] * c.frame_y[q])
+            }
+            c.frame_live = left > 1.0e-13
+        }
+    }
+    if !s.dry && s.room_mix > 0.001 {
+        let quiet = StereoBlock {}
+        c.room.process(ctx, quiet, mut out)
+    }
+    for i in ctx.lo..hi {
+        out.l[i] = arkp_soft_guard(out.l[i]); out.r[i] = arkp_soft_guard(out.r[i])
+    }
+}

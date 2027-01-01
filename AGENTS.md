@@ -7,7 +7,7 @@ repair, and beat-synced score engine in pure Blood (`0.0.29`, pinned in `workspa
   `pkg-smoke`, `load`, `lint`, `dag`, `test [--only PAT]`, `list`, `build <name>`, `render <example> [out.wav]`,
   `compose <patch>`, `inspect <wav> [--out <png>]`, `diff <ref.wav> <syn.wav> <out.png>`,
   `ratchet <score|judge>`, `match <wav> [--out <patch.blood>]`, `qa <wav>`, `loop-verify <wav>`,
-  `spec <wav> <png>`, `voice-clean <in> <out>`, `voice-mod <in> <out>`, `transcribe <in>`,
+  `spec <wav> <png>`, `voice-clean <in> <out>`, `voice-mod <in> <out>`, `speak "<text>" <out>`, `transcribe <in>`,
   `prosody <in>`, `drums [--list|--style ...]`, `instruments`, `audit [flags]`, `patch-fit`,
   `drum-fit`, `tone-lab`, `hit-lab`, `ear-lab`, `horn-lab`, `bass-lab`, `drum-jazz-lab`,
   `band <list|chart out.wav|ir ...>`, `ab-pack`, `audition <out_dir>`,
@@ -27,7 +27,7 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
 
 - `pkg/sounds/` (`sounds`, `namespace sounds`, `caps: []`): `core/`, `dsp/` (`fx/`, `room/`,
   `data/`), `phys/` (`piano/`, `electric/`, `foley/`, `data/`), `synth/` (`exciter/`, `horn/`,
-  `drum/`, `bass/`, `data/`), `voice/`, `score/` (`speech/`), `tests/`.
+  `drum/`, `bass/`, `vocal/`, `data/`), `voice/`, `score/` (`speech/`), `tests/`.
 - `pkg/sounds/io/` (`sounds.io`, `namespace sounds.io`, `caps: [.Fs]`): `io.blood` (`read_wav`,
   `write_wav`, `write_wav_mono`, `write_wav_i16`, `render_wav`, `render_loop_wav`, `load_kit_dir`).
 - `pkg/sounds/verify/` (`sounds.verify`, `namespace sounds.verify`, `caps: []`): QA, `ear/`,
@@ -104,18 +104,22 @@ another member's `deps` cannot `provide { std.sys.Host }` in `main`):
   loudness (starts at 0; set at note start before ramping), `Place` is vibrato depth, `Speed` is
   hand speed or horn growl above 0.5. Plucked strings: `Pressure` is palm mute. High-gain guitars (`high_gain_guitar`, `lead_guitar`): `Pressure` is palm mute (blending into the measured palm-mute DI layer), `Place` is vibrato depth (0..38 cents), `Speed > 0.60` engages pinch harmonics (`0.60..0.70` 3rd, `0.70..0.80` 4th, `0.80..0.90` 5th, `0.90..1.00` 6th partial); `dry: true` omits room/delay while `MetalGuitarSpec.di_only` (and `PickedBassSpec.di_only`) bypasses the shared `Amp` for clean DI reuse. `picked_bass`: `Pressure` is palm mute, `Place` is vibrato depth. Organ: ch 0 upper,
   other lower, sustain/`Speed` switches rotary, `Pressure` is swell, `Bright > 0.5` adds upper
-  drawbars.
+  drawbars. Voices (`choir_*`, `solo_singer`, `throat_singer`, `vocal_tract`): `Pressure` is
+  loudness/swell (defaults to velocity when omitted), `Bright` is vocal effort and singer's
+  formant, `Place` morphs vowels `Ah -> Eh -> Ee -> Oh -> Oo -> Mm` (or sweeps the overtone
+  harmonic on `throat_singer`), `Speed` is vibrato depth (plus vocal-fry growl above 0.7 on
+  `vocal_tract`).
 - **`priv` prefixes** (keep unique within each namespace):
   - `pkg/sounds/core/`: `rt_`, `bk_`, `ev_`, `pr_`, `ps_`, `ft_`, `cr_`, `wav_`
-  - `pkg/sounds/dsp/`: `cl_`, `sl_`, `ch_`, `fc_`, `fe_`, `fs_`, `mm_`, `ry_`, `fg_`, `cn_`, `r3_`, `rf_`, `rsc_`, `rir_`, `mk_`, `tm_`, `csl_`, `fa_` (`FA_`)
+  - `pkg/sounds/dsp/`: `cl_`, `sl_`, `ch_`, `fc_`, `fe_`, `fs_`, `mm_`, `ry_`, `fg_`, `cn_`, `r3_`, `rf_`, `rsc_`, `rir_`, `mk_`, `tm_`, `csl_`, `fa_` (`FA_`), `arr_` (`ARR_`)
   - `pkg/sounds/phys/`: `wg_`, `pq_`, `pv_`, `pg_`, `pj_`, `ec_`, `sb_`, `sy_`, `fp_`, `op_`, `pd_`, `sx_`, `sm_`, `sh_`, `kb_`, `wh_`, `tc_`, `pn_`, `pb_`, `ps2_`, `pa2_`
-  - `pkg/sounds/synth/`: `pl_`, `bo_`, `ml_`, `ns_`, `tr_`, `ew_`, `hb_`, `hn_`, `mt_`, `mb_`, `ss_`, `pk_`, `bd_`, `cp_`, `po_`, `st_`, `rs_`, `pt_`, `en_`, `lg_`, `cat_`, `dp_`, `dpm_`, `dpl_`, `dv_`, `dcy_`, `dbk_`, `dba_`, `dk_`, `eh_`, `ht_`, `ks_`, `sk_`, `ru_`, `wb_`, `fr_`, `sn_`, `my_`, `og_`, `hv_`, `hv2_` (`HV2_`), `mrg_` (`MRG_`), `HD_`, `HD2_`, `h2_`, `ht2_`, `hm_`, `hr_`, `h4_`, `h4i_`, `h5_`, `ub_`, `ubd_`, `ubs_`, `ub3_`, `ub4_` (`UB4_`), `su_`, `cy_`, `cy3_`, `br_`, `br2_`, `sw_`, `dj_`, `hc_`, `hm3_`, `bl_`, `bld_` (`BLD_`), `mbx_` (`MBX_`), `dbp_`, `ddm_`, `ww_`, `wwd_`, `rd_`, `acc_`, `bro_`, `ppo_`, `mnd_`, `bw_`, `bwd_` (`BWD_`), `chs_` (`CHS_`), `plk_`, `pld_` (`PLD_`), `lb_`, `lbd_` (`LBD_`), `brs_` (`BRS_`), `wp_`, `mg_` (`MG_`), `pba_` (`PBA_`)
+  - `pkg/sounds/synth/`: `pl_`, `bo_`, `ml_`, `ns_`, `tr_`, `ew_`, `hb_`, `hn_`, `mt_`, `mb_`, `ss_`, `pk_`, `bd_`, `cp_`, `po_`, `st_`, `rs_`, `pt_`, `en_`, `lg_`, `cat_`, `dp_`, `dpm_`, `dpl_`, `dv_`, `dcy_`, `dbk_`, `dba_`, `dk_`, `eh_`, `ht_`, `ks_`, `sk_`, `ru_`, `wb_`, `fr_`, `sn_`, `my_`, `og_`, `hv_`, `hv2_` (`HV2_`), `mrg_` (`MRG_`), `HD_`, `HD2_`, `h2_`, `ht2_`, `hm_`, `hr_`, `h4_`, `h4i_`, `h5_`, `ub_`, `ubd_`, `ubs_`, `ub3_`, `ub4_` (`UB4_`), `su_`, `cy_`, `cy3_`, `br_`, `br2_`, `sw_`, `dj_`, `hc_`, `hm3_`, `bl_`, `bld_` (`BLD_`), `mbx_` (`MBX_`), `dbp_`, `ddm_`, `ww_`, `wwd_`, `rd_`, `acc_`, `bro_`, `ppo_`, `mnd_`, `bw_`, `bwd_` (`BWD_`), `chs_` (`CHS_`), `plk_`, `pld_` (`PLD_`), `lb_`, `lbd_` (`LBD_`), `brs_` (`BRS_`), `wp_`, `mg_` (`MG_`), `pba_` (`PBA_`), `vgl_` (`VGL_`), `vtr_` (`VTR_`), `g2p_`, `vtl_`, `chd_` (`CHD_`), `chr_` (`CHR_`)
   - `pkg/sounds/voice/`: `vs_`, `vy_`, `vr_`, `vx_`, `vd_`, `vk_`, `ve_`, `vc_`, `vp_`, `vo_`, `vf_`, `vt_`, `py_`, `pw_`
   - `pkg/sounds/score/`: `sp_`, `sa_`, `scr_`, `smx_` (`SMX_`, `mix.blood`), `skt_` (`sketch.blood`), `sq_`, `syr_`, `sgv_`, `sgh_`, `sghn_`, `ck_`, `mf_`, `rg_`, `rk_` (`RK_`), `pc_`, `shp_`, `shs_`
-  - `pkg/sounds/tests/`: `lw_`, `ct_`, `p3_`, `p4_`, `hq_`, `hq2_`, `kt_`, `rq_`, `oq_`, `tg_`, `rt3_`, `rt4_`, `rt10_`, `uq_`, `ub10_`, `dq_`, `mx9_`, `dl9_`, `dl9e_`, `dr9_`, `dr10_`, `hn9_`, `hn10_`, `hb10_`, `hr10_`, `hpt_`, `blt_`, `dr11_`, `dr12_`, `wwt_`, `rdt_`, `gtt_`, `bwt_`, `plt_`, `syrt_`, `lbt_`, `mtt_`
+  - `pkg/sounds/tests/`: `lw_`, `ct_`, `p3_`, `p4_`, `hq_`, `hq2_`, `kt_`, `rq_`, `oq_`, `tg_`, `rt3_`, `rt4_`, `rt10_`, `uq_`, `ub10_`, `dq_`, `mx9_`, `dl9_`, `dl9e_`, `dr9_`, `dr10_`, `hn9_`, `hn10_`, `hb10_`, `hr10_`, `hpt_`, `blt_`, `dr11_`, `dr12_`, `wwt_`, `rdt_`, `gtt_`, `bwt_`, `plt_`, `syrt_`, `lbt_`, `mtt_`, `arrt_`, `arrt7_`, `vct_`
   - `pkg/sounds/io/`: `sio_` (`SIO_`)
   - `pkg/sounds/verify/`: `cv_`, `pa_`, `lr_`, `sg_`, `ax_`, `cs_`, `in_`, `mc_`, `psh_`, `dm_`, `tk_`, `tn_`, `tb_`, `hf_`, `hf2_` (`HF2_`), `hf4_`, `hf4i_`, `hf5_`, `hj_`, `sf_`, `sf_ub_`, `dy_`, `ea_`, `ez_`, `eo_`, `et_`, `es_`, `er_`, `epy_`, `hx_`, `eq_`, `ew10_`, `qi_`, `qa_`, `sgt_`
-  - `pkg/sounds/stage/`: `sg_`, `sgs_`, `sgc_`, `ws_`, `gtr_`, `wse_`, `wrl_`, `wcn_`, `wvg_` (`WVG_`), `wbf_` (`WBF_`), `wml_` (`WML_`), `whl_` (`WHL_`), `wck_` (`WCK_`), `wnt_` (`WNT_`), `psl_` (`PSL_`)
+  - `pkg/sounds/stage/`: `sg_`, `sgs_`, `sgc_`, `ws_`, `gtr_`, `wse_`, `wrl_`, `wcn_`, `wvg_` (`WVG_`), `wbf_` (`WBF_`), `wml_` (`WML_`), `whl_` (`WHL_`), `wck_` (`WCK_`), `wnt_` (`WNT_`), `psl_` (`PSL_`), `ppr_` (`PPR_`), `pp2_` (`PP2_`)
   - `live/`: `lv_` (`LV_`), `lt_`
   - `studio/`: `md_`, `mi_`, `mp_`, `hp_`, `hs_`, `jb_`, `om_`, `oa_`, `op_`, `jq_`, `od_`, `rx_`, `ro_`, `cx_`
   - `tools/sounds_ctl/`: `sc_`

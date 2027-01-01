@@ -1,0 +1,726 @@
+/// Fast, zero-allocation, zero-latency 4-tier packed-stereo partitioned FFT convolver
+/// (`ArrFastStereoConv`) and physically cohesive hybrid measured-IR conditioning
+/// (`HybridIrSpec`, `arr_hyb_*`) for [[HybridRoom]] and [[StageCapture]].
+///
+/// Packs `L + i*R` into a single complex FFT per tier (2-real-in-1-complex) and splits the IR
+/// into `0..64` (direct SIMD FIR), `64..512` (`B=64`), `512..4096` (`B=512`), and `4096..L`
+/// (`B=4096`), skipping any all-zero tier (e.g. when a smooth early-to-late crossover zeroes the
+/// head). Uses `f32x4.load_slice`/`store_slice` for 4-wide complex MACs.
+/// Strictly `caps: []`, rate-aware, sub-block bit-identical, zero-alloc on `step`.
+namespace sounds
+
+priv const ARR_HYB_H: u64 = 64
+priv const ARR_HYB_B1: u64 = 64
+priv const ARR_HYB_B2: u64 = 512
+priv const ARR_HYB_B3: u64 = 4096
+
+/// Configuration for physically cohesive hybrid measured-IR blending inside [[HybridRoom]]
+/// and [[TileChamber]] (use `.clone()` to duplicate; all fields carry backwards-compatible defaults).
+@derive(Eq, Show)
+pub struct HybridIrSpec {
+    /// Blend weight of the measured IR (`0.0` = pure procedural, `1.0` = full measured late tail).
+    pub mix: f32 = 0.0
+    /// Additional gain trim applied to the measured IR after calibration (dB).
+    pub trim_db: f32 = 0.0
+    /// Smooth `sin^2` early-to-late crossover ramp duration on the measured IR (ms, `0.5..80.0`).
+    /// Ramps from `early_keep` (after a 1.5 ms click-free onset) to `1.0` at `fade_in_ms`.
+    pub fade_in_ms: f32 = 1.5
+    /// Fraction of the measured IR's early energy (`0..fade_in_ms`) retained (`0.0..1.0`).
+    /// `0.0` yields a pure late-tail crossover (per-seat 3D ERs + velvet/shell carry the onset).
+    pub early_keep: f32 = 1.0
+    /// True-stereo diffuse-field input cross-feed (`0.0` = parallel L->L/R->R, `1.0` = mono-to-stereo).
+    /// `0.75..0.85` lets panned sources bloom within ~2.6..4.4 dB across both ears with zero mono-fold combing.
+    pub xfeed: f32 = 0.0
+    /// Target diffuse-field L/R coherence for the conditioned IR (`0.0..0.85`; `< 0.0` leaves native
+    /// IR coherence untouched, applying room `coh_m/coh_s` only when `!direct_tone`). When `>= 0.0`, the IR's own
+    /// above-`side_hp_hz` M/S balance is calibrated once in `prepare` (no double-narrowing!).
+    pub target_coherence: f32 = -1.0
+    /// Optional 12 dB/oct highpass baked into the measured IR (Hz; `<= 12` disables).
+    pub hp_hz: f32 = 0.0
+    /// Optional low-shelf trim baked into the measured IR around `low_hz` (dB, `-12..+6`).
+    pub low_db: f32 = 0.0
+    pub low_hz: f32 = 190.0
+    /// Optional mid-band bell trim baked into the measured IR (dB, `-6..+6`).
+    pub mid_db: f32 = 0.0
+    pub mid_hz: f32 = 1800.0
+    /// Optional high-shelf trim baked into the measured IR around `high_hz` (dB, `-12..+6`).
+    pub high_db: f32 = 0.0
+    pub high_hz: f32 = 5500.0
+    /// Optional 12 dB/oct lowpass baked into the measured IR (Hz; `>= 19500` disables).
+    pub lp_hz: f32 = 22000.0
+    /// Optional RT60 envelope scale baked into the measured IR (`0.45..1.25`; `1.0` = unchanged).
+    pub t60_scale: f32 = 1.0
+    /// When true, bypasses `HybridRoom`'s procedural `warm/tilt/lp` and `coh_m/coh_s` on the IR
+    /// branch so the real measured IR is neither double-EQ'd nor double-narrowed.
+    pub direct_tone: bool = false
+    /// When true, matches the IR's calibrated energy to the room's actual procedural late-field
+    /// energy (using `arr_hyb_room_cal_db` instead of legacy `Room3d` offsets).
+    pub auto_match_energy: bool = false
+    /// When true, feeds the IR before `HybridRoom`'s `predelay_ms` (plus `ir_predelay_ms` baked
+    /// as leading zeros if `> 0`), avoiding stacked predelay on top of `fade_in_ms`.
+    pub skip_predelay: bool = false
+    /// Leading silence baked into the IR when `skip_predelay` is true (ms, `0..60`).
+    pub ir_predelay_ms: f32 = 0.0
+    /// Procedural ER retention at `mix = 1.0` (`0.0..1.0`, default `0.40`).
+    pub er_keep: f32 = 0.40
+    /// Procedural velvet-bridge retention at `mix = 1.0` (`0.0..1.0`, default `0.28`).
+    pub vn_keep: f32 = 0.28
+    /// Optional side-channel 24 dB/oct highpass baked into the IR (Hz; `<= 15` uses room's `side_hp_hz`).
+    pub side_hp_hz: f32 = 0.0
+    /// Maximum linear side-channel gain (`1.0..3.0`, default `2.0`) when `target_coherence >= 0`
+    /// widens a narrow measured IR (total mid+side energy is preserved).
+    pub side_max_boost: f32 = 2.0
+    /// Optional subtle early-reflection peak-softening threshold (`0.0` = off, `> 0` tames isolated
+    /// specular spikes in `0..45 ms` above `k * local_rms` without distorting the diffuse tail).
+    pub er_despike: f32 = 0.0
+}
+
+/// 4-wide `f32x4` SIMD radix-2 Cooley-Tukey complex FFT plan (zero-alloc, `n >= 8` power of 2).
+/// Stages `len=2` and `len=4` are twiddle-free; all `half >= 4` stages run 4-wide `load_slice`/`store_slice`.
+priv struct ArrHybFft {
+    n: u64
+    inv_n: f32
+    bitrev: Vec<u32>
+    tw_re: Vec<f32>
+    tw_im: Vec<f32>
+}
+
+priv fn arr_hyb_fft_empty() -> ArrHybFft {
+    ArrHybFft { n: 0, inv_n: 0.0, bitrev: [], tw_re: [], tw_im: [] }
+}
+
+priv fn arr_hyb_fft_new(n: u64) -> ArrHybFft {
+    if n < 8 { return arr_hyb_fft_empty() }
+    let bits: u64 = 0; let tmp = n
+    while tmp > 1 { bits += 1; tmp = tmp >> 1 }
+    let bitrev: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        let x = i; let r: u64 = 0
+        for _ in 0..bits { r = (r << 1) | (x & 1); x = x >> 1 }
+        bitrev[i] = r.to_u32()
+    }
+    let tw_re: Vec<f32> = Vec.filled(n, 0.0)
+    let tw_im: Vec<f32> = Vec.filled(n, 0.0)
+    let len: u64 = 8
+    while len <= n {
+        let half = len >> 1; let off = half
+        let ang = -std.f64.TAU / len.to_f64()
+        for k in 0..half {
+            let a = ang * k.to_f64()
+            tw_re[off + k] = std.f64.cos(a).to_f32()
+            tw_im[off + k] = std.f64.sin(a).to_f32()
+        }
+        len = len << 1
+    }
+    ArrHybFft { n, inv_n: (1.0 / n.to_f64()).to_f32(), bitrev, tw_re, tw_im }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arr_hyb_fft_exec(p: ArrHybFft, mut re: Vec<f32>, mut im: Vec<f32>, inv: bool) {
+    let n = p.n
+    if n < 8 { return }
+    let br = p.bitrev.view_of()
+    for i in 0..n {
+        let j = br[i].to_u64()
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    // Fused twiddle-free radix-4 first two stages (len=2 and len=4).
+    let sgn: f32 = if inv { -1.0 } else { 1.0 }
+    let qn = n >> 2
+    for q in 0..qn {
+        let b = q << 2
+        let r0 = re[b]; let i0 = im[b]; let r1 = re[b + 1]; let i1 = im[b + 1]
+        let r2 = re[b + 2]; let i2 = im[b + 2]; let r3 = re[b + 3]; let i3 = im[b + 3]
+        let a0r = r0 + r1; let a0i = i0 + i1; let a1r = r0 - r1; let a1i = i0 - i1
+        let a2r = r2 + r3; let a2i = i2 + i3; let a3r = r2 - r3; let a3i = i2 - i3
+        // Multiply a3 by -i (fwd) or +i (inv): (a3r + i*a3i) * (-i*sgn) = sgn*a3i - i*sgn*a3r.
+        let t3r = sgn * a3i; let t3i = -sgn * a3r
+        re[b] = a0r + a2r; im[b] = a0i + a2i
+        re[b + 2] = a0r - a2r; im[b + 2] = a0i - a2i
+        re[b + 1] = a1r + t3r; im[b + 1] = a1i + t3i
+        re[b + 3] = a1r - t3r; im[b + 3] = a1i - t3i
+    }
+    let twr = p.tw_re.view_of(); let twi = p.tw_im.view_of()
+    let sv = std.simd.f32x4.splat(sgn)
+    let len: u64 = 8
+    while len <= n {
+        let half = len >> 1; let off = half; let hq = half >> 2
+        let base: u64 = 0
+        while base < n {
+            for q in 0..hq {
+                let k = q << 2
+                let i0 = base + k; let i1 = i0 + half
+                let wr = std.simd.f32x4.load_slice(twr, off + k)
+                let wi = std.simd.f32x4.load_slice(twi, off + k) * sv
+                let r1 = std.simd.f32x4.load_slice(re.view_of(), i1)
+                let m1 = std.simd.f32x4.load_slice(im.view_of(), i1)
+                let r0 = std.simd.f32x4.load_slice(re.view_of(), i0)
+                let m0 = std.simd.f32x4.load_slice(im.view_of(), i0)
+                let tr = std.simd.f32x4.fma(wr, r1, -(wi * m1))
+                let ti = std.simd.f32x4.fma(wr, m1, wi * r1)
+                std.simd.f32x4.store_slice(r0 + tr, mut re, i0)
+                std.simd.f32x4.store_slice(m0 + ti, mut im, i0)
+                std.simd.f32x4.store_slice(r0 - tr, mut re, i1)
+                std.simd.f32x4.store_slice(m0 - ti, mut im, i1)
+            }
+            base += len
+        }
+        len = len << 1
+    }
+    if inv {
+        let iv = std.simd.f32x4.splat(p.inv_n)
+        for q in 0..qn {
+            let k = q << 2
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(re.view_of(), k) * iv, mut re, k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(im.view_of(), k) * iv, mut im, k)
+        }
+    }
+}
+
+/// One packed-stereo (`L + i*R`) uniform partitioned overlap-save FFT tier.
+/// Stores `bins_pad = block + 4` (multiple of 4) so `0..block` is 4-wide SIMD aligned and bin `block`
+/// is the scalar Nyquist bin.
+priv struct ArrHybTier {
+    block: u64
+    bins: u64
+    parts: u64
+    fdl_pos: u64
+    plan: ArrHybFft
+    hl_re: Vec<f32>, hl_im: Vec<f32>,
+    hr_re: Vec<f32>, hr_im: Vec<f32>,
+    fl_re: Vec<f32>, fl_im: Vec<f32>,
+    fr_re: Vec<f32>, fr_im: Vec<f32>,
+    in_l: Vec<f32>, in_r: Vec<f32>,
+    pend_l: Vec<f32>, pend_r: Vec<f32>,
+    out_l: Vec<f32>, out_r: Vec<f32>,
+    fft_re: Vec<f32>, fft_im: Vec<f32>,
+    al_re: Vec<f32>, al_im: Vec<f32>,
+    ar_re: Vec<f32>, ar_im: Vec<f32>,
+    pos: u64
+}
+
+priv fn arr_hyb_tier_empty() -> ArrHybTier {
+    ArrHybTier {
+        block: 0, bins: 0, parts: 0, fdl_pos: 0, plan: arr_hyb_fft_empty(),
+        hl_re: [], hl_im: [], hr_re: [], hr_im: [],
+        fl_re: [], fl_im: [], fr_re: [], fr_im: [],
+        in_l: [], in_r: [], pend_l: [], pend_r: [], out_l: [], out_r: [],
+        fft_re: [], fft_im: [], al_re: [], al_im: [], ar_re: [], ar_im: [],
+        pos: 0,
+    }
+}
+
+priv fn arr_hyb_range_nonzero(ir_l: [f32], ir_r: [f32], start: u64, end: u64) -> bool {
+    let e = std.num.min(end, std.num.min(ir_l.len(), ir_r.len()))
+    for i in start..e {
+        if ir_l[i].abs() > 1.0e-12 || ir_r[i].abs() > 1.0e-12 { return true }
+    }
+    false
+}
+
+/// Unpacks a packed `L + i*R` DFT of length `n = 2*b` into `L[0..=b]` and `R[0..=b]` at offset `dst`.
+@budget(max_heap_allocs: 0)
+priv fn arr_hyb_unpack(
+    re: [f32], im: [f32], b: u64, dst: u64,
+    mut lr: Vec<f32>, mut li: Vec<f32>, mut rr: Vec<f32>, mut ri: Vec<f32>,
+) {
+    let n = b * 2
+    lr[dst] = re[0]; li[dst] = 0.0; rr[dst] = im[0]; ri[dst] = 0.0
+    lr[dst + b] = re[b]; li[dst + b] = 0.0; rr[dst + b] = im[b]; ri[dst + b] = 0.0
+    for k in 1..b {
+        let mk = n - k
+        let r0 = re[k]; let i0 = im[k]
+        let r1 = re[mk]; let i1 = im[mk]
+        lr[dst + k] = 0.5 * (r0 + r1)
+        li[dst + k] = 0.5 * (i0 - i1)
+        rr[dst + k] = 0.5 * (i0 + i1)
+        ri[dst + k] = 0.5 * (r1 - r0)
+    }
+}
+
+priv fn arr_hyb_tier_prepare(
+    mut t: ArrHybTier, ir_l: [f32], ir_r: [f32], start: u64, end: u64, scale: f32, block: u64,
+) {
+    if end <= start || scale == 0.0 || !arr_hyb_range_nonzero(ir_l, ir_r, start, end) {
+        t = arr_hyb_tier_empty()
+        return
+    }
+    let len = end - start
+    let n = block * 2
+    let bins = block + 4
+    let parts = (len + block - 1) / block
+    let plan = arr_hyb_fft_new(n)
+    let hl_re: Vec<f32> = Vec.filled(parts * bins, 0.0)
+    let hl_im: Vec<f32> = Vec.filled(parts * bins, 0.0)
+    let hr_re: Vec<f32> = Vec.filled(parts * bins, 0.0)
+    let hr_im: Vec<f32> = Vec.filled(parts * bins, 0.0)
+    let tr: Vec<f32> = Vec.filled(n, 0.0)
+    let ti: Vec<f32> = Vec.filled(n, 0.0)
+    for p in 0..parts {
+        let off = p * block
+        let take = std.num.min(block, len - off)
+        for i in 0..take {
+            tr[i] = arr_clean(ir_l[start + off + i]) * scale
+            ti[i] = arr_clean(ir_r[start + off + i]) * scale
+        }
+        for i in take..n { tr[i] = 0.0; ti[i] = 0.0 }
+        arr_hyb_fft_exec(plan, mut tr, mut ti, false)
+        arr_hyb_unpack(tr.view_of(), ti.view_of(), block, p * bins, mut hl_re, mut hl_im, mut hr_re, mut hr_im)
+    }
+    t = ArrHybTier {
+        block, bins, parts, fdl_pos: 0, plan,
+        hl_re, hl_im, hr_re, hr_im,
+        fl_re: Vec.filled(parts * bins, 0.0), fl_im: Vec.filled(parts * bins, 0.0),
+        fr_re: Vec.filled(parts * bins, 0.0), fr_im: Vec.filled(parts * bins, 0.0),
+        in_l: Vec.filled(block, 0.0), in_r: Vec.filled(block, 0.0),
+        pend_l: Vec.filled(block, 0.0), pend_r: Vec.filled(block, 0.0),
+        out_l: Vec.filled(block, 0.0), out_r: Vec.filled(block, 0.0),
+        fft_re: Vec.filled(n, 0.0), fft_im: Vec.filled(n, 0.0),
+        al_re: Vec.filled(bins, 0.0), al_im: Vec.filled(bins, 0.0),
+        ar_re: Vec.filled(bins, 0.0), ar_im: Vec.filled(bins, 0.0),
+        pos: 0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arr_hyb_tier_reset(mut t: ArrHybTier) {
+    if t.parts == 0 { return }
+    for x in mut t.fl_re { x = 0.0 }
+    for x in mut t.fl_im { x = 0.0 }
+    for x in mut t.fr_re { x = 0.0 }
+    for x in mut t.fr_im { x = 0.0 }
+    for x in mut t.in_l { x = 0.0 }
+    for x in mut t.in_r { x = 0.0 }
+    for x in mut t.pend_l { x = 0.0 }
+    for x in mut t.pend_r { x = 0.0 }
+    for x in mut t.out_l { x = 0.0 }
+    for x in mut t.out_r { x = 0.0 }
+    t.fdl_pos = 0; t.pos = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arr_hyb_mac(
+    fr: [f32], fi: [f32], hr: [f32], hi: [f32],
+    fo: u64, ho: u64, b: u64, mut ar: Vec<f32>, mut ai: Vec<f32>,
+) {
+    let quads = b >> 2
+    for q in 0..quads {
+        let k = q << 2
+        let xr = std.simd.f32x4.load_slice(fr, fo + k)
+        let xi = std.simd.f32x4.load_slice(fi, fo + k)
+        let yr = std.simd.f32x4.load_slice(hr, ho + k)
+        let yi = std.simd.f32x4.load_slice(hi, ho + k)
+        let cr = std.simd.f32x4.load_slice(ar.view_of(), k)
+        let ci = std.simd.f32x4.load_slice(ai.view_of(), k)
+        let nr = std.simd.f32x4.fma(xr, yr, cr - xi * yi)
+        let ni = std.simd.f32x4.fma(xr, yi, std.simd.f32x4.fma(xi, yr, ci))
+        std.simd.f32x4.store_slice(nr, mut ar, k)
+        std.simd.f32x4.store_slice(ni, mut ai, k)
+    }
+    ar[b] += fr[fo + b] * hr[ho + b]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arr_hyb_tier_fire(mut t: ArrHybTier) {
+    let b = t.block; let n = b * 2; let bins = t.bins; let parts = t.parts
+    for i in 0..b {
+        let cl = t.pend_l[i]; let cr = t.pend_r[i]
+        t.fft_re[i] = t.in_l[i]; t.fft_im[i] = t.in_r[i]
+        t.fft_re[b + i] = cl; t.fft_im[b + i] = cr
+        t.in_l[i] = cl; t.in_r[i] = cr
+    }
+    arr_hyb_fft_exec(t.plan, mut t.fft_re, mut t.fft_im, false)
+    let slot0 = t.fdl_pos
+    arr_hyb_unpack(t.fft_re.view_of(), t.fft_im.view_of(), b, slot0 * bins, mut t.fl_re, mut t.fl_im, mut t.fr_re, mut t.fr_im)
+    for k in 0..=b {
+        t.al_re[k] = 0.0; t.al_im[k] = 0.0; t.ar_re[k] = 0.0; t.ar_im[k] = 0.0
+    }
+    let flr = t.fl_re.view_of(); let fli = t.fl_im.view_of()
+    let frr = t.fr_re.view_of(); let fri = t.fr_im.view_of()
+    let hlr = t.hl_re.view_of(); let hli = t.hl_im.view_of()
+    let hrr = t.hr_re.view_of(); let hri = t.hr_im.view_of()
+    for p in 0..parts {
+        let slot = if slot0 >= p { slot0 - p } else { slot0 + parts - p }
+        let fo = slot * bins; let ho = p * bins
+        arr_hyb_mac(flr, fli, hlr, hli, fo, ho, b, mut t.al_re, mut t.al_im)
+        arr_hyb_mac(frr, fri, hrr, hri, fo, ho, b, mut t.ar_re, mut t.ar_im)
+    }
+    // Pack Z[k] = Y_L[k] + i * Y_R[k] (with Y_L[n-k] = conj(Y_L[k]), Y_R[n-k] = conj(Y_R[k])).
+    t.fft_re[0] = t.al_re[0]; t.fft_im[0] = t.ar_re[0]
+    t.fft_re[b] = t.al_re[b]; t.fft_im[b] = t.ar_re[b]
+    for k in 1..b {
+        let mk = n - k
+        let lr = t.al_re[k]; let li = t.al_im[k]
+        let rr = t.ar_re[k]; let ri = t.ar_im[k]
+        t.fft_re[k] = lr - ri
+        t.fft_im[k] = li + rr
+        t.fft_re[mk] = lr + ri
+        t.fft_im[mk] = rr - li
+    }
+    arr_hyb_fft_exec(t.plan, mut t.fft_re, mut t.fft_im, true)
+    for i in 0..b {
+        t.out_l[i] = denorm_guard(t.fft_re[b + i])
+        t.out_r[i] = denorm_guard(t.fft_im[b + i])
+    }
+    t.fdl_pos = if slot0 + 1 >= parts { 0 } else { slot0 + 1 }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn arr_hyb_tier_step(mut t: ArrHybTier, xl: f32, xr: f32) -> (f32, f32) {
+    if t.parts == 0 { return (0.0, 0.0) }
+    let p = t.pos
+    let yl = t.out_l[p]; let yr = t.out_r[p]
+    t.pend_l[p] = xl; t.pend_r[p] = xr
+    let np = p + 1
+    if np >= t.block {
+        arr_hyb_tier_fire(mut t)
+        t.pos = 0
+    } else {
+        t.pos = np
+    }
+    (yl, yr)
+}
+
+/// Zero-latency 4-tier packed-stereo partitioned FFT convolver (use free `arr_fconv_*` helpers).
+priv struct ArrFastStereoConv {
+    active: bool
+    has_head: bool
+    head_l: [f32; 64]
+    head_r: [f32; 64]
+    hist_l: [f32; 128]
+    hist_r: [f32; 128]
+    h_pos: u64
+    t1: ArrHybTier
+    t2: ArrHybTier
+    t3: ArrHybTier
+}
+
+priv fn arr_fconv_new() -> ArrFastStereoConv {
+    ArrFastStereoConv {
+        active: false, has_head: false,
+        head_l: [0.0; 64], head_r: [0.0; 64],
+        hist_l: [0.0; 128], hist_r: [0.0; 128], h_pos: 0,
+        t1: arr_hyb_tier_empty(), t2: arr_hyb_tier_empty(), t3: arr_hyb_tier_empty(),
+    }
+}
+
+priv fn arr_fconv_prepare(mut c: ArrFastStereoConv, ir: AudioBuffer, normalize: bool, trim_db: f32) {
+    let nf = ir.frames()
+    if nf == 0 { c = arr_fconv_new(); return }
+    let pk: f64 = 0.0
+    for i in 0..ir.samples.len() {
+        let a = arr_clean(ir.samples[i]).abs().to_f64()
+        if a > pk { pk = a }
+    }
+    if !(pk > 1.0e-15) { c = arr_fconv_new(); return }
+    let thr = if std.f32.is_finite(trim_db) && trim_db > -160.0 {
+        pk * std.f64.pow(10.0, clamp_f64(trim_db.to_f64(), -160.0, -6.0) / 20.0)
+    } else { 0.0 }
+    let len = nf
+    while len > 0 {
+        let l = arr_clean(ir.samples[(len - 1) * 2]).abs().to_f64()
+        let r = arr_clean(ir.samples[(len - 1) * 2 + 1]).abs().to_f64()
+        if l >= thr || r >= thr { break }
+        len -= 1
+    }
+    if len == 0 { c = arr_fconv_new(); return }
+    let il: Vec<f32> = Vec.filled(len, 0.0)
+    let ir_v: Vec<f32> = Vec.filled(len, 0.0)
+    let es: f64 = 0.0
+    for i in 0..len {
+        let l = arr_clean(ir.samples[i * 2]); let r = arr_clean(ir.samples[i * 2 + 1])
+        il[i] = l; ir_v[i] = r
+        es += l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64()
+    }
+    let mean_e = 0.5 * es
+    let scale: f32 = if !normalize { 1.0 } else if mean_e > 1.0e-24 { (1.0 / std.f64.sqrt(mean_e)).to_f32() } else { 0.0 }
+    if scale == 0.0 { c = arr_fconv_new(); return }
+
+    c.head_l = [0.0; 64]; c.head_r = [0.0; 64]
+    c.hist_l = [0.0; 128]; c.hist_r = [0.0; 128]; c.h_pos = 0
+    let hl = std.num.min(len, ARR_HYB_H)
+    c.has_head = arr_hyb_range_nonzero(il.view_of(), ir_v.view_of(), 0, hl)
+    if c.has_head {
+        for i in 0..hl { c.head_l[i] = il[i] * scale; c.head_r[i] = ir_v[i] * scale }
+    }
+    let e1 = std.num.min(len, ARR_HYB_B2)
+    let e2 = std.num.min(len, ARR_HYB_B3)
+    arr_hyb_tier_prepare(mut c.t1, il.view_of(), ir_v.view_of(), ARR_HYB_H, e1, scale, ARR_HYB_B1)
+    arr_hyb_tier_prepare(mut c.t2, il.view_of(), ir_v.view_of(), ARR_HYB_B2, e2, scale, ARR_HYB_B2)
+    arr_hyb_tier_prepare(mut c.t3, il.view_of(), ir_v.view_of(), ARR_HYB_B3, len, scale, ARR_HYB_B3)
+    c.active = c.has_head || c.t1.parts > 0 || c.t2.parts > 0 || c.t3.parts > 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arr_fconv_clear(mut c: ArrFastStereoConv) {
+    if !c.active { return }
+    c.hist_l = [0.0; 128]; c.hist_r = [0.0; 128]; c.h_pos = 0
+    arr_hyb_tier_reset(mut c.t1)
+    arr_hyb_tier_reset(mut c.t2)
+    arr_hyb_tier_reset(mut c.t3)
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn arr_fconv_step(mut c: ArrFastStereoConv, l_in: f32, r_in: f32) -> (f32, f32) {
+    if !c.active { return (0.0, 0.0) }
+    let xl = arr_clean(l_in); let xr = arr_clean(r_in)
+    let (y0l, y0r): (f32, f32) = if c.has_head {
+        let p = if c.h_pos == 0 { ARR_HYB_H - 1 } else { c.h_pos - 1 }
+        c.h_pos = p
+        c.hist_l[p] = xl; c.hist_l[p + ARR_HYB_H] = xl
+        c.hist_r[p] = xr; c.hist_r[p + ARR_HYB_H] = xr
+        let al = std.simd.f32x4.splat(0.0); let ar = al
+        for q in 0..16 {
+            let k = q << 2
+            al = std.simd.f32x4.fma(std.simd.f32x4.load_slice(c.head_l, k), std.simd.f32x4.load_slice(c.hist_l, p + k), al)
+            ar = std.simd.f32x4.fma(std.simd.f32x4.load_slice(c.head_r, k), std.simd.f32x4.load_slice(c.hist_r, p + k), ar)
+        }
+        (std.simd.f32x4.reduce_add(al), std.simd.f32x4.reduce_add(ar))
+    } else { (0.0, 0.0) }
+    let (y1l, y1r) = arr_hyb_tier_step(mut c.t1, xl, xr)
+    let (y2l, y2r) = arr_hyb_tier_step(mut c.t2, xl, xr)
+    let (y3l, y3r) = arr_hyb_tier_step(mut c.t3, xl, xr)
+    (denorm_guard(y0l + y1l + y2l + y3l), denorm_guard(y0r + y1r + y2r + y3r))
+}
+
+/// Conditions a stereo measured IR buffer for hybrid blending at `rate`:
+/// optional rate resampling, leading predelay, smooth `sin^2` early-to-late crossover,
+/// isolated specular-ER despiking, optional RT60 envelope scaling, baked `f64` EQ,
+/// 24 dB/oct mono-safe side HP, and exact target diffuse-field coherence calibration.
+priv fn arr_hyb_condition_ir(
+    ir_in: AudioBuffer, rate: SampleRate, hs: HybridIrSpec,
+    nom_rt60_s: f32, room_side_hp_hz: f32,
+) -> AudioBuffer {
+    let dst_sr = rate.hz_u32()
+    let src = if ir_in.frames() > 0 && ir_in.sample_rate != 0u32 && ir_in.sample_rate != dst_sr
+        && ir_in.sample_rate >= 4000u32 && ir_in.sample_rate <= 384000u32 {
+        rir_resample_sinc32(ir_in.clone(), rate)
+    } else { ir_in.clone() }
+    let n = src.frames()
+    if n < 16 { return AudioBuffer.silent(dst_sr, 0) }
+    let sr = rate.hz()
+    let pre_ms = if hs.skip_predelay && std.f32.is_finite(hs.ir_predelay_ms) { clamp_f32(hs.ir_predelay_ms, 0.0, 60.0) } else { 0.0 }
+    let pre_f = rate.frames_ms(pre_ms)
+    let fi_click = std.num.min(n / 4, std.num.max(8u64, rate.frames_ms(1.5)))
+    let fade_ms = clamp_f32(if std.f32.is_finite(hs.fade_in_ms) { hs.fade_in_ms } else { 1.5 }, 0.5, 80.0)
+    let fi_xo = std.num.min(n / 2, std.num.max(fi_click, rate.frames_ms(fade_ms)))
+    let ek = clamp_f64(if std.f32.is_finite(hs.early_keep) { hs.early_keep.to_f64() } else { 1.0 }, 0.0, 1.0)
+    let ts = clamp_f64(if std.f32.is_finite(hs.t60_scale) { hs.t60_scale.to_f64() } else { 1.0 }, 0.45, 1.25)
+    let rt0 = clamp_f64(if std.f32.is_finite(nom_rt60_s) && nom_rt60_s > 0.1 { nom_rt60_s.to_f64() } else { 1.0 }, 0.15, 6.0)
+    // exp(-ln(1000) * t * (1/(rt0*ts) - 1/rt0)) reshapes T60 cleanly in prepare.
+    let env_k = if (ts - 1.0).abs() > 0.01 { ARR_LN_1000 * (1.0 / (rt0 * ts) - 1.0 / rt0) / sr } else { 0.0 }
+    let fo = std.num.min(n / 8, std.num.max(32u64, rate.frames_ms(25.0)))
+
+    let wl: Vec<f64> = Vec.filled(n, 0.0)
+    let wr: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let gc = if i < fi_click {
+            let s = std.f64.sin(0.5 * std.f64.PI * i.to_f64() / fi_click.to_f64())
+            s * s
+        } else { 1.0 }
+        let gx = if i < fi_xo && ek < 0.999 {
+            let s = std.f64.sin(0.5 * std.f64.PI * i.to_f64() / fi_xo.to_f64())
+            ek + (1.0 - ek) * (s * s)
+        } else { 1.0 }
+        let ge = if env_k != 0.0 { std.f64.exp(-env_k * i.to_f64()) } else { 1.0 }
+        let gt = if i + fo > n {
+            let u = (n - 1 - i).to_f64() / fo.to_f64()
+            let s = std.f64.sin(0.5 * std.f64.PI * u)
+            s * s
+        } else { 1.0 }
+        let g = gc * gx * ge * gt
+        wl[i] = arr_clean(src.samples[i * 2]).to_f64() * g
+        wr[i] = arr_clean(src.samples[i * 2 + 1]).to_f64() * g
+    }
+
+    // Optional soft-taming of isolated specular spikes in 0..45 ms (e.g. a single strong wall slap).
+    let dsp = if std.f32.is_finite(hs.er_despike) { hs.er_despike.to_f64() } else { 0.0 }
+    if dsp > 0.5 {
+        let lim_f = std.num.min(n, rate.frames_ms(45.0))
+        let hw = std.num.max(16u64, rate.frames_ms(3.0))
+        let cl = wl.clone(); let cr = wr.clone()
+        for i in 0..lim_f {
+            let a = if i > hw { i - hw } else { 0 }
+            let b = std.num.min(n, i + hw)
+            let s2: f64 = 0.0
+            for j in a..b { s2 += cl[j] * cl[j] + cr[j] * cr[j] }
+            let rms = std.f64.sqrt(s2 / std.f64.max(1.0, (2 * (b - a)).to_f64()))
+            let thr = rms * dsp
+            if thr > 1.0e-12 {
+                let al = cl[i].abs()
+                if al > thr {
+                    let y = thr + thr * 0.35 * std.f64.tanh((al - thr) / (thr * 0.7))
+                    wl[i] = if cl[i] < 0.0 { -y } else { y }
+                }
+                let ar = cr[i].abs()
+                if ar > thr {
+                    let y = thr + thr * 0.35 * std.f64.tanh((ar - thr) / (thr * 0.7))
+                    wr[i] = if cr[i] < 0.0 { -y } else { y }
+                }
+            }
+        }
+    }
+
+    // Baked f64 conditioning EQ (zero runtime cost!).
+    let hp_hz = if std.f32.is_finite(hs.hp_hz) { clamp_f32(hs.hp_hz, 0.0, 500.0) } else { 0.0 }
+    let lp_hz = if std.f32.is_finite(hs.lp_hz) { clamp_f32(hs.lp_hz, 2500.0, 22000.0) } else { 22000.0 }
+    let hpl = if hp_hz > 12.0 { RateBiquad64.highpass(rate, hp_hz, 0.68) } else { RateBiquad64.identity() }
+    let hpr = hpl
+    let lsl = RateBiquad64.low_shelf(rate, clamp_f32(if std.f32.is_finite(hs.low_hz) { hs.low_hz } else { 190.0 }, 60.0, 500.0), 0.65, clamp_f32(if std.f32.is_finite(hs.low_db) { hs.low_db } else { 0.0 }, -12.0, 6.0))
+    let lsr = lsl
+    let mdl = RateBiquad64.peak(rate, clamp_f32(if std.f32.is_finite(hs.mid_hz) { hs.mid_hz } else { 1800.0 }, 200.0, 6000.0), 0.70, clamp_f32(if std.f32.is_finite(hs.mid_db) { hs.mid_db } else { 0.0 }, -6.0, 6.0))
+    let mdr = mdl
+    let hsl = RateBiquad64.high_shelf(rate, clamp_f32(if std.f32.is_finite(hs.high_hz) { hs.high_hz } else { 5500.0 }, 1500.0, 14000.0), 0.65, clamp_f32(if std.f32.is_finite(hs.high_db) { hs.high_db } else { 0.0 }, -12.0, 6.0))
+    let hsr = hsl
+    let lpl = if lp_hz < 19500.0 { RateBiquad64.lowpass(rate, std.f32.min(lp_hz, (0.44 * sr).to_f32()), 0.65) } else { RateBiquad64.identity() }
+    let lpr = lpl
+    let has_eq = hp_hz > 12.0 || lp_hz < 19500.0
+        || (std.f32.is_finite(hs.low_db) && hs.low_db.abs() > 0.02)
+        || (std.f32.is_finite(hs.mid_db) && hs.mid_db.abs() > 0.02)
+        || (std.f32.is_finite(hs.high_db) && hs.high_db.abs() > 0.02)
+    if has_eq {
+        for i in 0..n {
+            wl[i] = lpl.step_f64(hsl.step_f64(mdl.step_f64(lsl.step_f64(hpl.step_f64(wl[i])))))
+            wr[i] = lpr.step_f64(hsr.step_f64(mdr.step_f64(lsr.step_f64(hpr.step_f64(wr[i])))))
+        }
+    }
+
+    // Optional baked 24 dB/oct side HP + exact target diffuse-field coherence calibration.
+    // For any stereo IR with mid energy Em and side energy Es (above side_hp_hz),
+    // rho = (Em - Es) / (Em + Es). Scaling side by ks yields target rho_t cleanly with zero phase warp.
+    let want_coh = std.f32.is_finite(hs.target_coherence) && hs.target_coherence >= 0.0
+    if want_coh || hs.direct_tone {
+        let skip_bake = std.f32.is_finite(hs.side_hp_hz) && hs.side_hp_hz < 0.0
+        let shp_hz = if std.f32.is_finite(hs.side_hp_hz) && hs.side_hp_hz > 15.0 {
+            clamp_f32(hs.side_hp_hz, 40.0, 400.0)
+        } else if std.f32.is_finite(room_side_hp_hz) && room_side_hp_hz > 15.0 {
+            clamp_f32(room_side_hp_hz, 40.0, 400.0)
+        } else { 150.0 }
+        let sh1 = RateBiquad64.highpass(rate, shp_hz, 0.70710678)
+        let sh2 = sh1
+        let em: f64 = 0.0; let es: f64 = 0.0
+        let f_late = std.num.min(n / 4, rate.frames_ms(12.0))
+        for i in 0..n {
+            let m = 0.5 * (wl[i] + wr[i])
+            let s_raw = 0.5 * (wl[i] - wr[i])
+            let s_hp = sh2.step_f64(sh1.step_f64(s_raw))
+            wl[i] = m; wr[i] = if skip_bake { s_raw } else { s_hp }
+            if i >= f_late { em += m * m; es += s_hp * s_hp }
+        }
+        let (km, ks): (f64, f64) = if want_coh && em > 1.0e-20 && es > 1.0e-20 {
+            let rt = clamp_f64(hs.target_coherence.to_f64(), 0.0, 0.85)
+            let want_ratio = (1.0 - rt) / std.f64.max(1.0e-6, 1.0 + rt)
+            let cur_ratio = es / em
+            let max_b = clamp_f64(if std.f32.is_finite(hs.side_max_boost) { hs.side_max_boost.to_f64() } else { 2.0 }, 1.0, 3.0)
+            let k = clamp_f64(std.f64.sqrt(want_ratio / cur_ratio), 0.25, max_b)
+            // Preserve total (Em + Es) energy.
+            let nrm = std.f64.sqrt((em + es) / std.f64.max(1.0e-20, em + k * k * es))
+            (nrm, k * nrm)
+        } else { (1.0, 1.0) }
+        let extra_shp = !skip_bake && ks > 1.25
+        let sh3 = if extra_shp { RateBiquad64.highpass(rate, shp_hz, 0.70710678) } else { RateBiquad64.identity() }
+        for i in 0..n {
+            let m = wl[i] * km
+            let s = if extra_shp { sh3.step_f64(wr[i] * ks) } else { wr[i] * ks }
+            wl[i] = m + s; wr[i] = m - s
+        }
+    }
+
+    // Smooth final 64-frame guard so baked IIR filters never leave a tail step.
+    let g_end = std.num.min(64u64, n)
+    for i in 0..g_end {
+        let idx = n - g_end + i
+        let c = std.f64.cos(0.5 * std.f64.PI * (i + 1).to_f64() / g_end.to_f64())
+        let g = c * c
+        wl[idx] *= g; wr[idx] *= g
+    }
+    let out = AudioBuffer.silent(dst_sr, pre_f + n)
+    for i in 0..n {
+        let o = (pre_f + i) * 2
+        out.samples[o] = wl[i].to_f32()
+        out.samples[o + 1] = wr[i].to_f32()
+    }
+    out
+}
+
+/// Estimates the unit-impulse RMS energy (dB) of a procedural [[HybridRoom]]'s late field
+/// so `auto_match_energy` keeps `mix = 0`, `mix = 0.5`, and `mix = 1.0` smoothly level-matched
+/// across both short (`0.45 s`, ~`-18 dB`) and long (`2.6 s`, ~`-13 dB`) rooms.
+priv fn arr_hyb_proc_energy_db(s: HybridRoomSpec) -> f32 {
+    let tm = clamp_f64(if std.f32.is_finite(s.t60_mid_s) { s.t60_mid_s.to_f64() } else { 1.0 }, 0.12, 8.0)
+    let sz = clamp_f64(if std.f32.is_finite(s.size) { s.size.to_f64() } else { 1.0 }, 0.30, 2.0)
+    // Mean FDN loop delay ~ 39 ms * sz; total impulse energy scales as T60 / (mean_delay) * const.
+    // Calibrated against measured 48 kHz HybridRoom IRs:
+    //   wood_club (0.52s, 0.86) -> -18.1 dB, int_wood (0.50s, 0.80) -> -17.8 dB,
+    //   lw_studio (1.42s, 1.10) -> -14.6 dB, chamber (1.56s, 1.00) -> -13.6 dB,
+    //   sanctuary (2.65s, 1.38) -> -12.9 dB.
+    let e_db = -15.8 + 10.0 * std.f64.log10(tm / sz)
+    clamp_f64(e_db, -22.0, -9.0).to_f32()
+}
+
+/// Reports whether a hybrid measured or custom IR is currently active (false after a rate-changing `prepare` drops a custom buffer).
+pub fn HybridRoom.has_hybrid_ir(r: HybridRoom) -> bool { r.has_ir }
+
+/// Enables hybrid mode blending an embedded [[MeasuredIr]] with smooth onset and 24 dB/oct side HP.
+pub fn HybridRoom.set_hybrid_ir(mut r: HybridRoom, id: MeasuredIr, mix: f32, trim_db: f32) {
+    let hs = HybridIrSpec { mix, trim_db }
+    r.set_hybrid_ir_with(id, hs)
+}
+
+/// Enables hybrid mode from a custom stereo IR buffer with a 1.5 ms `sin^2` onset fade (zero pre-ring).
+/// Automatically resamples `ir` if its sample rate differs from the room's prepared rate.
+pub fn HybridRoom.set_hybrid_ir_buffer(mut r: HybridRoom, ir: AudioBuffer, mix: f32, gain_db: f32) {
+    let hs = HybridIrSpec { mix, trim_db: gain_db }
+    r.set_hybrid_ir_buffer_with(ir, hs, 1.0, 0.0)
+}
+
+/// Drops any cached hybrid IR and restores neutral procedural ER/velvet scaling.
+priv fn arr_hyb_drop(mut r: HybridRoom) {
+    r.has_ir = false; r.ir_mix = 0.0; r.ir_er_scale = 1.0; r.ir_vn_scale = 1.0
+    r.ir_direct = false; r.ir_skip_pre = false; r.ir_side_k = 1.0
+    r.ir_src_id = .None; r.ir_src_cfg = .None; r.ir_conv = arr_fconv_new()
+}
+
+/// Enables physically cohesive hybrid mode for an embedded [[MeasuredIr]] using [[HybridIrSpec]].
+/// Rebuilt automatically if `HybridRoom.prepare` is later called at a different sample rate.
+pub fn HybridRoom.set_hybrid_ir_with(mut r: HybridRoom, id: MeasuredIr, hs: HybridIrSpec) {
+    let m = clamp_f32(if std.f32.is_finite(hs.mix) { hs.mix } else { 0.0 }, 0.0, 1.0)
+    if m <= 0.0001 { arr_hyb_drop(mut r); return }
+    let hs_save = hs.clone()
+    let ir = load_measured_ir(id, r.rate)
+    let base_db = if hs.auto_match_energy { arr_hyb_proc_energy_db(r.spec) } else { id.room_gain_db() + 3.5 }
+    r.set_hybrid_ir_buffer_with(ir, hs, id.nominal_rt60_s(), base_db)
+    if r.has_ir { r.ir_src_id = .Some(id); r.ir_src_cfg = .Some(hs_save) }
+}
+
+/// Enables physically cohesive hybrid mode from a custom stereo IR buffer using [[HybridIrSpec]].
+/// `base_gain_db` is added to `hs.trim_db` (pass `0.0` for direct dB gain in `hs.trim_db`).
+/// Dropped on a subsequent `HybridRoom.prepare` at a different sample rate (re-supply the buffer).
+pub fn HybridRoom.set_hybrid_ir_buffer_with(
+    mut r: HybridRoom, ir: AudioBuffer, hs: HybridIrSpec, nom_rt60_s: f32, base_gain_db: f32,
+) {
+    r.ir_src_id = .None; r.ir_src_cfg = .None
+    let m = clamp_f32(if std.f32.is_finite(hs.mix) { hs.mix } else { 0.0 }, 0.0, 1.0)
+    if m <= 0.0001 || ir.frames() < 16 { arr_hyb_drop(mut r); return }
+    let clean = arr_hyb_condition_ir(ir, r.rate, hs, nom_rt60_s, r.spec.side_hp_hz)
+    if clean.frames() < 16 { arr_hyb_drop(mut r); return }
+    arr_fconv_prepare(mut r.ir_conv, clean, true, -108.0)
+    let tr = if std.f32.is_finite(hs.trim_db) { hs.trim_db } else { 0.0 }
+    let bg = if std.f32.is_finite(base_gain_db) { base_gain_db } else { 0.0 }
+    let ek = clamp_f32(if std.f32.is_finite(hs.er_keep) { hs.er_keep } else { 0.40 }, 0.0, 1.5)
+    let vk = clamp_f32(if std.f32.is_finite(hs.vn_keep) { hs.vn_keep } else { 0.28 }, 0.0, 1.5)
+    let xf = clamp_f32(if std.f32.is_finite(hs.xfeed) { hs.xfeed } else { 0.0 }, 0.0, 1.0)
+    r.has_ir = r.ir_conv.active
+    r.ir_mix = if r.has_ir { m } else { 0.0 }
+    r.ir_gain = db_to_lin(clamp_f32(bg + tr, -48.0, 24.0))
+    r.ir_er_scale = 1.0 - (1.0 - ek) * r.ir_mix
+    r.ir_vn_scale = 1.0 - (1.0 - vk) * r.ir_mix
+    r.ir_side_k = 1.0 - xf
+    r.ir_direct = hs.direct_tone || (std.f32.is_finite(hs.target_coherence) && hs.target_coherence >= 0.0)
+    r.ir_skip_pre = hs.skip_predelay
+}

@@ -1,0 +1,159 @@
+/// Drop-in palm-mute `Pressure` mapping curves and harmonic-only 2.5..6 kHz
+/// flatpick/nail presence shaping for `AcousticGuitar`.
+namespace sounds
+
+/// Maps incoming `.Touch { axis: .Pressure }` values into the physical
+/// saddle-palm damping range.
+/// - `.Natural` (default): smooth C1 strictly monotonic drop-in curve. Keeps
+///   score-level rapid mutes (`0.0..0.80`, e.g. `0.72 -> 0.34`, `0.80 -> 0.42`
+///   on steel; `0.72 -> 0.31`, `0.80 -> 0.36` on nylon) woody and articulate
+///   at 200 BPM without choking, while reaching full physical saddle-palm
+///   damping at `0.88..1.0` on steel for heavy acoustic chugs.
+/// - `.Catalog`: smooth gentle curve across the entire `[0, 1]` range
+///   (`0.72 -> 0.29/0.33`, `0.80 -> 0.33/0.39`, `1.0 -> 0.46/0.54`) for
+///   `catalog_render` scores that emit `0.85..1.0` expecting a soft mute.
+/// - `.Direct`: 1:1 physical saddle-palm pressure (for callers that already
+///   pre-scale `Pressure` or want linear physical damping).
+@derive(Copy, Eq, Show)
+pub enum AcousticPalmCurve {
+    Natural
+    Catalog
+    Direct
+}
+
+/// Apply the configured palm-mute `Pressure` curve. Always maps `0 -> 0` and
+/// stays strictly monotonic on `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn acoustic_palm_map(raw: f32, nylon: bool, curve: AcousticPalmCurve) -> f32 {
+    let p = clamp_f32(raw, 0.0, 1.0)
+    if p <= 0.001 { return 0.0 }
+    match curve {
+        .Direct => p
+        .Catalog => {
+            if nylon {
+                clamp_f32(p * (0.34 + 0.12 * p * p), 0.0, 0.48)
+            } else {
+                clamp_f32(p * (0.38 + 0.16 * p * p), 0.0, 0.55)
+            }
+        }
+        .Natural => {
+            if nylon {
+                clamp_f32(p * (0.36 + 0.14 * p * p), 0.0, 0.50)
+            } else {
+                let u = clamp_f32((p - 0.78) / 0.10, 0.0, 1.0)
+                let s = u * u * (3.0 - 2.0 * u)
+                let soft = p * (0.38 + 0.12 * p)
+                soft + s * (p - soft)
+            }
+        }
+    }
+}
+
+/// Harmonic-only 2.5..6 kHz flatpick/nail presence and crisp transient
+/// articulation. Applied inside `ara_segment` to resolved string partials,
+/// never to diffuse residual noise, so zero static HF hiss is added.
+/// Returns exact `1.0` when `presence_db == 0.0`.
+@budget(max_heap_allocs: 0)
+priv fn ara_presence_gain(hz: f32, t_s: f32, presence_db: f32, nylon: bool) -> f32 {
+    if presence_db.abs() < 0.01 || hz < 1200.0 { return 1.0 }
+    let center: f32 = if nylon { 3400.0 } else { 3900.0 }
+    let width: f32 = if nylon { 1650.0 } else { 1950.0 }
+    let bell = ara_curve(hz, center, width)
+    let air = 0.32 * ara_curve(hz, if nylon { 6200.0 } else { 7200.0 }, 2400.0)
+    let atk = 1.0 + 0.35 * fast_exp(-t_s * 18.0)
+    db_to_lin(clamp_f32(presence_db, -4.0, 6.0) * (bell + air) * atk)
+}
+
+/// Smoothly fade out (~2.0 ms T60, snapped to exact 0 at 4.0 ms / -120 dB)
+/// active partials that an upward bend or slur target pushes to >= 0.46 * sr.
+/// Rate-aware, zero-allocation, and sub-block bit-identical (driven by v.age).
+@budget(max_heap_allocs: 0)
+priv fn ara_gate_nyquist(mut v: AraCourse, rate: SampleRate) {
+    let bend_up = std.num.max(0.0, std.num.max(v.bend, v.target))
+    let slur_up = std.num.max(v.slur, v.slur_target)
+    let mul = fast_exp2(std.num.max(0.0, slur_up + v.tune + bend_up) / 12.0)
+    let lim = rate.hz_f32() * 0.46
+    let decay = rate.radius(0.0020)
+    let past_end = v.next == std.u64.MAX
+    let any = false
+    for q in 0..v.groups {
+        let fa = std.simd.f32x4.to_array(v.modes[q].freq)
+        let hit = false
+        for k in 0..4 { if fa[k] * mul >= lim { hit = true } }
+        if !hit && !past_end { continue }
+        let aa = std.simd.f32x4.to_array(v.modes[q].amp)
+        let ma = std.simd.f32x4.to_array(v.modes[q].mul)
+        let da = std.simd.f32x4.to_array(v.modes[q].delta)
+        for k in 0..4 {
+            if fa[k] * mul >= lim {
+                if aa[k].abs() < 1.0e-9 { aa[k] = 0.0; ma[k] = 0.0 }
+                else { ma[k] = std.num.min(ma[k], decay); any = true }
+                da[k] = 0.0
+            } else if past_end {
+                ma[k] = 1.0; da[k] = 0.0
+            }
+        }
+        v.modes[q].amp = std.simd.f32x4.from_array(aa)
+        v.modes[q].mul = std.simd.f32x4.from_array(ma)
+        v.modes[q].delta = std.simd.f32x4.from_array(da)
+    }
+    if any {
+        let span = std.num.max(1u64, rate.frames_ms(4.0))
+        if span > v.nyq_fade { v.nyq_fade = span }
+    }
+}
+
+/// Snap faded-out above-Nyquist partials to exact 0.0 once the 4.0 ms fade ends.
+@budget(max_heap_allocs: 0)
+priv fn ara_snap_nyquist(mut v: AraCourse, rate: SampleRate) {
+    let bend_up = std.num.max(0.0, std.num.max(v.bend, v.target))
+    let slur_up = std.num.max(v.slur, v.slur_target)
+    let mul = fast_exp2(std.num.max(0.0, slur_up + v.tune + bend_up) / 12.0)
+    let lim = rate.hz_f32() * 0.46
+    for q in 0..v.groups {
+        let fa = std.simd.f32x4.to_array(v.modes[q].freq)
+        let hit = false
+        for k in 0..4 { if fa[k] * mul >= lim { hit = true } }
+        if !hit { continue }
+        let aa = std.simd.f32x4.to_array(v.modes[q].amp)
+        let ma = std.simd.f32x4.to_array(v.modes[q].mul)
+        let da = std.simd.f32x4.to_array(v.modes[q].delta)
+        for k in 0..4 {
+            if fa[k] * mul >= lim { aa[k] = 0.0; ma[k] = 0.0; da[k] = 0.0 }
+        }
+        v.modes[q].amp = std.simd.f32x4.from_array(aa)
+        v.modes[q].mul = std.simd.f32x4.from_array(ma)
+        v.modes[q].delta = std.simd.f32x4.from_array(da)
+    }
+}
+
+/// Update one quad's oscillator rotation while freezing any lane currently
+/// fading out above 0.46 * sr at its prior sub-Nyquist step (prevents aliasing
+/// during instant upward bends without introducing an amplitude step).
+@budget(max_heap_allocs: 0)
+priv fn ara_rotate_guarded(mut v: AraCourse, q: u64, unit: simd<f32, 4>, has_pair: bool) {
+    let phase = v.modes[q].freq * unit
+    let pa = std.simd.f32x4.to_array(phase)
+    let ncr = std.simd.f32x4.to_array(fast_sin01_x4(phase + std.simd.f32x4.splat(0.25)))
+    let nci = std.simd.f32x4.to_array(fast_sin01_x4(phase))
+    let ocr = std.simd.f32x4.to_array(v.modes[q].cr)
+    let oci = std.simd.f32x4.to_array(v.modes[q].ci)
+    for k in 0..4 {
+        if pa[k] < 0.46 { ocr[k] = ncr[k]; oci[k] = nci[k] }
+    }
+    v.modes[q].cr = std.simd.f32x4.from_array(ocr)
+    v.modes[q].ci = std.simd.f32x4.from_array(oci)
+    if has_pair {
+        let pp = (v.modes[q].freq + v.pairs[q].split) * unit
+        let ppa = std.simd.f32x4.to_array(pp)
+        let pcr = std.simd.f32x4.to_array(fast_sin01_x4(pp + std.simd.f32x4.splat(0.25)))
+        let pci = std.simd.f32x4.to_array(fast_sin01_x4(pp))
+        let opcr = std.simd.f32x4.to_array(v.pairs[q].cr)
+        let opci = std.simd.f32x4.to_array(v.pairs[q].ci)
+        for k in 0..4 {
+            if pa[k] < 0.46 && ppa[k] < 0.46 { opcr[k] = pcr[k]; opci[k] = pci[k] }
+        }
+        v.pairs[q].cr = std.simd.f32x4.from_array(opcr)
+        v.pairs[q].ci = std.simd.f32x4.from_array(opci)
+    }
+}

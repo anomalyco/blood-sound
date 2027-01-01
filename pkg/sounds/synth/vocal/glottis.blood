@@ -1,0 +1,296 @@
+/// Liljencrants-Fant (1985) glottal flow derivative source with Fant (1995) `Rd` shaping,
+/// Nyquist-safe return-phase clamping, 2x oversampling, vocal-fry/subharmonic diplophonia,
+/// jitter, shimmer, delayed vibrato, smooth pitch glide, and cycle-modulated aspiration noise.
+///
+/// Clean-room implementation from classic public-domain acoustics literature (`caps: []`,
+/// zero allocation in `step`).
+namespace sounds
+
+priv const VGL_DENORM: f32 = 1.0e-18
+priv const VGL_MIN_HZ: f32 = 20.0
+priv const VGL_MAX_HZ: f32 = 2400.0
+
+/// Precomputed normalized LF waveform parameters for one `(Rd, f0, sr)` setting.
+@derive(Copy)
+priv struct VglLf {
+    te: f32 = 0.60
+    epsilon: f32 = 20.0
+    shift: f32 = 0.0003
+    delta: f32 = 0.9997
+    alpha: f32 = 4.0
+    e0: f32 = -0.15
+    omega: f32 = 7.5
+}
+
+/// Computes normalized LF parameters from Fant (1995) `Rd` (`0.5` pressed .. `2.7` breathy),
+/// clamping the return-phase constant `Ta` against `f0 / sr_eff` so high pitches stay alias-free.
+@budget(max_heap_allocs: 0)
+priv fn vgl_setup_lf(tenseness: f32, f0_hz: f32, sr_eff: f32) -> VglLf {
+    let tn = clamp_f32(tenseness, 0.0, 1.0)
+    let rd = clamp_f32(3.0 * (1.0 - tn), 0.5, 2.7)
+    let ra_raw = -0.01 + 0.048 * rd
+    let rk = 0.224 + 0.118 * rd
+    let denom = 0.11 * rd - ra_raw * (0.5 + 1.2 * rk)
+    let rg = if denom > 0.005 {
+        clamp_f32((rk * 0.25) * (0.5 + 1.2 * rk) / denom, 0.55, 2.8)
+    } else {
+        1.1
+    }
+    let tp = clamp_f32(1.0 / (2.0 * rg), 0.18, 0.72)
+    let te = clamp_f32(tp + tp * rk, tp + 0.03, 0.90)
+    // Keep the return-phase exponential at least ~1.4 effective samples wide to suppress aliasing.
+    let min_ta = if sr_eff > 1000.0 {
+        clamp_f32(1.4 * clamp_f32(f0_hz, VGL_MIN_HZ, VGL_MAX_HZ) / sr_eff, 0.008, 0.18)
+    } else {
+        0.015
+    }
+    let ta = clamp_f32(std.num.max(ra_raw, min_ta), 0.008, 0.22)
+    let epsilon = 1.0 / ta
+    let shift = fast_exp(-epsilon * (1.0 - te))
+    let delta = std.num.max(1.0e-4, 1.0 - shift)
+    let rhs = ((1.0 / epsilon) * (shift - 1.0) + (1.0 - te) * shift) / delta
+    let lower = -(te - tp) * 0.5 + rhs
+    let upper = std.num.max(1.0e-4, -lower)
+    let omega = PI_F32 / tp
+    let s = fast_sin01(omega * te / TAU_F32)
+    let s_safe = if s > -0.05 { -0.05 } else { s }
+    let y = -PI_F32 * s_safe * upper / (tp * 2.0)
+    let z = std.f32.ln(std.num.max(1.0e-5, y))
+    let span = tp * 0.5 - te
+    let alpha = if span.abs() > 1.0e-4 { clamp_f32(z / span, -3.0, 14.0) } else { 4.0 }
+    let e0 = -1.0 / (s_safe * fast_exp(alpha * te))
+    let e0_c = if std.f32.is_finite(e0) { clamp_f32(e0, -8.0, 8.0) } else { -0.2 }
+    VglLf { te, epsilon, shift, delta, alpha, e0: e0_c, omega }
+}
+
+/// Evaluates the normalized LF glottal flow derivative at cycle phase `t` in `[0, 1)`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vgl_eval_lf(lf: VglLf, t: f32) -> f32 {
+    if t > lf.te {
+        (-fast_exp(-lf.epsilon * (t - lf.te)) + lf.shift) / lf.delta
+    } else {
+        lf.e0 * fast_exp(lf.alpha * t) * fast_sin01(lf.omega * t / TAU_F32)
+    }
+}
+
+/// Control parameters for [[Glottis]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct GlottisParams {
+    /// Target fundamental frequency in Hz (`20..2400`).
+    pub f0_hz: f32 = 130.0
+    /// Vocal-fold adduction (`0.0` breathy, `0.6` modal, `1.0` pressed).
+    pub tenseness: f32 = 0.62
+    /// Voicing mix (`0.0` pure whisper, `1.0` fully voiced).
+    pub voiced: f32 = 1.0
+    /// Overall glottal drive envelope (`0.0..1.0`).
+    pub intensity: f32 = 1.0
+    /// Period-doubling vocal fry / diplophonia / subharmonic amount (`0.0..1.0`).
+    pub subharmonic: f32 = 0.0
+    /// Cycle-to-cycle pitch jitter fraction (`0.0..0.08`).
+    pub jitter: f32 = 0.004
+    /// Cycle-to-cycle amplitude shimmer fraction (`0.0..0.25`).
+    pub shimmer: f32 = 0.025
+    /// Vibrato rate in Hz (`0.5..12.0`).
+    pub vib_hz: f32 = 5.4
+    /// Vibrato peak depth in semitones (`0.0..2.0`).
+    pub vib_st: f32 = 0.0
+    /// Extra aspiration noise gain (`0.0..1.5`, added to breathiness from `tenseness`).
+    pub aspiration: f32 = 0.0
+    /// Pitch glide time constant in milliseconds (`0.0` snaps immediately).
+    pub glide_ms: f32 = 18.0
+}
+
+/// Zero-allocation, rate-aware LF glottal source with 2x oversampled excitation and
+/// band-shaped, cycle-modulated aspiration noise.
+pub struct Glottis {
+    priv rate: SampleRate = SampleRate.studio()
+    priv sr: f32 = 48000.0
+    priv inv_sr: f32 = 0.000020833333
+    priv phase: f32 = 0.0
+    priv half_phase: f32 = 0.0
+    priv cur_hz: f32 = 130.0
+    priv cur_tense: f32 = 0.62
+    priv cur_int: f32 = 0.0
+    priv cur_voiced: f32 = 1.0
+    priv lf: VglLf = VglLf {}
+    priv cycle_odd: u32 = 0u32
+    priv jit_val: f32 = 0.0
+    priv shim_val: f32 = 1.0
+    priv vib_phase: f32 = 0.0
+    priv drift_p1: f32 = 0.0
+    priv drift_p2: f32 = 0.0
+    priv drift_amt: f32 = 0.003
+    priv scoop_st: f32 = 0.0
+    priv scoop_dec: f32 = 0.999
+    priv smooth_a: f32 = 0.002
+    priv asp_bp: RateSvf = RateSvf.new()
+    priv asp_hi: RateSvf = RateSvf.new()
+    priv aa_lp: RatePole = RatePole.new()
+    priv rng: u64 = 0x51F1_5EEDu64
+    priv last_noise_mod: f32 = 0.5
+}
+
+/// Creates a new [[Glottis]] initialized for 48 kHz; call `prepare` for other sample rates.
+pub fn Glottis.new() -> Glottis {
+    let g = Glottis {}
+    g.prepare(SampleRate.studio(), 1u64)
+    g
+}
+
+/// Prepares filter coefficients and sample-rate constants, then resets state with `seed`.
+pub fn Glottis.prepare(mut g: Glottis, rate: SampleRate, seed: u64) {
+    g.rate = rate
+    g.sr = rate.hz_f32()
+    g.inv_sr = 1.0 / g.sr
+    g.smooth_a = rate.alpha(35.0)
+    g.scoop_dec = rate.radius(0.18)
+    g.asp_bp.set(rate, 1050.0, 0.55)
+    g.asp_hi.set(rate, 2900.0, 0.75)
+    let lp_hz = std.num.min(13500.0, 0.42 * g.sr)
+    g.aa_lp.set_lp(rate, lp_hz)
+    g.reset(seed)
+}
+
+/// Resets oscillator phase, filters, and RNG deterministically without allocating.
+@budget(max_heap_allocs: 0)
+pub fn Glottis.reset(mut g: Glottis, seed: u64) {
+    g.rng = if seed == 0 { 0x9E37_79B9u64 } else { seed ^ 0xA341_316Cu64 }
+    g.phase = 0.0
+    g.half_phase = 0.0
+    g.cur_hz = 130.0
+    g.cur_tense = 0.62
+    g.cur_int = 0.0
+    g.cur_voiced = 1.0
+    g.cycle_odd = 0u32
+    g.jit_val = 0.0
+    g.shim_val = 1.0
+    g.vib_phase = rng_u01(mut g.rng)
+    g.drift_p1 = rng_u01(mut g.rng)
+    g.drift_p2 = rng_u01(mut g.rng)
+    g.scoop_st = 0.0
+    g.last_noise_mod = 0.5
+    g.asp_bp.reset()
+    g.asp_hi.reset()
+    g.aa_lp.reset()
+    g.lf = vgl_setup_lf(g.cur_tense, g.cur_hz, g.sr * 2.0)
+}
+
+/// Snaps the current pitch to `hz` and optionally starts a decaying pitch scoop in semitones.
+@budget(max_heap_allocs: 0)
+pub fn Glottis.snap_pitch(mut g: Glottis, hz: f32, scoop_st: f32, scoop_t60_s: f64) {
+    g.cur_hz = clamp_f32(hz, VGL_MIN_HZ, VGL_MAX_HZ)
+    g.scoop_st = clamp_f32(scoop_st, -12.0, 12.0)
+    let t60 = if std.f64.is_finite(scoop_t60_s) && scoop_t60_s > 0.005 { scoop_t60_s } else { 0.12 }
+    g.scoop_dec = g.rate.radius(t60)
+    g.lf = vgl_setup_lf(g.cur_tense, g.cur_hz, g.sr * 2.0)
+}
+
+/// Sets the slow organic pitch-drift amplitude (fraction of `f0`, default `0.003`).
+@budget(max_heap_allocs: 0)
+pub fn Glottis.set_drift(mut g: Glottis, frac: f32) {
+    g.drift_amt = clamp_f32(frac, 0.0, 0.08)
+}
+
+/// Returns the most recent glottal-cycle noise modulator in `[0, 1]` (for voiced fricatives).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Glottis.noise_mod(g: Glottis) -> f32 {
+    g.last_noise_mod
+}
+
+/// Flushes tiny subnormal filter states (call once per quantum).
+@budget(max_heap_allocs: 0)
+pub fn Glottis.flush(mut g: Glottis) {
+    g.asp_bp.flush()
+    g.asp_hi.flush()
+    g.aa_lp.flush()
+    if g.scoop_st.abs() < VGL_DENORM { g.scoop_st = 0.0 }
+}
+
+/// Advances the glottal source by one sample at the prepared rate and returns `(excitation, noise_mod)`.
+@budget(max_heap_allocs: 0)
+pub fn Glottis.step(mut g: Glottis, p: GlottisParams) -> (f32, f32) {
+    let tgt_hz = clamp_f32(p.f0_hz, VGL_MIN_HZ, VGL_MAX_HZ)
+    let tgt_tn = clamp_f32(p.tenseness, 0.0, 1.0)
+    let tgt_in = clamp_f32(p.intensity, 0.0, 1.0)
+    let tgt_vc = clamp_f32(p.voiced, 0.0, 1.0)
+    if p.glide_ms <= 0.2 || !std.f32.is_finite(p.glide_ms) {
+        g.cur_hz = tgt_hz
+    } else {
+        let tau_s = p.glide_ms * 0.001
+        let ga = 1.0 - fast_exp(-g.inv_sr / tau_s)
+        g.cur_hz = g.cur_hz + ga * (tgt_hz - g.cur_hz)
+    }
+    let sa = g.smooth_a
+    g.cur_tense = g.cur_tense + sa * (tgt_tn - g.cur_tense)
+    g.cur_int = g.cur_int + sa * (tgt_in - g.cur_int)
+    g.cur_voiced = g.cur_voiced + sa * (tgt_vc - g.cur_voiced)
+
+    let vhz = clamp_f32(p.vib_hz, 0.2, 14.0)
+    g.vib_phase = wrap01(g.vib_phase + vhz * g.inv_sr)
+    g.drift_p1 = wrap01(g.drift_p1 + 0.47 * g.inv_sr)
+    g.drift_p2 = wrap01(g.drift_p2 + 1.13 * g.inv_sr)
+    let vib_st = clamp_f32(p.vib_st, 0.0, 3.0) * fast_sin01(g.vib_phase)
+    let drift = g.drift_amt * (0.65 * fast_sin01(g.drift_p1) + 0.35 * fast_sin01(g.drift_p2))
+    let sub = clamp_f32(p.subharmonic, 0.0, 1.0)
+    let dip_mul = if g.cycle_odd == 1u32 { 1.0 - 0.06 * sub } else { 1.0 + 0.06 * sub }
+    let pitch_st = vib_st + g.scoop_st
+    g.scoop_st *= g.scoop_dec
+    let inst_hz = clamp_f32(
+        g.cur_hz * fast_exp2(pitch_st / 12.0) * (1.0 + drift + g.jit_val) * dip_mul,
+        VGL_MIN_HZ,
+        std.num.min(VGL_MAX_HZ, 0.38 * g.sr),
+    )
+
+    // 2x oversampled LF evaluation for crisp, low-alias excitation up to soprano C6+.
+    let half_dt = 0.5 * inst_hz * g.inv_sr
+    let acc: f32 = 0.0
+    let jit_amt = clamp_f32(p.jitter, 0.0, 0.08)
+    let shim_amt = clamp_f32(p.shimmer, 0.0, 0.25)
+    for _ in 0..2 {
+        let ph = g.phase + half_dt
+        if ph >= 1.0 {
+            g.phase = ph - std.f32.floor(ph)
+            g.cycle_odd = g.cycle_odd ^ 1u32
+            g.jit_val = 0.35 * g.jit_val + 0.65 * jit_amt * rng_bipolar(mut g.rng)
+            g.shim_val = 1.0 + shim_amt * rng_bipolar(mut g.rng)
+            g.lf = vgl_setup_lf(g.cur_tense, inst_hz, g.sr * 2.0)
+        } else {
+            g.phase = ph
+        }
+        g.half_phase = wrap01(g.half_phase + 0.5 * half_dt)
+        let cyc_gain = if g.cycle_odd == 1u32 { 1.0 - 0.52 * sub } else { 1.0 }
+        let s = vgl_eval_lf(g.lf, g.phase) * cyc_gain
+        acc += s
+    }
+    let lf_raw = g.aa_lp.step_lp(0.5 * acc)
+    let sub_body = if sub > 0.02 { 0.20 * sub * fast_sin01(g.half_phase) } else { 0.0 }
+    let loudness = std.f32.sqrt(std.f32.sqrt(std.num.max(0.001, g.cur_tense)))
+    let voiced_out = (lf_raw + sub_body) * loudness * g.shim_val * g.cur_voiced * g.cur_int
+
+    // Glottal-cycle-modulated aspiration noise: stronger during open phase and at low tenseness.
+    let open_frac = if g.phase < g.lf.te {
+        0.55 + 0.45 * fast_sin01(0.5 * g.phase / std.num.max(0.05, g.lf.te))
+    } else {
+        0.18
+    }
+    let nmod = clamp_f32(
+        (1.0 - g.cur_voiced) * 0.92 + g.cur_voiced * (0.15 + 0.85 * open_frac) * (0.45 + 0.55 * (1.0 - g.cur_tense)),
+        0.0,
+        1.0,
+    )
+    g.last_noise_mod = nmod
+    let wn = rng_bipolar(mut g.rng)
+    // RateSvf.step_bp peaks at Q; multiply by 1/Q for unity-peak gain.
+    let asp_lo = g.asp_bp.step_bp(wn) * (1.0 / 0.55)
+    let asp_hi = g.asp_hi.step_bp(wn) * (1.0 / 0.75)
+    let breath_from_tense = (1.0 - std.f32.sqrt(g.cur_tense)) * 0.42
+    let whisper_gain = (1.0 - g.cur_voiced) * 0.85
+    let asp_gain = (breath_from_tense * g.cur_voiced + whisper_gain + clamp_f32(p.aspiration, 0.0, 1.5)) * g.cur_int
+    let asp_out = (0.68 * asp_lo + 0.38 * asp_hi) * nmod * asp_gain
+
+    let out = voiced_out + asp_out
+    let clean = if std.f32.is_finite(out) { out } else { 0.0 }
+    (clean, nmod)
+}

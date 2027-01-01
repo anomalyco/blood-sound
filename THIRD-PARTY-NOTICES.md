@@ -20,6 +20,11 @@ The only embedded acoustic filter or impulse-response data in `pkg/sounds` are:
 3. Three short, 2048-tap (42.7 ms at 48 kHz) minimum-phase unit-RMS mono speaker-cabinet impulse
    responses in `pkg/sounds/dsp/data/cab_irs.blood` (two 4x12 guitar cabinets and one physically
    modeled 8x10 bass cabinet; see Section 2).
+4. Six short, 2048-tap (42.7 ms at 48 kHz) direct-arrival-aligned, phase-aligned, tapered LTI mono
+   4x12 speaker-cabinet impulse-response blends in `pkg/sounds/dsp/data/cab_4x12_blend.blood`
+   (`ARE_CAB_{CENTER,LEFT,RIGHT}`) and `pkg/sounds/dsp/data/cab_4x12_tight.blood`
+   (`ARE_CAB_TIGHT_{CENTER,LEFT,RIGHT}`), preserving recorded reflection phase (CC0 1.0; nine
+   embedded speaker-cabinet IRs in total alongside the three in `cab_irs.blood`; see Section 2).
 
 Zero WAV or other standalone audio files are bundled anywhere in this repository. The 13-slot
 foley kit used by `examples/runner.blood` and the `examples/scores/` demos is synthesized
@@ -36,6 +41,7 @@ redistributed in this repository.
 | Concert grand (`ModalGrand`, `WaveguideGrand`) | `pkg/sounds/phys/data/concert_{low,high}.blood`, `loops.blood` | [Salamander Grand Piano V3](https://github.com/sfzinstruments/SalamanderGrandPiano) by Alexander Holm; reduced to modal and string-loop loss tables | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
 | Jazz grand (`JazzGrand`) | `pkg/sounds/phys/data/jazz_grand_{0..4}.blood`, `pkg/sounds/phys/piano/jazz_{table,action}.blood` | [University of Iowa Electronic Music Studios](https://theremin.music.uiowa.edu/MISpiano.html) (Lawrence Fritts), MIS Steinway B; parametric touch-law and action calibration also draws on [Salamander Grand Piano V3](https://github.com/sfzinstruments/SalamanderGrandPiano) by Alexander Holm | Unrestricted (UIowa MIS); [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) (Salamander) |
 | Studio grand (`PianoBook.steinway`) | `pkg/sounds/phys/data/studio_grand_{low,high}.blood` | [University of Iowa Electronic Music Studios](https://theremin.music.uiowa.edu/MISpiano.html) (Lawrence Fritts), MIS Steinway B | Unrestricted |
+| Close grand (`CloseGrand`) | `pkg/sounds/phys/data/close_grand_{low,high}.blood` | [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL/tree/master/Chordophones/Zithers/Grand%20Piano%2C%20Steinway%20B/Sus) Steinway B, sustained notes from the close microphones (34 of 42 keys, `vl2` to `vl4`), Versilian Studios and VCSL contributors. Resampled to 48 kHz and cut to 10.5 s. The library is normalized, so gains of -7, 0 and +5.5 dB were set before the fit, at touches 0.38, 0.56 and 0.70 | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Felt upright (`FeltUpright`) | `pkg/sounds/phys/data/upright_{low,high}.blood` | [Upright Piano KW](https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html#UprightKW), FreePats | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `RhodesMk1` | `pkg/sounds/phys/data/electric_rhodes.blood` | [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d) by Jeff Learman; reduced to tine and pickup parameters | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `Wurlitzer200` | `pkg/sounds/phys/data/electric_wurli.blood` | [Wurlitzer EP200](https://github.com/sfzinstruments/GregSullivan.E-Pianos) by Greg Sullivan (SFZ/FLAC packaging by kinwie); reduced to reed and pickup parameters | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
@@ -84,7 +90,7 @@ redistributed in this repository.
 
 Note: `MechKeyboard`, `WhooshSynth`, and `TactileSynth` (`pkg/sounds/phys/foley/`) store only compact scalar synthesis parameter presets (36 to 48 floats each, zero PCM or embedded data tables).
 
-### 1.1 Studio-Engine Parametric Tables (Drums, Percussion, and Mallets)
+### Studio-Engine Parametric Tables (Drums, Percussion, and Mallets)
 
 The promoted studio-engine parametric tables for drums, percussion, and mallets add 34 files under
 `pkg/sounds/synth/data/` (zero raw PCM, zero granular fragments, zero per-sample residuals; fitted
@@ -103,6 +109,32 @@ used.
 | [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | `pkg/sounds/synth/data/ml_{marimba_lo,marimba_hi,vibraphone}.blood` | University of Iowa Electronic Music Studios (Lawrence Fritts). `train` splits only; reduced to parametric tables (zero raw PCM retained). | Unrestricted |
 | [Neil Bickford, *A Sampled Celesta* (2020)](https://gitlab.com/Nbickford/a-sampled-celesta) | `pkg/sounds/synth/data/ml_celesta.blood` | Neil Bickford (via [copyist-celesta](https://github.com/Digital-Defiance/copyist-celesta)). 17 `train`-split anchors, reduced to parametric modal/noise tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
+
+### 1.1 Studio-Engine Parametric Tables
+
+The promoted studio-engine parametric tables in `pkg/sounds/` (alongside the baseline catalog tables
+above) add 24 files under `pkg/sounds/{dsp,phys,synth}/data/`: 22 parametric instrument tables listed
+below (zero raw PCM, zero granular fragments, zero per-sample residuals; fitted strictly from `train`
+splits; none of the source recordings are redistributed), plus the two speaker-cabinet IR files
+(`cab_4x12_blend.blood`, `cab_4x12_tight.blood`) listed in Section 2. Every source is CC0 1.0,
+CC BY 3.0, CC BY 4.0, or unrestricted (UIowa MIS); no NC, SA, GPL, or CC Sampling Plus material is
+used.
+
+| Source / Corpus | File(s) | Attribution & Modification Note | License |
+| --- | --- | --- | --- |
+| [EG-IPT Dataset v1](https://doi.org/10.5281/zenodo.15205644) | `pkg/sounds/synth/data/egtr_{ring,ring_hi,damp,node}.blood` | DOI `10.5281/zenodo.15205644`, (c) 2025 Marco Fiorini, Nicolas Brochec, Joakim Borg, and Riccardo Pasini. `HB-bridge` `train`-split DI strikes only (36 ordinario, 18 upper-fret 15/18/21, 36 palm-muted, 12 natural harmonic). Modifications: resampled to 48 kHz and reduced to parametric modal magnitude/loss, stiffness, 8-knot contact-energy, release-instant, and 2-pole reflection tables (zero raw PCM, phases, or residuals retained). No endorsement implied. | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [FreePats Electric Guitar FSBS (direct)](https://github.com/freepats/electric-guitar-FSBS-direct) | `pkg/sounds/synth/data/egtr_pick.blood` | FreePats project. 6 open-string `train`-split `_01` DI takes, reduced to parametric string/pick tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [Meta Open Sound: Meta Electric Bass v1.0.0](https://github.com/facebookincubator/Meta-open-sound/releases/tag/meta-electric-bass-v1.0.0) | `pkg/sounds/synth/data/egtr_bass.blood` | Meta Creative Audio. 24 `train`-split DI takes (12 Pick, 12 Finger), reduced to parametric modal and contact tables (zero raw PCM or phases retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [Meta Open Sound: Meta Steel Guitar v1.0.1](https://github.com/facebookincubator/Meta-open-sound/releases/tag/meta-steel-guitar-v1.0.1) & [Meta Nylon Guitar v1.0.1](https://github.com/facebookincubator/Meta-open-sound/releases/tag/meta-nylon-guitar-v1.0.1) | `pkg/sounds/synth/data/agtr_steel_{0,1,2,3,4,5}.blood`, `pkg/sounds/synth/data/agtr_nylon_{0,1,2,3,4,5}.blood` | Meta Creative Audio. `train` split only; 506 packed parametric stereo modal anchors plus `A0`/`T1` coupled-mode decay parameters (no body IRs; zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [Meta Open Sound: Meta Piano v1.0.1](https://github.com/facebookincubator/Meta-open-sound) | `pkg/sounds/phys/data/piano_stn.blood` (upright rows) | Meta Creative Audio. `train` split only; reduced to 16-band short-tail hammer/felt/soundboard-knock STN envelopes (zero raw PCM or per-sample residuals retained). Grand rows are from VCSL below. | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [jRhodes3d](https://github.com/sfzinstruments/jlearman.jRhodes3d) | `pkg/sounds/phys/data/ep_pickup.blood` (tine rows, `ARK_TINE_*`) | Jeff Learman. `train`-split keys only (10 keys). Modifications: reduced to parametric tine-EP pickup and key-physics tables (zero raw PCM retained). | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Wurlitzer EP200](https://github.com/sfzinstruments/GregSullivan.E-Pianos) | `pkg/sounds/phys/data/ep_pickup.blood` (reed rows, `ARK_REED_*`) | Greg Sullivan (SFZ/FLAC packaging by kinwie). `train`-split keys only. Modifications: reduced to parametric reed-EP pickup and key-physics tables (zero raw PCM retained). | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [TinySOL v6.0](https://zenodo.org/records/3685367) | `pkg/sounds/synth/data/accordion_concert.blood` | DOI `10.5281/zenodo.3685367`; Carmine-Emanuele Cella, Daniele Ghisi, Vincent Lostanlen, Fabien Lévy, Joshua Fineberg, and Yan Maresz (2020), derived from IRCAM Studio On Line. `train` splits only. Modifications: reduced to parametric accordion reed tables (zero raw PCM retained). | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE) | `pkg/sounds/synth/data/double_bass.blood` | Versilian Studios (Sam Hebert). `train` splits only; reduced to parametric tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL) | `pkg/sounds/phys/data/piano_stn.blood` (grand rows) | Versilian Studios and VCSL contributors. `train` splits only; reduced to 16-band short-tail piano STN envelopes (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [D. Smolken Double Bass](https://github.com/sfzinstruments/dsmolken.double-bass) | `pkg/sounds/synth/data/double_bass.blood` | Drogomir Smolken (Karoryfer Samples). `train` splits only; reduced to parametric tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | `pkg/sounds/synth/data/double_bass.blood` | University of Iowa Electronic Music Studios (Lawrence Fritts). `train` splits only; reduced to parametric tables (zero raw PCM retained). | Unrestricted |
+
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
 All four IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
@@ -116,16 +148,22 @@ block-floating-point `i16` stereo at 48 kHz.
 | `guildhall` | `pkg/sounds/dsp/data/ir_guildhall.blood` | York Guildhall Council Chamber (1.08 s, `s1r1`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York (`page_id=790`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `heslington` | `pkg/sounds/dsp/data/ir_heslington.blood` | Heslington Church, York (1.60 s, VAA Group 2 impulse `003`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Marc Ciufo Green, Michael Lovedee-Turner, and Yuchen Gong (`page_id=508`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
-### Speaker Cabinet Impulse Responses (`pkg/sounds/dsp/data/cab_irs.blood`)
+### Speaker Cabinet Impulse Responses (`pkg/sounds/dsp/data/cab_irs.blood`, `cab_4x12_blend.blood`, `cab_4x12_tight.blood`)
 
-All three speaker-cabinet IRs are truncated and windowed to 2048 taps (42.7 ms at 48 kHz), converted
-to minimum phase, and normalized to unit RMS.
+Nine mono 2048-tap (42.7 ms at 48 kHz) speaker-cabinet IRs are embedded in total. The three baseline
+speaker-cabinet IRs in `pkg/sounds/dsp/data/cab_irs.blood` are truncated and windowed to 2048 taps,
+converted to minimum phase, and normalized to unit RMS. The six promoted studio-engine
+speaker-cabinet IRs in `pkg/sounds/dsp/data/cab_4x12_blend.blood` and
+`pkg/sounds/dsp/data/cab_4x12_tight.blood` are direct-arrival-aligned, phase-aligned, tapered LTI
+blends of measured 4x12 closed-back cabinet IRs and preserve their original recorded reflection
+phase (they are not converted to minimum phase).
 
 | `CabVoicing` ID | File | Cabinet & Processing | Source & Attribution | License |
 | --- | --- | --- | --- | --- |
 | `Closed4x12Bright` | `pkg/sounds/dsp/data/cab_irs.blood` | 4x12 closed-back guitar cabinet (`#12`, `4x12_modern.wav`, 2048-tap minimum-phase unit-RMS FIR at 48 kHz). Source SHA-256: `6b05c813831d967c983be2632021ddeca38209625b4083c4709c3636c627008e`. Modifications: truncated/windowed to 2048 taps at 48 kHz, converted to minimum phase, normalized to unit RMS | Jester's Brutal Pack 1.0 by Bastian Karschewski / Jester Dyne Productions, via live mirror [raduliviu/riffamp](https://github.com/raduliviu/riffamp) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `Closed4x12Dark` | `pkg/sounds/dsp/data/cab_irs.blood` | 4x12 closed-back guitar cabinet (`#11`, `4x12_full.wav`, 2048-tap minimum-phase unit-RMS FIR at 48 kHz). Source SHA-256: `a4cf39c9e7ab6d3ce10d01726419f7d410410970301034983a7c8cd0a2717860`. Modifications: truncated/windowed to 2048 taps at 48 kHz, converted to minimum phase, normalized to unit RMS | Jester's Brutal Pack 1.0 by Bastian Karschewski / Jester Dyne Productions, via live mirror [raduliviu/riffamp](https://github.com/raduliviu/riffamp) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | `Sealed8x10Bass` | `pkg/sounds/dsp/data/cab_irs.blood` | 8x10 sealed bass cabinet (`48k/rock-03-8x10-stack.wav`, 2048-tap minimum-phase unit-RMS FIR at 48 kHz). **Physically modeled with Bass Cab Builder v0.6.4, not a microphone measurement.** Source SHA-256: `2e6898135c9a143900b96eec02451a4f8ed74509c68611d9a446dc14bafe4a30`. Modifications: truncated/windowed to 2048 taps at 48 kHz, converted to minimum phase, normalized to unit RMS | [Darwin's Cat Bass Cab IRs v1.1](https://darwinscat.com/felitronics/ir/bass-cab-free-irs) by Darwin's Cat | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `CabinetMic.{Center,Left,Right}` and `CabinetMic.{TightCenter,TightLeft,TightRight}` | `pkg/sounds/dsp/data/cab_4x12_blend.blood`, `pkg/sounds/dsp/data/cab_4x12_tight.blood` | Six 2048-tap (42.7 ms at 48 kHz) direct-arrival-aligned, phase-aligned, tapered LTI mono blends of measured 4x12 closed-back guitar cabinet IRs (original indices `[1,11,9,3]`, `[14,11,7,3]`, `[2,5,11,4]`; tight indices `[3,11,4,15]`, `[3,11,8,10]`, `[4,2,11,5]`; original recorded reflection phase preserved) | [Jester's Brutal Pack 1.0](https://www.jester-dyne-productions.com/content/files/2023/04/JestersBrutalPack_1.0.zip) by Bastian Karschewski / Jester Dyne Productions | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
 ## 3. Bundled Web Fonts (`studio/web/fonts/`)
 
