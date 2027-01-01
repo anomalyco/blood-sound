@@ -1,0 +1,349 @@
+/// Real-time zero-allocation stereo transient vs sustain/body dual-path splitter
+/// and shaper (`TransientSplit`, `TransientSplitSpec`, `SplitSolo`). Uses a
+/// fast-vs-slow smooth envelope ratio to form an exact partition of unity
+/// (`transient + body == input` to `< -120 dB` when neutral), with independent
+/// gain, 1st-order `f64` spectral tilt, and stereo width per path
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const TSP_PIVOT_HZ: f32 = 1000.0
+priv const TSP_EPS: f32 = 1.0e-6
+
+/// Output path selection for [[TransientSplit]].
+@derive(Copy, Eq, Show)
+pub enum SplitSolo {
+    /// Sum of shaped transient and body paths.
+    Both,
+    /// Shaped transient path only.
+    Transient,
+    /// Shaped sustain/body path only.
+    Body,
+}
+
+/// Configuration for [[TransientSplit]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TransientSplitSpec {
+    /// Transient detection sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.5
+    /// Transient window focus time in ms (`2..=60`).
+    pub focus_ms: f32 = 12.0
+    /// Transient path gain in dB (`-24..=18`).
+    pub trans_gain_db: f32 = 0.0
+    /// Body/sustain path gain in dB (`-24..=18`).
+    pub body_gain_db: f32 = 0.0
+    /// Transient path spectral tilt in dB (`-12..=12`, positive = brighter).
+    pub trans_tilt_db: f32 = 0.0
+    /// Body path spectral tilt in dB (`-12..=12`, positive = brighter).
+    pub body_tilt_db: f32 = 0.0
+    /// Transient path stereo width (`0` = mono, `1` = neutral, `2` = extra wide).
+    pub trans_width: f32 = 1.0
+    /// Body path stereo width (`0` = mono, `1` = neutral, `2` = extra wide).
+    pub body_width: f32 = 1.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Path solo selector.
+    pub solo: SplitSolo = .Both
+    /// When true, outputs the dry signal unchanged with zero latency.
+    pub bypass: bool = false
+}
+
+/// Adds crisp, focused attack punch to drums and percussion.
+pub fn TransientSplitSpec.snap_drums() -> TransientSplitSpec {
+    TransientSplitSpec {
+        sensitivity: 0.65, focus_ms: 10.0, trans_gain_db: 5.0, body_gain_db: -2.0,
+        trans_tilt_db: 3.0, body_tilt_db: -1.0, trans_width: 0.85, body_width: 1.15,
+    }
+}
+
+/// Softens sharp attacks and brings forward warm sustain.
+pub fn TransientSplitSpec.soft_attack() -> TransientSplitSpec {
+    TransientSplitSpec {
+        sensitivity: 0.6, focus_ms: 16.0, trans_gain_db: -6.0, body_gain_db: 2.0,
+        trans_tilt_db: -4.0, body_tilt_db: 0.0,
+    }
+}
+
+/// Keeps transients centered and widens the sustaining room tail.
+pub fn TransientSplitSpec.wide_room() -> TransientSplitSpec {
+    TransientSplitSpec {
+        sensitivity: 0.55, focus_ms: 18.0, trans_gain_db: 1.5, body_gain_db: 3.0,
+        trans_width: 0.6, body_width: 1.65,
+    }
+}
+
+/// Brightens plucked attacks while keeping the body balanced.
+pub fn TransientSplitSpec.crisp_pluck() -> TransientSplitSpec {
+    TransientSplitSpec {
+        sensitivity: 0.7, focus_ms: 8.0, trans_gain_db: 3.5, body_gain_db: 0.0,
+        trans_tilt_db: 4.5, body_tilt_db: -1.5,
+    }
+}
+
+/// Stereo transient vs sustain/body dual-path splitter and shaper (`Module` + `Effect`).
+pub struct TransientSplit {
+    priv spec: TransientSplitSpec
+    priv rate: SampleRate
+    priv env_fast: f32
+    priv env_slow: f32
+    priv wt: f32
+    priv a_f_att: f32
+    priv a_f_rel: f32
+    priv a_s_att: f32
+    priv a_s_rel: f32
+    priv a_w_att: f32
+    priv a_w_rel: f32
+    priv thr: f32
+    priv scale: f32
+    priv t_gain: f64
+    priv b_gain: f64
+    priv t_width: f64
+    priv b_width: f64
+    priv t_has_tilt: bool
+    priv b_has_tilt: bool
+    priv t_has_w: bool
+    priv b_has_w: bool
+    priv t_tilt_l: RateBiquad64
+    priv t_tilt_r: RateBiquad64
+    priv b_tilt_l: RateBiquad64
+    priv b_tilt_r: RateBiquad64
+    priv t_tilt_trim: f64
+    priv b_tilt_trim: f64
+    priv mix: f64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tsp_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tsp_solo_to_f32(s: SplitSolo) -> f32 {
+    match s {
+        .Both => 0.0
+        .Transient => 1.0
+        .Body => 2.0
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tsp_f32_to_solo(v: f32) -> SplitSolo {
+    if v >= 1.5 { .Body } else if v >= 0.5 { .Transient } else { .Both }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tsp_recalc(mut e: TransientSplit) {
+    let sens = peq_san_f32(e.spec.sensitivity, 0.5, 0.0, 1.0)
+    let focus = peq_san_f32(e.spec.focus_ms, 12.0, 2.0, 60.0)
+    e.a_f_att = e.rate.smooth_alpha(0.15, 1)
+    e.a_f_rel = e.rate.smooth_alpha(focus, 1)
+    e.a_s_att = e.rate.smooth_alpha(clamp_f32(focus * 2.2, 6.0, 140.0), 1)
+    e.a_s_rel = e.rate.smooth_alpha(clamp_f32(focus * 8.0, 40.0, 450.0), 1)
+    e.a_w_att = e.rate.smooth_alpha(0.2, 1)
+    e.a_w_rel = e.rate.smooth_alpha(clamp_f32(focus * 0.6, 1.5, 40.0), 1)
+    e.thr = 0.24 - 0.14 * sens
+    e.scale = 1.6 + 3.4 * sens
+
+    let tg = peq_san_f32(e.spec.trans_gain_db, 0.0, -24.0, 18.0)
+    let bg = peq_san_f32(e.spec.body_gain_db, 0.0, -24.0, 18.0)
+    e.t_gain = if tg == 0.0 { 1.0 } else { db_to_lin(tg).to_f64() }
+    e.b_gain = if bg == 0.0 { 1.0 } else { db_to_lin(bg).to_f64() }
+
+    let tw = peq_san_f32(e.spec.trans_width, 1.0, 0.0, 2.0)
+    let bw = peq_san_f32(e.spec.body_width, 1.0, 0.0, 2.0)
+    e.t_width = tw.to_f64()
+    e.b_width = bw.to_f64()
+    e.t_has_w = (tw - 1.0).abs() > 1.0e-5
+    e.b_has_w = (bw - 1.0).abs() > 1.0e-5
+
+    let tt = peq_san_f32(e.spec.trans_tilt_db, 0.0, -12.0, 12.0)
+    let bt = peq_san_f32(e.spec.body_tilt_db, 0.0, -12.0, 12.0)
+    e.t_has_tilt = tt.abs() > 1.0e-4
+    e.b_has_tilt = bt.abs() > 1.0e-4
+    if e.t_has_tilt {
+        let c = RateBiquad64.high_shelf1(e.rate, TSP_PIVOT_HZ, tt)
+        e.t_tilt_l.set_coeffs(c)
+        e.t_tilt_r.set_coeffs(c)
+        e.t_tilt_trim = db_to_lin(-0.5 * tt).to_f64()
+    } else {
+        e.t_tilt_trim = 1.0
+    }
+    if e.b_has_tilt {
+        let c = RateBiquad64.high_shelf1(e.rate, TSP_PIVOT_HZ, bt)
+        e.b_tilt_l.set_coeffs(c)
+        e.b_tilt_r.set_coeffs(c)
+        e.b_tilt_trim = db_to_lin(-0.5 * bt).to_f64()
+    } else {
+        e.b_tilt_trim = 1.0
+    }
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0).to_f64()
+}
+
+/// Creates a new [[TransientSplit]] instance; call `prepare` before processing.
+pub fn TransientSplit.new(spec: TransientSplitSpec) -> TransientSplit {
+    let id = RateBiquad64.identity()
+    let e = TransientSplit {
+        spec,
+        rate: SampleRate.studio(),
+        env_fast: 0.0, env_slow: 0.0, wt: 0.0,
+        a_f_att: 0.1, a_f_rel: 0.002,
+        a_s_att: 0.001, a_s_rel: 0.0002,
+        a_w_att: 0.1, a_w_rel: 0.003,
+        thr: 0.17, scale: 3.3,
+        t_gain: 1.0, b_gain: 1.0,
+        t_width: 1.0, b_width: 1.0,
+        t_has_tilt: false, b_has_tilt: false,
+        t_has_w: false, b_has_w: false,
+        t_tilt_l: id, t_tilt_r: id,
+        b_tilt_l: id, b_tilt_r: id,
+        t_tilt_trim: 1.0, b_tilt_trim: 1.0,
+        mix: 1.0,
+    }
+    tsp_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing state, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn TransientSplit.set_spec(mut e: TransientSplit, spec: TransientSplitSpec) {
+    e.spec = spec
+    tsp_recalc(mut e)
+}
+
+impl Module for TransientSplit {
+    fn prepare(mut e: TransientSplit, spec: StreamSpec) {
+        e.rate = spec.rate
+        tsp_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: TransientSplit, _seed: u64) {
+        e.env_fast = 0.0
+        e.env_slow = 0.0
+        e.wt = 0.0
+        e.t_tilt_l.reset(); e.t_tilt_r.reset()
+        e.b_tilt_l.reset(); e.b_tilt_r.reset()
+    }
+
+    fn describe(e: TransientSplit, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: e.spec.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "focus_ms", label: "Focus", lo: 2.0, hi: 60.0, nominal: e.spec.focus_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "trans_gain_db", label: "Trans Gain", lo: -24.0, hi: 18.0, nominal: e.spec.trans_gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "body_gain_db", label: "Body Gain", lo: -24.0, hi: 18.0, nominal: e.spec.body_gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "trans_tilt_db", label: "Trans Tilt", lo: -12.0, hi: 12.0, nominal: e.spec.trans_tilt_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "body_tilt_db", label: "Body Tilt", lo: -12.0, hi: 12.0, nominal: e.spec.body_tilt_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "trans_width", label: "Trans Width", lo: 0.0, hi: 2.0, nominal: e.spec.trans_width, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "body_width", label: "Body Width", lo: 0.0, hi: 2.0, nominal: e.spec.body_width, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "solo", label: "Solo", lo: 0.0, hi: 2.0, nominal: tsp_solo_to_f32(e.spec.solo), scale: .Choice, choices: "Both|Transient|Body", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: TransientSplit, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.sensitivity = v[0]; s.focus_ms = v[1]
+        s.trans_gain_db = v[2]; s.body_gain_db = v[3]
+        s.trans_tilt_db = v[4]; s.body_tilt_db = v[5]
+        s.trans_width = v[6]; s.body_width = v[7]
+        s.mix = v[8]; s.solo = tsp_f32_to_solo(v[9])
+        s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for TransientSplit {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: TransientSplit, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if e.spec.bypass {
+            for i in lo..hi {
+                if !std.f32.is_finite(io.l[i]) { io.l[i] = 0.0 }
+                if !std.f32.is_finite(io.r[i]) { io.r[i] = 0.0 }
+            }
+            return
+        }
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let solo = e.spec.solo
+
+        for i in lo..hi {
+            let xl_f = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr_f = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let al = xl_f.abs()
+            let ar = xr_f.abs()
+            let mag = if al > ar { al } else { ar }
+
+            let af = if mag > e.env_fast { e.a_f_att } else { e.a_f_rel }
+            let ef = e.env_fast + af * (mag - e.env_fast)
+            e.env_fast = denorm_guard(ef)
+
+            let as_ = if ef > e.env_slow { e.a_s_att } else { e.a_s_rel }
+            let es = e.env_slow + as_ * (ef - e.env_slow)
+            e.env_slow = denorm_guard(es)
+
+            let diff = if ef > es { ef - es } else { 0.0 }
+            let ratio = if ef > TSP_EPS { diff / (ef + TSP_EPS) } else { 0.0 }
+            let raw_w = clamp_f32((ratio - e.thr) * e.scale, 0.0, 1.0)
+            let aw = if raw_w > e.wt { e.a_w_att } else { e.a_w_rel }
+            let wt = e.wt + aw * (raw_w - e.wt)
+            e.wt = if wt < 1.0e-9 { 0.0 } else { wt }
+
+            let xl = xl_f.to_f64()
+            let xr = xr_f.to_f64()
+            let w64 = e.wt.to_f64()
+            let tl = xl * w64
+            let tr = xr * w64
+            let bl = xl - tl
+            let br = xr - tr
+
+            if e.t_has_tilt {
+                tl = e.t_tilt_l.step_f64(tl) * e.t_tilt_trim
+                tr = e.t_tilt_r.step_f64(tr) * e.t_tilt_trim
+            }
+            if e.b_has_tilt {
+                bl = e.b_tilt_l.step_f64(bl) * e.b_tilt_trim
+                br = e.b_tilt_r.step_f64(br) * e.b_tilt_trim
+            }
+            if e.t_has_w {
+                let tm = 0.5 * (tl + tr)
+                let ts = 0.5 * (tl - tr) * e.t_width
+                tl = tm + ts; tr = tm - ts
+            }
+            if e.b_has_w {
+                let bm = 0.5 * (bl + br)
+                let bs = 0.5 * (bl - br) * e.b_width
+                bl = bm + bs; br = bm - bs
+            }
+            tl *= e.t_gain; tr *= e.t_gain
+            bl *= e.b_gain; br *= e.b_gain
+
+            let (wl, wr) = match solo {
+                .Both => (tl + bl, tr + br)
+                .Transient => (tl, tr)
+                .Body => (bl, br)
+            }
+            if mix <= 0.0 {
+                io.l[i] = tsp_flush(xl_f)
+                io.r[i] = tsp_flush(xr_f)
+            } else if mix >= 1.0 {
+                io.l[i] = tsp_flush(wl.to_f32())
+                io.r[i] = tsp_flush(wr.to_f32())
+            } else {
+                io.l[i] = tsp_flush((xl * dry_g + wl * mix).to_f32())
+                io.r[i] = tsp_flush((xr * dry_g + wr * mix).to_f32())
+            }
+        }
+        if hi == QUANTUM {
+            e.t_tilt_l.flush(); e.t_tilt_r.flush()
+            e.b_tilt_l.flush(); e.b_tilt_r.flush()
+        }
+    }
+
+    fn latency(_e: TransientSplit) -> u32 { 0u32 }
+    fn tail_s(_e: TransientSplit) -> f32 { 0.005 }
+}

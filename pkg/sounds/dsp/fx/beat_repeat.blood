@@ -1,0 +1,478 @@
+/// Real-time zero-allocation tempo-synced or free-running live-buffer rhythmic
+/// stutter repeater (`BeatRepeat`, `BeatRepeatSpec`, `RepeatGrid`). Captures
+/// incoming stereo audio into a rolling ring buffer, latches a slice on manual
+/// `trigger` or probabilistic `chance` at grid boundaries, and replays it with
+/// per-repeat pitch stepping, reverse probability, decay, gate, lowpass filter,
+/// and raised-cosine de-click fades (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const BRP_MAX_S: f64 = 2.05
+priv const BRP_FADE_MS: f32 = 3.0
+priv const BRP_MIN_SLICE: u64 = 64
+
+/// Tempo-synced slice division for [[BeatRepeat]].
+@derive(Copy, Eq, Show)
+pub enum RepeatGrid {
+    /// 1 beat (quarter note).
+    Quarter,
+    /// 1/2 beat (eighth note).
+    Eighth,
+    /// 1/4 beat (sixteenth note).
+    Sixteenth,
+    /// 1/8 beat (thirty-second note).
+    ThirtySecond,
+    /// 1/3 beat (eighth-note triplet).
+    Triplet8,
+    /// 1/6 beat (sixteenth-note triplet).
+    Triplet16,
+}
+
+/// Configuration for [[BeatRepeat]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BeatRepeatSpec {
+    /// Free-running repeat rate in Hz when `sync == false` (`0.5..=32.0`).
+    pub rate_hz: f32 = 8.0
+    /// Probability of starting a repeat burst on each grid boundary (`0..=1`).
+    pub chance: f32 = 0.0
+    /// Pitch shift added per successive repeat in semitones (`-6..=6`).
+    pub pitch_step_st: f32 = 0.0
+    /// Active duty cycle of each repeated slice (`0.1..=1.0`).
+    pub gate: f32 = 0.9
+    /// Probability that each individual repeat plays backward (`0..=1`).
+    pub reverse_prob: f32 = 0.0
+    /// Gain change per successive repeat in dB (`-12..=0`).
+    pub decay_db: f32 = -1.0
+    /// Lowpass cutoff on repeated slices in Hz (`400..=18000`).
+    pub filter_hz: f32 = 18000.0
+    /// Dry/wet mix while repeating in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Tempo-synced grid division (used when `sync == true`).
+    pub grid: RepeatGrid = .Sixteenth
+    /// Number of repeats per burst (`1..=16`).
+    pub repeats: u8 = 4u8
+    /// When true, locks slice length to `ctx.bpm` and `grid`; else uses `rate_hz`.
+    pub sync: bool = true
+    /// Manual/automated repeat latch; repeats the captured slice while true.
+    pub trigger: bool = false
+    /// When true, outputs the dry signal unchanged with zero latency.
+    pub bypass: bool = false
+}
+
+/// Crisp sixteenth-note probabilistic stutter preset.
+pub fn BeatRepeatSpec.sixteenth_stutter() -> BeatRepeatSpec {
+    BeatRepeatSpec {
+        grid: .Sixteenth, repeats: 4u8, chance: 0.35, gate: 0.85,
+        decay_db: -1.5, filter_hz: 12000.0, mix: 1.0,
+    }
+}
+
+/// Descending-pitch repeat fill preset.
+pub fn BeatRepeatSpec.pitch_drop() -> BeatRepeatSpec {
+    BeatRepeatSpec {
+        grid: .Sixteenth, repeats: 6u8, chance: 0.4, pitch_step_st: -1.5,
+        gate: 0.9, decay_db: -1.2, filter_hz: 9000.0, mix: 1.0,
+    }
+}
+
+/// Backward-sliced rhythmic fill preset.
+pub fn BeatRepeatSpec.reverse_fill() -> BeatRepeatSpec {
+    BeatRepeatSpec {
+        grid: .Eighth, repeats: 4u8, chance: 0.4, reverse_prob: 0.75,
+        gate: 0.92, decay_db: -1.0, filter_hz: 11000.0, mix: 1.0,
+    }
+}
+
+/// Instant manual-latch thirty-second roll preset (`trigger: true`).
+pub fn BeatRepeatSpec.manual_roll() -> BeatRepeatSpec {
+    BeatRepeatSpec {
+        grid: .ThirtySecond, repeats: 8u8, chance: 0.0, trigger: true,
+        gate: 0.95, decay_db: 0.0, filter_hz: 18000.0, mix: 1.0,
+    }
+}
+
+/// Live-buffer rhythmic stutter repeater (`Module` + `Effect`).
+pub struct BeatRepeat {
+    priv spec: BeatRepeatSpec
+    priv rate: SampleRate
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv mask: u64
+    priv max_slice: u64
+    priv head: u64
+    priv filled: u64
+    priv grid_pos: u64
+    priv active: bool
+    priv latched_by_trig: bool
+    priv slice_start: u64
+    priv slice_len: u64
+    priv rep_idx: u64
+    priv rep_total: u64
+    priv rep_pos: u64
+    priv read_ph: f64
+    priv rep_ratio: f64
+    priv rep_gain: f32
+    priv rep_rev: bool
+    priv xfade: f32
+    priv xfade_step: f32
+    priv fade_samp: u64
+    priv lp_l: RateSvf
+    priv lp_r: RateSvf
+    priv use_lp: bool
+    priv rate_hz: f32
+    priv chance: f32
+    priv pitch_step: f32
+    priv gate: f32
+    priv rev_prob: f32
+    priv decay_db: f32
+    priv mix: f32
+    priv rng: u64
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn brp_grid_beats(g: RepeatGrid) -> f64 {
+    match g {
+        .Quarter => 1.0
+        .Eighth => 0.5
+        .Sixteenth => 0.25
+        .ThirtySecond => 0.125
+        .Triplet8 => 1.0 / 3.0
+        .Triplet16 => 1.0 / 6.0
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn brp_grid_to_f32(g: RepeatGrid) -> f32 {
+    match g {
+        .Quarter => 0.0
+        .Eighth => 1.0
+        .Sixteenth => 2.0
+        .ThirtySecond => 3.0
+        .Triplet8 => 4.0
+        .Triplet16 => 5.0
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn brp_f32_to_grid(v: f32) -> RepeatGrid {
+    if v >= 4.5 { .Triplet16 }
+    else if v >= 3.5 { .Triplet8 }
+    else if v >= 2.5 { .ThirtySecond }
+    else if v >= 1.5 { .Sixteenth }
+    else if v >= 0.5 { .Eighth }
+    else { .Quarter }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn brp_flush(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0 } else { denorm_guard(x) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn brp_slice_frames(e: BeatRepeat, bpm: f32) -> u64 {
+    let sec = if e.spec.sync {
+        let b = peq_san_f32(bpm, 120.0, 30.0, 300.0).to_f64()
+        (60.0 / b) * brp_grid_beats(e.spec.grid)
+    } else {
+        1.0 / e.rate_hz.to_f64()
+    }
+    let raw = e.rate.frames(sec)
+    std.num.max(BRP_MIN_SLICE, std.num.min(raw, e.max_slice))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn brp_setup_rep(mut e: BeatRepeat) {
+    let k = e.rep_idx.to_f32()
+    let st = clamp_f32(e.pitch_step * k, -24.0, 24.0)
+    e.rep_ratio = if st == 0.0 { 1.0 } else { clamp_f32(fast_exp2(st / 12.0), 0.25, 4.0).to_f64() }
+    let db = e.decay_db * k
+    e.rep_gain = if db == 0.0 { 1.0 } else { db_to_lin(db) }
+    e.rep_rev = if e.rev_prob <= 0.0 {
+        false
+    } else if e.rev_prob >= 1.0 {
+        true
+    } else {
+        rng_u01(mut e.rng) < e.rev_prob
+    }
+    e.rep_pos = 0
+    e.read_ph = 0.0
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn brp_start(mut e: BeatRepeat, slen: u64, by_trig: bool) {
+    e.active = true
+    e.latched_by_trig = by_trig
+    e.slice_len = slen
+    e.slice_start = (e.head - slen) & e.mask
+    e.rep_idx = 0
+    e.rep_total = std.num.max(1, std.num.min(e.spec.repeats.to_u64(), 16))
+    brp_setup_rep(mut e)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn brp_read_slice(buf: [f32], mask: u64, start: u64, slen: u64, pos: f64) -> f32 {
+    let lf = slen.to_f64()
+    let p = pos - lf * std.f64.floor(pos / lf)
+    let i0 = p.to_u64() % slen
+    let i1 = (i0 + 1) % slen
+    let f = (p - std.f64.floor(p)).to_f32()
+    let y0 = buf[(start + i0) & mask]
+    let y1 = buf[(start + i1) & mask]
+    y0 + f * (y1 - y0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn brp_recalc(mut e: BeatRepeat) {
+    e.rate_hz = peq_san_f32(e.spec.rate_hz, 8.0, 0.5, 32.0)
+    e.chance = peq_san_f32(e.spec.chance, 0.0, 0.0, 1.0)
+    e.pitch_step = peq_san_f32(e.spec.pitch_step_st, 0.0, -6.0, 6.0)
+    e.gate = peq_san_f32(e.spec.gate, 0.9, 0.1, 1.0)
+    e.rev_prob = peq_san_f32(e.spec.reverse_prob, 0.0, 0.0, 1.0)
+    e.decay_db = peq_san_f32(e.spec.decay_db, -1.0, -12.0, 0.0)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+    let nyq = e.rate.hz_f32() * 0.44
+    let fc = peq_san_f32(e.spec.filter_hz, 18000.0, 400.0, 18000.0)
+    e.use_lp = fc < 17900.0
+    if e.use_lp {
+        let fcc = std.f32.min(fc, nyq)
+        e.lp_l.set(e.rate, fcc, 0.70710678)
+        e.lp_r.set(e.rate, fcc, 0.70710678)
+    }
+    e.fade_samp = std.num.max(8, e.rate.frames_ms(BRP_FADE_MS))
+    e.xfade_step = 1.0 / e.fade_samp.to_f32()
+}
+
+/// Creates a new [[BeatRepeat]] instance; call `prepare` before processing.
+pub fn BeatRepeat.new(spec: BeatRepeatSpec) -> BeatRepeat {
+    let e = BeatRepeat {
+        spec,
+        rate: SampleRate.studio(),
+        buf_l: [], buf_r: [],
+        mask: 0, max_slice: 48000,
+        head: 0, filled: 0, grid_pos: 0,
+        active: false, latched_by_trig: false,
+        slice_start: 0, slice_len: 12000,
+        rep_idx: 0, rep_total: 4, rep_pos: 0,
+        read_ph: 0.0, rep_ratio: 1.0, rep_gain: 1.0, rep_rev: false,
+        xfade: 0.0, xfade_step: 0.01, fade_samp: 144,
+        lp_l: RateSvf.new(), lp_r: RateSvf.new(), use_lp: false,
+        rate_hz: 8.0, chance: 0.0, pitch_step: 0.0, gate: 0.9,
+        rev_prob: 0.0, decay_db: -1.0, mix: 1.0,
+        rng: 0x51A7_C3E9_1234_5678u64,
+        ready: false,
+    }
+    brp_recalc(mut e)
+    e
+}
+
+/// Updates parameters live without reallocating, clearing buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn BeatRepeat.set_spec(mut e: BeatRepeat, spec: BeatRepeatSpec) {
+    e.spec = spec
+    brp_recalc(mut e)
+}
+
+impl Module for BeatRepeat {
+    fn prepare(mut e: BeatRepeat, spec: StreamSpec) {
+        e.rate = spec.rate
+        let need = std.num.max(256, spec.rate.frames(BRP_MAX_S))
+        let cap: u64 = 256
+        while cap < need { cap = cap << 1 }
+        e.buf_l = Vec.filled(cap, 0.0)
+        e.buf_r = Vec.filled(cap, 0.0)
+        e.mask = cap - 1
+        e.max_slice = cap - 8
+        e.ready = true
+        brp_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: BeatRepeat, seed: u64) {
+        for v in mut e.buf_l { v = 0.0 }
+        for v in mut e.buf_r { v = 0.0 }
+        e.head = 0
+        e.filled = 0
+        e.grid_pos = 0
+        e.active = false
+        e.latched_by_trig = false
+        e.slice_start = 0
+        e.slice_len = BRP_MIN_SLICE
+        e.rep_idx = 0
+        e.rep_pos = 0
+        e.read_ph = 0.0
+        e.rep_ratio = 1.0
+        e.rep_gain = 1.0
+        e.rep_rev = false
+        e.xfade = 0.0
+        e.lp_l.reset(); e.lp_r.reset()
+        e.rng = seed ^ 0x51A7_C3E9_1234_5678u64
+    }
+
+    fn describe(e: BeatRepeat, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "rate_hz", label: "Rate", lo: 0.5, hi: 32.0, nominal: e.spec.rate_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "chance", label: "Chance", lo: 0.0, hi: 1.0, nominal: e.spec.chance, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "pitch_step_st", label: "Pitch Step", lo: -6.0, hi: 6.0, nominal: e.spec.pitch_step_st, unit: .Semitones, role: .Mix })
+        rows.push(ParamDesc { key: "gate", label: "Gate", lo: 0.1, hi: 1.0, nominal: e.spec.gate, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "reverse_prob", label: "Reverse", lo: 0.0, hi: 1.0, nominal: e.spec.reverse_prob, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "decay_db", label: "Decay", lo: -12.0, hi: 0.0, nominal: e.spec.decay_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "filter_hz", label: "Filter", lo: 400.0, hi: 18000.0, nominal: e.spec.filter_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "grid", label: "Grid", lo: 0.0, hi: 5.0, nominal: brp_grid_to_f32(e.spec.grid), scale: .Choice, choices: "1/4|1/8|1/16|1/32|1/8T|1/16T", role: .Mix })
+        rows.push(ParamDesc { key: "repeats", label: "Repeats", lo: 1.0, hi: 16.0, nominal: e.spec.repeats.to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "sync", label: "Sync", lo: 0.0, hi: 1.0, nominal: if e.spec.sync { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "trigger", label: "Trigger", lo: 0.0, hi: 1.0, nominal: if e.spec.trigger { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: BeatRepeat, v: [f32]) {
+        if v.len() < 13 { return }
+        let s = e.spec
+        s.rate_hz = v[0]; s.chance = v[1]; s.pitch_step_st = v[2]
+        s.gate = v[3]; s.reverse_prob = v[4]; s.decay_db = v[5]
+        s.filter_hz = v[6]; s.mix = v[7]
+        s.grid = brp_f32_to_grid(v[8])
+        s.repeats = (peq_san_f32(v[9], 4.0, 1.0, 16.0) + 0.5).to_u8()
+        s.sync = v[10] >= 0.5; s.trigger = v[11] >= 0.5; s.bypass = v[12] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for BeatRepeat {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: BeatRepeat, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if e.spec.bypass {
+            for i in lo..hi {
+                if !std.f32.is_finite(io.l[i]) { io.l[i] = 0.0 }
+                if !std.f32.is_finite(io.r[i]) { io.r[i] = 0.0 }
+            }
+            return
+        }
+        let cur_slen = brp_slice_frames(e, ctx.bpm)
+        let mask = e.mask
+        let trig = e.spec.trigger
+        let chance = e.chance
+        let mix = e.mix
+        let xstep = e.xfade_step
+        let use_lp = e.use_lp
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+
+            if !e.active {
+                e.buf_l[e.head] = xl
+                e.buf_r[e.head] = xr
+                e.head = (e.head + 1) & mask
+                if e.filled < e.max_slice { e.filled += 1 }
+                e.grid_pos += 1
+
+                if trig && e.filled >= cur_slen {
+                    brp_start(mut e, cur_slen, true)
+                } else if e.grid_pos >= cur_slen {
+                    e.grid_pos = 0
+                    if chance > 0.0 && e.filled >= cur_slen && rng_u01(mut e.rng) < chance {
+                        brp_start(mut e, cur_slen, false)
+                    }
+                }
+            }
+
+            let wl: f32 = xl
+            let wr: f32 = xr
+            let want_wet = e.active && !(e.latched_by_trig && !trig)
+
+            if e.active {
+                let slen = e.slice_len
+                let gate_len = std.num.max(16, (slen.to_f32() * e.gate).to_u64())
+                let fade = std.num.max(4, std.num.min(e.fade_samp, gate_len / 4))
+                let rp = e.rep_pos
+                let env: f32 = if rp >= gate_len {
+                    0.0
+                } else if rp < fade {
+                    let u = rp.to_f32() / fade.to_f32()
+                    u * u * (3.0 - 2.0 * u)
+                } else if rp + fade > gate_len {
+                    let u = (gate_len - rp).to_f32() / fade.to_f32()
+                    u * u * (3.0 - 2.0 * u)
+                } else {
+                    1.0
+                }
+
+                let pos = if e.rep_rev { (slen.to_f64() - 1.0) - e.read_ph } else { e.read_ph }
+                let sl = brp_read_slice(e.buf_l.view_of(), mask, e.slice_start, slen, pos)
+                let sr = brp_read_slice(e.buf_r.view_of(), mask, e.slice_start, slen, pos)
+                let g = env * e.rep_gain
+                wl = sl * g
+                wr = sr * g
+                if use_lp {
+                    wl = e.lp_l.step_lp(wl)
+                    wr = e.lp_r.step_lp(wr)
+                }
+
+                e.read_ph += e.rep_ratio
+                let lf = slen.to_f64()
+                if e.read_ph >= lf { e.read_ph -= lf * std.f64.floor(e.read_ph / lf) }
+                e.rep_pos += 1
+                if e.rep_pos >= slen {
+                    e.rep_idx += 1
+                    if e.latched_by_trig && trig {
+                        if e.rep_idx >= e.rep_total { e.rep_idx = 0 }
+                        brp_setup_rep(mut e)
+                    } else if !e.latched_by_trig && e.rep_idx < e.rep_total {
+                        brp_setup_rep(mut e)
+                    } else if e.xfade <= 0.001 {
+                        e.active = false
+                        e.latched_by_trig = false
+                        e.grid_pos = 0
+                    } else {
+                        // Hold last silent tail until crossfade completes.
+                        e.latched_by_trig = true
+                        e.rep_idx = 0
+                        brp_setup_rep(mut e)
+                    }
+                }
+            }
+
+            if want_wet {
+                e.xfade = std.f32.min(1.0, e.xfade + xstep)
+            } else if e.xfade > 0.0 {
+                e.xfade = std.f32.max(0.0, e.xfade - xstep)
+                if e.xfade == 0.0 && e.active {
+                    e.active = false
+                    e.latched_by_trig = false
+                    e.grid_pos = 0
+                }
+            }
+
+            let amt = e.xfade * mix
+            if amt <= 0.0 {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else if amt >= 1.0 {
+                io.l[i] = brp_flush(wl)
+                io.r[i] = brp_flush(wr)
+            } else {
+                io.l[i] = brp_flush(xl + amt * (wl - xl))
+                io.r[i] = brp_flush(xr + amt * (wr - xr))
+            }
+        }
+        if hi == QUANTUM {
+            e.lp_l.flush()
+            e.lp_r.flush()
+        }
+    }
+
+    fn latency(_e: BeatRepeat) -> u32 { 0u32 }
+    fn tail_s(_e: BeatRepeat) -> f32 { 0.0 }
+}
