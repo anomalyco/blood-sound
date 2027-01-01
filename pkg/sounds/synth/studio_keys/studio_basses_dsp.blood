@@ -1,0 +1,593 @@
+/// Shared zero-allocation, rate-aware DSP primitives for the four studio basses and specialty
+/// keyboards in `pkg/sounds/synth/studio_keys/`: linear control ramps, SIMD 4-mode body resonators
+/// (plain `a * b + c`, denormal-biased), compact stereo room finishing, and a phase-delay-tuned
+/// stiff-string digital waveguide with dual-pickup comb sampling and nonlinear board contact.
+namespace sounds
+
+priv const SKB_DENORM: f32 = 1.0e-18
+priv const SKB_MIN_HZ: f32 = 20.0
+priv const SKB_MAX_HZ: f32 = 4000.0
+
+/// Sanitizes a potentially non-finite float into `[lo, hi]`, falling back to `def` on NaN/Inf.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_fin(x: f32, lo: f32, hi: f32, def: f32) -> f32 {
+    if !std.f32.is_finite(x) { def } else { clamp_f32(x, lo, hi) }
+}
+
+/// Converts a semitone offset to a pitch ratio using `fast_exp` (zero `libm`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_semi_ratio(semi: f32) -> f32 {
+    fast_exp(clamp_f32(semi, -48.0, 48.0) * 0.057762265)
+}
+
+/// Converts a cent offset to a pitch ratio using `fast_exp` (zero `libm`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_cents_ratio(cents: f32) -> f32 {
+    fast_exp(clamp_f32(cents, -2400.0, 2400.0) * 0.00057762265)
+}
+
+/// Per-sample exponential decay multiplier for time constant `tau_s` (seconds).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_tau_coef(sr: f32, tau_s: f32) -> f32 {
+    if !(tau_s > 1.0e-6) || !std.f32.is_finite(tau_s) { return 0.0 }
+    fast_exp(-1.0 / (tau_s * sr))
+}
+
+/// Gentle C1-continuous output soft-limiter keeping peaks safely below `0.98`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_soft_limit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0 }
+    let ax = x.abs()
+    if ax <= 0.72 { return x }
+    let s = if x < 0.0 { -1.0 } else { 1.0 }
+    s * (0.72 + 0.25 * tanh7((ax - 0.72) * 4.0))
+}
+
+/// Per-sample linear ramp for zipper-free, sub-block bit-identical `Touch` and `Bend` lanes.
+@derive(Copy)
+priv struct SkbRamp {
+    cur: f32 = 0.0
+    tgt: f32 = 0.0
+    step: f32 = 0.0
+    left: u32 = 0u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_ramp_snap(mut r: SkbRamp, v: f32) {
+    let c = if std.f32.is_finite(v) { v } else { 0.0 }
+    r.cur = c
+    r.tgt = c
+    r.step = 0.0
+    r.left = 0u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_ramp_set(mut r: SkbRamp, to: f32, over_ms: f32, sr: f32) {
+    let c = if std.f32.is_finite(to) { to } else { r.tgt }
+    if !(over_ms > 0.05) || !std.f32.is_finite(over_ms) {
+        skb_ramp_snap(mut r, c)
+        return
+    }
+    let nf = clamp_f32(over_ms * 0.001 * sr, 1.0, 480000.0)
+    let n = nf.to_u32()
+    if n <= 1u32 {
+        skb_ramp_snap(mut r, c)
+        return
+    }
+    r.tgt = c
+    r.step = (c - r.cur) / n.to_f32()
+    r.left = n
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_ramp_tick(mut r: SkbRamp) -> f32 {
+    if r.left > 0u32 {
+        r.left -= 1u32
+        if r.left == 0u32 {
+            r.cur = r.tgt
+            r.step = 0.0
+        } else {
+            r.cur += r.step
+        }
+    }
+    r.cur
+}
+
+/// 4-wide SIMD parallel bandpass body-mode bank (coupled-form resonator, plain `a * b + c`).
+/// Stereo weights allow subtle, mono-safe acoustic radiation spread across L and R.
+priv struct SkbMode4 {
+    c: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    s: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    gl: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    gr: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    x: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    y: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_mode4_set(
+    mut m: SkbMode4,
+    rate: SampleRate,
+    hz: [f32; 4],
+    q: [f32; 4],
+    gain: [f32; 4],
+    pan: [f32; 4],
+) {
+    let sr = rate.hz()
+    let ca: [f32; 4] = [0.0; 4]
+    let sa: [f32; 4] = [0.0; 4]
+    let gla: [f32; 4] = [0.0; 4]
+    let gra: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let f = hz[i].to_f64()
+        if f > 15.0 && f < 0.45 * sr {
+            let qv = clamp_f64(q[i].to_f64(), 0.5, 120.0)
+            let bw = f / qv
+            let rad = std.f64.exp(-std.f64.PI * bw / sr)
+            let w = std.f64.TAU * f / sr
+            let (sn, cs) = std.f64.sin_cos(w)
+            ca[i] = (rad * cs).to_f32()
+            sa[i] = (rad * sn).to_f32()
+            // Normalize peak resonance gain of the impulse-invariant coupled-form mode.
+            let norm = ((1.0 - rad) * gain[i].to_f64()).to_f32()
+            let p = clamp_f32(pan[i], -0.8, 0.8)
+            gla[i] = norm * (1.0 - 0.55 * p)
+            gra[i] = norm * (1.0 + 0.55 * p)
+        }
+    }
+    m.c = std.simd.f32x4.from_array(ca)
+    m.s = std.simd.f32x4.from_array(sa)
+    m.gl = std.simd.f32x4.from_array(gla)
+    m.gr = std.simd.f32x4.from_array(gra)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_mode4_reset(mut m: SkbMode4) {
+    m.x = std.simd.f32x4.splat(0.0)
+    m.y = std.simd.f32x4.splat(0.0)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_mode4_step(mut m: SkbMode4, inp: f32) -> (f32, f32) {
+    let iv = std.simd.f32x4.splat(inp)
+    let nx = m.c * m.x - m.s * m.y + iv
+    let ny = m.s * m.x + m.c * m.y
+    m.x = nx
+    m.y = ny
+    let ol = ny * m.gl
+    let or_ = ny * m.gr
+    (std.simd.f32x4.reduce_add(ol), std.simd.f32x4.reduce_add(or_))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_mode4_flush(mut m: SkbMode4) {
+    let bias = std.simd.f32x4.splat(SKB_DENORM)
+    let z = std.simd.f32x4.splat(0.0)
+    m.x = std.simd.f32x4.select(std.simd.f32x4.abs(m.x) > bias, m.x, z)
+    m.y = std.simd.f32x4.select(std.simd.f32x4.abs(m.y) > bias, m.y, z)
+}
+
+/// 4-wide SIMD damped-phasor partial pack for modal keyboards (plain `a * b + c`).
+/// Stores base angular frequency ratio & decay so pitch bends update `(c, s)` cleanly at `lo == 0`.
+priv struct SkbPartial4 {
+    c: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    s: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    x: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    y: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    hz: [f32; 4] = [0.0; 4]
+    rad: [f32; 4] = [0.0; 4]
+    rel_rad: [f32; 4] = [0.0; 4]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_partial4_zero(mut p: SkbPartial4) {
+    let z = std.simd.f32x4.splat(0.0)
+    p.c = z; p.s = z; p.x = z; p.y = z
+    p.hz = [0.0; 4]; p.rad = [0.0; 4]; p.rel_rad = [0.0; 4]
+}
+
+/// Updates `(c, s)` rotation coefficients for a pitch `ratio` and release damping flag.
+@budget(max_heap_allocs: 0)
+priv fn skb_partial4_retune(mut p: SkbPartial4, inv_sr: f64, nyq_hz: f32, ratio: f32, releasing: bool) {
+    let ca: [f32; 4] = [0.0; 4]
+    let sa: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let f = p.hz[i] * ratio
+        if f > 8.0 && f < nyq_hz {
+            let r = if releasing { p.rel_rad[i] } else { p.rad[i] }
+            let w = std.f64.TAU * f.to_f64() * inv_sr
+            let (sn, cs) = std.f64.sin_cos(w)
+            ca[i] = (cs * r.to_f64()).to_f32()
+            sa[i] = (sn * r.to_f64()).to_f32()
+        }
+    }
+    p.c = std.simd.f32x4.from_array(ca)
+    p.s = std.simd.f32x4.from_array(sa)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_partial4_step(mut p: SkbPartial4) -> f32 {
+    let nx = p.c * p.x - p.s * p.y
+    let ny = p.s * p.x + p.c * p.y
+    p.x = nx
+    p.y = ny
+    std.simd.f32x4.reduce_add(ny)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_partial4_energy_flush(mut p: SkbPartial4) -> f32 {
+    let bias = std.simd.f32x4.splat(SKB_DENORM)
+    let z = std.simd.f32x4.splat(0.0)
+    p.x = std.simd.f32x4.select(std.simd.f32x4.abs(p.x) > bias, p.x, z)
+    p.y = std.simd.f32x4.select(std.simd.f32x4.abs(p.y) > bias, p.y, z)
+    let e = p.x * p.x + p.y * p.y
+    std.simd.f32x4.reduce_add(e)
+}
+
+/// Compact zero-alloc stereo room & mono-safe output stage reusing [[FdnReverb]].
+/// Always pre-allocates in `prepare` so live `set_spec` can adjust `mix` from `0` without allocating.
+priv struct SkbRoom {
+    rev: FdnReverb = FdnReverb.from_room(RoomSpec { t60_s: 0.75, predelay_ms: 8.0, damp: 0.55, size: 0.62, width: 0.75, hp_hz: 130.0 })
+    ready: bool = false
+    mix: f32 = 0.0
+    side_hp: RatePole = RatePole.new()
+    dc_l: RateDc = RateDc.new()
+    dc_r: RateDc = RateDc.new()
+    scratch: StereoBlock = StereoBlock {}
+    key_blk: StereoBlock = StereoBlock {}
+    meter: Meter = Meter {}
+}
+
+priv fn skb_room_prepare(mut rm: SkbRoom, spec: StreamSpec, rspec: RoomSpec, mix: f32, side_hp_hz: f32, dc_hz: f32) {
+    rm.rev.set_room(rspec)
+    rm.rev.prepare(spec)
+    rm.ready = true
+    rm.mix = clamp_f32(mix, 0.0, 0.65)
+    rm.side_hp.set_lp(spec.rate, clamp_f32(side_hp_hz, 40.0, 350.0))
+    rm.dc_l.prepare(spec.rate, clamp_f32(dc_hz, 5.0, 30.0))
+    rm.dc_r.prepare(spec.rate, clamp_f32(dc_hz, 5.0, 30.0))
+}
+
+priv fn skb_room_reset(mut rm: SkbRoom, seed: u64) {
+    if rm.ready { rm.rev.reset(seed) }
+    rm.side_hp.reset()
+    rm.dc_l.reset()
+    rm.dc_r.reset()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_room_set(mut rm: SkbRoom, rspec: RoomSpec, mix: f32) {
+    rm.rev.set_room(rspec)
+    rm.mix = clamp_f32(mix, 0.0, 0.65)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_room_process(mut rm: SkbRoom, ctx: ProcessContext, mut out: StereoBlock, dry: bool, gain: f32) {
+    let lo = ctx.lo
+    let hi = ctx.hi
+    let m = if dry { 0.0 } else { rm.mix }
+    if rm.ready && m > 1.0e-4 {
+        for i in lo..hi {
+            rm.scratch.l[i] = out.l[i]
+            rm.scratch.r[i] = out.r[i]
+        }
+        rm.rev.process(ctx, rm.key_blk, mut rm.scratch, mut rm.meter)
+        let dg = 1.0 - 0.14 * m
+        let wg = m * 0.68
+        for i in lo..hi {
+            out.l[i] = out.l[i] * dg + rm.scratch.l[i] * wg
+            out.r[i] = out.r[i] * dg + rm.scratch.r[i] * wg
+        }
+    }
+    for i in lo..hi {
+        let yl = rm.dc_l.step(out.l[i] * gain)
+        let yr = rm.dc_r.step(out.r[i] * gain)
+        let mid = 0.5 * (yl + yr)
+        let side = rm.side_hp.step_hp(0.5 * (yl - yr))
+        out.l[i] = skb_soft_limit(mid + side)
+        out.r[i] = skb_soft_limit(mid - side)
+    }
+    if hi == QUANTUM {
+        rm.dc_l.flush()
+        rm.dc_r.flush()
+        rm.side_hp.flush()
+    }
+}
+
+/// Exact phase delay (in samples) of one-pole LP `y[n] = (1 - p) x[n] + p y[n - 1]` at `omega`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_pole_phase_delay(p: f32, omega: f64) -> f64 {
+    let pf = clamp_f64(p.to_f64(), 0.0, 0.9999)
+    if !(omega > 1.0e-9) { return pf / (1.0 - pf + 1.0e-12) }
+    let (sn, cs) = std.f64.sin_cos(omega)
+    std.f64.atan2(pf * sn, 1.0 - pf * cs) / omega
+}
+
+/// Tuning parameters passed to `skb_wg_tune` (32 bytes, `Copy`).
+@derive(Copy)
+priv struct SkbWgTune {
+    hz: f32 = 82.4
+    t60_s: f32 = 4.5
+    lp_hz: f32 = 4200.0
+    disp_a: f32 = 0.0
+    pos_neck: f32 = 0.24
+    pos_bridge: f32 = 0.085
+    aperture: f32 = 0.018
+    mute: f32 = 0.0
+}
+
+/// Single phase-delay-compensated stiff-string digital waveguide with 2 first-order dispersion
+/// allpasses, frequency-dependent one-pole damping, and dual-pickup standing-wave comb taps.
+priv struct SkbWg {
+    dl: RateDelay = RateDelay.new()
+    ap1: RateAllpass1 = RateAllpass1.new(0.0)
+    ap2: RateAllpass1 = RateAllpass1.new(0.0)
+    lp_z: f32 = 0.0
+    lp_p: f32 = 0.2
+    loop_g: f32 = 0.998
+    delay_s: f64 = 400.0
+    period_s: f64 = 400.0
+    tap_n: f32 = 96.0
+    tap_b: f32 = 34.0
+    tap_ap: f32 = 4.0
+    dc_z: f32 = 0.0
+    energy: f32 = 0.0
+}
+
+priv fn skb_wg_prepare(mut w: SkbWg, rate: SampleRate) {
+    // 0.06 s covers down to ~17 Hz (comfortably below B0 = 30.87 Hz with pitch bend).
+    w.dl.prepare(rate, 0.06)
+    skb_wg_reset(mut w)
+}
+
+priv fn skb_wg_reset(mut w: SkbWg) {
+    w.dl.reset()
+    w.ap1.reset()
+    w.ap2.reset()
+    w.lp_z = 0.0
+    w.dc_z = 0.0
+    w.energy = 0.0
+}
+
+/// Recomputes exact loop delay, damping gain, dispersion, and pickup tap offsets for `cfg`.
+@budget(max_heap_allocs: 0)
+priv fn skb_wg_tune(mut w: SkbWg, rate: SampleRate, cfg: SkbWgTune) {
+    let sr = rate.hz()
+    let f = clamp_f64(cfg.hz.to_f64(), SKB_MIN_HZ.to_f64(), std.num.min(SKB_MAX_HZ.to_f64(), 0.22 * sr))
+    let period = sr / f
+    let omega = std.f64.TAU * f / sr
+    let m = clamp_f32(cfg.mute, 0.0, 1.0)
+    let fc = clamp_f32(cfg.lp_hz * (1.0 - 0.78 * m), 160.0, 0.45 * sr.to_f32())
+    let p = rate.pole(fc)
+    let da = clamp_f32(cfg.disp_a, -0.78, 0.78)
+    w.ap1.set(da)
+    w.ap2.set(da)
+    w.lp_p = p
+
+    let pd_lp = skb_pole_phase_delay(p, omega)
+    let pd_ap = 2.0 * RateAllpass1.phase_delay(da, omega)
+    let max_d = if w.dl.cap() > 8 { (w.dl.cap() - 6).to_f64() } else { 8.0 }
+    // `read_lagrange3(d)` before `write` adds 1 sample of unit delay around the loop.
+    w.delay_s = clamp_f64(period - 1.0 - pd_lp - pd_ap, 2.0, max_d)
+    w.period_s = period
+
+    let t60 = clamp_f64((cfg.t60_s * (1.0 - 0.90 * m)).to_f64(), 0.035, 18.0)
+    let target_g = std.f64.exp(-6.907755278982137 / (t60 * f))
+    // Compensate slight one-pole LP attenuation at f0 so fundamental T60 stays faithful.
+    let pf = p.to_f64()
+    let (sn, cs) = std.f64.sin_cos(omega)
+    let den = std.f64.sqrt((1.0 - pf * cs) * (1.0 - pf * cs) + (pf * sn) * (pf * sn))
+    let lp_mag = (1.0 - pf) / (den + 1.0e-12)
+    let g = if lp_mag > 0.25 { target_g / lp_mag } else { target_g }
+    w.loop_g = clamp_f64(g, 0.0, 0.99985).to_f32()
+
+    let pf32 = w.delay_s.to_f32()
+    w.tap_n = clamp_f32(cfg.pos_neck * 0.95 * pf32, 1.0, pf32 - 2.0)
+    w.tap_b = clamp_f32(cfg.pos_bridge * 0.95 * pf32, 1.0, pf32 - 2.0)
+    w.tap_ap = clamp_f32(cfg.aperture * pf32, 0.0, 12.0)
+}
+
+/// Steps the waveguide one sample, returning `(neck_pu, bridge_pu, raw_loop)`.
+/// `buzz_amt` and `buzz_gap` apply a smooth one-sided fingerboard/fret soft-contact reflection.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_wg_step(mut w: SkbWg, exc: f32, buzz_amt: f32, buzz_gap: f32) -> (f32, f32, f32) {
+    let raw = w.dl.read_lagrange3(w.delay_s)
+    // One-pole loss filter + 2-stage dispersion allpass.
+    let lp = (1.0 - w.lp_p) * raw + w.lp_p * w.lp_z
+    w.lp_z = lp
+    let d1 = w.ap1.step(lp)
+    let d2 = w.ap2.step(d1)
+    let s = d2 * w.loop_g + exc
+
+    // Smooth one-sided fingerboard/fret barrier: bends negative excursions softly back,
+    // generating rich singing even/odd "mwah" harmonics or crisp slap fret-bounce without blowup.
+    let out_s = if buzz_amt > 1.0e-4 && s < -buzz_gap {
+        let over = -buzz_gap - s
+        let soft = over / (1.0 + over * (2.2 + 4.5 * buzz_amt))
+        let bounce = (over - soft) * (0.28 * buzz_amt)
+        -buzz_gap - soft + bounce
+    } else {
+        s
+    }
+    // Ultra-gentle mean bleed prevents asymmetric barrier from latching DC inside the loop.
+    w.dc_z = w.dc_z + 0.00008 * (out_s - w.dc_z)
+    let clean = clamp_f32(out_s - w.dc_z, -2.5, 2.5)
+    w.dl.write(clean)
+
+    // Standing-wave pickup comb: difference between bridge-end and pickup-offset taps,
+    // with optional aperture averaging for wider soapbar/humbucking coils.
+    let y0 = clean
+    let yn = y0 - 0.72 * w.dl.read_lin(w.tap_n)
+    let yb = y0 - 0.80 * w.dl.read_lin(w.tap_b)
+    let (pn, pb) = if w.tap_ap > 0.35 {
+        let yna = y0 - 0.72 * w.dl.read_lin(w.tap_n + w.tap_ap)
+        let yba = y0 - 0.80 * w.dl.read_lin(w.tap_b + w.tap_ap)
+        (0.5 * (yn + yna), 0.5 * (yb + yba))
+    } else {
+        (yn, yb)
+    }
+    let e = clean * clean
+    w.energy = w.energy * 0.9992 + e * 0.0008
+    (pn, pb, clean)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn skb_wg_flush(mut w: SkbWg) {
+    w.lp_z = if std.f32.is_finite(w.lp_z) { denorm_guard(w.lp_z) } else { 0.0 }
+    w.dc_z = if std.f32.is_finite(w.dc_z) { denorm_guard(w.dc_z) } else { 0.0 }
+    w.energy = if std.f32.is_finite(w.energy) { denorm_guard(w.energy) } else { 0.0 }
+    w.ap1.flush()
+    w.ap2.flush()
+}
+/// Selects one of the four studio bass physical models.
+@derive(Copy, Eq, Show)
+pub enum StudioBassKind {
+    Fretless
+    Slap
+    FiveString
+    Acoustic
+}
+
+/// Declarative, `Copy` configuration for [[StudioBass]] (56 bytes).
+@derive(Copy, Eq, Show)
+pub struct StudioBassSpec {
+    pub kind: StudioBassKind = .Fretless
+    /// Pickup blend: `0.0` = neck, `0.5` = dual parallel, `1.0` = bridge.
+    pub pickup_blend: f32 = 0.68
+    /// Master tone brightness (`0..1`).
+    pub tone: f32 = 0.58
+    /// Character control (`0..1`): mwah buzz (Fretless), slap/pop clank (Slap),
+    /// active growl (FiveString), or hollow-body coupling (Acoustic).
+    pub character: f32 = 0.65
+    /// Preamp drive / warmth (`0..1`).
+    pub drive: f32 = 0.18
+    /// Finger/thumb/fret attack transient amount (`0..1.5`).
+    pub attack_noise: f32 = 0.65
+    /// Sustain damping multiplier (`0.25..2.0`, `1.0` = nominal).
+    pub sustain: f32 = 1.0
+    /// Legato glide time in milliseconds (primarily `Fretless`, `0..250`).
+    pub glide_ms: f32 = 58.0
+    /// Active/preamp low-end shelf trim in dB (`-9..9`).
+    pub bass_db: f32 = 1.5
+    /// Active/preamp midrange trim in dB (`-12..9`).
+    pub mid_db: f32 = 1.5
+    /// Active/preamp treble shelf trim in dB (`-9..9`).
+    pub treble_db: f32 = 0.5
+    /// Stereo room ambience mix (`0..0.5`, bypassed when `dry` is true).
+    pub room_mix: f32 = 0.10
+    /// Output gain trim in dB (`-24..12`).
+    pub gain_db: f32 = 0.0
+    /// Bypasses baked-in room ambience when true.
+    pub dry: bool = false
+}
+
+/// Returns the curated default [[StudioBassSpec]] for `kind`.
+pub fn StudioBassSpec.for_kind(kind: StudioBassKind, dry: bool) -> StudioBassSpec {
+    match kind {
+        .Fretless => StudioBassSpec {
+            kind: .Fretless, pickup_blend: 0.74, tone: 0.64, character: 0.76,
+            drive: 0.18, attack_noise: 0.54, sustain: 1.15, glide_ms: 54.0,
+            bass_db: 2.2, mid_db: 2.4, treble_db: 1.0, room_mix: 0.15, gain_db: 2.0, dry,
+        }
+        .Slap => StudioBassSpec {
+            kind: .Slap, pickup_blend: 0.52, tone: 0.76, character: 0.78,
+            drive: 0.18, attack_noise: 0.72, sustain: 0.95, glide_ms: 0.0,
+            bass_db: 3.0, mid_db: -3.0, treble_db: 3.0, room_mix: 0.12, gain_db: 1.0, dry,
+        }
+        .FiveString => StudioBassSpec {
+            kind: .FiveString, pickup_blend: 0.55, tone: 0.64, character: 0.68,
+            drive: 0.20, attack_noise: 0.50, sustain: 1.12, glide_ms: 0.0,
+            bass_db: 2.4, mid_db: 1.4, treble_db: 1.8, room_mix: 0.12, gain_db: 1.5, dry,
+        }
+        .Acoustic => StudioBassSpec {
+            kind: .Acoustic, pickup_blend: 0.34, tone: 0.59, character: 0.80,
+            drive: 0.06, attack_noise: 0.58, sustain: 0.82, glide_ms: 0.0,
+            bass_db: 1.6, mid_db: 1.2, treble_db: 0.8, room_mix: 0.22, gain_db: 2.0, dry,
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skb_clean_spec(s: StudioBassSpec) -> StudioBassSpec {
+    StudioBassSpec {
+        kind: s.kind,
+        pickup_blend: skb_fin(s.pickup_blend, 0.0, 1.0, 0.55),
+        tone: skb_fin(s.tone, 0.0, 1.0, 0.6),
+        character: skb_fin(s.character, 0.0, 1.0, 0.65),
+        drive: skb_fin(s.drive, 0.0, 1.0, 0.18),
+        attack_noise: skb_fin(s.attack_noise, 0.0, 1.5, 0.6),
+        sustain: skb_fin(s.sustain, 0.25, 2.0, 1.0),
+        glide_ms: skb_fin(s.glide_ms, 0.0, 250.0, 55.0),
+        bass_db: skb_fin(s.bass_db, -9.0, 9.0, 1.5),
+        mid_db: skb_fin(s.mid_db, -12.0, 9.0, 0.0),
+        treble_db: skb_fin(s.treble_db, -9.0, 9.0, 0.0),
+        room_mix: skb_fin(s.room_mix, 0.0, 0.5, 0.1),
+        gain_db: skb_fin(s.gain_db, -24.0, 12.0, 0.0),
+        dry: s.dry,
+    }
+}
+
+/// Returns automatable [[ParamDesc]] metadata for a [[StudioBassSpec]].
+pub fn studio_bass_param_descs(s: StudioBassSpec) -> Vec<ParamDesc> {
+    [
+        ParamDesc { key: "pickup_blend", label: "Pickup Blend", lo: 0.0, hi: 1.0, nominal: s.pickup_blend, role: .Macro },
+        ParamDesc { key: "tone", label: "Tone", lo: 0.0, hi: 1.0, nominal: s.tone, role: .Macro },
+        ParamDesc { key: "character", label: "Character", lo: 0.0, hi: 1.0, nominal: s.character, role: .Macro },
+        ParamDesc { key: "drive", label: "Preamp Drive", lo: 0.0, hi: 1.0, nominal: s.drive, role: .Physics },
+        ParamDesc { key: "attack_noise", label: "Attack Touch", lo: 0.0, hi: 1.5, nominal: s.attack_noise, role: .Physics },
+        ParamDesc { key: "sustain", label: "Sustain", lo: 0.25, hi: 2.0, nominal: s.sustain, role: .Physics },
+        ParamDesc { key: "room_mix", label: "Room Mix", lo: 0.0, hi: 0.5, nominal: s.room_mix, role: .Mix },
+        ParamDesc { key: "gain_db", label: "Output Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db, unit: .Db, role: .Mix },
+    ]
+}
+
+
+@budget(max_heap_allocs: 0)
+priv fn skb_room_spec(kind: StudioBassKind) -> RoomSpec {
+    match kind {
+        .Fretless => RoomSpec { t60_s: 0.68, predelay_ms: 9.0, damp: 0.58, size: 0.58, width: 0.72, hp_hz: 170.0 }
+        .Slap => RoomSpec { t60_s: 0.45, predelay_ms: 6.0, damp: 0.56, size: 0.50, width: 0.68, hp_hz: 200.0 }
+        .FiveString => RoomSpec { t60_s: 0.52, predelay_ms: 7.0, damp: 0.60, size: 0.54, width: 0.66, hp_hz: 210.0 }
+        .Acoustic => RoomSpec { t60_s: 0.84, predelay_ms: 10.0, damp: 0.50, size: 0.66, width: 0.80, hp_hz: 135.0 }
+    }
+}
+
+/// Curated LR4 dual-band bi-amp & sealed 8x10 cabinet settings for the three electric basses.
+@budget(max_heap_allocs: 0)
+priv fn skb_biamp_spec(kind: StudioBassKind) -> BassBiAmpSpec {
+    match kind {
+        .Fretless => BassBiAmpSpec {
+            xover_hz: 210.0, sub_thr_db: -18.0, sub_ratio: 3.4, sub_db: 2.2,
+            drive: 0.16, grit_blend: 0.28, hi_db: 0.4, cab_mix: 0.86,
+            growl_db: 2.4, clank_db: -1.0, lowmid_db: -1.4, out_db: 0.0,
+        }
+        .Slap => BassBiAmpSpec {
+            xover_hz: 200.0, sub_thr_db: -17.0, sub_ratio: 3.8, sub_db: 2.4,
+            drive: 0.20, grit_blend: 0.36, hi_db: 1.4, cab_mix: 0.56,
+            growl_db: 1.4, clank_db: 5.2, lowmid_db: -5.4, out_db: 0.0,
+        }
+        .FiveString => BassBiAmpSpec {
+            xover_hz: 185.0, sub_thr_db: -19.0, sub_ratio: 4.0, sub_db: 2.4,
+            drive: 0.20, grit_blend: 0.34, hi_db: 0.6, cab_mix: 0.88,
+            growl_db: 2.0, clank_db: 1.8, lowmid_db: -3.8, out_db: 0.0,
+        }
+        .Acoustic => BassBiAmpSpec.linear_test()
+    }
+}
