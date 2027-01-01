@@ -50,10 +50,10 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
   scattering, measured IR loader), `data/` (4 embedded CC-BY room IRs and 3 short 42.7 ms speaker-cabinet IRs), `MicPreamp`, `TapeMachine`, and
   the 64-frame `Studio` console (`console.blood`, `kernel.blood`, `events.blood`, `riser.blood`).
 - **`phys/`**: 48 kHz physical-modeling primitives, `Soundboard2D`, `SympatheticBank`,
-  `KeyedInstrument`, `piano/` (`WaveguideGrand`, `ModalGrand`, `FeltUpright`, 64-voice
-  `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
+  `KeyedInstrument`, `piano/` (`WaveguideGrand`, `ModalGrand`, `CloseGrand`, `FeltUpright`,
+  64-voice `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
   `TactileSynth`), and `data/` (generated parametric tables).
-- **`synth/`**: sample-rate-aware composable synthesis (77 catalog instruments), `exciter/`,
+- **`synth/`**: sample-rate-aware composable synthesis (78 catalog instruments), `exciter/`,
   `horn/` (H+N+T v4 engine with bandwidth-enhanced partials, OU liveness, `HornFir`, dedicated
   Harmon table support, and `HarmonCavity`), `low_brass.blood`, `woodwinds.blood`, `bowed.blood`,
   and shared `wind_polish.blood`, `reeds/` (64-harmonic `Accordion`, `BarrelOrgan`, `PipeOrgan`,
@@ -147,7 +147,7 @@ functions keep `std.sys.Env` out of their `needs` rows so they remain safe insid
 ## Live MIDI Piano (`live/`)
 
 `sounds.live` (`caps: []`, zero `unsafe`/`std.Unsafe`, `ffi:` export list in `live/package.blood`
-only) wraps all 6 procedural pianos in `Stream<Resampled<LegacyKeyed<P>>>` with optional
+only) wraps 6 of the 7 procedural pianos in `Stream<Resampled<LegacyKeyed<P>>>` with optional
 `StereoConvolver` measured-IR rooms behind an opaque `std.hot` handle (`bs_piano_*`). It compiles
 both as a native `staticlib` (`./scripts/sounds live-build`) for the C11 CoreAudio/CoreMIDI host
 `blood-piano` in `live/macos/` and the standalone AppKit/Swift `Blood Piano.app` GUI in

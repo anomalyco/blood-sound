@@ -18,7 +18,7 @@ same WAV offline, and built-in checks measure the result and draw it as a PNG wi
 
 ## What's inside
 
-- **Instruments.** 74 total (6 pianos, 16 strings, 10 horns, 8 woodwinds, 10 mallets, 6 keys and
+- **Instruments.** 78 total (7 pianos, 19 strings, 10 horns, 8 woodwinds, 10 mallets, 6 keys and
   organs, 10 synths, 8 hybrids, plates and found objects), plus 41 drum pieces in 9 styles.
 - **Foley.** `MechKeyboard` (10 switch presets), `TactileSynth` (18 clicks, taps and latches), and
   `WhooshSynth` (10 whooshes, including spring-timed sweeps).
@@ -52,7 +52,7 @@ The first command writes a 24-bit WAV of a short jazz combo piece. The second dr
 spectrum and loudness. Neither opens an audio device.
 
 ```sh
-./scripts/sounds instruments                                     # 74 instruments and 9 kits
+./scripts/sounds instruments                                     # 78 instruments and 9 kits
 ./scripts/sounds compose bowed_cello --out target/cello.wav --sheet target/cello.png
 ./scripts/sounds drums --list                                    # 41 pieces, 9 styles
 ./scripts/sounds band list                                       # 28 charts
@@ -117,7 +117,8 @@ and the voice suite are in [foley-and-voice.md](skills/blood-sound/references/fo
 
 ## Live piano and Studio
 
-All 6 pianos share one allocation-free C ABI engine and a freestanding `wasm32` `AudioWorklet`.
+Every piano but `close_grand` shares one allocation-free C ABI engine and a freestanding `wasm32`
+`AudioWorklet`.
 [live/README.md](live/README.md) has the browser snippet, C ABI, MIDI map, knobs and latency.
 
 ```sh

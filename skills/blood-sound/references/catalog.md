@@ -3,7 +3,7 @@
 `./scripts/sounds instruments --json` prints the current list with descriptions. If this page and the
 command disagree, trust the command.
 
-## Instruments: 77 in 10 families
+## Instruments: 78 in 10 families
 
 | Family | Count | IDs |
 | --- | ---: | --- |
@@ -12,16 +12,16 @@ command disagree, trust the command.
 | Mallets | 10 | `celesta` `glockenspiel` `hand_chimes` `kalimba` `marimba` `music_box` `timpani` `tubular_bells` `vibraphone` `xylophone` |
 | Synths | 10 | `analog_sub` `braam` `cinema_boom` `fm_pluck` `glass` `modal_glass` `modal_metal` `modal_wood` `reese` `swell` |
 | Woodwinds | 8 | `bassoon` `clarinet` `concert_flute` `harmonica` `oboe` `ocarina` `piccolo` `recorder` |
-| Pianos | 6 | `felt_upright` `jazz_grand` `modal_grand` `rhodes_mk1` `waveguide_grand` `wurlitzer_200` |
+| Pianos | 7 | `close_grand` `felt_upright` `jazz_grand` `modal_grand` `rhodes_mk1` `waveguide_grand` `wurlitzer_200` |
 | Keys | 6 | `accordion` `barrel_organ` `felt_grand` `harpsichord` `pipe_organ` `tonewheel_organ` |
 | Hybrids | 3 | `bowed_glass` `bowed_piano` `bowed_vibes` |
 | Found Objects | 3 | `mug_bowed` `mug_kit` `mug_struck` |
 | Plates & Texture | 2 | `brushed_bronze` `brushed_piano` |
 
 The 10 Synths belong to `Score`. Render them with `Score` methods or `render_instrument_notes`. The
-other 67 work in `Piece`, `catalog_render` and `catalog_params`.
+other 68 work in `Piece`, `catalog_render` and `catalog_params`.
 
-`./scripts/sounds compose <id>` renders a short phrase for any of the 77. Add `--dyn` for soft, medium
+`./scripts/sounds compose <id>` renders a short phrase for any of the 78. Add `--dyn` for soft, medium
 and loud, or `--dry` to remove the room.
 
 Organ channels: on `pipe_organ`, channel 0 is Great, 1 is Swell and 2 is Pedal. On `accordion`, channel
