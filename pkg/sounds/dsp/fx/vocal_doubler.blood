@@ -1,0 +1,379 @@
+/// Real-time zero-allocation 2- or 4-voice stereo automatic double-tracker
+/// (`LiveVocalDoubler`, `LiveVocalDoublerSpec`). Combines dual-head Hann-windowed
+/// micro-pitch detuning, smooth deterministic Ornstein-Uhlenbeck (OU) human timing
+/// drift (`5..=45` ms), subtle per-voice tonal tilt and formant-character offset,
+/// center-dry and side-width controls, and a mono-safe default (`namespace sounds`, `caps: []`).
+/// Named `LiveVocalDoubler` to stay distinct from the `voice` layer's `VocalDoubler`.
+namespace sounds
+
+priv const VDB_MAX_VOICES: u64 = 4
+priv const VDB_MAX_BUF_S: f64 = 0.16
+priv const VDB_GRAIN_MS: f64 = 38.0
+priv const VDB_RATIOS: [f64; 4] = [0.86, 1.14, 0.66, 1.36]
+priv const VDB_DET_SIGN: [f64; 4] = [-1.0, 1.0, -0.58, 0.58]
+priv const VDB_PANS: [f32; 4] = [-0.82, 0.82, -0.44, 0.44]
+priv const VDB_FORM_HZ: [f32; 4] = [980.0, 2250.0, 1480.0, 3100.0]
+priv const VDB_FORM_SIGN: [f32; 4] = [1.0, -1.0, -0.75, 0.75]
+priv const VDB_TILT_SIGN: [f32; 4] = [-0.55, 0.55, 0.35, -0.35]
+
+/// Configuration for [[LiveVocalDoubler]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveVocalDoublerSpec {
+    /// Base ADT timing offset in ms (`5..=45`).
+    pub delay_ms: f32 = 18.0
+    /// Deterministic OU human timing-drift depth in ms (`0..=15`).
+    pub drift_ms: f32 = 4.0
+    /// Per-voice micro-pitch detune depth in cents (`0..=35`).
+    pub detune_cents: f32 = 8.0
+    /// Per-voice tonal tilt and formant-character offset in dB (`0..=8`).
+    pub tilt_db: f32 = 2.0
+    /// Gentle lowpass damping cutoff on the doubled voices in Hz (`1500..=20000`).
+    pub tone_hz: f32 = 9500.0
+    /// Stereo side-width of the doubled voices (`0..=1.2`).
+    pub width: f32 = 0.70
+    /// Center-dry level retained inside the wet stage (`0..=1`).
+    pub dry_level: f32 = 1.0
+    /// Overall dry/wet mix in `0..=1` (`0` passes sanitized dry input unchanged).
+    pub mix: f32 = 0.40
+    /// Deterministic PRNG seed for the OU timing-drift generator.
+    pub seed: u32 = 0x5644_4201u32
+    /// Number of double voices (`2` or `4`; values `>= 3` select `4`).
+    pub voices: u8 = 2u8
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Tight, mono-safe 2-voice automatic double-tracking preset for lead vocals.
+pub fn LiveVocalDoublerSpec.tight_adt() -> LiveVocalDoublerSpec {
+    LiveVocalDoublerSpec {
+        delay_ms: 14.0, drift_ms: 2.8, detune_cents: 6.5, tilt_db: 1.5,
+        tone_hz: 10000.0, width: 0.65, dry_level: 1.0, mix: 0.38, voices: 2u8,
+    }
+}
+
+/// Wide 4-voice ensemble doubling preset for choruses and hooks.
+pub fn LiveVocalDoublerSpec.wide_quad() -> LiveVocalDoublerSpec {
+    LiveVocalDoublerSpec {
+        delay_ms: 24.0, drift_ms: 6.0, detune_cents: 11.0, tilt_db: 2.8,
+        tone_hz: 8800.0, width: 0.90, dry_level: 1.0, mix: 0.48, voices: 4u8,
+    }
+}
+
+/// Subtle, intimate 2-voice vocal thickener keeping the center strongly anchored.
+pub fn LiveVocalDoublerSpec.subtle_thicken() -> LiveVocalDoublerSpec {
+    LiveVocalDoublerSpec {
+        delay_ms: 10.0, drift_ms: 1.8, detune_cents: 4.5, tilt_db: 1.0,
+        tone_hz: 11000.0, width: 0.50, dry_level: 1.0, mix: 0.28, voices: 2u8,
+    }
+}
+
+/// Lush, loose 4-voice double preset with darker, warmer side voices.
+pub fn LiveVocalDoublerSpec.lush_double() -> LiveVocalDoublerSpec {
+    LiveVocalDoublerSpec {
+        delay_ms: 32.0, drift_ms: 8.5, detune_cents: 15.0, tilt_db: 3.5,
+        tone_hz: 7200.0, width: 0.95, dry_level: 0.9, mix: 0.52, voices: 4u8,
+    }
+}
+
+/// Zero-latency 2- or 4-voice stereo automatic double-tracker (`Module` + `Effect`).
+pub struct LiveVocalDoubler {
+    priv spec: LiveVocalDoublerSpec
+    priv rate: SampleRate
+    priv dl: RateDelay
+    priv dr: RateDelay
+    priv form: [RateBiquad; 4]
+    priv tilt: [RateBiquad; 4]
+    priv lp: [RatePole; 4]
+    priv base_tgt: [f64; 4]
+    priv base_cur: [f64; 4]
+    priv ou_state: [f64; 4]
+    priv ou_cur: [f64; 4]
+    priv ph: [f64; 4]
+    priv ph_inc: [f64; 4]
+    priv pan_l: [f32; 4]
+    priv pan_r: [f32; 4]
+    priv grain_s: f64
+    priv drift_s: f64
+    priv ou_decay: f64
+    priv ou_sigma: f64
+    priv ou_sm_a: f64
+    priv base_sm_a: f64
+    priv width: f32
+    priv dry_lvl: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_sm_a: f32
+    priv voice_gain: f32
+    priv n_voices: u64
+    priv rng: u64
+    priv ready: bool
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vdb_next_bipolar(mut st: u64) -> f64 {
+    st = st + 0x9E37_79B9_7F4A_7C15u64
+    let z = st
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z = z ^ (z >> 31)
+    let u = ((z >> 11).to_f64()) * (1.0 / 9007199254740992.0)
+    2.0 * u - 1.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vdb_read_grain(d: RateDelay, center: f64, grain: f64, ph: f64, max_d: f64) -> f32 {
+    let p0 = ph - std.f64.floor(ph)
+    let p1 = if p0 < 0.5 { p0 + 0.5 } else { p0 - 0.5 }
+    let w0 = (0.5 + 0.5 * arr_sin01(p0 - 0.25)).to_f32()
+    let w1 = 1.0 - w0
+    let d0 = clamp_f64(center + p0 * grain, 2.0, max_d).to_f32()
+    let d1 = clamp_f64(center + p1 * grain, 2.0, max_d).to_f32()
+    d.read_hermite(d0) * w0 + d.read_hermite(d1) * w1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vdb_recalc(mut e: LiveVocalDoubler) {
+    let sr = e.rate.hz()
+    let nyq = (0.45 * sr).to_f32()
+    let d_ms = peq_san_f32(e.spec.delay_ms, 18.0, 5.0, 45.0).to_f64()
+    let dr_ms = peq_san_f32(e.spec.drift_ms, 4.0, 0.0, 15.0).to_f64()
+    let det = peq_san_f32(e.spec.detune_cents, 8.0, 0.0, 35.0).to_f64()
+    let t_db = peq_san_f32(e.spec.tilt_db, 2.0, 0.0, 8.0)
+    let tone = peq_san_f32(e.spec.tone_hz, 9500.0, 1500.0, std.f32.max(1500.0, nyq))
+    e.width = peq_san_f32(e.spec.width, 0.70, 0.0, 1.2)
+    e.dry_lvl = peq_san_f32(e.spec.dry_level, 1.0, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(e.spec.mix, 0.40, 0.0, 1.0)
+    e.n_voices = if e.spec.voices >= 3u8 { 4 } else { 2 }
+    e.voice_gain = if e.n_voices == 4 { 0.48 } else { 0.68 }
+
+    let grain = clamp_f64(VDB_GRAIN_MS * 0.001 * sr, 64.0, 0.06 * sr)
+    e.grain_s = grain
+    e.drift_s = dr_ms * 0.001 * sr
+
+    // OU process stepped once per 64-frame quantum with tau = 0.65 s.
+    let dt_q = QUANTUM.to_f64() / sr
+    let dec = fast_exp((-dt_q / 0.65).to_f32()).to_f64()
+    e.ou_decay = clamp_f64(dec, 0.0, 0.99999)
+    // Triangular/sum-of-2 uniform has variance ~2/3; scale for unit-ish bounded drift.
+    e.ou_sigma = std.f64.sqrt(std.f64.max(0.0, 1.0 - e.ou_decay * e.ou_decay)) * 0.85
+    e.ou_sm_a = e.rate.smooth_alpha(45.0, 1).to_f64()
+    e.base_sm_a = e.rate.smooth_alpha(25.0, 1).to_f64()
+    e.mix_sm_a = e.rate.smooth_alpha(12.0, 1)
+
+    let max_base = 0.075 * sr
+    for v in 0..VDB_MAX_VOICES {
+        let vm = clamp_f64(d_ms * VDB_RATIOS[v], 5.0, 45.0)
+        e.base_tgt[v] = clamp_f64(vm * 0.001 * sr, 8.0, max_base)
+        let cents = det * VDB_DET_SIGN[v]
+        let ratio = std.f64.exp2(cents / 1200.0)
+        // Delay ramp rate (1 - ratio) / grain yields pitch ratio `ratio`.
+        e.ph_inc[v] = (1.0 - ratio) / grain
+
+        let fh = std.f32.min(VDB_FORM_HZ[v], nyq)
+        let fc = RateBiquad.peak(e.rate, fh, 1.4, t_db * VDB_FORM_SIGN[v])
+        e.form[v].set_coeffs(fc)
+        let tc = RateBiquad.high_shelf(e.rate, std.f32.min(1800.0, nyq), 0.70710678, t_db * VDB_TILT_SIGN[v])
+        e.tilt[v].set_coeffs(tc)
+        e.lp[v].set_lp(e.rate, tone)
+
+        let ang = (VDB_PANS[v] + 1.0) * 0.25 * (std.f64.PI * 0.5).to_f32() * 2.0
+        let (sn, cs) = std.f64.sin_cos(ang.to_f64())
+        e.pan_l[v] = cs.to_f32()
+        e.pan_r[v] = sn.to_f32()
+    }
+}
+
+/// Creates a new [[LiveVocalDoubler]]; call `prepare` before `process`.
+pub fn LiveVocalDoubler.new(spec: LiveVocalDoublerSpec) -> LiveVocalDoubler {
+    let id = RateBiquad.identity()
+    let pl = RatePole.new()
+    let e = LiveVocalDoubler {
+        spec,
+        rate: SampleRate.studio(),
+        dl: RateDelay.new(),
+        dr: RateDelay.new(),
+        form: [id; 4],
+        tilt: [id; 4],
+        lp: [pl; 4],
+        base_tgt: [400.0; 4],
+        base_cur: [400.0; 4],
+        ou_state: [0.0; 4],
+        ou_cur: [0.0; 4],
+        ph: [0.0, 0.25, 0.5, 0.75],
+        ph_inc: [0.0; 4],
+        pan_l: [0.707; 4],
+        pan_r: [0.707; 4],
+        grain_s: 1824.0,
+        drift_s: 192.0,
+        ou_decay: 0.998,
+        ou_sigma: 0.05,
+        ou_sm_a: 0.001,
+        base_sm_a: 0.001,
+        width: 0.70,
+        dry_lvl: 1.0,
+        mix_tgt: 0.40,
+        mix_cur: 0.40,
+        mix_sm_a: 0.002,
+        voice_gain: 0.68,
+        n_voices: 2,
+        rng: 1u64,
+        ready: false,
+    }
+    vdb_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    for v in 0..VDB_MAX_VOICES { e.base_cur[v] = e.base_tgt[v] }
+    e
+}
+
+/// Updates doubler parameters live without allocating or clearing delay lines.
+@budget(max_heap_allocs: 0)
+pub fn LiveVocalDoubler.set_spec(mut e: LiveVocalDoubler, spec: LiveVocalDoublerSpec) {
+    e.spec = spec
+    vdb_recalc(mut e)
+}
+
+/// Returns the current [[LiveVocalDoublerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveVocalDoubler.spec(e: LiveVocalDoubler) -> LiveVocalDoublerSpec {
+    e.spec
+}
+
+impl Module for LiveVocalDoubler {
+    fn prepare(mut e: LiveVocalDoubler, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dl.prepare(spec.rate, VDB_MAX_BUF_S)
+        e.dr.prepare(spec.rate, VDB_MAX_BUF_S)
+        e.ready = true
+        vdb_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveVocalDoubler, seed: u64) {
+        e.dl.reset()
+        e.dr.reset()
+        for v in 0..VDB_MAX_VOICES {
+            e.form[v].reset()
+            e.tilt[v].reset()
+            e.lp[v].reset()
+            e.base_cur[v] = e.base_tgt[v]
+            e.ou_state[v] = 0.0
+            e.ou_cur[v] = 0.0
+            e.ph[v] = v.to_f64() * 0.25
+        }
+        e.mix_cur = e.mix_tgt
+        e.rng = seed ^ (e.spec.seed.to_u64() * 0x9E37_79B1u64) ^ 0xA5A5_5A5A_1234_5678u64
+    }
+
+    fn describe(e: LiveVocalDoubler, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "delay_ms", label: "Delay", lo: 5.0, hi: 45.0, nominal: e.spec.delay_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "drift_ms", label: "Drift", lo: 0.0, hi: 15.0, nominal: e.spec.drift_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "detune_cents", label: "Detune", lo: 0.0, hi: 35.0, nominal: e.spec.detune_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tone Offset", lo: 0.0, hi: 8.0, nominal: e.spec.tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Damping", lo: 1500.0, hi: 20000.0, nominal: e.spec.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 1.2, nominal: e.spec.width, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "dry_level", label: "Center Dry", lo: 0.0, hi: 1.0, nominal: e.spec.dry_level, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "voices", label: "Voices", lo: 2.0, hi: 4.0, nominal: e.spec.voices.to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveVocalDoubler, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.delay_ms = v[0]; s.drift_ms = v[1]; s.detune_cents = v[2]
+        s.tilt_db = v[3]; s.tone_hz = v[4]; s.width = v[5]
+        s.dry_level = v[6]; s.mix = v[7]
+        s.voices = if v[8] >= 3.0 { 4u8 } else { 2u8 }
+        s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveVocalDoubler {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveVocalDoubler, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+
+        if lo == 0 {
+            let dec = e.ou_decay
+            let sig = e.ou_sigma
+            for v in 0..VDB_MAX_VOICES {
+                e.form[v].flush()
+                e.tilt[v].flush()
+                e.lp[v].flush()
+                let n = vdb_next_bipolar(mut e.rng) + vdb_next_bipolar(mut e.rng)
+                e.ou_state[v] = clamp_f64(e.ou_state[v] * dec + sig * n, -1.0, 1.0)
+            }
+        }
+
+        let max_d = if e.dl.cap() > 8 { (e.dl.cap() - 4).to_f64() } else { 4.0 }
+        let grain = e.grain_s
+        let drift_s = e.drift_s
+        let ou_a = e.ou_sm_a
+        let ba = e.base_sm_a
+        let nv = e.n_voices
+        let vg = e.voice_gain
+        let width = e.width
+        let dry_lvl = e.dry_lvl
+        let bypass = e.spec.bypass
+        let mix_tgt = e.mix_tgt
+        let ma = e.mix_sm_a
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            e.dl.write(xl)
+            e.dr.write(xr)
+
+            let sum_l: f32 = 0.0
+            let sum_r: f32 = 0.0
+            for v in 0..VDB_MAX_VOICES {
+                e.base_cur[v] = e.base_cur[v] + ba * (e.base_tgt[v] - e.base_cur[v])
+                let ot = e.ou_state[v] * drift_s
+                e.ou_cur[v] = e.ou_cur[v] + ou_a * (ot - e.ou_cur[v])
+                let p = e.ph[v] + e.ph_inc[v]
+                e.ph[v] = p - std.f64.floor(p)
+                if v < nv {
+                    let center = clamp_f64(e.base_cur[v] + e.ou_cur[v], 4.0, max_d - grain - 2.0)
+                    let raw = if (v & 1) == 0 {
+                        vdb_read_grain(e.dl, center, grain, e.ph[v], max_d)
+                    } else {
+                        vdb_read_grain(e.dr, center, grain, e.ph[v], max_d)
+                    }
+                    let shaped = e.lp[v].step_lp(e.tilt[v].step(e.form[v].step(raw)))
+                    sum_l = sum_l + shaped * e.pan_l[v]
+                    sum_r = sum_r + shaped * e.pan_r[v]
+                }
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mix_tgt - e.mix_cur)
+            if bypass || (mix_tgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mix_tgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                let mid = 0.5 * (sum_l + sum_r) * vg
+                let side = 0.5 * (sum_l - sum_r) * vg * width
+                let dbl_l = mid + side
+                let dbl_r = mid - side
+                let wl = xl * dry_lvl + dbl_l
+                let wr = xr * dry_lvl + dbl_r
+                let mx = e.mix_cur
+                let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+
+    fn latency(_e: LiveVocalDoubler) -> u32 { 0u32 }
+    fn tail_s(e: LiveVocalDoubler) -> f32 {
+        (peq_san_f32(e.spec.delay_ms, 18.0, 5.0, 45.0) + 60.0) * 0.001
+    }
+}
