@@ -1,0 +1,628 @@
+/// Multi-voice, 3-depth-plane glottal/formant vocal-crowd engine (`CrdCrowdEngine`) for
+/// `CrowdFoley`'s 7 vocal-crowd presets (`crowd_cheer`, `crowd_gasp`, `crowd_boo`, `crowd_murmur`,
+/// `stadium_roar`, `crowd_laugh`, `crowd_shush`). Completely isolated from `Applause` so the
+/// applause anchor stays bit-identical.
+///
+/// Uses 36 uncorrelated, non-harmonically-related vocalists (6 solo foreground + 30 mid-crowd)
+/// routed through 12 independent 4-formant SIMD Cytomic TPT SVF vocal tracts (`std.simd.f32x4` +
+/// `ft_mul_add4`, Klatt alternating `+, -, +, -` parallel polarity), plus a partially decorrelated
+/// stereo 4-band diffuse crowd bed, a 4-voice whoop/whistle bank, and 2-pole output EQ.
+namespace sounds
+
+priv const CRD_V2_MAX: u64 = 36
+priv const CRD_FG_COUNT: u64 = 6
+priv const CRD_TRACTS: u64 = 12
+priv const CRD_WHOOPS: u64 = 4
+priv const CRD_V2_DEN: f32 = 1.0e-18
+
+/// Audio-rate per-vocalist state (40 bytes, `Copy`).
+@derive(Copy)
+priv struct CrdVoxRt {
+    priv ph: f32, priv dph: f32, priv dph_base: f32, priv env: f32,
+    priv env_d: f32, priv asp: f32, priv shim: f32, priv oq: f32,
+    priv ta: f32, priv tract: u8, priv odd: u8, priv active: u8, priv cons: u8,
+}
+
+/// Control-rate (per-quantum) per-vocalist state (64 bytes, `Copy`).
+@derive(Copy)
+priv struct CrdVoxCtl {
+    priv f0_base: f32, priv f0: f32, priv f0_tgt: f32, priv drift: f32,
+    priv dvel: f32, priv env_tgt: f32, priv asp_base: f32, priv gain: f32,
+    priv start_s: f32, priv next_s: f32, priv rate_s: f32, priv seg_t0: f32,
+    priv seg_dur: f32, priv jit: f32, priv step_n: u16, priv bout_len: u8,
+    priv vowel: u8, priv kind: u8, priv is_fem: u8, priv fry: u8, priv shim_u8: u8,
+}
+
+/// Celebratory whoop / breathy finger-whistle voice (28 bytes, `Copy`).
+@derive(Copy)
+priv struct CrdWhoop {
+    priv ph: f32, priv t0: f32, priv dur: f32, priv hz: f32,
+    priv pan: f32, priv gain: f32, priv is_whistle: u8, priv pad: u8,
+}
+
+/// Multi-voice vocal-crowd engine (SoA SIMD tracts, zero heap allocation after `crd_eng_new`).
+priv struct CrdCrowdEngine {
+    priv rt: Vec<CrdVoxRt>
+    priv ctl: Vec<CrdVoxCtl>
+    priv n_vox: u64
+    priv rng: u32
+    priv noise_sr: f32
+    priv tr_a1: [simd<f32, 4>; 12], priv tr_a2: [simd<f32, 4>; 12], priv tr_a3: [simd<f32, 4>; 12]
+    priv tr_gn: [simd<f32, 4>; 12], priv tr_s1: [simd<f32, 4>; 12], priv tr_s2: [simd<f32, 4>; 12]
+    priv tr_f: [[f32; 4]; 12], priv tr_ft: [[f32; 4]; 12]
+    priv tr_bw: [[f32; 4]; 12], priv tr_bwt: [[f32; 4]; 12]
+    priv tr_g: [[f32; 4]; 12], priv tr_gt: [[f32; 4]; 12]
+    priv tr_vtl: [f32; 12], priv tr_pan: [f32; 12], priv tr_next: [f32; 12]
+    priv tr_lpz: [f32; 12], priv tr_lpa: [f32; 12], priv tr_prev: [f32; 12]
+    priv tr_noise_norm: bool
+    priv bl_a1: simd<f32, 4>, priv bl_a2: simd<f32, 4>, priv bl_a3: simd<f32, 4>, priv bl_gn: simd<f32, 4>
+    priv bl_s1: simd<f32, 4>, priv bl_s2: simd<f32, 4>
+    priv br_s1: simd<f32, 4>, priv br_s2: simd<f32, 4>
+    priv bed_hz: [f32; 4], priv bed_q: [f32; 4], priv bed_w: [f32; 4]
+    priv pk_m: [f32; 3], priv pk_a: [f32; 3], priv pk_b: [f32; 3]
+    priv surge_l: f32, priv surge_r: f32
+    priv fric_svf: RateSvf, priv fric_norm: f32
+    priv rumb_lp: RateBiquad
+    priv hp_l: RateBiquad, priv hp_r: RateBiquad
+    priv lp_l: RateBiquad, priv lp_r: RateBiquad
+    priv eq_l: RateBiquad, priv eq_r: RateBiquad
+    priv whoops: [CrdWhoop; 4]
+    priv wh_svf: RateSvf
+    priv lfo: [f32; 3]
+    priv bed_amt: f32, priv bed_pink: f32, priv rumb_amt: f32
+    priv vox_amt: f32, priv glide_k: f32, priv fdn_mod_ph: f32, priv fdn_mod_ms: f32, priv lip_k: f32, priv air_amt: f32
+    priv sh_env: [f32; 12]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn crd_vrt_zero() -> CrdVoxRt {
+    CrdVoxRt {
+        ph: 0.0, dph: 0.003, dph_base: 0.003, env: 0.0, env_d: 0.0,
+        asp: 0.15, shim: 1.0, oq: 0.58, ta: 0.08,
+        tract: 0, odd: 0, active: 0, cons: 0,
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn crd_vctl_zero() -> CrdVoxCtl {
+    CrdVoxCtl {
+        f0_base: 150.0, f0: 150.0, f0_tgt: 150.0, drift: 0.0, dvel: 0.0,
+        env_tgt: 0.0, asp_base: 0.15, gain: 0.5, start_s: 0.0, next_s: 0.0,
+        rate_s: 0.2, seg_t0: 0.0, seg_dur: 0.3, jit: 0.015,
+        step_n: 0, bout_len: 5, vowel: 0, kind: 0, is_fem: 0, fry: 0, shim_u8: 20,
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn crd_whoop_zero() -> CrdWhoop {
+    CrdWhoop { ph: 0.0, t0: 99.0, dur: 0.3, hz: 2800.0, pan: 0.0, gain: 0.0, is_whistle: 0, pad: 0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn crd_xr_u32(mut e: CrdCrowdEngine) -> u32 {
+    let x = e.rng
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    e.rng = if x == 0u32 { 0x6d2b79f5u32 } else { x }
+    e.rng
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn crd_xr_u01(mut e: CrdCrowdEngine) -> f32 {
+    (crd_xr_u32(mut e) >> 8u32).to_f32() * 5.9604645e-8
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn crd_xr_bip(mut e: CrdCrowdEngine) -> f32 {
+    crd_xr_u01(mut e) * 2.0 - 1.0
+}
+
+priv fn crd_eng_new() -> CrdCrowdEngine {
+    let z = std.simd.f32x4.splat(0.0)
+    let id = RateBiquad.identity()
+    CrdCrowdEngine {
+        rt: Vec.filled(CRD_V2_MAX, crd_vrt_zero()),
+        ctl: Vec.filled(CRD_V2_MAX, crd_vctl_zero()),
+        n_vox: CRD_V2_MAX, rng: 0x12345678u32, noise_sr: 1.0,
+        tr_a1: [z; 12], tr_a2: [z; 12], tr_a3: [z; 12],
+        tr_gn: [z; 12], tr_s1: [z; 12], tr_s2: [z; 12],
+        tr_f: [[500.0, 1200.0, 2400.0, 3300.0]; 12],
+        tr_ft: [[500.0, 1200.0, 2400.0, 3300.0]; 12],
+        tr_bw: [[80.0, 100.0, 140.0, 190.0]; 12],
+        tr_bwt: [[80.0, 100.0, 140.0, 190.0]; 12],
+        tr_g: [[1.0, 0.5, 0.25, 0.1]; 12],
+        tr_gt: [[1.0, 0.5, 0.25, 0.1]; 12],
+        tr_vtl: [0.88, 1.14, 0.96, 1.20, 0.92, 1.08, 0.85, 1.18, 0.95, 1.11, 1.01, 1.23],
+        tr_pan: [-0.54, 0.48, -0.22, 0.58, -0.40, 0.24, -0.66, 0.64, -0.36, 0.38, -0.14, 0.16],
+        tr_next: [0.0; 12], tr_lpz: [0.0; 12], tr_lpa: [0.5; 12], tr_prev: [0.0; 12],
+        tr_noise_norm: false,
+        bl_a1: z, bl_a2: z, bl_a3: z, bl_gn: z, bl_s1: z, bl_s2: z, br_s1: z, br_s2: z,
+        bed_hz: [500.0, 1100.0, 2100.0, 3100.0], bed_q: [2.5; 4], bed_w: [0.4; 4],
+        pk_m: [0.0; 3], pk_a: [0.0; 3], pk_b: [0.0; 3],
+        surge_l: 0.8, surge_r: 0.8,
+        fric_svf: RateSvf.new(), fric_norm: 1.0,
+        rumb_lp: id, hp_l: id, hp_r: id, lp_l: id, lp_r: id, eq_l: id, eq_r: id,
+        whoops: [crd_whoop_zero(); 4], wh_svf: RateSvf.new(),
+        lfo: [0.0; 3],
+        bed_amt: 0.1, bed_pink: 0.6, rumb_amt: 0.0, vox_amt: 1.0,
+        glide_k: 0.08, fdn_mod_ph: 0.0, fdn_mod_ms: 0.35, lip_k: 0.72, air_amt: 0.0,
+        sh_env: [0.0; 12],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crd_eng_reset(mut e: CrdCrowdEngine) {
+    let z = std.simd.f32x4.splat(0.0)
+    for i in 0..CRD_V2_MAX { e.rt[i] = crd_vrt_zero(); e.ctl[i] = crd_vctl_zero() }
+    for b in 0..CRD_TRACTS {
+        e.tr_s1[b] = z; e.tr_s2[b] = z; e.tr_lpz[b] = 0.0; e.tr_prev[b] = 0.0; e.sh_env[b] = 0.0
+    }
+    e.bl_s1 = z; e.bl_s2 = z; e.br_s1 = z; e.br_s2 = z
+    e.pk_m = [0.0; 3]; e.pk_a = [0.0; 3]; e.pk_b = [0.0; 3]
+    e.surge_l = 0.8; e.surge_r = 0.8; e.fric_svf.reset(); e.wh_svf.reset()
+    e.rumb_lp.reset(); e.hp_l.reset(); e.hp_r.reset()
+    e.lp_l.reset(); e.lp_r.reset(); e.eq_l.reset(); e.eq_r.reset()
+    e.whoops = [crd_whoop_zero(); 4]; e.lfo = [0.0; 3]; e.fdn_mod_ph = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crd_eng_prepare(mut e: CrdCrowdEngine, rate: SampleRate) {
+    e.noise_sr = std.f64.sqrt(rate.hz() / 48000.0).to_f32()
+    e.fric_svf.set(rate, crd_hz(rate, 4900.0), 1.8)
+    e.fric_norm = crd_bp_norm(rate, crd_hz(rate, 4900.0), 1.8)
+    e.wh_svf.set(rate, crd_hz(rate, 680.0), 3.2)
+    e.rumb_lp = RateBiquad.lowpass(rate, crd_hz(rate, 185.0), 0.72)
+    crd_eng_reset(mut e)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crd_tract_commit(mut e: CrdCrowdEngine, rate: SampleRate, b: u64, tone: f32) {
+    let sc = e.tr_vtl[b] * (0.93 + 0.14 * tone)
+    let hz: [f32; 4] = [0.0; 4]; let q: [f32; 4] = [0.0; 4]
+    for k in 0..4u64 {
+        let f = e.tr_f[b][k] * sc
+        let bw = clamp_f32(e.tr_bw[b][k] * (0.85 + 0.15 * sc), 40.0, 2400.0)
+        hz[k] = f
+        q[k] = clamp_f32(f / bw, 0.8, 18.0)
+    }
+    let (a1, a2, a3, gn) = crd_svf4_coeffs(rate, hz, q, e.tr_g[b], e.tr_noise_norm)
+    e.tr_a1[b] = a1; e.tr_a2[b] = a2; e.tr_a3[b] = a3; e.tr_gn[b] = gn
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crd_ctrl_voice(mut e: CrdCrowdEngine, i: u64, preset: CrowdPreset, u: f32, t: f32, dt: f32, q_dt: f32) {
+    let c = e.ctl[i]
+    let r = e.rt[i]
+    let is_fg = i < CRD_FG_COUNT
+    let b = r.tract.to_u64()
+    if t < c.start_s {
+        r.env_d = -r.env * 0.015625
+        r.active = if r.env > 1.0e-4 { 1 } else { 0 }
+        e.rt[i] = r; return
+    }
+    // Irregular 2-pole smoothed random-walk pitch wander (never periodic singing vibrato!).
+    c.dvel = c.dvel * 0.94 + crd_xr_bip(mut e) * 0.0085
+    c.drift = clamp_f32(c.drift * 0.985 + c.dvel, -0.065, 0.065)
+    let env_tau: f32 = 0.022
+    let f_tau: f32 = 0.045
+    let asp_now = c.asp_base
+    r.cons = 0
+    match preset {
+        .CrowdCheer | .StadiumRoar => {
+            let is_roar = preset is .StadiumRoar
+            if t >= c.next_s {
+                let stop = if is_roar { 0.84 } else { 0.80 }
+                let prob = if is_roar { 0.86 } else { 0.78 }
+                let on = u < stop && crd_xr_u01(mut e) < prob
+                c.seg_t0 = t
+                c.seg_dur = c.rate_s * (0.60 + 0.85 * crd_xr_u01(mut e))
+                c.next_s = t + c.seg_dur * (if on { 1.0 } else { 0.45 })
+                c.env_tgt = if on { 0.48 + 0.52 * crd_xr_u01(mut e) } else { 0.0 }
+                let pick = crd_xr_u32(mut e) % 4u32
+                c.vowel = if pick == 0 { 0 } else if pick == 1 { 1 } else if pick == 2 { 4 } else { 5 }
+                c.f0_tgt = c.f0_base * (0.86 + 0.34 * crd_xr_u01(mut e))
+                if is_fg && on { crd_tract_set_vowel(mut e, b, c.vowel, 1.12, 1.24, 1.28, false) }
+            }
+            let su = clamp_f32((t - c.seg_t0) / clamp_f32(c.seg_dur, 0.05, 4.0), 0.0, 1.0)
+            // Rising-then-falling shout F0 arc.
+            let arc = if su < 0.28 { 0.90 + 0.46 * (su / 0.28) } else { 1.36 - 0.52 * ((su - 0.28) / 0.72) }
+            let seg_e = smoothstep_f32(0.0, 0.12, su) * (1.0 - smoothstep_f32(0.68, 1.0, su))
+            c.f0 += (c.f0_tgt * arc * (1.0 + c.drift) - c.f0) * clamp_f32(q_dt / 0.032, 0.02, 0.6)
+            let tgt = c.env_tgt * seg_e * c.gain
+            let ek = clamp_f32(q_dt / 0.018, 0.02, 0.6)
+            r.env_d = (tgt - r.env) * ek * 0.015625
+            asp_now = clamp_f32(c.asp_base + 0.18 * (1.0 - seg_e), 0.05, 0.92)
+        }
+        .CrowdGasp => {
+            let su = (t - c.seg_t0) / clamp_f32(c.seg_dur, 0.05, 2.0)
+            let tgt: f32 = if su >= 0.0 && su < 1.0 {
+                let ge = smoothstep_f32(0.0, 0.16, su) * (1.0 - smoothstep_f32(0.46, 1.0, su))
+                if c.kind == 1 {
+                    // Breathy-voiced shocked inhale catch: rises slightly in pitch.
+                    c.f0 = c.f0_base * (0.96 + 0.28 * su) * (1.0 + c.drift * 0.7)
+                    asp_now = 0.68 + 0.22 * (1.0 - ge)
+                } else if c.kind == 2 {
+                    // Soft hushed "oh..." exhale tail.
+                    c.f0 = c.f0_base * (1.05 - 0.22 * su) * (1.0 + c.drift * 0.5)
+                    asp_now = 0.62
+                } else {
+                    asp_now = 1.0
+                }
+                if is_fg {
+                    let v: u8 = if c.kind == 2 { 4 } else if su < 0.25 { 6 } else { 0 }
+                    crd_tract_set_vowel(mut e, b, v, 1.06, 1.30, 0.50, false)
+                }
+                ge * c.gain
+            } else { 0.0 }
+            r.env_d = (tgt - r.env) * clamp_f32(q_dt / 0.012, 0.03, 0.7) * 0.015625
+        }
+        .CrowdBoo => {
+            if t >= c.next_s {
+                let is_gap = c.env_tgt > 0.05 && crd_xr_u01(mut e) < 0.55
+                let on = u < 0.82 && !is_gap
+                c.seg_t0 = t
+                if on {
+                    let shout = i < 5 && crd_xr_u01(mut e) < 0.24
+                    c.seg_dur = if shout { 0.28 + 0.20 * crd_xr_u01(mut e) } else { c.rate_s * (0.70 + 0.65 * crd_xr_u01(mut e)) }
+                    c.env_tgt = 0.55 + 0.45 * crd_xr_u01(mut e)
+                    c.f0_tgt = c.f0_base * (if shout { 1.24 } else { 0.92 + 0.18 * crd_xr_u01(mut e) })
+                    c.vowel = if shout { if (i & 1u64) == 0 { 4 } else { 0 } } else { 5 }
+                } else {
+                    c.seg_dur = 0.09 + 0.18 * crd_xr_u01(mut e)
+                    c.env_tgt = 0.0
+                }
+                c.next_s = t + c.seg_dur
+            }
+            let age = t - c.seg_t0
+            let su = clamp_f32(age / clamp_f32(c.seg_dur, 0.06, 4.0), 0.0, 1.0)
+            // Soft labial /b/ closure on first 30 ms, then rounded /u/.
+            if is_fg && c.env_tgt > 0.05 {
+                let v: u8 = if age < 0.030 { 7 } else { c.vowel }
+                crd_tract_set_vowel(mut e, b, v, 1.14, 0.96, 1.12, false)
+            }
+            // Brief scoop then discontented downward droop.
+            let droop = if (i % 3u64) == 0 { 1.04 - 0.16 * su } else if (i % 3u64) == 1 { if su < 0.18 { 0.96 + 0.14 * (su / 0.18) } else { 1.10 - 0.22 * ((su - 0.18) / 0.82) } } else { 1.00 + 0.05 * fast_sin01(su * 0.5) - 0.10 * su }
+            c.f0 += (c.f0_tgt * droop * (1.0 + c.drift) - c.f0) * clamp_f32(q_dt / f_tau, 0.02, 0.5)
+            let seg_e = smoothstep_f32(0.0, 0.05, su) * (1.0 - smoothstep_f32(0.76, 1.0, su))
+            r.env_d = (c.env_tgt * seg_e * c.gain - r.env) * clamp_f32(q_dt / env_tau, 0.02, 0.5) * 0.015625
+            if age < 0.018 && c.env_tgt > 0.05 { asp_now = clamp_f32(c.asp_base + 0.30, 0.0, 0.8) }
+        }
+        .CrowdMurmur => {
+            if t >= c.next_s {
+                c.seg_t0 = t
+                if c.step_n >= c.bout_len.to_u16() {
+                    // Conversational listening pause between phrases.
+                    c.env_tgt = 0.0; c.step_n = 0
+                    c.bout_len = (4u64 + (crd_xr_u32(mut e) % 7u32).to_u64()).to_u8()
+                    c.seg_dur = 0.34 + 0.68 * crd_xr_u01(mut e)
+                    c.kind = if crd_xr_u01(mut e) < 0.22 { 1 } else { 0 } // rising question ending
+                } else {
+                    let pf = c.step_n.to_f32() / clamp_f32(c.bout_len.to_f32(), 1.0, 12.0)
+                    let decl = if c.kind == 1 && pf > 0.7 { 0.96 + 0.22 * (pf - 0.7) } else { 1.12 - 0.22 * pf }
+                    let stress = 0.84 + 0.36 * crd_xr_u01(mut e)
+                    c.f0_tgt = c.f0_base * decl * stress
+                    c.env_tgt = 0.36 + 0.64 * crd_xr_u01(mut e)
+                    c.seg_dur = c.rate_s * (0.68 + 0.68 * crd_xr_u01(mut e))
+                    let roll = crd_xr_u01(mut e)
+                    c.vowel = if roll < 0.26 { 6 } else if roll < 0.46 { 0 } else if roll < 0.64 { 2 } else if roll < 0.78 { 4 } else if roll < 0.88 { 1 } else if roll < 0.95 { 3 } else { 5 }
+                    c.step_n += 1
+                }
+                c.next_s = t + c.seg_dur
+            }
+            let age = t - c.seg_t0
+            let su = clamp_f32(age / clamp_f32(c.seg_dur, 0.05, 1.5), 0.0, 1.0)
+            let is_cons = c.env_tgt > 0.05 && age < 0.032
+            if is_fg && c.env_tgt > 0.05 {
+                let v: u8 = if is_cons { 7 } else { c.vowel }
+                crd_tract_set_vowel(mut e, b, v, 1.0, 1.02, 0.78, false)
+            }
+            if is_cons && (c.step_n & 1u16) == 1u16 { r.cons = 1 }
+            let syl_e = if c.env_tgt > 0.05 { smoothstep_f32(0.0, 0.22, su) * (1.0 - smoothstep_f32(0.62, 1.0, su)) } else { 0.0 }
+            let pitch_dip = 1.09 - 0.20 * su
+            c.f0 += (c.f0_tgt * pitch_dip * (1.0 + c.drift * 0.8) - c.f0) * clamp_f32(q_dt / 0.030, 0.02, 0.6)
+            r.env_d = (c.env_tgt * syl_e * c.gain - r.env) * clamp_f32(q_dt / 0.016, 0.02, 0.6) * 0.015625
+        }
+        .CrowdLaugh => {
+            if t >= c.next_s {
+                c.seg_t0 = t
+                let bl = c.bout_len.to_u16()
+                if u < 0.82 && c.step_n < bl {
+                    let dec = clamp_f32(1.0 - 0.12 * c.step_n.to_f32(), 0.28, 1.0)
+                    c.env_tgt = dec * (0.62 + 0.38 * crd_xr_u01(mut e))
+                    // Falling pitch staircase across "ha-ha-ha-ha" with non-musical random offset.
+                    let stair = clamp_f32(1.22 - 0.075 * c.step_n.to_f32(), 0.68, 1.30)
+                    c.f0_tgt = c.f0_base * stair * (0.90 + 0.20 * crd_xr_u01(mut e))
+                    c.seg_dur = c.rate_s * (0.76 + 0.48 * crd_xr_u01(mut e))
+                    c.step_n += 1
+                    if is_fg { crd_tract_set_vowel(mut e, b, c.vowel, 1.08, 0.92, 0.92, false) }
+                } else if u < 0.78 && c.step_n == bl && crd_xr_u01(mut e) < 0.45 {
+                    // Brief breathy giggling inhale after a bout.
+                    c.env_tgt = 0.22 * (0.6 + 0.4 * crd_xr_u01(mut e))
+                    c.seg_dur = 0.12 + 0.10 * crd_xr_u01(mut e)
+                    c.step_n = bl + 1
+                } else {
+                    c.env_tgt = 0.0; c.step_n = 0
+                    c.bout_len = (3u64 + (crd_xr_u32(mut e) % 5u32).to_u64()).to_u8()
+                    c.seg_dur = 0.26 + 0.55 * crd_xr_u01(mut e)
+                }
+                c.next_s = t + c.seg_dur
+            }
+            let su = clamp_f32((t - c.seg_t0) / clamp_f32(c.seg_dur, 0.06, 1.0), 0.0, 1.0)
+            let is_inhale = c.step_n > c.bout_len.to_u16()
+            let (se, a_v): (f32, f32) = if c.env_tgt < 0.01 {
+                (0.0, c.asp_base)
+            } else if is_inhale {
+                (smoothstep_f32(0.0, 0.25, su) * (1.0 - smoothstep_f32(0.6, 1.0, su)), 0.96)
+            } else if su < 0.20 {
+                // Warm breathy /h/ aspiration leading into each "ha".
+                (smoothstep_f32(0.0, 0.16, su) * 0.44, 0.86)
+            } else if su < 0.60 {
+                // Punchy, bright voiced "ha!" burst with rapid falling pitch.
+                let vu = (su - 0.20) / 0.40
+                (0.42 + 0.58 * fast_sin01(vu * 0.5) * (1.0 - 0.30 * vu * vu), c.asp_base)
+            } else {
+                // Clean silent gap between "ha" bursts so 5 Hz laugh cadence is unmistakable.
+                let ru = clamp_f32((su - 0.60) / 0.14, 0.0, 1.0)
+                ((1.0 - ru) * 0.10, 0.78)
+            }
+            let drop = 1.16 - 0.34 * su
+            c.f0 += (c.f0_tgt * drop * (1.0 + c.drift) - c.f0) * clamp_f32(q_dt / 0.014, 0.04, 0.8)
+            r.env_d = (c.env_tgt * se * c.gain - r.env) * clamp_f32(q_dt / 0.008, 0.05, 0.85) * 0.015625
+            asp_now = a_v
+        }
+        _ => {}
+    }
+    r.asp = asp_now
+    r.dph_base = clamp_f32(c.f0 * dt, 0.0005, 0.08)
+    if r.active == 0 { r.dph = r.dph_base }
+    let next_e = r.env + r.env_d * 64.0
+    r.active = if r.env > 2.0e-4 || next_e > 2.0e-4 { 1 } else { 0 }
+    e.ctl[i] = c; e.rt[i] = r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crd_eng_ctrl(mut e: CrdCrowdEngine, rate: SampleRate, preset: CrowdPreset, u: f32, t: f32, tone: f32) {
+    let dt = rate.dt_f32()
+    let q_dt = 64.0 * dt
+    e.lfo[0] = wrap01(e.lfo[0] + 0.67 * q_dt)
+    e.lfo[1] = wrap01(e.lfo[1] + 1.53 * q_dt)
+    e.lfo[2] = wrap01(e.lfo[2] + 2.41 * q_dt)
+    e.fdn_mod_ph = wrap01(e.fdn_mod_ph + 0.43 * q_dt)
+    e.surge_l = 0.80 + 0.14 * fast_sin01(e.lfo[0]) + 0.09 * fast_sin01(e.lfo[1]) + 0.06 * fast_sin01(e.lfo[2])
+    e.surge_r = 0.80 + 0.14 * fast_sin01(wrap01(e.lfo[0] + 0.27)) + 0.09 * fast_sin01(wrap01(e.lfo[1] + 0.41)) + 0.06 * fast_sin01(wrap01(e.lfo[2] + 0.18))
+    if preset is .CrowdShush {
+        let se: [f32; 12] = [0.0; 12]
+        let tail = 1.0 - smoothstep_f32(0.84, 0.99, u)
+        for i in 0..e.n_vox {
+            let c = e.ctl[i]
+            let su = (t - c.seg_t0) / clamp_f32(c.seg_dur, 0.08, 2.0)
+            if su >= 0.0 && su < 1.0 {
+                // Soft 16-20% attack (no whip crack!), subtle breath tremor, long tapering decay.
+                let atk = smoothstep_f32(0.0, 0.09, su)
+                let rel = 1.0 - smoothstep_f32(0.42, 1.0, su)
+                let trem = 0.92 + 0.08 * fast_sin01(wrap01(t * (3.2 + 0.4 * (i & 3u64).to_f32()) + i.to_f32() * 0.19))
+                let bi = e.rt[i].tract.to_u64()
+                se[bi] += atk * rel * trem * c.gain * tail
+            }
+        }
+        let round = 1.0 - 0.03 * smoothstep_f32(0.08, 0.78, u)
+        for b in 0..CRD_TRACTS {
+            e.sh_env[b] += (clamp_f32(se[b], 0.0, 1.2) - e.sh_env[b]) * 0.25
+            let f: [f32; 4] = [2850.0 * round, 3950.0 * round, 5250.0 * round, 7100.0 * round]
+            e.tr_f[b] = f
+            crd_tract_commit(mut e, rate, b, tone)
+        }
+        return
+    }
+    for i in 0..e.n_vox { crd_ctrl_voice(mut e, i, preset, u, t, dt, q_dt) }
+    // Update mid-crowd tract vowel targets independently.
+    for b in CRD_FG_COUNT..CRD_TRACTS {
+        if t >= e.tr_next[b] {
+            match preset {
+                .CrowdCheer | .StadiumRoar => {
+                    let p = crd_xr_u32(mut e) % 4u32
+                    let v: u8 = if p == 0 { 0 } else if p == 1 { 1 } else if p == 2 { 4 } else { 6 }
+                    crd_tract_set_vowel(mut e, b, v, 1.10, 1.32, 1.24, false)
+                    e.tr_next[b] = t + 0.22 + 0.36 * crd_xr_u01(mut e)
+                }
+                .CrowdGasp => {
+                    let v: u8 = if u < 0.14 { 6 } else if u < 0.42 { 0 } else { 4 }
+                    crd_tract_set_vowel(mut e, b, v, 1.06, 1.32, 0.48, false)
+                    e.tr_next[b] = t + 0.09 + 0.10 * crd_xr_u01(mut e)
+                }
+                .CrowdBoo => {
+                    let v: u8 = if crd_xr_u01(mut e) < 0.85 { 5 } else { 4 }
+                    crd_tract_set_vowel(mut e, b, v, 1.12 - 0.05 * u, 1.00, 1.08, false)
+                    e.tr_next[b] = t + 0.28 + 0.40 * crd_xr_u01(mut e)
+                }
+                .CrowdMurmur => {
+                    let v = (crd_xr_u32(mut e) % 7u32).to_u8()
+                    crd_tract_set_vowel(mut e, b, v, 1.0, 1.06, 0.74, false)
+                    e.tr_next[b] = t + 0.11 + 0.19 * crd_xr_u01(mut e)
+                }
+                .CrowdLaugh => {
+                    let p = crd_xr_u32(mut e) % 3u32
+                    let v: u8 = if p == 0 { 0 } else if p == 1 { 1 } else { 2 }
+                    crd_tract_set_vowel(mut e, b, v, 1.06, 0.98, 0.88, false)
+                    e.tr_next[b] = t + 0.16 + 0.26 * crd_xr_u01(mut e)
+                }
+                _ => { e.tr_next[b] = t + 1.0 }
+            }
+        }
+    }
+    // Smoothly glide all 12 tracts and commit SIMD SVF coefficients.
+    let gk = e.glide_k
+    for b in 0..CRD_TRACTS {
+        for k in 0..4u64 {
+            e.tr_f[b][k] += (e.tr_ft[b][k] - e.tr_f[b][k]) * gk
+            e.tr_bw[b][k] += (e.tr_bwt[b][k] - e.tr_bw[b][k]) * gk
+            e.tr_g[b][k] += (e.tr_gt[b][k] - e.tr_g[b][k]) * gk
+        }
+        crd_tract_commit(mut e, rate, b, tone)
+    }
+    if preset is .StadiumRoar || preset is .CrowdCheer {
+        let bm = 1.0 + 0.045 * fast_sin01(e.lfo[0]) + 0.025 * fast_sin01(e.lfo[1])
+        crd_bed_commit(mut e, rate, bm)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crd_eng_step(mut e: CrdCrowdEngine, preset: CrowdPreset, u: f32, t: f32, dt: f32) -> (f32, f32) {
+    let bin: [f32; 12] = [0.0; 12]; let bin_n: [f32; 12] = [0.0; 12]
+    let nsr = e.noise_sr
+    let fric_in: f32 = 0.0
+    if preset is .CrowdShush {
+        for b in 0..CRD_TRACTS {
+            let se = e.sh_env[b]
+            if se > 1.0e-4 { bin[b] = crd_xr_bip(mut e) * se }
+        }
+    } else {
+        for i in 0..e.n_vox {
+            let r = e.rt[i]
+            if r.active != 0 {
+                r.env = clamp_f32(r.env + r.env_d, 0.0, 1.5)
+                let wn = crd_xr_bip(mut e)
+                let an = wn * nsr * 1.45
+                let ti = r.tract.to_u64()
+                if r.asp > 0.97 {
+                    bin_n[ti] += an * r.env * 0.72
+                } else {
+                    r.ph += r.dph
+                    if r.ph >= 1.0 {
+                        r.ph -= 1.0
+                        r.odd = r.odd ^ 1u8
+                        let c = e.ctl[i]
+                        let j = c.jit * crd_xr_bip(mut e)
+                        r.dph = clamp_f32(r.dph_base * (1.0 + j), 0.0004, 0.09)
+                        let sh_a = c.shim_u8.to_f32() * 0.00392157
+                        let fr_a = if r.odd == 1u8 { c.fry.to_f32() * 0.00392157 } else { 0.0 }
+                        r.shim = clamp_f32((1.0 + sh_a * crd_xr_bip(mut e)) * (1.0 - fr_a), 0.25, 1.45)
+                    }
+                    let ta_min = r.dph * 2.2
+                    let ta = if r.ta > ta_min { r.ta } else { ta_min }
+                    let gl = crd_lf_poly(r.ph, r.oq, ta) * r.shim
+                    let open_g = if r.ph < r.oq { 0.85 } else { 0.22 }
+                    bin[ti] += gl * (1.0 - r.asp * 0.78) * r.env
+                    bin_n[ti] += an * r.asp * open_g * 0.62 * r.env
+                }
+                if r.cons != 0 { fric_in += wn * r.env * 0.28 } else if e.air_amt > 0.001 { fric_in += wn * r.env * r.asp * e.air_amt }
+                e.rt[i] = r
+            }
+        }
+    }
+    // Step 12 SIMD 4-formant vocal tracts and pan AFTER filtering (zero raw-buzz side leak!).
+    let mid: f32 = 0.0; let side: f32 = 0.0
+    let lk = if e.lip_k > 0.001 { clamp_f32(1.0 - (1.0 - e.lip_k) * (48000.0 * dt), 0.0, 0.96) } else { 0.0 }
+    let lg = if lk > 0.001 { 1.0 / (1.0 - lk * 0.55) } else { 1.0 }
+    for b in 0..CRD_TRACTS {
+        let xin = (bin[b] - lk * e.tr_prev[b]) * lg + bin_n[b]
+        e.tr_prev[b] = bin[b]
+        let lpz = e.tr_lpz[b] + e.tr_lpa[b] * (xin - e.tr_lpz[b]) + CRD_V2_DEN
+        e.tr_lpz[b] = lpz
+        let s1 = e.tr_s1[b]; let s2 = e.tr_s2[b]
+        let y = crd_svf4_step(lpz, e.tr_a1[b], e.tr_a2[b], e.tr_a3[b], e.tr_gn[b], mut s1, mut s2)
+        e.tr_s1[b] = s1; e.tr_s2[b] = s2
+        mid += y
+        side += y * e.tr_pan[b]
+    }
+    mid *= e.vox_amt; side *= e.vox_amt
+    if !(preset is .CrowdShush) {
+        let fg_w: f32 = if preset is .CrowdMurmur { 0.10 } else { 0.12 }
+        let fy = e.fric_svf.step_bp(fric_in) * e.fric_norm * fg_w
+        mid += fy; side += fy * 0.22
+    }
+    // Partially decorrelated stereo formant-sculpted diffuse crowd bed + optional bowl rumble.
+    let pk_k = clamp_f32(48000.0 * dt, 0.25, 2.0)
+    let wm = crd_xr_bip(mut e); let wa = crd_xr_bip(mut e); let wb = crd_xr_bip(mut e)
+    let pm = e.pk_m; let pa = e.pk_a; let pb = e.pk_b
+    let p_m = crd_pink3(mut pm, wm, pk_k); let p_a = crd_pink3(mut pa, wa, pk_k); let p_b = crd_pink3(mut pb, wb, pk_k)
+    e.pk_m = pm; e.pk_a = pa; e.pk_b = pb
+    let bp = e.bed_pink; let bw = 1.0 - bp
+    let nm = p_m * bp + wm * bw
+    let nl = 0.62 * nm + 0.78 * (p_a * bp + wa * bw)
+    let nr = 0.62 * nm + 0.78 * (p_b * bp + wb * bw)
+    let ls1 = e.bl_s1; let ls2 = e.bl_s2; let rs1 = e.br_s1; let rs2 = e.br_s2
+    let yl = crd_svf4_step(nl, e.bl_a1, e.bl_a2, e.bl_a3, e.bl_gn, mut ls1, mut ls2)
+    let yr = crd_svf4_step(nr, e.bl_a1, e.bl_a2, e.bl_a3, e.bl_gn, mut rs1, mut rs2)
+    e.bl_s1 = ls1; e.bl_s2 = ls2; e.br_s1 = rs1; e.br_s2 = rs2
+    let surge_l = e.surge_l; let surge_r = e.surge_r
+    let bed_env = if preset is .CrowdGasp {
+        smoothstep_f32(0.02, 0.16, u) * (1.0 - smoothstep_f32(0.32, 0.72, u))
+    } else if preset is .CrowdShush {
+        smoothstep_f32(0.02, 0.20, u) * (1.0 - smoothstep_f32(0.65, 0.96, u))
+    } else { 1.0 }
+    let bl = yl * surge_l * e.bed_amt * bed_env
+    let br = yr * surge_r * e.bed_amt * bed_env
+    mid += 0.5 * (bl + br)
+    side += 0.5 * (bl - br)
+    if e.rumb_amt > 0.001 {
+        mid += e.rumb_lp.step(p_m) * e.rumb_amt * surge_l
+    }
+    // Celebratory whoops and subtle breathy finger-whistles (cheer & stadium roar).
+    if preset is .CrowdCheer || preset is .StadiumRoar {
+        let wh_m: f32 = 0.0; let wh_s: f32 = 0.0
+        for wi in 0..CRD_WHOOPS {
+            let w = e.whoops[wi]
+            if t >= w.t0 && t < w.t0 + w.dur {
+                let wu = (t - w.t0) / w.dur
+                let we = smoothstep_f32(0.0, 0.14, wu) * (1.0 - smoothstep_f32(0.62, 1.0, wu))
+                let arc = if w.is_whistle == 1 {
+                    0.90 + 0.20 * fast_sin01(wu * 0.5) - 0.06 * wu
+                } else {
+                    0.78 + 0.44 * fast_sin01(wu * 0.55)
+                }
+                w.ph = wrap01(w.ph + w.hz * arc * (1.0 + 0.008 * wm) * dt)
+                let s = if w.is_whistle == 1 {
+                    (fast_sin01(w.ph) * 0.85 + wa * 0.15 * nsr) * we * w.gain
+                } else {
+                    let g = crd_lf_poly(w.ph, 0.62, 0.12) + wa * 0.18 * nsr
+                    e.wh_svf.step_bp(g) * 0.35 * we * w.gain
+                }
+                wh_m += s; wh_s += s * w.pan
+                e.whoops[wi] = w
+            }
+        }
+        mid += wh_m; side += wh_s
+    }
+    (mid, side)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn crd_eng_post(mut e: CrdCrowdEngine, l: f32, r: f32) -> (f32, f32) {
+    let yl = e.lp_l.step(e.eq_l.step(e.hp_l.step(l)))
+    let yr = e.lp_r.step(e.eq_r.step(e.hp_r.step(r)))
+    (yl, yr)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn crd_eng_fdn_mod(e: CrdCrowdEngine, sr: f32, idx: u64) -> f32 {
+    let ph = wrap01(e.fdn_mod_ph + idx.to_f32() * 0.25)
+    fast_sin01(ph) * e.fdn_mod_ms * 0.001 * sr
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crd_eng_flush(mut e: CrdCrowdEngine) {
+    for b in 0..CRD_TRACTS {
+        e.tr_s1[b] = crd_flush_x4(e.tr_s1[b])
+        e.tr_s2[b] = crd_flush_x4(e.tr_s2[b])
+        e.tr_lpz[b] = denorm_guard(e.tr_lpz[b]); e.tr_prev[b] = denorm_guard(e.tr_prev[b])
+    }
+    e.bl_s1 = crd_flush_x4(e.bl_s1); e.bl_s2 = crd_flush_x4(e.bl_s2)
+    e.br_s1 = crd_flush_x4(e.br_s1); e.br_s2 = crd_flush_x4(e.br_s2)
+    for k in 0..3u64 {
+        e.pk_m[k] = denorm_guard(e.pk_m[k])
+        e.pk_a[k] = denorm_guard(e.pk_a[k])
+        e.pk_b[k] = denorm_guard(e.pk_b[k])
+    }
+    e.fric_svf.flush(); e.wh_svf.flush(); e.rumb_lp.flush()
+    e.hp_l.flush(); e.hp_r.flush(); e.lp_l.flush(); e.lp_r.flush(); e.eq_l.flush(); e.eq_r.flush()
+}
