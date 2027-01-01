@@ -1,0 +1,299 @@
+/// Zero-phase-distortion symmetric FIR equalizer (`LinearPhaseEq`) built from up to 8
+/// [[EqBandSpec]]s via frequency-sampled inverse FFT ([[FftPlan]]) and a normalized
+/// Blackman-Harris window. Uses folded symmetric `f32x4` SIMD convolution over a
+/// double-written ring buffer for zero-alloc, sub-block bit-identical processing and
+/// exact `latency() == (taps - 1) / 2`.
+namespace sounds
+
+priv const LPE_RING_CAP: u64 = 2048
+priv const LPE_RING_MASK: u64 = 2047
+priv const LPE_MAX_HALF: u64 = 512
+
+/// FIR kernel length preset for [[LinearPhaseEq]] (`latency = (taps - 1) / 2`).
+@derive(Copy, Eq, Show)
+pub enum LinearEqSize {
+    /// 257 taps (128 samples latency).
+    Compact
+    /// 513 taps (256 samples latency).
+    Standard
+    /// 1025 taps (512 samples latency).
+    Fine
+}
+
+/// Returns the odd FIR tap count for `size` (`257`, `513`, or `1025`).
+@inline
+pub fn LinearEqSize.taps(size: LinearEqSize) -> u64 {
+    match size {
+        .Compact => 257
+        .Standard => 513
+        .Fine => 1025
+    }
+}
+
+/// Channel routing mode for [[LinearPhaseEq]].
+@derive(Copy, Eq, Show)
+pub enum LinearEqRouting {
+    /// Independent Left/Right kernels (applies `.Stereo`, `.Left`, and `.Right` bands).
+    Stereo
+    /// Lossless Mid/Side kernels (applies `.Stereo`, `.Mid`, and `.Side` bands).
+    MidSide
+}
+
+/// Configuration for [[LinearPhaseEq]].
+@derive(Eq, Show)
+pub struct LinearPhaseEqSpec {
+    pub size: LinearEqSize = .Standard
+    pub routing: LinearEqRouting = .Stereo
+    pub bands: [EqBandSpec; 8] = [EqBandSpec {}; 8]
+    /// Global output gain in dB (`-36..+24`).
+    pub output_db: f32 = 0.0
+}
+
+/// Flat unity-gain linear-phase EQ preset (exact pure delay of `(taps - 1) / 2` samples).
+pub fn LinearPhaseEqSpec.flat(size: LinearEqSize) -> LinearPhaseEqSpec {
+    LinearPhaseEqSpec { size }
+}
+
+/// 4-term Blackman-Harris window at offset `d` from center (`0..=half`), normalized so `w(0) == 1`.
+priv fn lpe_bh_window(d: u64, half: u64) -> f64 {
+    if d == 0 || half == 0 { return 1.0 }
+    let x = std.f64.PI * (half + d).to_f64() / half.to_f64()
+    // Standard 4-term Blackman-Harris evaluated on [0, 2*pi] with center at pi (d = 0).
+    let a0 = 0.35875
+    let a1 = 0.48829
+    let a2 = 0.14128
+    let a3 = 0.01168
+    let w = a0 - a1 * std.f64.cos(x) + a2 * std.f64.cos(2.0 * x) - a3 * std.f64.cos(3.0 * x)
+    if w < 0.0 { 0.0 } else { w }
+}
+
+priv fn lpe_is_flat_for(bands: [EqBandSpec; 8], ch: EqChannel) -> bool {
+    for bi in 0..PARAMETRIC_EQ_BANDS {
+        let b = bands[bi]
+        if !b.enabled || !peq_channel_matches(b.channel, ch) { continue }
+        let has_gain = std.f32.is_finite(b.gain_db) && b.gain_db.abs() >= 1.0e-5
+        match b.shape {
+            .Bell => { if has_gain { return false } }
+            .LowShelf => { if has_gain { return false } }
+            .HighShelf => { if has_gain { return false } }
+            .Tilt => { if has_gain { return false } }
+            _ => { return false }
+        }
+    }
+    true
+}
+
+priv fn lpe_build_kernel(
+    bands: [EqBandSpec; 8], rate: SampleRate, ch: EqChannel, half: u64,
+    out_gain: f64, plan: FftPlan, mut re: Vec<f32>, mut im: Vec<f32>,
+    mut h_vec: Vec<simd<f32, 4>>,
+) -> f32 {
+    let n_vec = half / 4
+    let z = std.simd.f32x4.splat(0.0)
+    if lpe_is_flat_for(bands, ch) {
+        for j in 0..n_vec { h_vec[j] = z }
+        return out_gain.to_f32()
+    }
+    let n_fft = plan.n
+    let nyq_bin = n_fft / 2
+    let sr = rate.hz()
+    let df = sr / n_fft.to_f64()
+    for k in 0..(nyq_bin + 1) {
+        let mag = (peq_bands_mag(bands, rate, k.to_f64() * df, ch) * out_gain).to_f32()
+        re[k] = mag
+        im[k] = 0.0
+        if k > 0 && k < nyq_bin {
+            re[n_fft - k] = mag
+            im[n_fft - k] = 0.0
+        }
+    }
+    plan.exec_inv(mut re, mut im)
+    let center = re[0]
+    for j in 0..n_vec {
+        let d0 = j * 4 + 1
+        let c0 = (re[d0].to_f64() * lpe_bh_window(d0, half)).to_f32()
+        let c1 = (re[d0 + 1].to_f64() * lpe_bh_window(d0 + 1, half)).to_f32()
+        let c2 = (re[d0 + 2].to_f64() * lpe_bh_window(d0 + 2, half)).to_f32()
+        let c3 = (re[d0 + 3].to_f64() * lpe_bh_window(d0 + 3, half)).to_f32()
+        h_vec[j] = std.simd.f32x4.from_array([c0, c1, c2, c3])
+    }
+    center
+}
+
+/// Zero-phase-distortion symmetric FIR equalizer (`Module` + `Effect`).
+pub struct LinearPhaseEq {
+    priv spec: LinearPhaseEqSpec
+    priv rate: SampleRate
+    priv half: u64
+    priv n_vec: u64
+    priv c_a: f32
+    priv c_b: f32
+    priv h_a: Vec<simd<f32, 4>>
+    priv h_b: Vec<simd<f32, 4>>
+    priv ring_a: Vec<f32>
+    priv ring_b: Vec<f32>
+    priv pos: u64
+    priv plan: FftPlan
+    priv scr_re: Vec<f32>
+    priv scr_im: Vec<f32>
+    priv flat_a: bool
+    priv flat_b: bool
+    priv ready: bool
+}
+
+priv fn lpe_rebuild_kernels(mut e: LinearPhaseEq) {
+    if !e.ready { return }
+    let odb = peq_san_f32(e.spec.output_db, 0.0, -36.0, 24.0)
+    let og = db_to_lin(odb).to_f64()
+    let (ch_a, ch_b) = match e.spec.routing {
+        .Stereo => (EqChannel.Left, EqChannel.Right)
+        .MidSide => (EqChannel.Mid, EqChannel.Side)
+    }
+    e.flat_a = lpe_is_flat_for(e.spec.bands, ch_a)
+    e.flat_b = lpe_is_flat_for(e.spec.bands, ch_b)
+    e.c_a = lpe_build_kernel(e.spec.bands, e.rate, ch_a, e.half, og, e.plan, mut e.scr_re, mut e.scr_im, mut e.h_a)
+    e.c_b = lpe_build_kernel(e.spec.bands, e.rate, ch_b, e.half, og, e.plan, mut e.scr_re, mut e.scr_im, mut e.h_b)
+}
+
+/// Creates an unprepared [[LinearPhaseEq]] (call `prepare` before `process`).
+pub fn LinearPhaseEq.new(move spec: LinearPhaseEqSpec) -> LinearPhaseEq {
+    let half = (spec.size.taps() - 1) / 2
+    LinearPhaseEq {
+        spec: move spec,
+        rate: SampleRate.studio(),
+        half,
+        n_vec: half / 4,
+        c_a: 1.0,
+        c_b: 1.0,
+        h_a: [],
+        h_b: [],
+        ring_a: [],
+        ring_b: [],
+        pos: 0,
+        plan: FftPlan.new(2),
+        scr_re: [],
+        scr_im: [],
+        flat_a: true,
+        flat_b: true,
+        ready: false,
+    }
+}
+
+/// Updates EQ bands, routing, and output gain in place without reallocating when `size` is
+/// unchanged; a new `size` takes effect on the next `prepare`.
+pub fn LinearPhaseEq.set_spec(mut e: LinearPhaseEq, move spec: LinearPhaseEqSpec) {
+    e.spec = move spec
+    lpe_rebuild_kernels(mut e)
+}
+
+/// Returns the active odd FIR tap count (`257`, `513`, or `1025`).
+@inline
+pub fn LinearPhaseEq.taps(e: LinearPhaseEq) -> u64 { e.half * 2 + 1 }
+
+/// Returns the target static magnitude response in dB at `hz` for `.Stereo` bands plus `output_db`.
+pub fn LinearPhaseEq.response_db(e: LinearPhaseEq, hz: f32) -> f32 {
+    let og = db_to_lin(peq_san_f32(e.spec.output_db, 0.0, -36.0, 24.0)).to_f64()
+    lin_to_db(peq_bands_mag(e.spec.bands, e.rate, hz.to_f64(), .Stereo) * og)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lpe_convolve_sym(ring: [f32], center_idx: u64, c0: f32, h: [simd<f32, 4>], n_vec: u64, is_flat: bool) -> f32 {
+    if is_flat {
+        return ring[center_idx] * c0
+    }
+    let acc = std.simd.f32x4.splat(0.0)
+    for j in 0..n_vec {
+        let d = j * 4 + 1
+        let lo = center_idx - d
+        let hi = center_idx + d
+        let s = std.simd.f32x4.from_array([
+            ring[lo] + ring[hi],
+            ring[lo - 1] + ring[hi + 1],
+            ring[lo - 2] + ring[hi + 2],
+            ring[lo - 3] + ring[hi + 3],
+        ])
+        acc = std.simd.f32x4.fma(h[j], s, acc)
+    }
+    let a = std.simd.f32x4.to_array(acc)
+    ring[center_idx] * c0 + (a[0] + a[1]) + (a[2] + a[3])
+}
+
+impl Module for LinearPhaseEq {
+    fn prepare(mut e: LinearPhaseEq, spec: StreamSpec) {
+        e.rate = spec.rate
+        let half = std.num.min((e.spec.size.taps() - 1) / 2, LPE_MAX_HALF)
+        e.half = half
+        e.n_vec = half / 4
+        let n_fft = half * 4
+        let z = std.simd.f32x4.splat(0.0)
+        e.h_a = Vec.filled(e.n_vec, z)
+        e.h_b = Vec.filled(e.n_vec, z)
+        e.ring_a = Vec.filled(LPE_RING_CAP * 2, 0.0)
+        e.ring_b = Vec.filled(LPE_RING_CAP * 2, 0.0)
+        e.pos = 0
+        e.plan = FftPlan.new(n_fft)
+        e.scr_re = Vec.filled(n_fft, 0.0)
+        e.scr_im = Vec.filled(n_fft, 0.0)
+        e.ready = true
+        lpe_rebuild_kernels(mut e)
+    }
+
+    fn reset(mut e: LinearPhaseEq, _seed: u64) {
+        for x in mut e.ring_a { x = 0.0 }
+        for x in mut e.ring_b { x = 0.0 }
+        e.pos = 0
+    }
+
+    fn describe(e: LinearPhaseEq, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc {
+            key: "output_db", label: "Output", lo: -36.0, hi: 24.0,
+            nominal: e.spec.output_db, scale: .Db, unit: .Db, role: .Mix,
+        })
+    }
+
+    fn configure(mut e: LinearPhaseEq, v: [f32]) {
+        if v.is_empty() { return }
+        e.spec.output_db = v[0]
+        lpe_rebuild_kernels(mut e)
+    }
+}
+
+impl Effect for LinearPhaseEq {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LinearPhaseEq, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        if !e.ready { return }
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        let ms = e.spec.routing is .MidSide
+        let half = e.half
+        let n_vec = e.n_vec
+        let ca = e.c_a
+        let cb = e.c_b
+        let fa = e.flat_a
+        let fb = e.flat_b
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (ia, ib) = if ms { (0.5 * (xl + xr), 0.5 * (xl - xr)) } else { (xl, xr) }
+            let p = e.pos
+            e.ring_a[p] = ia
+            e.ring_a[p + LPE_RING_CAP] = ia
+            e.ring_b[p] = ib
+            e.ring_b[p + LPE_RING_CAP] = ib
+            // `p + LPE_RING_CAP - half` always has `>= half` valid samples on both sides
+            // because `LPE_RING_CAP (2048) >= 2 * LPE_MAX_HALF (1024)`.
+            let cidx = p + LPE_RING_CAP - half
+            let oa = lpe_convolve_sym(e.ring_a.view_of(), cidx, ca, e.h_a.view_of(), n_vec, fa)
+            let ob = lpe_convolve_sym(e.ring_b.view_of(), cidx, cb, e.h_b.view_of(), n_vec, fb)
+            e.pos = (p + 1) & LPE_RING_MASK
+            let (yl, yr) = if ms { (oa + ob, oa - ob) } else { (oa, ob) }
+            io.l[i] = arr_flush_out(yl)
+            io.r[i] = arr_flush_out(yr)
+        }
+    }
+
+    fn latency(e: LinearPhaseEq) -> u32 { e.half.to_u32() }
+    fn tail_s(e: LinearPhaseEq) -> f32 { (e.half * 2).to_f32() * e.rate.dt_f32() }
+}

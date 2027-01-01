@@ -1,0 +1,745 @@
+/// Channel gate/expander/ducker (`GateExpander`), level-independent dual-envelope
+/// transient shaper (`ChannelTransient`, named to avoid colliding with the legacy
+/// 48 kHz `TransientShaper` helper in `dsp/dynamics.blood`), 4x linear-phase
+/// oversampled `SoftClipper`, and the shared `SclOs4` 2-stage polyphase halfband FIR
+/// oversampler (exact 19-sample integer latency, reused by `lofi_color.blood`).
+namespace sounds
+
+priv const GEX_MAX_LOOKAHEAD_MS: f32 = 10.0
+priv const GEX_BW_Q: f32 = 0.70710678
+priv const GEX_LN10_OVER_20: f64 = 0.11512925464970229
+priv const TSH_FLOOR_DB: f64 = -75.0
+priv const TSH_MAX_DB: f64 = 18.0
+priv const SCL_OS4_LATENCY: u32 = 19u32
+priv const SCL_ASYM_BIAS: f64 = 0.22
+
+/// Stage-1 31-tap Kaiser (beta 7.5) halfband FIR odd-offset weights (d = 1, 3, ..., 15),
+/// normalized so `2 * sum(SCL_HB1) == 0.5` with center tap `0.5` (exact unity DC gain).
+priv const SCL_HB1: [f64; 8] = [
+    0.313376872793, -0.092148486366, 0.042742955293, -0.020374205076,
+    0.008866732744, -0.003211399234, 0.000826656992, -0.000079127146,
+]
+
+/// Stage-2 17-tap Kaiser (beta 6.5) halfband FIR odd-offset weights (d = 1, 3, 5, 7),
+/// normalized so `2 * sum(SCL_HB2) == 0.5` with center tap `0.5` (exact unity DC gain).
+priv const SCL_HB2: [f64; 4] = [
+    0.303602367640, -0.068673986214, 0.017424055283, -0.002352436709,
+]
+
+/// Mono 2-stage linear-phase 4x polyphase halfband FIR oversampler (exact 19-sample latency).
+priv struct SclOs4 {
+    u1: [f64; 16]
+    u1_p: u64
+    u2: [f64; 16]
+    u2_p: u64
+    d2_e: [f64; 16]
+    d2_o: [f64; 16]
+    d2_p: u64
+    d1_e: [f64; 16]
+    d1_o: [f64; 16]
+    d1_p: u64
+}
+
+priv fn scl_os4_new() -> SclOs4 {
+    SclOs4 {
+        u1: [0.0; 16], u1_p: 0,
+        u2: [0.0; 16], u2_p: 0,
+        d2_e: [0.0; 16], d2_o: [0.0; 16], d2_p: 0,
+        d1_e: [0.0; 16], d1_o: [0.0; 16], d1_p: 0,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scl_os4_reset(mut o: SclOs4) {
+    o.u1 = [0.0; 16]; o.u1_p = 0
+    o.u2 = [0.0; 16]; o.u2_p = 0
+    o.d2_e = [0.0; 16]; o.d2_o = [0.0; 16]; o.d2_p = 0
+    o.d1_e = [0.0; 16]; o.d1_o = [0.0; 16]; o.d1_p = 0
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn scl_hb2_up(mut buf: [f64; 16], mut pos: u64, y: f64) -> (f64, f64) {
+    let p = (pos + 1) & 15
+    pos = p
+    buf[p] = y
+    let z0 = buf[(p - 4) & 15]
+    let z1 = 2.0 * (
+        SCL_HB2[0] * (buf[(p - 3) & 15] + buf[(p - 4) & 15])
+        + SCL_HB2[1] * (buf[(p - 2) & 15] + buf[(p - 5) & 15])
+        + SCL_HB2[2] * (buf[(p - 1) & 15] + buf[(p - 6) & 15])
+        + SCL_HB2[3] * (buf[p] + buf[(p - 7) & 15])
+    )
+    (z0, z1)
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn scl_hb2_dn(mut be: [f64; 16], mut bo: [f64; 16], mut pos: u64, z0: f64, z1: f64) -> f64 {
+    let p = (pos + 1) & 15
+    pos = p
+    be[p] = z0
+    bo[p] = z1
+    0.5 * be[(p - 4) & 15]
+        + SCL_HB2[0] * (bo[(p - 4) & 15] + bo[(p - 5) & 15])
+        + SCL_HB2[1] * (bo[(p - 3) & 15] + bo[(p - 6) & 15])
+        + SCL_HB2[2] * (bo[(p - 2) & 15] + bo[(p - 7) & 15])
+        + SCL_HB2[3] * (bo[(p - 1) & 15] + bo[(p - 8) & 15])
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn scl_os4_up(mut o: SclOs4, x: f64) -> [f64; 4] {
+    let p = (o.u1_p + 1) & 15
+    o.u1_p = p
+    o.u1[p] = x
+    let y0 = 2.0 * (
+        SCL_HB1[0] * (o.u1[(p - 7) & 15] + o.u1[(p - 8) & 15])
+        + SCL_HB1[1] * (o.u1[(p - 6) & 15] + o.u1[(p - 9) & 15])
+        + SCL_HB1[2] * (o.u1[(p - 5) & 15] + o.u1[(p - 10) & 15])
+        + SCL_HB1[3] * (o.u1[(p - 4) & 15] + o.u1[(p - 11) & 15])
+        + SCL_HB1[4] * (o.u1[(p - 3) & 15] + o.u1[(p - 12) & 15])
+        + SCL_HB1[5] * (o.u1[(p - 2) & 15] + o.u1[(p - 13) & 15])
+        + SCL_HB1[6] * (o.u1[(p - 1) & 15] + o.u1[(p - 14) & 15])
+        + SCL_HB1[7] * (o.u1[p] + o.u1[(p - 15) & 15])
+    )
+    let y1 = o.u1[(p - 7) & 15]
+    let (a0, a1) = scl_hb2_up(mut o.u2, mut o.u2_p, y0)
+    let (a2, a3) = scl_hb2_up(mut o.u2, mut o.u2_p, y1)
+    [a0, a1, a2, a3]
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn scl_os4_dn(mut o: SclOs4, s: [f64; 4]) -> f64 {
+    let y0 = scl_hb2_dn(mut o.d2_e, mut o.d2_o, mut o.d2_p, s[0], s[1])
+    let y1 = scl_hb2_dn(mut o.d2_e, mut o.d2_o, mut o.d2_p, s[2], s[3])
+    let p = (o.d1_p + 1) & 15
+    o.d1_p = p
+    o.d1_e[p] = y0
+    o.d1_o[p] = y1
+    0.5 * o.d1_o[(p - 8) & 15]
+        + SCL_HB1[0] * (o.d1_e[(p - 7) & 15] + o.d1_e[(p - 8) & 15])
+        + SCL_HB1[1] * (o.d1_e[(p - 6) & 15] + o.d1_e[(p - 9) & 15])
+        + SCL_HB1[2] * (o.d1_e[(p - 5) & 15] + o.d1_e[(p - 10) & 15])
+        + SCL_HB1[3] * (o.d1_e[(p - 4) & 15] + o.d1_e[(p - 11) & 15])
+        + SCL_HB1[4] * (o.d1_e[(p - 3) & 15] + o.d1_e[(p - 12) & 15])
+        + SCL_HB1[5] * (o.d1_e[(p - 2) & 15] + o.d1_e[(p - 13) & 15])
+        + SCL_HB1[6] * (o.d1_e[(p - 1) & 15] + o.d1_e[(p - 14) & 15])
+        + SCL_HB1[7] * (o.d1_e[p] + o.d1_e[(p - 15) & 15])
+}
+
+// ============================================================================
+// GateExpander
+// ============================================================================
+
+/// Operating mode for [[GateExpander]].
+@derive(Copy, Eq, Show)
+pub enum GateMode {
+    /// Attenuates signal below threshold (noise gate / downward expander).
+    Gate
+    /// Inverts the gate envelope to attenuate audio while the sidechain is active.
+    Duck
+}
+
+/// Configuration for [[GateExpander]] (`Copy`, `<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct GateExpanderSpec {
+    pub mode: GateMode = .Gate
+    pub key: KeySource = .Internal
+    /// Gate open threshold in dBFS (`-90..0`).
+    pub open_db: f32 = -36.0
+    /// Gate close threshold in dBFS (`<= open_db` for hysteresis).
+    pub close_db: f32 = -42.0
+    /// Downward expansion ratio (`1..100`; `>= 50` behaves as a hard gate to `range_db`).
+    pub ratio: f32 = 10.0
+    /// Maximum attenuation floor in dB (`-96..0`).
+    pub range_db: f32 = -60.0
+    /// Attack time in ms (`0.05..200`).
+    pub attack_ms: f32 = 1.0
+    /// Hold time in ms before release begins (`0..1000`).
+    pub hold_ms: f32 = 40.0
+    /// Release time in ms (`5..3000`).
+    pub release_ms: f32 = 120.0
+    /// Lookahead delay in ms (`0..10`; takes effect on `prepare`).
+    pub lookahead_ms: f32 = 0.0
+    /// Sidechain highpass in Hz (`20..4000`; `<= 10` disables).
+    pub sc_hp_hz: f32 = 0.0
+    /// Sidechain lowpass in Hz (`200..20000`; `<= 0` disables).
+    pub sc_lp_hz: f32 = 0.0
+    /// Stereo detector linking (`0` = dual-mono, `1` = linked).
+    pub stereo_link: f32 = 1.0
+}
+
+/// Noise gate, downward expander, and sidechain ducker (`Module` + `Effect`).
+pub struct GateExpander {
+    priv spec: GateExpanderSpec
+    priv rate: SampleRate
+    priv delay: DryLine
+    priv sc_hp_l: RateBiquad64
+    priv sc_hp_r: RateBiquad64
+    priv sc_lp_l: RateBiquad64
+    priv sc_lp_r: RateBiquad64
+    priv use_hp: bool
+    priv use_lp: bool
+    priv open_db: f64
+    priv close_db: f64
+    priv ratio: f64
+    priv max_att_db: f64
+    priv att_a: f64
+    priv rel_a: f64
+    priv det_rel_a: f64
+    priv hold_frames: u64
+    priv link: f64
+    priv det_l: f64
+    priv det_r: f64
+    priv is_open_l: bool
+    priv is_open_r: bool
+    priv hold_l: u64
+    priv hold_r: u64
+    priv gr_l: f64
+    priv gr_r: f64
+    priv last_gr_db: f32
+}
+
+priv fn gex_recalc(mut g: GateExpander) {
+    let s = g.spec
+    let op = peq_san_f32(s.open_db, -36.0, -90.0, 12.0)
+    let cl = std.f32.min(op, peq_san_f32(s.close_db, op - 6.0, -96.0, 12.0))
+    g.open_db = op.to_f64()
+    g.close_db = cl.to_f64()
+    g.ratio = peq_san_f32(s.ratio, 10.0, 1.0, 100.0).to_f64()
+    g.max_att_db = (-peq_san_f32(s.range_db, -60.0, -96.0, 0.0)).to_f64()
+    g.att_a = g.rate.smooth_alpha(peq_san_f32(s.attack_ms, 1.0, 0.05, 200.0), 1).to_f64()
+    g.rel_a = g.rate.smooth_alpha(peq_san_f32(s.release_ms, 120.0, 5.0, 3000.0), 1).to_f64()
+    g.det_rel_a = g.rate.smooth_alpha(8.0, 1).to_f64()
+    g.hold_frames = g.rate.frames_ms(peq_san_f32(s.hold_ms, 40.0, 0.0, 1000.0))
+    g.link = peq_san_f32(s.stereo_link, 1.0, 0.0, 1.0).to_f64()
+
+    if std.f32.is_finite(s.sc_hp_hz) && s.sc_hp_hz > 10.0 {
+        let hp = RateBiquad64.highpass(g.rate, clamp_f32(s.sc_hp_hz, 20.0, 4000.0), GEX_BW_Q)
+        g.sc_hp_l.set_coeffs(hp); g.sc_hp_r.set_coeffs(hp)
+        g.use_hp = true
+    } else {
+        g.sc_hp_l.reset(); g.sc_hp_r.reset(); g.use_hp = false
+    }
+    let max_lp = (0.47 * g.rate.hz()).to_f32()
+    if std.f32.is_finite(s.sc_lp_hz) && s.sc_lp_hz > 0.0 && s.sc_lp_hz < max_lp {
+        let lp = RateBiquad64.lowpass(g.rate, clamp_f32(s.sc_lp_hz, 200.0, max_lp), GEX_BW_Q)
+        g.sc_lp_l.set_coeffs(lp); g.sc_lp_r.set_coeffs(lp)
+        g.use_lp = true
+    } else {
+        g.sc_lp_l.reset(); g.sc_lp_r.reset(); g.use_lp = false
+    }
+}
+
+/// Creates a [[GateExpander]] from `spec` (call `prepare` before `process`).
+pub fn GateExpander.new(spec: GateExpanderSpec) -> GateExpander {
+    let id = RateBiquad64.identity()
+    let g = GateExpander {
+        spec, rate: SampleRate.studio(), delay: DryLine.new(),
+        sc_hp_l: id, sc_hp_r: id, sc_lp_l: id, sc_lp_r: id,
+        use_hp: false, use_lp: false,
+        open_db: -36.0, close_db: -42.0, ratio: 10.0, max_att_db: 60.0,
+        att_a: 0.02, rel_a: 0.0005, det_rel_a: 0.002, hold_frames: 0, link: 1.0,
+        det_l: 0.0, det_r: 0.0, is_open_l: false, is_open_r: false,
+        hold_l: 0, hold_r: 0, gr_l: 0.0, gr_r: 0.0, last_gr_db: 0.0,
+    }
+    gex_recalc(mut g)
+    g
+}
+
+/// Updates live gate parameters without reallocating; `lookahead_ms` applies on `prepare`.
+pub fn GateExpander.set_spec(mut g: GateExpander, spec: GateExpanderSpec) {
+    g.spec = spec
+    gex_recalc(mut g)
+}
+
+/// Returns the most recent attenuation in dB (`>= 0`).
+@inline
+pub fn GateExpander.gain_reduction_db(g: GateExpander) -> f32 { g.last_gr_db }
+
+@derive(Copy)
+priv struct GexParams {
+    open_db: f64, close_db: f64, ratio: f64, max_att: f64,
+    att_a: f64, rel_a: f64, hold_frames: u64, mode: GateMode,
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn gex_step_ch(
+    in_db: f64, p: GexParams,
+    mut is_open: bool, mut hold: u64, mut gr: f64,
+) -> f64 {
+    let open_db = p.open_db; let close_db = p.close_db; let ratio = p.ratio; let max_att = p.max_att
+    let att_a = p.att_a; let rel_a = p.rel_a; let hold_frames = p.hold_frames; let mode = p.mode
+    if in_db >= open_db {
+        is_open = true
+        hold = hold_frames
+    } else if is_open && in_db >= close_db {
+        hold = hold_frames
+    } else if hold > 0 {
+        hold -= 1
+    } else {
+        is_open = false
+    }
+    let gate_att = if is_open {
+        0.0
+    } else if ratio >= 50.0 {
+        max_att
+    } else {
+        let under = std.f64.max(0.0, close_db - in_db)
+        std.f64.min(max_att, under * (ratio - 1.0))
+    }
+    let tgt = if mode is .Duck { max_att - gate_att } else { gate_att }
+    let moving_to_active = if mode is .Duck { tgt > gr } else { tgt < gr }
+    let a = if moving_to_active { att_a } else { rel_a }
+    gr = gr + a * (tgt - gr)
+    if gr < 1.0e-7 { gr = 0.0 }
+    gr
+}
+
+impl Module for GateExpander {
+    fn prepare(mut g: GateExpander, spec: StreamSpec) {
+        g.rate = spec.rate
+        let la = peq_san_f32(g.spec.lookahead_ms, 0.0, 0.0, GEX_MAX_LOOKAHEAD_MS)
+        g.delay.prepare(spec.rate.frames_ms(la).to_u32())
+        gex_recalc(mut g)
+        g.reset(spec.seed)
+    }
+
+    fn reset(mut g: GateExpander, _seed: u64) {
+        g.delay.reset()
+        g.sc_hp_l.reset(); g.sc_hp_r.reset()
+        g.sc_lp_l.reset(); g.sc_lp_r.reset()
+        g.det_l = 0.0; g.det_r = 0.0
+        g.is_open_l = false; g.is_open_r = false
+        g.hold_l = 0; g.hold_r = 0
+        let init_gr = if g.spec.mode is .Duck { 0.0 } else { g.max_att_db }
+        g.gr_l = init_gr; g.gr_r = init_gr
+        g.last_gr_db = 0.0
+    }
+
+    fn describe(g: GateExpander, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "open_db", label: "Open", lo: -90.0, hi: 0.0, nominal: g.spec.open_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "close_db", label: "Close", lo: -96.0, hi: 0.0, nominal: g.spec.close_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 1.0, hi: 100.0, nominal: g.spec.ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "range_db", label: "Range", lo: -96.0, hi: 0.0, nominal: g.spec.range_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.05, hi: 200.0, nominal: g.spec.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "hold_ms", label: "Hold", lo: 0.0, hi: 1000.0, nominal: g.spec.hold_ms, scale: .Linear, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 5.0, hi: 3000.0, nominal: g.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+    }
+
+    fn configure(mut g: GateExpander, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = g.spec
+        s.open_db = v[0]; s.close_db = v[1]; s.ratio = v[2]; s.range_db = v[3]
+        s.attack_ms = v[4]; s.hold_ms = v[5]; s.release_ms = v[6]
+        g.set_spec(s)
+    }
+}
+
+impl Effect for GateExpander {
+    @budget(max_heap_allocs: 0)
+    fn process(mut g: GateExpander, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            if g.use_hp { g.sc_hp_l.flush(); g.sc_hp_r.flush() }
+            if g.use_lp { g.sc_lp_l.flush(); g.sc_lp_r.flush() }
+            if g.det_l < 1.0e-30 { g.det_l = 0.0 }
+            if g.det_r < 1.0e-30 { g.det_r = 0.0 }
+        }
+        let ext = g.spec.key is .External
+        let mode = g.spec.mode
+        let link = g.link
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let sl0 = if ext { peq_san_in(key.l[i]) } else { xl.to_f64() }
+            let sr0 = if ext { peq_san_in(key.r[i]) } else { xr.to_f64() }
+            let fl = if g.use_hp { g.sc_hp_l.step_f64(sl0) } else { sl0 }
+            let fr = if g.use_hp { g.sc_hp_r.step_f64(sr0) } else { sr0 }
+            let al = (if g.use_lp { g.sc_lp_l.step_f64(fl) } else { fl }).abs()
+            let ar = (if g.use_lp { g.sc_lp_r.step_f64(fr) } else { fr }).abs()
+            g.det_l = if al > g.det_l { al } else { g.det_l + g.det_rel_a * (al - g.det_l) }
+            g.det_r = if ar > g.det_r { ar } else { g.det_r + g.det_rel_a * (ar - g.det_r) }
+            let pk = std.f64.max(g.det_l, g.det_r)
+            let ll = g.det_l + link * (pk - g.det_l)
+            let lr = g.det_r + link * (pk - g.det_r)
+            let dbl = if ll > 1.0e-6 { 20.0 * std.f64.log10(ll) } else { -120.0 }
+            let dbr = if lr > 1.0e-6 { 20.0 * std.f64.log10(lr) } else { -120.0 }
+            let gp = GexParams { open_db: g.open_db, close_db: g.close_db, ratio: g.ratio, max_att: g.max_att_db, att_a: g.att_a, rel_a: g.rel_a, hold_frames: g.hold_frames, mode }
+            let grl = gex_step_ch(dbl, gp, mut g.is_open_l, mut g.hold_l, mut g.gr_l)
+            let grr = gex_step_ch(dbr, gp, mut g.is_open_r, mut g.hold_r, mut g.gr_r)
+            let gr_pk = std.f64.max(grl, grr).to_f32()
+            g.last_gr_db = gr_pk
+            m.record(i, gr_pk)
+            let (dl, dr) = g.delay.step(xl, xr)
+            let gl = fast_exp((-GEX_LN10_OVER_20 * grl).to_f32())
+            let gr = fast_exp((-GEX_LN10_OVER_20 * grr).to_f32())
+            io.l[i] = arr_flush_out(dl * gl)
+            io.r[i] = arr_flush_out(dr * gr)
+        }
+    }
+
+    fn latency(g: GateExpander) -> u32 { g.delay.latency() }
+    fn tail_s(_g: GateExpander) -> f32 { 0.0 }
+}
+
+// ============================================================================
+// ChannelTransient (rate-aware, level-independent dual-envelope Effect)
+// ============================================================================
+
+/// Configuration for [[ChannelTransient]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct ChannelTransientSpec {
+    /// Attack emphasis (`-1..+1`; positive sharpens transients, negative softens).
+    pub attack: f32 = 0.0
+    /// Sustain emphasis (`-1..+1`; positive lengthens tails, negative tightens).
+    pub sustain: f32 = 0.0
+    /// Optional detector bandpass focus frequency in Hz (`0` = full range, `40..12000`).
+    pub focus_hz: f32 = 0.0
+    /// Envelope speed (`0` = slow/wide, `0.5` = nominal, `1` = snappy/fast).
+    pub speed: f32 = 0.5
+    /// Applies gentle soft-clip safety above `0.85` to catch extreme transient boosts.
+    pub soft_clip: bool = true
+    /// Wet/dry mix (`0..1`).
+    pub mix: f32 = 1.0
+    /// Output trim in dB (`-24..+24`).
+    pub output_db: f32 = 0.0
+}
+
+/// Level-independent log-domain dual-envelope transient shaper (`Module` + `Effect`).
+pub struct ChannelTransient {
+    priv spec: ChannelTransientSpec
+    priv rate: SampleRate
+    priv foc_l: RateBiquad64
+    priv foc_r: RateBiquad64
+    priv use_foc: bool
+    priv af_att: f64
+    priv as_att: f64
+    priv a_rel: f64
+    priv s_att: f64
+    priv sf_rel: f64
+    priv ss_rel: f64
+    priv env_af: f64
+    priv env_as: f64
+    priv env_sf: f64
+    priv env_ss: f64
+    priv att_amt: f64
+    priv sus_amt: f64
+    priv mix: f64
+    priv out_gain: f64
+}
+
+priv fn tsh_recalc(mut t: ChannelTransient) {
+    let s = t.spec
+    let spd = peq_san_f32(s.speed, 0.5, 0.0, 1.0)
+    // Scale time constants: 1.8x slower at speed=0, 1.0x at 0.5, 0.45x faster at 1.0.
+    let sc = 1.8 - 1.35 * spd
+    t.af_att = t.rate.smooth_alpha(0.15 * sc, 1).to_f64()
+    t.as_att = t.rate.smooth_alpha(14.0 * sc, 1).to_f64()
+    t.a_rel = t.rate.smooth_alpha(28.0 * sc, 1).to_f64()
+    t.s_att = t.rate.smooth_alpha(4.0 * sc, 1).to_f64()
+    t.sf_rel = t.rate.smooth_alpha(40.0 * sc, 1).to_f64()
+    t.ss_rel = t.rate.smooth_alpha(320.0 * sc, 1).to_f64()
+    t.att_amt = peq_san_f32(s.attack, 0.0, -1.0, 1.0).to_f64()
+    t.sus_amt = peq_san_f32(s.sustain, 0.0, -1.0, 1.0).to_f64()
+    t.mix = peq_san_f32(s.mix, 1.0, 0.0, 1.0).to_f64()
+    t.out_gain = db_to_lin(peq_san_f32(s.output_db, 0.0, -24.0, 24.0)).to_f64()
+    if std.f32.is_finite(s.focus_hz) && s.focus_hz >= 40.0 {
+        let bp = RateBiquad64.bandpass(t.rate, clamp_f32(s.focus_hz, 40.0, 12000.0), 0.7)
+        t.foc_l.set_coeffs(bp); t.foc_r.set_coeffs(bp)
+        t.use_foc = true
+    } else {
+        t.foc_l.reset(); t.foc_r.reset(); t.use_foc = false
+    }
+}
+
+/// Creates a [[ChannelTransient]] from `spec` (call `prepare` before `process`).
+pub fn ChannelTransient.new(spec: ChannelTransientSpec) -> ChannelTransient {
+    let id = RateBiquad64.identity()
+    let t = ChannelTransient {
+        spec, rate: SampleRate.studio(),
+        foc_l: id, foc_r: id, use_foc: false,
+        af_att: 0.05, as_att: 0.001, a_rel: 0.001,
+        s_att: 0.005, sf_rel: 0.0005, ss_rel: 0.0001,
+        env_af: -100.0, env_as: -100.0, env_sf: -100.0, env_ss: -100.0,
+        att_amt: 0.0, sus_amt: 0.0, mix: 1.0, out_gain: 1.0,
+    }
+    tsh_recalc(mut t)
+    t
+}
+
+/// Updates live transient-shaper parameters without reallocating.
+pub fn ChannelTransient.set_spec(mut t: ChannelTransient, spec: ChannelTransientSpec) {
+    t.spec = spec
+    tsh_recalc(mut t)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tsh_soft_guard(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax <= 0.85 { return x }
+    let y = 0.85 + 0.15 * arr_tanh_fast((ax - 0.85) / 0.15)
+    if x < 0.0 { -y } else { y }
+}
+
+impl Module for ChannelTransient {
+    fn prepare(mut t: ChannelTransient, spec: StreamSpec) {
+        t.rate = spec.rate
+        tsh_recalc(mut t)
+        t.reset(spec.seed)
+    }
+
+    fn reset(mut t: ChannelTransient, _seed: u64) {
+        t.foc_l.reset(); t.foc_r.reset()
+        t.env_af = -100.0; t.env_as = -100.0
+        t.env_sf = -100.0; t.env_ss = -100.0
+    }
+
+    fn describe(t: ChannelTransient, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "attack", label: "Attack", lo: -1.0, hi: 1.0, nominal: t.spec.attack, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "sustain", label: "Sustain", lo: -1.0, hi: 1.0, nominal: t.spec.sustain, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "speed", label: "Speed", lo: 0.0, hi: 1.0, nominal: t.spec.speed, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: t.spec.mix, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -24.0, hi: 24.0, nominal: t.spec.output_db, scale: .Db, unit: .Db, role: .Mix })
+    }
+
+    fn configure(mut t: ChannelTransient, v: [f32]) {
+        if v.len() < 5 { return }
+        let s = t.spec
+        s.attack = v[0]; s.sustain = v[1]; s.speed = v[2]; s.mix = v[3]; s.output_db = v[4]
+        t.set_spec(s)
+    }
+}
+
+impl Effect for ChannelTransient {
+    @budget(max_heap_allocs: 0)
+    fn process(mut t: ChannelTransient, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 && t.use_foc { t.foc_l.flush(); t.foc_r.flush() }
+        let mx = t.mix
+        let dry_w = 1.0 - mx
+        let og = t.out_gain
+        let guard = t.spec.soft_clip
+        for i in lo..hi {
+            let xl = peq_san_in(io.l[i])
+            let xr = peq_san_in(io.r[i])
+            let dl = if t.use_foc { t.foc_l.step_f64(xl) } else { xl }
+            let dr = if t.use_foc { t.foc_r.step_f64(xr) } else { xr }
+            let pk = std.f64.max(dl.abs(), dr.abs())
+            let in_db = if pk > 1.0e-5 { 20.0 * std.f64.log10(pk) } else { -100.0 }
+            let c_as = if in_db > t.env_as { t.as_att } else { t.a_rel }
+            let c_sf = if in_db > t.env_sf { t.s_att } else { t.sf_rel }
+            let c_ss = if in_db > t.env_ss { t.s_att } else { t.ss_rel }
+            // Instant upward capture on negative attack prevents a 1-sample transient spike.
+            t.env_af = if in_db > t.env_af {
+                if t.att_amt < 0.0 { in_db } else { t.env_af + t.af_att * (in_db - t.env_af) }
+            } else {
+                t.env_af + t.a_rel * (in_db - t.env_af)
+            }
+            t.env_as = std.f64.max(t.env_af - 24.0, t.env_as + c_as * (in_db - t.env_as))
+            t.env_sf = t.env_sf + c_sf * (in_db - t.env_sf)
+            t.env_ss = std.f64.min(t.env_sf + 24.0, t.env_ss + c_ss * (in_db - t.env_ss))
+            let gate = clamp_f64((t.env_af - TSH_FLOOR_DB) / 12.0, 0.0, 1.0)
+            let att_d = clamp_f64(t.env_af - t.env_as, 0.0, 24.0) / 24.0
+            let sus_d = clamp_f64(t.env_ss - t.env_sf, 0.0, 24.0) / 24.0
+            let delta_db = clamp_f64((att_d * t.att_amt + sus_d * t.sus_amt) * TSH_MAX_DB * gate, -TSH_MAX_DB, TSH_MAX_DB)
+            let gr = if delta_db < 0.0 { (-delta_db).to_f32() } else { 0.0 }
+            m.record(i, gr)
+            let g = fast_exp((GEX_LN10_OVER_20 * delta_db).to_f32()).to_f64()
+            let wl0 = xl * g
+            let wr0 = xr * g
+            let wl = if guard { tsh_soft_guard(wl0) } else { wl0 }
+            let wr = if guard { tsh_soft_guard(wr0) } else { wr0 }
+            io.l[i] = arr_flush_out(((dry_w * xl + mx * wl) * og).to_f32())
+            io.r[i] = arr_flush_out(((dry_w * xr + mx * wr) * og).to_f32())
+        }
+    }
+
+    fn latency(_t: ChannelTransient) -> u32 { 0u32 }
+    fn tail_s(_t: ChannelTransient) -> f32 { 0.0 }
+}
+
+// ============================================================================
+// SoftClipper (4x linear-phase oversampled, exact 19-sample latency)
+// ============================================================================
+
+/// Clipping transfer curve for [[SoftClipper]].
+@derive(Copy, Eq, Show)
+pub enum ClipShape {
+    Hard
+    Soft
+    Cubic
+    Tanh
+    Asymmetric
+}
+
+/// Configuration for [[SoftClipper]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct SoftClipperSpec {
+    pub shape: ClipShape = .Soft
+    /// Input drive in dB (`-12..+36`).
+    pub drive_db: f32 = 0.0
+    /// Clipping ceiling in dBFS (`-36..0`).
+    pub ceiling_db: f32 = 0.0
+    /// Soft-knee amount for `.Soft` (`0` = hard, `1` = wide smooth knee).
+    pub knee: f32 = 0.5
+    /// Latency-compensated wet/dry mix (`0..1`).
+    pub mix: f32 = 1.0
+    /// Post-clip output trim in dB (`-24..+12`).
+    pub output_db: f32 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn scl_curve(x: f64, shape: ClipShape, knee: f64, asym_by: f64) -> f64 {
+    match shape {
+        .Hard => clamp_f64(x, -1.0, 1.0)
+        .Soft => {
+            let k = clamp_f64(knee, 0.0, 1.0)
+            let thr = 1.0 - 0.75 * k
+            let ax = x.abs()
+            if ax <= thr { return x }
+            let span = 1.0 - thr
+            let y = if span <= 1.0e-6 { 1.0 } else { thr + span * arr_tanh_fast((ax - thr) / span) }
+            if x < 0.0 { -y } else { y }
+        }
+        .Cubic => {
+            if x >= 1.5 { 1.0 }
+            else if x <= -1.5 { -1.0 }
+            else { x - (4.0 / 27.0) * x * x * x }
+        }
+        .Tanh => arr_tanh_fast(x)
+        .Asymmetric => {
+            let y = (arr_tanh_fast(x + SCL_ASYM_BIAS) - asym_by) / (1.0 + asym_by)
+            clamp_f64(y, -1.0, 1.0)
+        }
+    }
+}
+
+/// 4x linear-phase FIR oversampled stereo clipper (`Module` + `Effect`, 19-sample latency).
+pub struct SoftClipper {
+    priv spec: SoftClipperSpec
+    priv os_l: SclOs4
+    priv os_r: SclOs4
+    priv dry: DryLine
+    priv drive: f64
+    priv ceil: f64
+    priv inv_ceil: f64
+    priv knee: f64
+    priv mix: f64
+    priv out_gain: f64
+    priv asym_by: f64
+}
+
+priv fn scl_recalc(mut c: SoftClipper) {
+    c.drive = db_to_lin(peq_san_f32(c.spec.drive_db, 0.0, -12.0, 36.0)).to_f64()
+    let cl = std.f64.max(1.0e-4, db_to_lin(peq_san_f32(c.spec.ceiling_db, 0.0, -36.0, 0.0)).to_f64())
+    c.ceil = cl
+    c.inv_ceil = 1.0 / cl
+    c.knee = peq_san_f32(c.spec.knee, 0.5, 0.0, 1.0).to_f64()
+    c.mix = peq_san_f32(c.spec.mix, 1.0, 0.0, 1.0).to_f64()
+    c.out_gain = db_to_lin(peq_san_f32(c.spec.output_db, 0.0, -24.0, 12.0)).to_f64()
+}
+
+/// Creates a [[SoftClipper]] from `spec` (call `prepare` before `process`).
+pub fn SoftClipper.new(spec: SoftClipperSpec) -> SoftClipper {
+    let c = SoftClipper {
+        spec, os_l: scl_os4_new(), os_r: scl_os4_new(), dry: DryLine.new(),
+        drive: 1.0, ceil: 1.0, inv_ceil: 1.0, knee: 0.5, mix: 1.0, out_gain: 1.0,
+        asym_by: arr_tanh_fast(SCL_ASYM_BIAS),
+    }
+    scl_recalc(mut c)
+    c
+}
+
+/// Updates live clipper parameters without reallocating.
+pub fn SoftClipper.set_spec(mut c: SoftClipper, spec: SoftClipperSpec) {
+    c.spec = spec
+    scl_recalc(mut c)
+}
+
+impl Module for SoftClipper {
+    fn prepare(mut c: SoftClipper, spec: StreamSpec) {
+        c.dry.prepare(SCL_OS4_LATENCY)
+        scl_recalc(mut c)
+        c.reset(spec.seed)
+    }
+
+    fn reset(mut c: SoftClipper, _seed: u64) {
+        scl_os4_reset(mut c.os_l)
+        scl_os4_reset(mut c.os_r)
+        c.dry.reset()
+    }
+
+    fn describe(c: SoftClipper, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "drive_db", label: "Drive", lo: -12.0, hi: 36.0, nominal: c.spec.drive_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ceiling_db", label: "Ceiling", lo: -36.0, hi: 0.0, nominal: c.spec.ceiling_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "knee", label: "Knee", lo: 0.0, hi: 1.0, nominal: c.spec.knee, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: c.spec.mix, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -24.0, hi: 12.0, nominal: c.spec.output_db, scale: .Db, unit: .Db, role: .Mix })
+    }
+
+    fn configure(mut c: SoftClipper, v: [f32]) {
+        if v.len() < 5 { return }
+        let s = c.spec
+        s.drive_db = v[0]; s.ceiling_db = v[1]; s.knee = v[2]; s.mix = v[3]; s.output_db = v[4]
+        c.set_spec(s)
+    }
+}
+
+impl Effect for SoftClipper {
+    @budget(max_heap_allocs: 0)
+    fn process(mut c: SoftClipper, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        let shape = c.spec.shape
+        let drv = c.drive
+        let cl = c.ceil
+        let icl = c.inv_ceil
+        let kn = c.knee
+        let aby = c.asym_by
+        let mx = c.mix
+        let dry_w = 1.0 - mx
+        let og = c.out_gain
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = c.dry.step(xl, xr)
+            let ul = scl_os4_up(mut c.os_l, xl.to_f64() * drv * icl)
+            let ur = scl_os4_up(mut c.os_r, xr.to_f64() * drv * icl)
+            let sl: [f64; 4] = [
+                scl_curve(ul[0], shape, kn, aby), scl_curve(ul[1], shape, kn, aby),
+                scl_curve(ul[2], shape, kn, aby), scl_curve(ul[3], shape, kn, aby),
+            ]
+            let sr: [f64; 4] = [
+                scl_curve(ur[0], shape, kn, aby), scl_curve(ur[1], shape, kn, aby),
+                scl_curve(ur[2], shape, kn, aby), scl_curve(ur[3], shape, kn, aby),
+            ]
+            // Final clamp removes tiny post-decimation FIR Gibbs overshoot above ceiling_db.
+            let wl = clamp_f64(scl_os4_dn(mut c.os_l, sl) * cl, -cl, cl)
+            let wr = clamp_f64(scl_os4_dn(mut c.os_r, sr) * cl, -cl, cl)
+            let in_pk = std.f64.max(dl.abs().to_f64(), dr.abs().to_f64()) * drv
+            let out_pk = std.f64.max(wl.abs(), wr.abs())
+            let gr = if in_pk > out_pk && out_pk > 1.0e-6 { lin_to_db(in_pk / out_pk) } else { 0.0 }
+            m.record(i, gr)
+            io.l[i] = arr_flush_out(((dry_w * dl.to_f64() + mx * wl) * og).to_f32())
+            io.r[i] = arr_flush_out(((dry_w * dr.to_f64() + mx * wr) * og).to_f32())
+        }
+    }
+
+    fn latency(_c: SoftClipper) -> u32 { SCL_OS4_LATENCY }
+    fn tail_s(_c: SoftClipper) -> f32 { 0.001 }
+}

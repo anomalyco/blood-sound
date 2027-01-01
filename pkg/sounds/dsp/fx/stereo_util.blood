@@ -1,0 +1,600 @@
+/// Stereo imaging (`StereoImager`), click-free track `Utility`, real-time zero-alloc
+/// `ChannelDeEsser`, and the offline `apply_effect` convenience runner.
+namespace sounds
+
+priv const STI_MAX_HAAS_MS: f32 = 20.0
+priv const STI_MAX_DELAY_SAMPLES: u32 = 16384u32
+priv const STI_SMOOTH_MS: f32 = 5.0
+priv const CDE_MAX_LOOKAHEAD_MS: f32 = 4.0
+priv const CDE_LN10_OVER_20: f64 = 0.11512925464970229
+priv const CDE_BW_Q: f32 = 0.70710678
+
+/// Prepares and runs any `Module + Effect` offline over a stereo [[AudioBuffer]].
+pub fn apply_effect<E: Module + Effect>(mut fx: E, input: AudioBuffer, seed: u64) -> AudioBuffer {
+    let rate = SampleRate.from_hz(input.sample_rate) ?? SampleRate.studio()
+    arr_process_buf_fx(mut fx, input, rate, true, seed)
+}
+
+/// Stereo channel polarity setting (shared by [[StereoImager]] and [[Utility]]).
+@derive(Copy, Eq, Show)
+pub enum Polarity {
+    Normal
+    InvertLeft
+    InvertRight
+    InvertBoth
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sti_polarity_signs(p: Polarity) -> (f64, f64) {
+    match p {
+        .Normal => (1.0, 1.0)
+        .InvertLeft => (-1.0, 1.0)
+        .InvertRight => (1.0, -1.0)
+        .InvertBoth => (-1.0, -1.0)
+    }
+}
+
+/// Output channel routing mode for [[StereoImager]].
+@derive(Copy, Eq, Show)
+pub enum ChannelMode {
+    Stereo
+    Mono
+    Swap
+    LeftOnly
+    RightOnly
+    MidOnly
+    SideOnly
+}
+
+/// Configuration for [[StereoImager]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct StereoImagerSpec {
+    /// Stereo width multiplier on the side channel (`0` = mono, `1` = unity, `2` = wide).
+    pub width: f32 = 1.0
+    /// Mid-channel trim in dB (`-24..+24`).
+    pub mid_db: f32 = 0.0
+    /// Side-channel trim in dB (`-24..+24`).
+    pub side_db: f32 = 0.0
+    /// Phase-coherent LR4 mono-bass crossover in Hz (`0` = off, `20..500`).
+    pub mono_bass_hz: f32 = 0.0
+    /// Stereo balance (`-1` = left, `0` = center, `+1` = right).
+    pub balance: f32 = 0.0
+    /// Haas inter-channel delay in ms (`-20..+20`; negative delays L, positive delays R).
+    pub haas_ms: f32 = 0.0
+    /// Smoothly reins in side energy when it exceeds mid energy for mono safety.
+    pub safe_width: bool = false
+    pub mode: ChannelMode = .Stereo
+    pub polarity: Polarity = .Normal
+}
+
+/// Mid/Side stereo imager with phase-coherent LR4 mono-bass, Haas delay, and safe-width
+/// limiting (`Module` + `Effect`).
+pub struct StereoImager {
+    priv spec: StereoImagerSpec
+    priv rate: SampleRate
+    priv side_hp1: RateBiquad64
+    priv side_hp2: RateBiquad64
+    priv mid_ap: RateBiquad64
+    priv use_mb: bool
+    priv haas_l: RateDelay
+    priv haas_r: RateDelay
+    priv haas_dl: f32
+    priv haas_dr: f32
+    priv mid_g: f64
+    priv side_g: f64
+    priv bal_l: f64
+    priv bal_r: f64
+    priv env_m: f64
+    priv env_s: f64
+    priv env_a: f64
+    priv ready: bool
+}
+
+priv fn sti_imager_recalc(mut im: StereoImager) {
+    let s = im.spec
+    let w = peq_san_f32(s.width, 1.0, 0.0, 2.0).to_f64()
+    im.mid_g = db_to_lin(peq_san_f32(s.mid_db, 0.0, -24.0, 24.0)).to_f64()
+    im.side_g = db_to_lin(peq_san_f32(s.side_db, 0.0, -24.0, 24.0)).to_f64() * w
+    let bal = peq_san_f32(s.balance, 0.0, -1.0, 1.0).to_f64()
+    im.bal_l = if bal > 0.0 { 1.0 - bal } else { 1.0 }
+    im.bal_r = if bal < 0.0 { 1.0 + bal } else { 1.0 }
+    if std.f32.is_finite(s.mono_bass_hz) && s.mono_bass_hz >= 20.0 {
+        let fc = clamp_f32(s.mono_bass_hz, 20.0, 500.0)
+        let hp = RateBiquad64.highpass(im.rate, fc, CDE_BW_Q)
+        im.side_hp1.set_coeffs(hp)
+        im.side_hp2.set_coeffs(hp)
+        im.mid_ap.set_coeffs(mbc_ap2(im.rate, fc))
+        im.use_mb = true
+    } else {
+        im.side_hp1.reset(); im.side_hp2.reset(); im.mid_ap.reset()
+        im.use_mb = false
+    }
+    let hms = peq_san_f32(s.haas_ms, 0.0, -STI_MAX_HAAS_MS, STI_MAX_HAAS_MS)
+    let hs = (hms.abs().to_f64() * 0.001 * im.rate.hz()).to_f32()
+    im.haas_dl = if hms < 0.0 { hs } else { 0.0 }
+    im.haas_dr = if hms > 0.0 { hs } else { 0.0 }
+    im.env_a = im.rate.smooth_alpha(25.0, 1).to_f64()
+}
+
+/// Creates a [[StereoImager]] from `spec` (call `prepare` before `process`).
+pub fn StereoImager.new(spec: StereoImagerSpec) -> StereoImager {
+    let id = RateBiquad64.identity()
+    let im = StereoImager {
+        spec, rate: SampleRate.studio(),
+        side_hp1: id, side_hp2: id, mid_ap: id, use_mb: false,
+        haas_l: RateDelay.new(), haas_r: RateDelay.new(),
+        haas_dl: 0.0, haas_dr: 0.0,
+        mid_g: 1.0, side_g: 1.0, bal_l: 1.0, bal_r: 1.0,
+        env_m: 0.0, env_s: 0.0, env_a: 0.001, ready: false,
+    }
+    sti_imager_recalc(mut im)
+    im
+}
+
+/// Updates live stereo-imager parameters without reallocating.
+pub fn StereoImager.set_spec(mut im: StereoImager, spec: StereoImagerSpec) {
+    im.spec = spec
+    sti_imager_recalc(mut im)
+}
+
+impl Module for StereoImager {
+    fn prepare(mut im: StereoImager, spec: StreamSpec) {
+        im.rate = spec.rate
+        let max_s = spec.rate.frames_ms(STI_MAX_HAAS_MS) + 4
+        im.haas_l.prepare_samples(max_s)
+        im.haas_r.prepare_samples(max_s)
+        im.ready = true
+        sti_imager_recalc(mut im)
+        im.reset(spec.seed)
+    }
+
+    fn reset(mut im: StereoImager, _seed: u64) {
+        im.side_hp1.reset(); im.side_hp2.reset(); im.mid_ap.reset()
+        im.haas_l.reset(); im.haas_r.reset()
+        im.env_m = 0.0; im.env_s = 0.0
+    }
+
+    fn describe(im: StereoImager, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 2.0, nominal: im.spec.width, scale: .Linear, role: .Mix })
+        rows.push(ParamDesc { key: "mid_db", label: "Mid", lo: -24.0, hi: 24.0, nominal: im.spec.mid_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "side_db", label: "Side", lo: -24.0, hi: 24.0, nominal: im.spec.side_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mono_bass_hz", label: "Mono Bass", lo: 0.0, hi: 500.0, nominal: im.spec.mono_bass_hz, scale: .Linear, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "balance", label: "Balance", lo: -1.0, hi: 1.0, nominal: im.spec.balance, scale: .Linear, unit: .Pan, role: .Mix })
+    }
+
+    fn configure(mut im: StereoImager, v: [f32]) {
+        if v.len() < 5 { return }
+        let s = im.spec
+        s.width = v[0]; s.mid_db = v[1]; s.side_db = v[2]; s.mono_bass_hz = v[3]; s.balance = v[4]
+        im.set_spec(s)
+    }
+}
+
+impl Effect for StereoImager {
+    @budget(max_heap_allocs: 0)
+    fn process(mut im: StereoImager, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            if im.use_mb { im.side_hp1.flush(); im.side_hp2.flush(); im.mid_ap.flush() }
+            if im.env_m < 1.0e-30 { im.env_m = 0.0 }
+            if im.env_s < 1.0e-30 { im.env_s = 0.0 }
+        }
+        let (pl, pr) = sti_polarity_signs(im.spec.polarity)
+        let use_haas = im.ready && (im.haas_dl > 0.0 || im.haas_dr > 0.0)
+        let safe = im.spec.safe_width
+        let mode = im.spec.mode
+        for i in lo..hi {
+            let xl = peq_san_in(io.l[i]) * pl
+            let xr = peq_san_in(io.r[i]) * pr
+            let mid0 = 0.5 * (xl + xr)
+            let side0 = 0.5 * (xl - xr)
+            let (mid1, side1) = if im.use_mb {
+                (im.mid_ap.step_f64(mid0), im.side_hp2.step_f64(im.side_hp1.step_f64(side0)))
+            } else {
+                (mid0, side0)
+            }
+            let mid = mid1 * im.mid_g
+            let side = side1 * im.side_g
+            let side_f = if safe {
+                im.env_m = im.env_m + im.env_a * (mid * mid - im.env_m)
+                im.env_s = im.env_s + im.env_a * (side * side - im.env_s)
+                if im.env_s > im.env_m + 1.0e-18 && im.env_s > 1.0e-12 {
+                    side * std.f64.sqrt(im.env_m / im.env_s)
+                } else {
+                    side
+                }
+            } else {
+                side
+            }
+            let l0 = (mid + side_f) * im.bal_l
+            let r0 = (mid - side_f) * im.bal_r
+            let (l1, r1) = if use_haas {
+                im.haas_l.write(l0.to_f32())
+                im.haas_r.write(r0.to_f32())
+                let hl = if im.haas_dl > 0.0 { im.haas_l.read_lin(im.haas_dl).to_f64() } else { l0 }
+                let hr = if im.haas_dr > 0.0 { im.haas_r.read_lin(im.haas_dr).to_f64() } else { r0 }
+                (hl, hr)
+            } else {
+                (l0, r0)
+            }
+            let (ol, or) = match mode {
+                .Stereo => (l1, r1)
+                .Mono => { let mm = 0.5 * (l1 + r1); (mm, mm) }
+                .Swap => (r1, l1)
+                .LeftOnly => (l1, l1)
+                .RightOnly => (r1, r1)
+                .MidOnly => { let mm = 0.5 * (l1 + r1); (mm, mm) }
+                .SideOnly => { let ss = 0.5 * (l1 - r1); (ss, ss) }
+            }
+            io.l[i] = arr_flush_out(ol.to_f32())
+            io.r[i] = arr_flush_out(or.to_f32())
+        }
+    }
+
+    fn latency(_im: StereoImager) -> u32 { 0u32 }
+    fn tail_s(im: StereoImager) -> f32 {
+        (if im.use_mb { 0.02 } else { 0.0 }) + std.f32.max(im.haas_dl, im.haas_dr) * im.rate.dt_f32()
+    }
+}
+
+// ============================================================================
+// Utility
+// ============================================================================
+
+/// Stereo pan law for [[Utility]] (normalized so center `pan = 0` sits at `0 dB` for `.Linear`
+/// or the named center attenuation relative to hard-panned `0 dB`).
+@derive(Copy, Eq, Show)
+pub enum PanLaw {
+    /// Unity at center with a linear fade of the opposite channel.
+    Linear
+    /// Constant-power `-3 dB` center (`cos`/`sin`).
+    Minus3Db
+    /// Compromise `-4.5 dB` center (`cos^1.5`/`sin^1.5`).
+    Minus4p5Db
+    /// `-6 dB` center (`0.5 * (1 - pan)`, `0.5 * (1 + pan)`).
+    Minus6Db
+}
+
+/// Returns `(left, right)` linear pan gains for `pan` in `[-1, +1]`.
+pub fn PanLaw.gains(law: PanLaw, pan: f32) -> (f32, f32) {
+    let p = peq_san_f32(pan, 0.0, -1.0, 1.0).to_f64()
+    let t = 0.5 * (p + 1.0)
+    match law {
+        .Linear => (
+            (if p > 0.0 { 1.0 - p } else { 1.0 }).to_f32(),
+            (if p < 0.0 { 1.0 + p } else { 1.0 }).to_f32(),
+        )
+        .Minus3Db => {
+            let (sn, cs) = std.f64.sin_cos(t * std.f64.PI * 0.5)
+            (cs.to_f32(), sn.to_f32())
+        }
+        .Minus4p5Db => {
+            let (sn, cs) = std.f64.sin_cos(t * std.f64.PI * 0.5)
+            let gl = std.f64.sqrt(std.f64.max(0.0, cs * (1.0 - t)))
+            let gr = std.f64.sqrt(std.f64.max(0.0, sn * t))
+            (gl.to_f32(), gr.to_f32())
+        }
+        .Minus6Db => ((1.0 - t).to_f32(), t.to_f32())
+    }
+}
+
+/// Configuration for [[Utility]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct UtilitySpec {
+    /// Gain trim in dB (`-96..+24`).
+    pub gain_db: f32 = 0.0
+    /// Pan position (`-1..+1`).
+    pub pan: f32 = 0.0
+    pub pan_law: PanLaw = .Linear
+    /// Enables a 10 Hz DC-blocking highpass filter.
+    pub dc_block: bool = false
+    /// Sample-accurate track delay (`0..16384`, reported in `latency()`, applies on `prepare`).
+    pub delay_samples: u32 = 0u32
+    pub polarity: Polarity = .Normal
+    pub mute: bool = false
+}
+
+/// Click-free smoothed gain, pan, DC block, polarity, mute, and sample delay (`Module` + `Effect`).
+pub struct Utility {
+    priv spec: UtilitySpec
+    priv rate: SampleRate
+    priv sm_l: Smoother
+    priv sm_r: Smoother
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv delay: DryLine
+}
+
+priv fn sti_util_targets(s: UtilitySpec) -> (f32, f32) {
+    if s.mute { return (0.0, 0.0) }
+    let g = db_to_lin(peq_san_f32(s.gain_db, 0.0, -96.0, 24.0))
+    let (pl, pr) = s.pan_law.gains(s.pan)
+    let (sl, sr) = sti_polarity_signs(s.polarity)
+    (g * pl * sl.to_f32(), g * pr * sr.to_f32())
+}
+
+/// Creates a [[Utility]] from `spec` (call `prepare` before `process`).
+pub fn Utility.new(spec: UtilitySpec) -> Utility {
+    let (gl, gr) = sti_util_targets(spec)
+    Utility {
+        spec, rate: SampleRate.studio(),
+        sm_l: Smoother.new(gl), sm_r: Smoother.new(gr),
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        delay: DryLine.new(),
+    }
+}
+
+/// Smoothly updates gain, pan, polarity, and mute without clicks; `delay_samples` applies on `prepare`.
+pub fn Utility.set_spec(mut u: Utility, spec: UtilitySpec) {
+    u.spec = spec
+    let (gl, gr) = sti_util_targets(spec)
+    u.sm_l.aim(gl)
+    u.sm_r.aim(gr)
+}
+
+impl Module for Utility {
+    fn prepare(mut u: Utility, spec: StreamSpec) {
+        u.rate = spec.rate
+        u.sm_l.set_time(spec.rate, STI_SMOOTH_MS, 1)
+        u.sm_r.set_time(spec.rate, STI_SMOOTH_MS, 1)
+        u.dc_l.prepare(spec.rate, 10.0)
+        u.dc_r.prepare(spec.rate, 10.0)
+        let d = if u.spec.delay_samples > STI_MAX_DELAY_SAMPLES { STI_MAX_DELAY_SAMPLES } else { u.spec.delay_samples }
+        u.delay.prepare(d)
+        u.reset(spec.seed)
+    }
+
+    fn reset(mut u: Utility, _seed: u64) {
+        let (gl, gr) = sti_util_targets(u.spec)
+        u.sm_l.snap(gl)
+        u.sm_r.snap(gr)
+        u.dc_l.reset(); u.dc_r.reset()
+        u.delay.reset()
+    }
+
+    fn describe(u: Utility, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "gain_db", label: "Gain", lo: -96.0, hi: 24.0, nominal: u.spec.gain_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "pan", label: "Pan", lo: -1.0, hi: 1.0, nominal: u.spec.pan, scale: .Linear, unit: .Pan, role: .Mix })
+        let mv = if u.spec.mute { 1.0 } else { 0.0 }
+        rows.push(ParamDesc { key: "mute", label: "Mute", lo: 0.0, hi: 1.0, nominal: mv, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut u: Utility, v: [f32]) {
+        if v.len() < 3 { return }
+        let s = u.spec
+        s.gain_db = v[0]; s.pan = v[1]; s.mute = v[2] >= 0.5
+        u.set_spec(s)
+    }
+}
+
+impl Effect for Utility {
+    @budget(max_heap_allocs: 0)
+    fn process(mut u: Utility, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 && u.spec.dc_block { u.dc_l.flush(); u.dc_r.flush() }
+        let use_dc = u.spec.dc_block
+        for i in lo..hi {
+            let xl0 = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr0 = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let xl = if use_dc { u.dc_l.step(xl0) } else { xl0 }
+            let xr = if use_dc { u.dc_r.step(xr0) } else { xr0 }
+            let (dl, dr) = u.delay.step(xl, xr)
+            let gl = u.sm_l.tick()
+            let gr = u.sm_r.tick()
+            io.l[i] = arr_flush_out(dl * gl)
+            io.r[i] = arr_flush_out(dr * gr)
+        }
+    }
+
+    fn latency(u: Utility) -> u32 { u.delay.latency() }
+    fn tail_s(u: Utility) -> f32 { if u.spec.dc_block { 0.02 } else { 0.0 } }
+}
+
+// ============================================================================
+// ChannelDeEsser
+// ============================================================================
+
+/// Processing mode for [[ChannelDeEsser]].
+@derive(Copy, Eq, Show)
+pub enum DeEssMode {
+    /// Attenuates only the isolated sibilant band; leaves body/vowels intact.
+    SplitBand
+    /// Attenuates the full stereo signal when sibilance crosses threshold.
+    Wideband
+    /// Outputs only the isolated sibilant band for tuning `freq_hz` and `bandwidth_oct`.
+    Listen
+}
+
+/// Filter focus shape for [[ChannelDeEsser]].
+@derive(Copy, Eq, Show)
+pub enum DeEssFocus {
+    /// Bandpass centered at `freq_hz` with width `bandwidth_oct`.
+    Band
+    /// Highpass/shelf focus covering everything above `freq_hz` (e.g. `6..16 kHz`).
+    HighShelf
+}
+
+/// Configuration for [[ChannelDeEsser]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct ChannelDeEsserSpec {
+    pub mode: DeEssMode = .SplitBand
+    pub focus: DeEssFocus = .Band
+    /// Sibilant center or shelf cutoff frequency in Hz (`2000..16000`).
+    pub freq_hz: f32 = 6500.0
+    /// Bandpass width in octaves (`0.2..3.0`; used when `focus` is `.Band`).
+    pub bandwidth_oct: f32 = 1.0
+    /// Detection threshold in dBFS (`-60..0`).
+    pub thresh_db: f32 = -22.0
+    /// Reduction ratio (`1..20`).
+    pub ratio: f32 = 4.0
+    /// Maximum sibilant attenuation in dB (`0..24`).
+    pub max_reduction_db: f32 = 12.0
+    /// Attack time in ms (`0.05..20`).
+    pub attack_ms: f32 = 0.5
+    /// Release time in ms (`10..500`).
+    pub release_ms: f32 = 60.0
+    /// Lookahead delay in ms (`0..4`; takes effect on `prepare`).
+    pub lookahead_ms: f32 = 0.0
+}
+
+/// Standalone real-time zero-alloc stereo de-esser (`Module` + `Effect`).
+pub struct ChannelDeEsser {
+    priv spec: ChannelDeEsserSpec
+    priv rate: SampleRate
+    priv delay: DryLine
+    priv det_l: RateBiquad64
+    priv det_r: RateBiquad64
+    priv sib_l: RateBiquad64
+    priv sib_r: RateBiquad64
+    priv thresh: f64
+    priv slope: f64
+    priv max_red: f64
+    priv att_a: f64
+    priv rel_a: f64
+    priv env_gr: f64
+    priv last_gr_db: f32
+}
+
+priv fn cde_recalc(mut d: ChannelDeEsser) {
+    let s = d.spec
+    let max_f = (0.46 * d.rate.hz()).to_f32()
+    let fc = peq_san_f32(s.freq_hz, 6500.0, 2000.0, std.f32.min(16000.0, max_f))
+    let bw = peq_san_f32(s.bandwidth_oct, 1.0, 0.2, 3.0).to_f64()
+    let flt = match s.focus {
+        .Band => {
+            let x = 0.5 * 0.6931471805599453 * bw
+            let sh = 0.5 * (std.f64.exp(x) - std.f64.exp(-x))
+            let q = clamp_f64(1.0 / (2.0 * std.f64.max(sh, 0.02)), 0.3, 12.0).to_f32()
+            RateBiquad64.bandpass(d.rate, fc, q)
+        }
+        .HighShelf => RateBiquad64.highpass(d.rate, fc, CDE_BW_Q)
+    }
+    d.det_l.set_coeffs(flt); d.det_r.set_coeffs(flt)
+    d.sib_l.set_coeffs(flt); d.sib_r.set_coeffs(flt)
+    d.thresh = peq_san_f32(s.thresh_db, -22.0, -60.0, 0.0).to_f64()
+    let rat = peq_san_f32(s.ratio, 4.0, 1.0, 20.0).to_f64()
+    d.slope = 1.0 - 1.0 / rat
+    d.max_red = peq_san_f32(s.max_reduction_db, 12.0, 0.0, 24.0).to_f64()
+    d.att_a = d.rate.smooth_alpha(peq_san_f32(s.attack_ms, 0.5, 0.05, 20.0), 1).to_f64()
+    d.rel_a = d.rate.smooth_alpha(peq_san_f32(s.release_ms, 60.0, 10.0, 500.0), 1).to_f64()
+}
+
+/// Creates a [[ChannelDeEsser]] from `spec` (call `prepare` before `process`).
+pub fn ChannelDeEsser.new(spec: ChannelDeEsserSpec) -> ChannelDeEsser {
+    let id = RateBiquad64.identity()
+    let d = ChannelDeEsser {
+        spec, rate: SampleRate.studio(), delay: DryLine.new(),
+        det_l: id, det_r: id, sib_l: id, sib_r: id,
+        thresh: -22.0, slope: 0.75, max_red: 12.0,
+        att_a: 0.04, rel_a: 0.0004, env_gr: 0.0, last_gr_db: 0.0,
+    }
+    cde_recalc(mut d)
+    d
+}
+
+/// Updates live de-esser parameters without reallocating; `lookahead_ms` applies on `prepare`.
+pub fn ChannelDeEsser.set_spec(mut d: ChannelDeEsser, spec: ChannelDeEsserSpec) {
+    d.spec = spec
+    cde_recalc(mut d)
+}
+
+/// Returns the most recent sibilant gain reduction in dB (`>= 0`).
+@inline
+pub fn ChannelDeEsser.gain_reduction_db(d: ChannelDeEsser) -> f32 { d.last_gr_db }
+
+impl Module for ChannelDeEsser {
+    fn prepare(mut d: ChannelDeEsser, spec: StreamSpec) {
+        d.rate = spec.rate
+        let la = peq_san_f32(d.spec.lookahead_ms, 0.0, 0.0, CDE_MAX_LOOKAHEAD_MS)
+        d.delay.prepare(spec.rate.frames_ms(la).to_u32())
+        cde_recalc(mut d)
+        d.reset(spec.seed)
+    }
+
+    fn reset(mut d: ChannelDeEsser, _seed: u64) {
+        d.delay.reset()
+        d.det_l.reset(); d.det_r.reset()
+        d.sib_l.reset(); d.sib_r.reset()
+        d.env_gr = 0.0; d.last_gr_db = 0.0
+    }
+
+    fn describe(d: ChannelDeEsser, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "freq_hz", label: "Freq", lo: 2000.0, hi: 16000.0, nominal: d.spec.freq_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "thresh_db", label: "Threshold", lo: -60.0, hi: 0.0, nominal: d.spec.thresh_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, nominal: d.spec.ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "max_reduction_db", label: "Max Red", lo: 0.0, hi: 24.0, nominal: d.spec.max_reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 500.0, nominal: d.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+    }
+
+    fn configure(mut d: ChannelDeEsser, v: [f32]) {
+        if v.len() < 5 { return }
+        let s = d.spec
+        s.freq_hz = v[0]; s.thresh_db = v[1]; s.ratio = v[2]; s.max_reduction_db = v[3]; s.release_ms = v[4]
+        d.set_spec(s)
+    }
+}
+
+impl Effect for ChannelDeEsser {
+    @budget(max_heap_allocs: 0)
+    fn process(mut d: ChannelDeEsser, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            d.det_l.flush(); d.det_r.flush()
+            d.sib_l.flush(); d.sib_r.flush()
+        }
+        let mode = d.spec.mode
+        let knee = 4.0
+        let half = 2.0
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let kl = d.det_l.step_f64(xl.to_f64())
+            let kr = d.det_r.step_f64(xr.to_f64())
+            let pk = std.f64.max(kl.abs(), kr.abs())
+            let in_db = if pk > 1.0e-6 { 20.0 * std.f64.log10(pk) } else { -120.0 }
+            let over = in_db - d.thresh
+            let raw_gr = if over <= -half {
+                0.0
+            } else if over < half {
+                let t = over + half
+                d.slope * (t * t) / (2.0 * knee)
+            } else {
+                d.slope * over
+            }
+            let tgt = std.f64.min(d.max_red, raw_gr)
+            let a = if tgt > d.env_gr { d.att_a } else { d.rel_a }
+            d.env_gr = d.env_gr + a * (tgt - d.env_gr)
+            if d.env_gr < 1.0e-7 { d.env_gr = 0.0 }
+            let gr_f = d.env_gr.to_f32()
+            d.last_gr_db = gr_f
+            m.record(i, gr_f)
+
+            let (dl_f, dr_f) = d.delay.step(xl, xr)
+            let dl = dl_f.to_f64()
+            let dr = dr_f.to_f64()
+            let g = fast_exp((-CDE_LN10_OVER_20 * d.env_gr).to_f32()).to_f64()
+            let (ol, or) = match mode {
+                .SplitBand => {
+                    let sl = d.sib_l.step_f64(dl)
+                    let sr = d.sib_r.step_f64(dr)
+                    let cut = 1.0 - g
+                    (dl - sl * cut, dr - sr * cut)
+                }
+                .Wideband => (dl * g, dr * g)
+                .Listen => (d.sib_l.step_f64(dl), d.sib_r.step_f64(dr))
+            }
+            io.l[i] = arr_flush_out(ol.to_f32())
+            io.r[i] = arr_flush_out(or.to_f32())
+        }
+    }
+
+    fn latency(d: ChannelDeEsser) -> u32 { d.delay.latency() }
+    fn tail_s(_d: ChannelDeEsser) -> f32 { 0.01 }
+}
