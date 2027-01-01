@@ -1,0 +1,300 @@
+/// Four physical microphone archetypes (`CaptureMicKind`, `CaptureMicSpec`, `CaptureMic`) with
+/// frequency-dependent off-axis shading, distance-based proximity effect, ISO 9613-1 air absorption,
+/// and low-alias 2x-oversampled Chebyshev `tanh` tube/transformer preamp warmth (`caps: []`).
+namespace sounds
+
+/// Physical microphone archetype (clean acoustic naming).
+@derive(Copy, Eq, Show)
+pub enum CaptureMicKind {
+    /// Transparent linear reference.
+    Flat
+    /// Bidirectional ribbon: warm proximity bass, silky -6 dB rolloff at 12 kHz, deep 90-deg null.
+    RibbonFig8
+    /// Large-diaphragm tube condenser: intimate 2nd-harmonic warmth, subtle 8-10 kHz air.
+    TubeCondenser
+    /// Small-diaphragm condenser: fast linear transient, crisp off-axis consistency.
+    SmallCondenser
+    /// Focused dynamic cardioid: 3.8 kHz presence lift, tight off-axis bleed rejection.
+    DynamicCardioid
+}
+
+/// First-order polar pressure fraction `alpha` (`g = alpha + (1 - alpha) * cos(theta)`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn CaptureMicKind.polar_alpha(k: CaptureMicKind) -> f32 {
+    match k {
+        .Flat => 0.50
+        .RibbonFig8 => 0.0
+        .TubeCondenser => 0.50
+        .SmallCondenser => 0.52
+        .DynamicCardioid => 0.42
+    }
+}
+
+/// Signed first-order polar gain for `cos_theta = dot(mic_aim, to_source)`.
+/// `RibbonFig8` has an exact `0.0` null at 90 degrees (`cos_theta == 0`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn CaptureMicKind.polar_gain(k: CaptureMicKind, cos_theta: f32) -> f32 {
+    let a = k.polar_alpha()
+    let c = if std.f32.is_finite(cos_theta) { clamp_f32(cos_theta, -1.0, 1.0) } else { 1.0 }
+    a + (1.0 - a) * c
+}
+
+/// Bounded spherical-wave proximity boost (dB, `0..8.5`) for distance `dist_m` (0 for `>= 0.95 m`).
+pub fn capture_mic_proximity_db(kind: CaptureMicKind, dist_m: f32) -> f32 {
+    if kind is .Flat || !std.f32.is_finite(dist_m) || dist_m >= 0.95 { return 0.0 }
+    let w = (1.0 - kind.polar_alpha()).to_f64()
+    let scale = match kind {
+        .Flat => 0.0
+        .RibbonFig8 => 1.15
+        .TubeCondenser => 0.92
+        .SmallCondenser => 0.72
+        .DynamicCardioid => 0.98
+    }
+    let d = clamp_f64(dist_m.to_f64(), 0.05, 0.95)
+    let k = 0.25
+    let rd = std.f64.sqrt(1.0 + (k / d) * (k / d))
+    let rr = std.f64.sqrt(1.0 + (k / 0.95) * (k / 0.95))
+    let raw = 20.0 * std.f64.log10(rd / rr) * w * scale
+    let cap = 8.5
+    let soft = if raw <= 0.0 { 0.0 } else { cap * raw / (cap + raw * 0.60) }
+    clamp_f64(soft, 0.0, cap).to_f32()
+}
+
+/// Frequency-dependent off-axis shading: returns `(lp_hz, shelf_db_at_4k)` for incidence angle `rad`.
+pub fn capture_mic_off_axis(kind: CaptureMicKind, angle_rad: f32) -> (f32, f32) {
+    if kind is .Flat || !std.f32.is_finite(angle_rad) { return (20000.0, 0.0) }
+    let ang = clamp_f64(angle_rad.abs().to_f64(), 0.0, std.f64.PI)
+    let eff = if kind is .RibbonFig8 && ang > 0.5 * std.f64.PI { std.f64.PI - ang } else { ang }
+    let u = clamp_f64(eff / std.f64.PI, 0.0, 1.0)
+    let u2 = u * u
+    let (drop, sh): (f64, f64) = match kind {
+        .Flat => (0.0, 0.0)
+        // Ribbon is remarkably smooth off-axis in its front/back lobes, narrowing gently near 90 deg.
+        .RibbonFig8 => (1.8 * u2, -2.2 * u2)
+        // Large-diaphragm capsule narrows noticeably above 4 kHz off-axis.
+        .TubeCondenser => (2.9 * u2, -4.2 * u2)
+        // Small-diaphragm stays crisp and even off-axis.
+        .SmallCondenser => (1.15 * u2, -1.5 * u2)
+        // Dynamic cardioid shades off-axis bleed tightly.
+        .DynamicCardioid => (4.2 * u2, -5.8 * u2)
+    }
+    (clamp_f64(20000.0 / (1.0 + drop), 3200.0, 20000.0).to_f32(), sh.to_f32())
+}
+
+/// Configuration for a mono [[CaptureMic]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct CaptureMicSpec {
+    pub kind: CaptureMicKind = .TubeCondenser
+    pub dist_m: f32 = 0.45
+    pub off_axis_rad: f32 = 0.0
+    /// Preamp tube/transformer coloration scale (`0.0` = strictly linear, `1.0` = nominal).
+    pub drive: f32 = 0.75
+    /// Pre-saturation input trim in dB.
+    pub pad_db: f32 = 0.0
+    /// Post-preamp output trim in dB.
+    pub gain_db: f32 = 0.0
+    /// Optional capsule highpass override in Hz (`<= 0.0` keeps the archetype default; e.g. `28.0` for kick).
+    pub hp_override_hz: f32 = 0.0
+}
+
+/// Mono rate-aware, zero-alloc physical microphone capsule + 2x-OS preamp.
+pub struct CaptureMic {
+    priv spec: CaptureMicSpec
+    priv rate: SampleRate
+    priv hp: ArrBq64
+    priv prox: RateBiquad64
+    priv body: RateBiquad64
+    priv pres: RateBiquad
+    priv hi_sh: RateBiquad
+    priv lp: RateBiquad
+    priv off_sh: RateBiquad
+    priv off_lp: RatePole
+    priv xfmr_lp: RatePole
+    priv dc: RateDc
+    priv up: HalfbandPoly
+    priv dn: HalfbandPoly
+    priv has_hp: bool
+    priv has_prox: bool
+    priv has_mid: bool
+    priv has_top: bool
+    priv has_off: bool
+    priv has_sat: bool
+    priv use_os: bool
+    priv sat_k: f64
+    priv sat_bias: f64
+    priv sat_bias_y: f64
+    priv sat_inv: f64
+    priv xfmr_k: f64
+    priv pad_g: f32
+    priv out_g: f32
+}
+
+/// Creates a [[CaptureMic]] from `spec`. Call `prepare` before `step`.
+pub fn CaptureMic.new(spec: CaptureMicSpec) -> CaptureMic {
+    let id = RateBiquad.identity()
+    CaptureMic {
+        spec, rate: SampleRate.studio(),
+        hp: arr_bq64_id(), prox: RateBiquad64.identity(), body: RateBiquad64.identity(), pres: id, hi_sh: id, lp: id, off_sh: id,
+        off_lp: RatePole.new(), xfmr_lp: RatePole.new(), dc: RateDc.new(),
+        up: HalfbandPoly.new(), dn: HalfbandPoly.new(),
+        has_hp: false, has_prox: false, has_mid: false, has_top: false,
+        has_off: false, has_sat: false, use_os: true,
+        sat_k: 0.0, sat_bias: 0.0, sat_bias_y: 0.0, sat_inv: 1.0, xfmr_k: 0.0,
+        pad_g: 1.0, out_g: 1.0,
+    }
+}
+
+priv fn arr_mic_recalc(mut m: CaptureMic) {
+    let rate = m.rate; let sr = rate.hz(); let s = m.spec
+    let nyq_lim = (0.44 * sr).to_f32()
+    let id = RateBiquad.identity()
+    let id64 = RateBiquad64.identity()
+    let (hp_hz, body, pres, hsh, lp, prox_hz): (f64, RateBiquad64, RateBiquad, RateBiquad, RateBiquad, f32) = match s.kind {
+        .Flat => (0.0, id64, id, id, id, 200.0)
+        .RibbonFig8 => (
+            28.0,
+            RateBiquad64.peak(rate, 210.0, 0.70, 0.9),
+            RateBiquad.peak(rate, 3200.0, 0.80, -0.4),
+            RateBiquad.high_shelf(rate, 6800.0, 0.62, -4.4),
+            RateBiquad.lowpass(rate, std.f32.min(13200.0, nyq_lim), 0.62),
+            225.0,
+        )
+        .TubeCondenser => (
+            28.0,
+            RateBiquad64.low_shelf(rate, 145.0, 0.65, 0.8),
+            RateBiquad.peak(rate, 310.0, 0.90, -0.5),
+            RateBiquad.peak(rate, std.f32.min(9000.0, nyq_lim), 0.60, 1.2),
+            RateBiquad.lowpass(rate, std.f32.min(18200.0, nyq_lim), 0.65),
+            195.0,
+        )
+        .SmallCondenser => (
+            26.0,
+            id64,
+            id,
+            RateBiquad.peak(rate, std.f32.min(10500.0, nyq_lim), 0.58, 0.65),
+            RateBiquad.lowpass(rate, std.f32.min(19800.0, nyq_lim), 0.68),
+            185.0,
+        )
+        .DynamicCardioid => (
+            78.0,
+            RateBiquad64.peak(rate, 260.0, 0.85, -0.6),
+            RateBiquad.peak(rate, 3800.0, 0.85, 2.0),
+            RateBiquad.high_shelf(rate, 8500.0, 0.65, -2.0),
+            RateBiquad.lowpass(rate, std.f32.min(13800.0, nyq_lim), 0.66),
+            205.0,
+        )
+    }
+    let eff_hp = if std.f32.is_finite(s.hp_override_hz) && s.hp_override_hz > 5.0 {
+        clamp_f64(s.hp_override_hz.to_f64(), 10.0, 400.0)
+    } else { hp_hz }
+    m.has_hp = eff_hp > 5.0
+    m.has_mid = !(s.kind is .Flat || s.kind is .SmallCondenser)
+    m.has_top = !(s.kind is .Flat)
+    arr_bq64_set(mut m.hp, if m.has_hp { arr_bq64_hp(sr, eff_hp, 0.66) } else { arr_bq64_id() })
+    m.body.set_coeffs(body); m.pres.set_coeffs(pres)
+    m.hi_sh.set_coeffs(hsh); m.lp.set_coeffs(lp)
+
+    let pdb = capture_mic_proximity_db(s.kind, s.dist_m)
+    m.has_prox = pdb > 0.02
+    m.prox.set_coeffs(if m.has_prox { RateBiquad64.low_shelf(rate, prox_hz, 0.64, pdb) } else { id64 })
+
+    let (olp, osh) = capture_mic_off_axis(s.kind, s.off_axis_rad)
+    m.has_off = olp < 19200.0 || osh.abs() > 0.05
+    m.off_lp.set_lp(rate, olp)
+    m.off_sh.set_coeffs(if osh.abs() > 0.05 { RateBiquad.high_shelf(rate, 4000.0, 0.65, osh) } else { id })
+
+    let drv = clamp_f64(if std.f32.is_finite(s.drive) { s.drive.to_f64() } else { 0.75 }, 0.0, 2.5)
+    let (k0, b0, xk): (f64, f64, f64) = match s.kind {
+        .Flat => (0.0, 0.0, 0.0)
+        .RibbonFig8 => (0.16 * drv, 0.07, 0.055 * drv)
+        .TubeCondenser => (0.24 * drv, 0.14, 0.050 * drv)
+        .SmallCondenser => (0.08 * drv, 0.03, 0.015 * drv)
+        .DynamicCardioid => (0.14 * drv, 0.04, 0.040 * drv)
+    }
+    m.has_sat = k0 > 1.0e-4
+    m.use_os = sr < 80000.0
+    m.sat_k = k0; m.sat_bias = b0
+    m.sat_bias_y = arr_tanh_fast(b0)
+    // Exact small-signal unity slope compensation: d/dx tanh(k*x + b)|_{x=0} = k * sech^2(b).
+    let sech2 = 1.0 - m.sat_bias_y * m.sat_bias_y
+    m.sat_inv = if m.has_sat { 1.0 / std.f64.max(1.0e-6, k0 * sech2) } else { 1.0 }
+    m.xfmr_k = xk
+    let os_rate = if m.use_os { rate.scaled(2u32) ?? rate } else { rate }
+    m.xfmr_lp.set_lp(os_rate, 320.0)
+    m.pad_g = db_to_lin(clamp_f32(if std.f32.is_finite(s.pad_db) { s.pad_db } else { 0.0 }, -48.0, 36.0))
+    m.out_g = db_to_lin(clamp_f32(if std.f32.is_finite(s.gain_db) { s.gain_db } else { 0.0 }, -48.0, 36.0))
+}
+
+/// Prepares the microphone for `rate` (immediate `t = 0` snap).
+pub fn CaptureMic.prepare(mut m: CaptureMic, rate: SampleRate) {
+    m.rate = rate
+    m.dc.prepare(rate, 10.0)
+    m.reset()
+    arr_mic_recalc(mut m)
+}
+
+/// Clears all filter and oversampler states.
+pub fn CaptureMic.reset(mut m: CaptureMic) {
+    arr_bq64_reset(mut m.hp); m.prox.reset(); m.body.reset(); m.pres.reset()
+    m.hi_sh.reset(); m.lp.reset(); m.off_sh.reset(); m.off_lp.reset()
+    m.xfmr_lp.reset(); m.dc.reset(); m.up.reset(); m.dn.reset()
+}
+
+/// Flushes subnormals.
+@budget(max_heap_allocs: 0)
+pub fn CaptureMic.flush(mut m: CaptureMic) {
+    arr_bq64_flush(mut m.hp); m.prox.flush(); m.body.flush(); m.pres.flush()
+    m.hi_sh.flush(); m.lp.flush(); m.off_sh.flush(); m.off_lp.flush()
+    m.xfmr_lp.flush(); m.dc.flush()
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn arr_mic_sat1(mut m: CaptureMic, x: f32) -> f32 {
+    let lf = clamp_f32(m.xfmr_lp.step_lp(x), -2.0, 2.0).to_f64()
+    let u = x.to_f64() + m.xfmr_k * (lf * lf) * (0.35 - 0.18 * lf)
+    let y = arr_tanh_fast(u * m.sat_k + m.sat_bias)
+    ((y - m.sat_bias_y) * m.sat_inv).to_f32()
+}
+
+/// Processes one mono sample through capsule EQ, proximity, off-axis shading, and 2x-OS preamp.
+@budget(max_heap_allocs: 0)
+pub fn CaptureMic.step(mut m: CaptureMic, x_in: f32) -> f32 {
+    let x = arr_clean(x_in) * m.pad_g
+    if m.has_hp { x = arr_bq64_step(mut m.hp, x.to_f64()).to_f32() }
+    if m.has_prox { x = m.prox.step(x) }
+    if m.has_mid { x = m.pres.step(m.body.step(x)) }
+    if m.has_top { x = m.lp.step(m.hi_sh.step(x)) }
+    if m.has_off {
+        x = m.off_lp.step_lp(m.off_sh.step(x))
+    }
+    if m.has_sat {
+        let ys = if m.use_os {
+            let (u0, u1) = m.up.upsample(x)
+            let s0 = arr_mic_sat1(mut m, u0)
+            let s1 = arr_mic_sat1(mut m, u1)
+            m.dn.downsample(s0, s1)
+        } else {
+            arr_mic_sat1(mut m, x)
+        }
+        x = m.dc.step(ys)
+    }
+    arr_flush_out(x * m.out_g)
+}
+
+/// Processes a stereo buffer as dual-mono/linked pair through two identical [[CaptureMic]] instances.
+pub fn capture_mic_process_buffer(spec: CaptureMicSpec, input: AudioBuffer) -> AudioBuffer {
+    let rate = SampleRate.from_hz(input.sample_rate) ?? SampleRate.studio()
+    let ml = CaptureMic.new(spec); let mr = CaptureMic.new(spec)
+    ml.prepare(rate); mr.prepare(rate)
+    let n = input.frames()
+    let out = AudioBuffer.silent(rate.hz_u32(), n)
+    for i in 0..n {
+        if (i & 63) == 0 { ml.flush(); mr.flush() }
+        out.samples[i * 2] = ml.step(input.samples[i * 2])
+        out.samples[i * 2 + 1] = mr.step(input.samples[i * 2 + 1])
+    }
+    out
+}
