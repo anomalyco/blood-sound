@@ -1,0 +1,426 @@
+/// 16-voice [[WavetableSynth]] playback engine (`Module` + `Playable`) over the mathematical
+/// mipmapped banks defined in `wavetable_banks.blood`.
+namespace sounds
+
+priv struct WvtVoice {
+    active: bool = false
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 60u8 }
+    vel: f32 = 0.8
+    age: u64 = 0
+    p1: [f32; 5] = [0.0; 5]
+    p2: [f32; 5] = [0.0; 5]
+    p_sub: f32 = 0.0
+    amp_env: AnpAdsr = AnpAdsr {}
+    mod_env: AnpAdsr = AnpAdsr {}
+    lfo1_p: f32 = 0.0
+    filt: AnpFilterPair = AnpFilterPair {}
+    filt_cnt: u32 = 0u32
+    bright: AnpRamp = AnpRamp { cur: 0.5, goal: 0.5 }
+    pressure: AnpRamp = AnpRamp {}
+    place: AnpRamp = AnpRamp {}
+    bend_st: AnpRamp = AnpRamp {}
+    last_l: f32 = 0.0
+    last_r: f32 = 0.0
+}
+
+/// 16-voice morphing, octave-mipmapped mathematical wavetable synthesizer.
+pub struct WavetableSynth {
+    priv spec: WavetableSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch_ratio: f32 = 1.0
+    priv tbl1: Vec<f32> = []
+    priv tbl2: Vec<f32> = []
+    priv share_tbl: bool = false
+    priv built_b1: Option<WtBank> = .None
+    priv built_b2: Option<WtBank> = .None
+    priv voices: Vec<WvtVoice> = []
+    priv sustain: bool = false
+    priv seq: u64 = 0
+    priv seed: u64 = 1
+    priv lfo2_p: f32 = 0.0
+    priv g_bright: f32 = 0.5
+    priv g_pressure: f32 = 0.0
+    priv g_place: f32 = 0.0
+    priv g_bend_st: f32 = 0.0
+    priv spill_l: f32 = 0.0
+    priv spill_r: f32 = 0.0
+    priv spill_mul: f32 = 0.99
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv table: ParamTable
+    priv last_phys: [f32; 7] = [0.0; 7]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+}
+
+/// Creates a new [[WavetableSynth]] from `spec`. Mipmapped tables are built in `prepare()`.
+pub fn WavetableSynth.new(spec: WavetableSpec) -> WavetableSynth {
+    let table = ParamTable.new()
+    let rows = wavetable_param_descs(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => { assert false; ParamGroup {} } }
+    let last_phys: [f32; 7] = [0.0; 7]
+    let n = std.num.min(WVT_PARAMS, table.len())
+    for i in 0..n { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    let voices: Vec<WvtVoice> = Vec.with_capacity(WVT_MAX_VOICES)
+    for _ in 0..WVT_MAX_VOICES { voices.push(WvtVoice {}) }
+    WavetableSynth { spec: spec.clone(), voices, table, last_phys }
+}
+
+/// Creates a new [[WavetableSynth]] from a curated [[WavetablePreset]].
+pub fn WavetableSynth.from_preset(p: WavetablePreset) -> WavetableSynth {
+    WavetableSynth.new(WavetableSpec.preset(p))
+}
+
+/// Sets the global tuning multiplier (for example `2^(cents / 1200)`), clamped to `0.5..=2.0`.
+pub fn WavetableSynth.set_pitch(mut s: WavetableSynth, ratio: f64) {
+    let r = if std.f64.is_finite(ratio) { clamp_f64(ratio, 0.5, 2.0) } else { 1.0 }
+    s.pitch_ratio = r.to_f32()
+}
+
+priv fn wvt_prepare_impl(mut s: WavetableSynth, spec: StreamSpec) {
+    s.rate = spec.rate
+    let need1 = match s.built_b1 { .Some(b) => b != s.spec.osc1_bank, .None => true }
+    let same = s.spec.osc1_bank == s.spec.osc2_bank
+    let need2 = !same && match s.built_b2 { .Some(b) => b != s.spec.osc2_bank, .None => true }
+    if need1 || need2 {
+        let plan = FftPlan.new(WVT_LEN)
+        if need1 {
+            s.tbl1 = wvt_build_bank(s.spec.osc1_bank, plan)
+            s.built_b1 = .Some(s.spec.osc1_bank)
+        }
+        if need2 {
+            s.tbl2 = wvt_build_bank(s.spec.osc2_bank, plan)
+            s.built_b2 = .Some(s.spec.osc2_bank)
+        }
+    }
+    s.share_tbl = same
+    s.dc_l.prepare(spec.rate, 12.0)
+    s.dc_r.prepare(spec.rate, 12.0)
+    s.spill_mul = fast_exp(-1.0 / std.num.max(1.0, 0.004 * spec.rate.hz_f32()))
+    s.table.prepare(spec.rate)
+    wvt_reset_impl(mut s, spec.seed)
+}
+
+priv fn wvt_reset_impl(mut s: WavetableSynth, seed: u64) {
+    s.seed = if seed == 0 { 0x5756_5431_9876_5432u64 } else { seed }
+    s.seq = 0; s.sustain = false; s.lfo2_p = 0.0
+    s.g_bright = 0.5; s.g_pressure = 0.0; s.g_place = 0.0; s.g_bend_st = 0.0
+    s.spill_l = 0.0; s.spill_r = 0.0
+    s.dc_l.reset(); s.dc_r.reset()
+    for i in 0..WVT_MAX_VOICES {
+        let st = hash_event_seed(s.seed, 0x5754u32, i.to_u32())
+        let v = WvtVoice {}
+        for u in 0..WVT_MAX_UNISON {
+            v.p1[u] = rng_u01(mut st)
+            v.p2[u] = rng_u01(mut st)
+        }
+        s.voices[i] = v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvt_sync_params(mut s: WavetableSynth) {
+    s.pending_sync = false
+    let n = std.num.min(WVT_PARAMS, s.table.len())
+    for i in 0..n {
+        let v = s.table.physical_at(i)
+        if v == s.last_phys[i] { continue }
+        s.last_phys[i] = v
+        if i == 0 { s.spec.osc1_morph = v }
+        else if i == 1 { s.spec.osc1_warp_amt = v }
+        else if i == 2 { s.spec.cutoff_hz = v }
+        else if i == 3 { s.spec.resonance = v }
+        else if i == 4 { s.spec.drive = v }
+        else if i == 5 { s.spec.amp_env.release_s = v }
+        else if i == 6 { s.spec.gain_db = v }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvt_pick_voice(s: WavetableSynth, note: NoteRef) -> u64 {
+    for i in 0..WVT_MAX_VOICES {
+        if s.voices[i].active && s.voices[i].note == note { return i }
+    }
+    for i in 0..WVT_MAX_VOICES {
+        if !s.voices[i].active { return i }
+    }
+    let best: u64 = 0
+    let best_sc: f32 = 1.0e9
+    for i in 0..WVT_MAX_VOICES {
+        let pen = if s.voices[i].held || s.voices[i].sustained { 10.0 } else { 0.0 }
+        let sc = pen + s.voices[i].amp_env.val + 1.0e-6 * (s.voices[i].age & 0xFFFFu64).to_f32()
+        if sc < best_sc { best_sc = sc; best = i }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvt_note_on(mut s: WavetableSynth, note: NoteRef, vel: f32) {
+    let idx = wvt_pick_voice(s, note)
+    let was = s.voices[idx].active
+    if was { s.spill_l += s.voices[idx].last_l; s.spill_r += s.voices[idx].last_r }
+    s.seq += 1
+    let sr = s.rate.hz_f32()
+    let ae_sp = s.spec.amp_env
+    let me_sp = s.spec.mod_env
+    s.voices[idx].active = true; s.voices[idx].held = true; s.voices[idx].sustained = false
+    s.voices[idx].note = note; s.voices[idx].vel = clamp_f32(vel, 0.01, 1.0); s.voices[idx].age = s.seq
+    anp_adsr_gate_on(mut s.voices[idx].amp_env, ae_sp, sr, 1.0, !was)
+    anp_adsr_gate_on(mut s.voices[idx].mod_env, me_sp, sr, 1.0, !was)
+    if !was { s.voices[idx].filt = AnpFilterPair {}; s.voices[idx].last_l = 0.0; s.voices[idx].last_r = 0.0 }
+    s.voices[idx].filt_cnt = 0u32
+    s.voices[idx].bright = AnpRamp { cur: s.g_bright, goal: s.g_bright }
+    s.voices[idx].pressure = AnpRamp { cur: s.g_pressure, goal: s.g_pressure }
+    s.voices[idx].place = AnpRamp { cur: s.g_place, goal: s.g_place }
+    s.voices[idx].bend_st = AnpRamp { cur: s.g_bend_st, goal: s.g_bend_st }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wvt_release(mut v: WvtVoice, sp: WavetableSpec, sr: f32) {
+    anp_adsr_gate_off(mut v.amp_env, sp.amp_env.release_s, sp.amp_env.curve, sr)
+    anp_adsr_gate_off(mut v.mod_env, sp.mod_env.release_s, sp.mod_env.curve, sr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvt_step_voice(
+    mut v: WvtVoice,
+    sp: WavetableSpec,
+    t1: [f32],
+    t2: [f32],
+    rate: SampleRate,
+    pitch_ratio: f32,
+    lfo2: f32,
+    uni_n: u64,
+    uni_norm: f32,
+) -> (f32, f32) {
+    let ae = anp_adsr_tick(mut v.amp_env)
+    let me = anp_adsr_tick(mut v.mod_env)
+    if v.amp_env.stage is .Idle && ae <= 0.0 {
+        v.last_l = 0.0; v.last_r = 0.0
+        return (0.0, 0.0)
+    }
+    let sr = rate.hz_f32()
+    let dt = rate.dt_f32()
+    let br = anp_ramp_tick(mut v.bright)
+    let pr = anp_ramp_tick(mut v.pressure)
+    let pl = anp_ramp_tick(mut v.place)
+    let bd = anp_ramp_tick(mut v.bend_st)
+
+    let l1 = fast_sin01(v.lfo1_p)
+    v.lfo1_p = wrap01(v.lfo1_p + clamp_f32(sp.lfo1_hz, 0.01, 24.0) * dt)
+
+    let kf = v.note.key.to_f32()
+    let hz1 = anp_pitch_hz(kf, pitch_ratio, bd + sp.osc1_semi + sp.osc1_detune_cents * 0.01)
+    let hz2 = anp_pitch_hz(kf, pitch_ratio, bd + sp.osc2_semi + sp.osc2_detune_cents * 0.01)
+    let m1 = clamp_f32(sp.osc1_morph + me * sp.env_to_morph + l1 * sp.lfo1_morph + pl * 0.65, 0.0, 1.0)
+    let m2 = clamp_f32(sp.osc2_morph + me * sp.env_to_morph * 0.7 - l1 * sp.lfo1_morph * 0.6 + pl * 0.45, 0.0, 1.0)
+    let w1 = clamp_f32(sp.osc1_warp_amt + l1 * sp.lfo1_warp + pr * 0.45, 0.0, 1.0)
+    let w2 = clamp_f32(sp.osc2_warp_amt + pr * 0.30, 0.0, 1.0)
+
+    let sl: f32 = 0.0
+    let sr_s: f32 = 0.0
+    let det_c = clamp_f32(sp.unison_detune_cents, 0.0, 50.0)
+    let spread = clamp_f32(sp.unison_spread, 0.0, 1.0)
+    for u in 0..uni_n {
+        let pos = if uni_n == 1 { 0.0 } else if uni_n == 2 { if u == 0 { -0.65 } else { 0.65 } } else { WVT_UNI_POS[u] }
+        let ratio = if uni_n == 1 { 1.0 } else { fast_exp2(pos * det_c * (1.0 / 1200.0)) }
+        let dt1 = clamp_f32(hz1 * ratio * dt, 1.0e-6, 0.45)
+        let o1 = wvt_sample(t1, v.p1[u], dt1, m1, sp.osc1_warp, w1) * sp.osc1_level
+        v.p1[u] = wrap01(v.p1[u] + dt1)
+        let o2 = if sp.osc2_level > 1.0e-4 {
+            let dt2 = clamp_f32(hz2 * ratio * dt, 1.0e-6, 0.45)
+            let y2 = wvt_sample(t2, v.p2[u], dt2, m2, sp.osc2_warp, w2) * sp.osc2_level
+            v.p2[u] = wrap01(v.p2[u] + dt2)
+            y2
+        } else { 0.0 }
+        let mix = o1 + o2
+        if uni_n == 1 {
+            sl += mix; sr_s += mix
+        } else {
+            let pan = pos * spread
+            sl += mix * 0.7071 * (1.0 - 0.55 * pan)
+            sr_s += mix * 0.7071 * (1.0 + 0.55 * pan)
+        }
+    }
+    sl *= uni_norm; sr_s *= uni_norm
+
+    if sp.sub_level > 1.0e-4 {
+        let div = if sp.sub_oct >= 2u32 { 0.25 } else { 0.5 }
+        let dts = clamp_f32(hz1 * div * dt, 1.0e-6, 0.40)
+        let sub = fast_sin01(v.p_sub) * sp.sub_level
+        v.p_sub = wrap01(v.p_sub + dts)
+        sl += sub; sr_s += sub
+    }
+
+    if v.filt_cnt == 0u32 {
+        let kt = (kf - 60.0) * (1.0 / 12.0) * clamp_f32(sp.key_track, 0.0, 1.0)
+        let vo = (v.vel - 0.5) * 2.0 * clamp_f32(sp.vel_to_filter, 0.0, 1.0) * 1.3
+        let bo = (br - 0.5) * 3.0
+        let fc = sp.cutoff_hz * fast_exp2(clamp_f32(kt + vo + bo + me * sp.env_to_filter_oct + lfo2 * sp.lfo2_cutoff_oct, -6.0, 6.0))
+        anp_filter_set(mut v.filt, sp.filter_kind, rate, clamp_f32(fc, 20.0, 0.42 * sr), sp.hp_hz, sp.resonance, 0.55)
+        v.filt_cnt = 8u32
+    }
+    v.filt_cnt -= 1u32
+
+    let (fl, fr) = anp_filter_step(mut v.filt, sp.filter_kind, sl * 0.60, sr_s * 0.60, sp.drive)
+    let vs = clamp_f32(sp.vel_sens, 0.0, 1.0)
+    let vg = ((1.0 - vs) + vs * (v.vel * (0.35 + 0.65 * v.vel))) * (1.0 + pr * 0.25)
+    let pan_m = clamp_f32(lfo2 * sp.lfo2_pan, -0.6, 0.6)
+    let yl = fl * ae * vg * (1.0 - 0.4 * pan_m)
+    let yr = fr * ae * vg * (1.0 + 0.4 * pan_m)
+    v.last_l = yl; v.last_r = yr
+    (yl, yr)
+}
+
+impl Module for WavetableSynth {
+    fn prepare(mut m: Self, spec: StreamSpec) { wvt_prepare_impl(mut m, spec) }
+    fn reset(mut m: Self, seed: u64) { wvt_reset_impl(mut m, seed) }
+    fn describe(m: Self, mut rows: Vec<ParamDesc>) {
+        for d in wavetable_param_descs(m.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut m: Self, v: [f32]) {
+        if v.len() > 0 { m.spec.osc1_morph = clamp_f32(v[0], 0.0, 1.0) }
+        if v.len() > 1 { m.spec.osc1_warp_amt = clamp_f32(v[1], 0.0, 1.0) }
+        if v.len() > 2 { m.spec.cutoff_hz = clamp_f32(v[2], 30.0, 18000.0) }
+        if v.len() > 3 { m.spec.resonance = clamp_f32(v[3], 0.0, 1.0) }
+        if v.len() > 4 { m.spec.drive = clamp_f32(v[4], 0.0, 1.0) }
+        if v.len() > 5 { m.spec.amp_env.release_s = clamp_f32(v[5], 0.01, 6.0) }
+        if v.len() > 6 { m.spec.gain_db = clamp_f32(v[6], -36.0, 12.0) }
+    }
+}
+
+impl Playable for WavetableSynth {
+    fn prepare(mut s: Self, spec: StreamSpec) { wvt_prepare_impl(mut s, spec) }
+    fn reset(mut s: Self, seed: u64) { wvt_reset_impl(mut s, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut s: Self, g: Gesture, _frame: u64) {
+        let sr = s.rate.hz_f32()
+        match g {
+            .NoteOn { note, vel } => {
+                if vel.raw() <= 0.0 {
+                    for i in 0..WVT_MAX_VOICES {
+                        if s.voices[i].active && s.voices[i].held && s.voices[i].note == note {
+                            s.voices[i].held = false
+                            if s.sustain { s.voices[i].sustained = true } else { wvt_release(mut s.voices[i], s.spec, sr) }
+                        }
+                    }
+                } else { wvt_note_on(mut s, note, vel.raw()) }
+            }
+            .NoteOff { note, .. } => {
+                for i in 0..WVT_MAX_VOICES {
+                    if s.voices[i].active && s.voices[i].held && s.voices[i].note == note {
+                        s.voices[i].held = false
+                        if s.sustain { s.voices[i].sustained = true } else { wvt_release(mut s.voices[i], s.spec, sr) }
+                    }
+                }
+            }
+            .Touch { note, axis, to, over_ms } => {
+                let tv = to.raw()
+                if note is .None {
+                    match axis { .Bright => s.g_bright = tv, .Pressure => s.g_pressure = tv, .Place => s.g_place = tv, _ => {} }
+                }
+                for i in 0..WVT_MAX_VOICES {
+                    if !s.voices[i].active { continue }
+                    let hit = match note { .None => true, .Some(nr) => s.voices[i].note == nr }
+                    if !hit { continue }
+                    match axis {
+                        .Bright => anp_ramp_set(mut s.voices[i].bright, tv, over_ms, sr)
+                        .Pressure => anp_ramp_set(mut s.voices[i].pressure, tv, over_ms, sr)
+                        .Place => anp_ramp_set(mut s.voices[i].place, tv, over_ms, sr)
+                        _ => {}
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                let st = clamp_f32(semitones, -24.0, 24.0)
+                if note is .None { s.g_bend_st = st }
+                for i in 0..WVT_MAX_VOICES {
+                    if !s.voices[i].active { continue }
+                    let hit = match note { .None => true, .Some(nr) => s.voices[i].note == nr }
+                    if hit { anp_ramp_set(mut s.voices[i].bend_st, st, over_ms, sr) }
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    s.sustain = down
+                    if !down {
+                        for i in 0..WVT_MAX_VOICES {
+                            if s.voices[i].active && s.voices[i].sustained && !s.voices[i].held {
+                                s.voices[i].sustained = false
+                                wvt_release(mut s.voices[i], s.spec, sr)
+                            }
+                        }
+                    }
+                }
+            }
+            .SetParam { id, to } => { if s.table.aim(id, to) { s.touched = true; s.pending_sync = true } }
+            .RampParam { id, to, over_ms } => { if s.table.aim_over(id, to, over_ms) { s.touched = true; s.pending_sync = true } }
+            .AllNotesOff => {
+                s.sustain = false
+                for i in 0..WVT_MAX_VOICES {
+                    if s.voices[i].active {
+                        s.voices[i].held = false; s.voices[i].sustained = false
+                        wvt_release(mut s.voices[i], s.spec, sr)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut s: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if s.tbl1.is_empty() { out.clear_range(ctx.lo, hi); return }
+        if ctx.lo == 0 && s.touched {
+            let changed = s.table.step_quantum()
+            if changed || s.pending_sync { wvt_sync_params(mut s) }
+        }
+        let sp = s.spec.clone()
+        let dt = s.rate.dt_f32()
+        let ur = sp.unison_voices.to_u64()
+        let uni_n = if ur < 1 { 1 } else if ur > WVT_MAX_UNISON { WVT_MAX_UNISON } else { ur }
+        let uni_norm = if uni_n == 1 { 1.0 } else { 1.32 / std.f32.sqrt(uni_n.to_f32()) }
+        let gain = db_to_lin(clamp_f32(sp.gain_db, -36.0, 12.0)) * 0.48
+        let l2_hz = clamp_f32(sp.lfo2_hz, 0.01, 20.0)
+        let t1 = s.tbl1.view_of()
+        let t2 = if s.share_tbl || s.tbl2.is_empty() { s.tbl1.view_of() } else { s.tbl2.view_of() }
+
+        for i in ctx.lo..hi {
+            let l2 = fast_sin01(s.lfo2_p)
+            s.lfo2_p = wrap01(s.lfo2_p + l2_hz * dt)
+            let sl = s.spill_l; let sr_s = s.spill_r
+            s.spill_l *= s.spill_mul; s.spill_r *= s.spill_mul
+            for vi in 0..WVT_MAX_VOICES {
+                if !s.voices[vi].active { continue }
+                let (vl, vr) = wvt_step_voice(mut s.voices[vi], sp, t1, t2, s.rate, s.pitch_ratio, l2, uni_n, uni_norm)
+                sl += vl; sr_s += vr
+            }
+            out.l[i] = anp_soft_stage(s.dc_l.step(sl * gain))
+            out.r[i] = anp_soft_stage(s.dc_r.step(sr_s * gain))
+        }
+
+        if hi == QUANTUM {
+            s.spill_l = denorm_guard(s.spill_l); s.spill_r = denorm_guard(s.spill_r)
+            s.dc_l.flush(); s.dc_r.flush()
+            for vi in 0..WVT_MAX_VOICES {
+                if !s.voices[vi].active { continue }
+                anp_filter_flush(mut s.voices[vi].filt)
+                if !s.voices[vi].held && !s.voices[vi].sustained && s.voices[vi].amp_env.stage is .Idle {
+                    s.voices[vi].active = false
+                }
+            }
+        }
+    }
+
+    fn tail_s(s: Self) -> f32 {
+        clamp_f32(s.spec.amp_env.release_s, 0.01, 8.0) + 0.06
+    }
+}
