@@ -1,0 +1,582 @@
+/// Polyphonic, zero-allocation picked electric bass with no sampled notes (`PickedBass`, catalog ID
+/// `picked_bass`).
+///
+/// Built for MIDI `24..64` (locked-in fundamentals at `Eb1 = 27` and `E1 = 28`): each string voice
+/// plays measured parametric [[StruckTable]] partial+phase+residual models (10 anchors E1..G3 with
+/// soft finger and hard pick dynamics; zero raw PCM), paired with subtle alternating pick-release
+/// attack, velocity-gated metallic fret clank (1.5-2.8 kHz), palm muting via `Touch.Pressure`, and
+/// a shared post-polyphonic [[Amp]] in `AmpVoicing.BassBiAmp` + `CabVoicing.Sealed8x10Bass`.
+namespace sounds
+
+priv const PBA_SLOTS: u64 = 6
+priv const PBA_PARAMS: u64 = 8
+priv const PBA_LN1000: f32 = 6.9077553
+/// Instrument-level DI loudness at `vel = 0.9` (dBFS), matched to real picked bass DI.
+priv const PBA_DI_LEVEL_DB: f32 = -20.5
+priv const PBA_DI_DYN_DB: f32 = 26.0
+
+/// Declarative recipe for [[PickedBass]] (non-`Copy`, > 64 bytes).
+@derive(Eq, Show)
+pub struct PickedBassSpec {
+    /// Shared post-polyphonic bi-amp and sealed 8x10 cabinet configuration.
+    pub amp: AmpSpec = AmpSpec {
+        voicing: .BassBiAmp,
+        cab: .Sealed8x10Bass,
+        gain: 0.42,
+        boost: 0.20,
+        bass: 0.62,
+        mid: 0.52,
+        treble: 0.54,
+        presence: 0.52,
+        resonance: 0.56,
+        sag: 0.22,
+        gate_db: -62.0,
+        out_db: -2.0,
+        master: 0.66,
+    }
+    /// Velocity-gated metallic fret-clank amount in `[0, 1.5]`.
+    pub clank: f32 = 0.55
+    /// Sharp pick-transient amount in `[0, 1.5]`.
+    pub pick_bite: f32 = 0.70
+    /// Open-string nominal sustain scaling in seconds (4.5 = measured natural decay).
+    pub sustain_s: f32 = 4.5
+    /// Released-note T60 decay in milliseconds.
+    pub release_ms: f32 = 44.0
+    /// Final output trim in dB.
+    pub gain_db: f32 = 0.0
+    /// When true, omits any subtle room ambience (kept for catalog parity).
+    pub dry: bool = false
+    /// When true, bypasses the shared bi-amp and cabinet for clean DI reuse.
+    pub di_only: bool = false
+}
+
+/// Decodes the 10 measured electric bass DI anchors (E1..G3, soft finger / hard pick, CC0 1.0).
+priv fn pba_load_tables() -> Vec<StruckTable> {
+    [
+        StruckTable.decode(PBA_MB_28), StruckTable.decode(PBA_MB_31),
+        StruckTable.decode(PBA_MB_34), StruckTable.decode(PBA_MB_37),
+        StruckTable.decode(PBA_MB_40), StruckTable.decode(PBA_MB_43),
+        StruckTable.decode(PBA_MB_46), StruckTable.decode(PBA_MB_49),
+        StruckTable.decode(PBA_MB_52), StruckTable.decode(PBA_MB_55),
+    ]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pba_nearest_table(tbls: [StruckTable], key: f32) -> u64 {
+    let best: u64 = 0
+    let best_d: f32 = 1.0e9
+    for i in 0..tbls.len() {
+        let d = (tbls[i].key() - key).abs()
+        if d < best_d { best_d = d; best = i }
+    }
+    best
+}
+
+priv struct PbaVoice {
+    active: bool = false
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 0u8 }
+    base_hz: f32 = 55.0
+    detune_ratio: f32 = 1.0
+    vel: f32 = 0.8
+    stamp: u64 = 0
+    last_on_frame: u64 = 0
+    up_stroke: bool = false
+    strike_ring: f32 = 1.0
+    sk: SkVoice = SkVoice {}
+    base_ratio: f32 = 1.0
+    // Subtle pick-release click and velocity-gated fret clank (kept gentle over real DI residual).
+    pick_env: f32 = 0.0
+    pick_mul: f32 = 0.99
+    pick_bp: RateBiquad = RateBiquad {}
+    clank_env: f32 = 0.0
+    clank_mul: f32 = 0.995
+    clank_gain: f32 = 0.0
+    clank_bp: RateBiquad = RateBiquad {}
+    rng: u64 = 1
+    vib_ph: f32 = 0.0
+    vib_inc: f32 = 0.0001
+    bend: RdRamp = RdRamp {}
+    palm: RdRamp = RdRamp {}
+    bright: RdRamp = RdRamp {}
+    place: RdRamp = RdRamp {}
+    last_out: f32 = 0.0
+    env_pk: f32 = 0.0
+    rel_env: f32 = 1.0
+    rel_mul: f32 = 1.0
+    dirty: bool = false
+}
+
+/// Rate-aware, zero-allocation picked electric bass [[Playable]].
+pub struct PickedBass {
+    priv spec: PickedBassSpec
+    priv init_spec: PickedBassSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1
+    priv clock: u64 = 0
+    priv sustain: bool = false
+    priv bank: HvBank = HvBank {}
+    priv tbls: Vec<StruckTable> = []
+    priv voices: Vec<PbaVoice> = []
+    priv spill: f32 = 0.0
+    priv spill_mul: f32 = 0.98
+    priv pu_hp: RateBiquad = RateBiquad {}
+    priv pu_lp: RateBiquad = RateBiquad {}
+    priv pu_dc: RateDc = RateDc {}
+    priv amp: Amp
+    priv table: ParamTable
+    priv last_phys: [f32; 8] = [0.0; 8]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+}
+
+priv fn pba_param_descs_for(s: PickedBassSpec) -> Vec<ParamDesc> {
+    [
+        ParamDesc { key: "picked_bass.gain", label: "HF Drive", lo: 0.0, hi: 1.0, nominal: s.amp.gain, role: .Macro },
+        ParamDesc { key: "picked_bass.boost", label: "Tight Boost", lo: 0.0, hi: 1.0, nominal: s.amp.boost, role: .Macro },
+        ParamDesc { key: "picked_bass.bass", label: "Bass", lo: 0.0, hi: 1.0, nominal: s.amp.bass, role: .Mix },
+        ParamDesc { key: "picked_bass.mid", label: "Mid", lo: 0.0, hi: 1.0, nominal: s.amp.mid, role: .Mix },
+        ParamDesc { key: "picked_bass.treble", label: "Treble", lo: 0.0, hi: 1.0, nominal: s.amp.treble, role: .Mix },
+        ParamDesc { key: "picked_bass.clank", label: "Fret Clank", lo: 0.0, hi: 1.5, nominal: s.clank, role: .Macro },
+        ParamDesc { key: "picked_bass.pick_bite", label: "Pick Bite", lo: 0.0, hi: 1.5, nominal: s.pick_bite, role: .Macro },
+        ParamDesc { key: "picked_bass.gain_db", label: "Output Gain", lo: -36.0, hi: 12.0, nominal: s.gain_db, scale: .Db, unit: .Db, role: .Mix, smooth_ms: 15.0 },
+    ]
+}
+
+/// Automatable `picked_bass.*` parameter descriptors for `picked_bass`.
+pub fn picked_bass_param_descs() -> Vec<ParamDesc> {
+    pba_param_descs_for(PickedBassSpec {})
+}
+
+/// Builds a new [[PickedBass]] from `spec`. Tables and voice buffers are allocated in `prepare`.
+pub fn PickedBass.new(spec: PickedBassSpec) -> PickedBass {
+    let amp = Amp.new(spec.amp)
+    let table = ParamTable.new()
+    let rows = pba_param_descs_for(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => { assert false; ParamGroup {} } }
+    let last_phys: [f32; 8] = [0.0; 8]
+    let n = std.num.min(PBA_PARAMS, table.len())
+    for i in 0..n { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    let init_s = spec.clone()
+    PickedBass { spec: spec.clone(), init_spec: init_s, amp, table, last_phys }
+}
+
+/// Retunes the bass by `ratio` (e.g. `2^(cents / 1200)`).
+pub fn PickedBass.set_pitch(mut b: PickedBass, ratio: f64) {
+    b.pitch = clamp_f64(if std.f64.is_finite(ratio) { ratio } else { 1.0 }, 0.5, 2.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pba_sync_params(mut b: PickedBass) {
+    b.pending_sync = false
+    let amp_dirty = false
+    let n = std.num.min(PBA_PARAMS, b.table.len())
+    for i in 0..n {
+        let v = b.table.physical_at(i)
+        if v == b.last_phys[i] { continue }
+        b.last_phys[i] = v
+        match i {
+            0 => { b.spec.amp.gain = clamp_f32(v, 0.0, 1.0); amp_dirty = true }
+            1 => { b.spec.amp.boost = clamp_f32(v, 0.0, 1.0); amp_dirty = true }
+            2 => { b.spec.amp.bass = clamp_f32(v, 0.0, 1.0); amp_dirty = true }
+            3 => { b.spec.amp.mid = clamp_f32(v, 0.0, 1.0); amp_dirty = true }
+            4 => { b.spec.amp.treble = clamp_f32(v, 0.0, 1.0); amp_dirty = true }
+            5 => b.spec.clank = clamp_f32(v, 0.0, 1.5)
+            6 => b.spec.pick_bite = clamp_f32(v, 0.0, 1.5)
+            7 => b.spec.gain_db = clamp_f32(v, -36.0, 12.0)
+            _ => {}
+        }
+    }
+    if amp_dirty { b.amp.set_spec(b.spec.amp) }
+    b.table.clear_dirty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pba_update_voice(mut v: PbaVoice) {
+    let pm = clamp_f32(v.palm.val, 0.0, 1.0)
+    let br = clamp_f32(v.bright.val, -1.0, 1.0)
+    let vib_depth = clamp_f32(v.place.val, 0.0, 1.0) * 24.0
+    let vib_c = if vib_depth > 0.01 { vib_depth * fast_sin01(v.vib_ph) } else { 0.0 }
+    let total_st = clamp_f32(v.bend.val, -24.0, 24.0) + vib_c * 0.01
+    let pitch_mul = clamp_f32(fast_exp2(total_st * (1.0 / 12.0)), 0.20, 4.5)
+    if v.sk.live {
+        v.sk.ratio = v.base_ratio * pitch_mul
+        sk_touch(mut v.sk, pm, br * 0.65)
+        if pm > 0.25 {
+            v.sk.ring = clamp_f32(v.strike_ring * fast_exp(-2.8 * pm), 0.04, 4.0)
+        }
+    }
+    v.dirty = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pba_pick_slot(b: PickedBass, note: NoteRef) -> (u64, bool) {
+    for i in 0..b.voices.len() {
+        if b.voices[i].active && b.voices[i].note.key == note.key && b.voices[i].note.channel == note.channel {
+            return (i, true)
+        }
+    }
+    for i in 0..b.voices.len() {
+        if !b.voices[i].active { return (i, false) }
+    }
+    let best: u64 = 0
+    let best_score: f64 = 1.0e30
+    for i in 0..b.voices.len() {
+        let v = b.voices[i]
+        let held_pen: f64 = if v.held { 1.0e12 } else if v.sustained { 1.0e9 } else { 0.0 }
+        let sc = held_pen + v.stamp.to_f64() + v.env_pk.to_f64() * 1.0e5
+        if sc < best_score { best_score = sc; best = i }
+    }
+    (best, false)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn pba_note_on(mut b: PickedBass, note: NoteRef, vel_raw: f32, frame: u64) {
+    if b.voices.is_empty() || b.tbls.is_empty() { return }
+    let vel = clamp_f32(if std.f32.is_finite(vel_raw) { vel_raw } else { 0.8 }, 0.02, 1.0)
+    b.clock += 1
+    let (si, same_key) = pba_pick_slot(b, note)
+    let was_up = b.voices[si].up_stroke
+    let prev_frame = b.voices[si].last_on_frame
+    if b.voices[si].active {
+        b.spill = clamp_f32(b.spill + b.voices[si].last_out, -2.0, 2.0)
+    }
+
+    let rng = hash_event_seed(b.seed ^ 0x5042_4153_5332u64, note.key.to_u32(), b.clock.to_u32())
+    let rapid = same_key && frame >= prev_frame && (frame - prev_frame) < b.rate.frames(0.28)
+    let up = if rapid { !was_up } else { false }
+
+    let hz = clamp_f32((midi_to_hz(note.key.to_f32()).to_f64() * b.pitch).to_f32(), 18.0, 1200.0)
+    let det_c = 1.8 * rng_bipolar(mut rng)
+    let det_ratio = fast_exp2(det_c / 1200.0)
+    let v_eff = clamp_f32(vel * (if up { 0.94 } else { 1.0 }) * (0.97 + 0.06 * rng_u01(mut rng)), 0.02, 1.0)
+    let bite = clamp_f32(b.spec.pick_bite, 0.0, 1.5)
+    let clank = clamp_f32(b.spec.clank, 0.0, 1.5)
+    let below = std.num.max(0.0, 0.72 - v_eff)
+    let tilt = -0.45 + (if up { 0.25 } else { 0.0 }) - 1.8 * below + 0.65 * (bite - 0.70) + 0.20 * rng_bipolar(mut rng)
+    let ring = clamp_f32(b.spec.sustain_s / 4.5, 0.30, 2.8)
+    let s_seed = splitmix64_next(mut rng)
+
+    let key_f = 69.0 + 12.0 * std.f32.log2(hz / 440.0)
+    let idx = pba_nearest_table(b.tbls.view_of(), key_f)
+    sk_strike(mut b.voices[si].sk, b.bank, b.tbls[idx], SkStroke {
+        vel: v_eff, seed: s_seed, hz: hz * det_ratio,
+        level_db: PBA_DI_LEVEL_DB, dyn_db: PBA_DI_DYN_DB,
+        thump_db: 0.0, noise_db: -0.5 + 2.5 * (bite - 0.70),
+        tilt, ring, loose: 1.0, fixed_hit: false,
+    })
+    let br = b.voices[si].sk.ratio
+    let sr_f = b.rate.hz_f32()
+    let pk_hz = clamp_f32((1550.0 + 950.0 * v_eff + (if up { 260.0 } else { 0.0 })) * (0.92 + 0.16 * rng_u01(mut rng)), 900.0, 3600.0)
+    let cl_hz = clamp_f32((1950.0 + 550.0 * rng_u01(mut rng)), 1400.0, 2900.0)
+    let cl_gate = clamp_f32((v_eff - 0.55) / 0.40, 0.0, 1.0)
+
+    b.voices[si].active = true
+    b.voices[si].held = true
+    b.voices[si].sustained = false
+    b.voices[si].note = note
+    b.voices[si].base_hz = hz
+    b.voices[si].detune_ratio = det_ratio
+    b.voices[si].vel = v_eff
+    b.voices[si].stamp = b.clock
+    b.voices[si].last_on_frame = frame
+    b.voices[si].up_stroke = up
+    b.voices[si].strike_ring = ring
+    b.voices[si].base_ratio = br
+    b.voices[si].pick_env = 1.0
+    b.voices[si].pick_mul = fast_exp(-1.0 / std.num.max(1.0, sr_f * 0.0022))
+    b.voices[si].pick_bp = RateBiquad.bandpass(b.rate, pk_hz, 1.5)
+    b.voices[si].clank_env = if cl_gate > 0.0 && clank > 0.001 { 1.0 } else { 0.0 }
+    b.voices[si].clank_mul = fast_exp(-1.0 / std.num.max(1.0, sr_f * 0.0055))
+    b.voices[si].clank_gain = cl_gate * cl_gate * 0.014
+    b.voices[si].clank_bp = RateBiquad.bandpass(b.rate, cl_hz, 3.2)
+    b.voices[si].vib_ph = rng_u01(mut rng)
+    b.voices[si].vib_inc = (4.8 + 0.6 * rng_u01(mut rng)) * b.rate.dt_f32()
+    b.voices[si].rng = rng
+    rd_ramp_set(mut b.voices[si].bend, 0.0)
+    rd_ramp_set(mut b.voices[si].palm, 0.0)
+    rd_ramp_set(mut b.voices[si].bright, 0.0)
+    rd_ramp_set(mut b.voices[si].place, 0.0)
+    b.voices[si].last_out = 0.0
+    b.voices[si].env_pk = 0.1
+    b.voices[si].rel_env = 1.0
+    b.voices[si].rel_mul = 1.0
+    b.voices[si].dirty = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pba_release_voice(mut v: PbaVoice, bank: HvBank, rate: SampleRate, release_ms: f32) {
+    let ms = clamp_f32(release_ms, 12.0, 800.0)
+    let t60 = ms * 0.001
+    if v.sk.live { sk_stop(mut v.sk, bank, t60) }
+    v.rel_mul = fast_exp(-PBA_LN1000 / std.num.max(8.0, rate.hz_f32() * t60 * 1.15))
+}
+
+@inline
+priv fn pba_matches(b: PickedBass, si: u64, target: Option<NoteRef>) -> bool {
+    if !b.voices[si].active { return false }
+    match target {
+        .None => true
+        .Some(nr) => b.voices[si].note.key == nr.key && b.voices[si].note.channel == nr.channel
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pba_step_voice(mut v: PbaVoice, bank: HvBank, bite: f32, clank: f32) -> f32 {
+    let body = if v.sk.live { sk_step(mut v.sk, bank) } else { 0.0 }
+    let pk: f32 = if v.pick_env > 1.0e-4 {
+        let nz = rng_bipolar(mut v.rng)
+        let c = v.pick_bp.step(nz) * v.pick_env * 0.006 * bite * v.vel * v.vel
+        v.pick_env *= v.pick_mul
+        c
+    } else { 0.0 }
+    let cl: f32 = if v.clank_env > 1.0e-4 {
+        let nz = rng_bipolar(mut v.rng)
+        let c = v.clank_bp.step(nz) * v.clank_env * v.clank_gain * clank
+        v.clank_env *= v.clank_mul
+        c
+    } else { 0.0 }
+    v.vib_ph = wrap01(v.vib_ph + v.vib_inc)
+    if !v.held && !v.sustained { v.rel_env *= v.rel_mul }
+    let out = (body + pk + cl) * v.rel_env
+    v.last_out = out
+    let ao = out.abs()
+    v.env_pk = if ao > v.env_pk { ao } else { v.env_pk * 0.9994 }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pba_quantum_start(mut b: PickedBass) {
+    if b.touched {
+        let changed = b.table.step_quantum()
+        if changed || b.pending_sync { pba_sync_params(mut b) }
+    }
+    b.pu_hp.flush(); b.pu_lp.flush(); b.pu_dc.flush()
+    b.spill = denorm_guard(b.spill)
+    for si in 0..b.voices.len() {
+        if !b.voices[si].active { continue }
+        let upd = b.voices[si].dirty
+        if b.voices[si].bend.rem > 0 { let _ = rd_ramp_step_n(mut b.voices[si].bend, QUANTUM); upd = true }
+        if b.voices[si].palm.rem > 0 { let _ = rd_ramp_step_n(mut b.voices[si].palm, QUANTUM); upd = true }
+        if b.voices[si].bright.rem > 0 { let _ = rd_ramp_step_n(mut b.voices[si].bright, QUANTUM); upd = true }
+        if b.voices[si].place.rem > 0 { let _ = rd_ramp_step_n(mut b.voices[si].place, QUANTUM); upd = true }
+        if b.voices[si].place.val > 0.002 { upd = true }
+        if upd { pba_update_voice(mut b.voices[si]) }
+        b.voices[si].pick_bp.flush()
+        b.voices[si].clank_bp.flush()
+    }
+}
+
+impl Playable for PickedBass {
+    fn prepare(mut b: Self, spec: StreamSpec) {
+        b.rate = spec.rate
+        hv_prepare(mut b.bank, spec.rate)
+        if b.tbls.is_empty() { b.tbls = pba_load_tables() }
+        b.voices.clear()
+        for _ in 0..PBA_SLOTS {
+            let v = PbaVoice {}
+            sk_prepare(mut v.sk)
+            b.voices.push(move v)
+        }
+        b.spill_mul = fast_exp(-1.0 / std.num.max(1.0, spec.rate.hz_f32() * 0.0025))
+        b.pu_hp = RateBiquad.highpass(spec.rate, 20.0, 0.70)
+        b.pu_lp = RateBiquad.lowpass(spec.rate, std.num.min(8200.0, 0.42 * spec.rate.hz_f32()), 0.70)
+        b.pu_dc.prepare(spec.rate, 12.0)
+        b.table.prepare(spec.rate)
+        b.amp.prepare(spec)
+        b.reset(spec.seed)
+    }
+
+    fn reset(mut b: Self, seed: u64) {
+        if b.touched {
+            b.spec = b.init_spec.clone()
+            let n = std.num.min(PBA_PARAMS, b.table.len())
+            for i in 0..n {
+                let nm = b.table.descs_view()[i].to_norm(b.table.descs_view()[i].nominal)
+                b.table.snap_idx(i, nm)
+                b.last_phys[i] = b.table.physical_at(i)
+            }
+            b.table.clear_dirty()
+            b.amp.set_spec(b.spec.amp)
+            b.touched = false
+            b.pending_sync = false
+        }
+        b.seed = if seed == 0 { 1 } else { seed }
+        b.clock = 0
+        b.sustain = false
+        b.spill = 0.0
+        for i in 0..b.voices.len() {
+            b.voices[i].active = false
+            b.voices[i].held = false
+            b.voices[i].sustained = false
+            b.voices[i].sk.live = false
+            b.voices[i].sk.quads = 0
+            b.voices[i].last_out = 0.0
+            b.voices[i].env_pk = 0.0
+        }
+        b.pu_hp.reset(); b.pu_lp.reset(); b.pu_dc.reset()
+        b.amp.reset(seed)
+    }
+
+    fn send(mut b: Self, ev: Gesture, frame: u64) {
+        let sr = b.rate.hz_f32()
+        match ev {
+            .NoteOn { note, vel } => {
+                if b.touched && b.pending_sync { pba_sync_params(mut b) }
+                pba_note_on(mut b, note, vel.raw(), frame)
+            }
+            .NoteOff { note, .. } => {
+                for i in 0..b.voices.len() {
+                    if b.voices[i].held && b.voices[i].note.key == note.key && b.voices[i].note.channel == note.channel {
+                        b.voices[i].held = false
+                        if b.sustain { b.voices[i].sustained = true }
+                        else { pba_release_voice(mut b.voices[i], b.bank, b.rate, b.spec.release_ms) }
+                    }
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    if b.sustain && !down {
+                        for i in 0..b.voices.len() {
+                            if b.voices[i].sustained && !b.voices[i].held {
+                                b.voices[i].sustained = false
+                                pba_release_voice(mut b.voices[i], b.bank, b.rate, b.spec.release_ms)
+                            }
+                        }
+                    }
+                    b.sustain = down
+                }
+            }
+            .Touch { note, axis, to, over_ms } => {
+                let u = clamp_f32(to.raw(), 0.0, 1.0)
+                let ms = if !std.f32.is_finite(over_ms) || over_ms <= 0.05 { 0.0 } else { over_ms }
+                for i in 0..b.voices.len() {
+                    if !pba_matches(b, i, note) { continue }
+                    match axis {
+                        .Pressure => rd_ramp_aim(mut b.voices[i].palm, u, ms, sr)
+                        .Bright => rd_ramp_aim(mut b.voices[i].bright, 2.0 * u - 1.0, ms, sr)
+                        .Place => rd_ramp_aim(mut b.voices[i].place, u, ms, sr)
+                        .Speed => {}
+                    }
+                    if ms == 0.0 { pba_update_voice(mut b.voices[i]) } else { b.voices[i].dirty = true }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                if !std.f32.is_finite(semitones) { return }
+                let tgt = clamp_f32(semitones, -24.0, 24.0)
+                let ms = if !std.f32.is_finite(over_ms) || over_ms <= 0.05 { 0.0 } else { over_ms }
+                for i in 0..b.voices.len() {
+                    if !pba_matches(b, i, note) { continue }
+                    rd_ramp_aim(mut b.voices[i].bend, tgt, ms, sr)
+                    if ms == 0.0 { pba_update_voice(mut b.voices[i]) } else { b.voices[i].dirty = true }
+                }
+            }
+            .SetParam { id, to } => {
+                if b.table.aim(id, to) { b.touched = true; b.pending_sync = true }
+            }
+            .RampParam { id, to, over_ms } => {
+                if b.table.aim_over(id, to, over_ms) { b.touched = true; b.pending_sync = true }
+            }
+            .AllNotesOff => {
+                b.sustain = false
+                for i in 0..b.voices.len() {
+                    b.voices[i].held = false
+                    b.voices[i].sustained = false
+                    pba_release_voice(mut b.voices[i], b.bank, b.rate, b.spec.release_ms)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut b: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 { pba_quantum_start(mut b) }
+        let bite = clamp_f32(b.spec.pick_bite, 0.0, 1.5)
+        let clank = clamp_f32(b.spec.clank, 0.0, 1.5)
+        let nv = b.voices.len()
+        for i in ctx.lo..hi {
+            let sum = b.spill
+            b.spill *= b.spill_mul
+            for si in 0..nv {
+                if !b.voices[si].active { continue }
+                sum += pba_step_voice(mut b.voices[si], b.bank, bite, clank)
+            }
+            let di = b.pu_dc.step(b.pu_lp.step(b.pu_hp.step(sum)))
+            out.l[i] = di
+            out.r[i] = di
+        }
+        if !b.spec.di_only {
+            fa_process_mono(mut b.amp, ctx, mut out)
+        }
+        let gain = db_to_lin(clamp_f32(b.spec.gain_db, -36.0, 12.0))
+        for i in ctx.lo..hi {
+            out.l[i] *= gain
+            out.r[i] *= gain
+        }
+        if hi == QUANTUM {
+            for si in 0..nv {
+                if b.voices[si].active && !b.voices[si].held && !b.voices[si].sustained {
+                    if !b.voices[si].sk.live || b.voices[si].rel_env < 1.0e-5 || b.voices[si].env_pk < 1.0e-6 {
+                        b.voices[si].active = false
+                    }
+                }
+            }
+        }
+    }
+
+    fn latency(_b: Self) -> u32 { 0u32 }
+    fn tail_s(b: Self) -> f32 {
+        (if b.spec.di_only { 0.0 } else { b.amp.tail_s() }) + 0.001 * b.spec.release_ms + 0.04
+    }
+}
+
+/// Catalog metadata for `picked_bass`.
+pub fn picked_bass_entries() -> Vec<CatalogEntry> {
+    [
+        CatalogEntry {
+            id: "picked_bass", label: "Picked Bass", family: "Strings", cell: "Struck + Bi-Amp",
+            flip_shift: -12,
+            blurb: "Measured-partial electric bass DI (finger/pick dynamics) with crisp pick attack, velocity-gated fret clank, and a phase-coherent parallel-grit sealed 8x10 rig.",
+            is_core: false, is_legacy: false,
+        },
+    ]
+}
+
+/// Renders `picked_bass` with an explicit [[PickedBassSpec]] offline across `dur_s` seconds.
+pub fn render_picked_bass_with(
+    bspec: PickedBassSpec,
+    tl: Timeline,
+    dur_s: f64,
+    spec: CatalogRenderSpec,
+    cents: f64,
+) -> AudioBuffer fails { SoundError } {
+    let clean_dur = if std.f64.is_finite(dur_s) && dur_s > 0.0 { dur_s } else { 0.0 }
+    let total = spec.rate.frames(clean_dur)
+    if total == 0 || total > 0x1FFF_FFFFu64 {
+        return AudioBuffer.silent(spec.rate.hz_u32(), 0)
+    }
+    let inst = PickedBass.new(bspec)
+    let tc = if std.f64.is_finite(cents) { cents } else { 0.0 }
+    inst.set_pitch(std.f64.pow(2.0, tc / 1200.0))
+    let stream = Stream.open(move inst, StreamSpec { rate: spec.rate, taps: .Off, seed: spec.seed, trace_s: 0.0 }) catch {
+        RateError { hz } => fail sound_err("unsupported sample rate: $hz")
+    }
+    stream.set_bpm(spec.bpm)
+    stream.bounce(tl, clean_dur).audio
+}
+
+/// Renders `picked_bass` offline across `dur_s` seconds at `spec.rate`.
+pub fn render_picked_bass(tl: Timeline, dur_s: f64, spec: CatalogRenderSpec, cents: f64) -> AudioBuffer fails { SoundError } {
+    let bs = PickedBassSpec { dry: spec.dry }
+    render_picked_bass_with(bs, tl, dur_s, spec, cents)?
+}

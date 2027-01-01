@@ -47,17 +47,17 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
 - **`dsp/`**: rate-aware filter/delay/K-weight cells (`cells.blood`), `Slot<F>` and typed-pool
   `Chain`, `ModMatrix`, `fx/` (`dynamics`, `grit`, `rotary`, `space`, `tone`), oscillators,
   filters, saturation, `Convolver`/`StereoConvolver`, `room/` (`Room3d`, 32-line FDN, early
-  scattering, measured IR loader), `data/` (4 embedded CC-BY IRs), `MicPreamp`, `TapeMachine`, and
+  scattering, measured IR loader), `data/` (4 embedded CC-BY room IRs and 3 short 42.7 ms speaker-cabinet IRs), `MicPreamp`, `TapeMachine`, and
   the 64-frame `Studio` console (`console.blood`, `kernel.blood`, `events.blood`, `riser.blood`).
 - **`phys/`**: 48 kHz physical-modeling primitives, `Soundboard2D`, `SympatheticBank`,
   `KeyedInstrument`, `piano/` (`WaveguideGrand`, `ModalGrand`, `FeltUpright`, 64-voice
   `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
   `TactileSynth`), and `data/` (generated parametric tables).
-- **`synth/`**: sample-rate-aware composable synthesis (74 catalog instruments), `exciter/`,
+- **`synth/`**: sample-rate-aware composable synthesis (77 catalog instruments), `exciter/`,
   `horn/` (H+N+T v4 engine with bandwidth-enhanced partials, OU liveness, `HornFir`, dedicated
   Harmon table support, and `HarmonCavity`), `low_brass.blood`, `woodwinds.blood`, `bowed.blood`,
   and shared `wind_polish.blood`, `reeds/` (64-harmonic `Accordion`, `BarrelOrgan`, `PipeOrgan`,
-  and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 9 styles,
+  and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 10 styles,
   shared nonlinear cymbal plates, 2-hand 2D wire-brush snare), `bass/` (4-string 192-partial
   `UprightBass`), `data/` (generated parametric tables and Harmon mute FIR), `Mandolin`,
   `Harpsichord`, `ChamberStrings`, `MusicBox`, `bells.blood`, `plucked.blood`, `TonewheelOrgan`,
