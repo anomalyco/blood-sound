@@ -39,6 +39,13 @@ All notable changes to `blood-sound` are documented in this file.
   lets the pressure follow a new velocity in 0.12 s (`breath_lag_s`). Trills no longer alternate
   between two tone colors, and no two turns are alike. Separated notes are unchanged, and so are
   the instruments built on `woodwind_profile`, which can opt in.
+- **Timpani that roll:** a stroke on a `timpani` that still rings now adds to it (`ArmSkin`) instead of
+  damping what came before. Two hands take turns, and every stroke is mixed from two measured takes and as
+  bright as its strength asks for, so no two are alike and a growing roll brightens evenly. Rolls that swell
+  come from `PartBuilder.timpani_roll`, `push_timpani_roll`, or aftertouch on a held note in a MIDI file. A
+  release velocity above 0.75 stops the drum with the hand. Loud strokes on the lowest drum, 16 to 26 dB too
+  dull above 300 Hz because its table ends at half strength, borrow from the next drum up. The world charts
+  roll this way too. All other instruments and kits render as before.
 - **Concert cymbals in the `orchestral` kit:** `Crash` is now a pair of clash cymbals, `Ride` a
   large suspended cymbal struck with a stick, and `Splash` the same cymbal with soft mallets, fitted
   from CC0 recordings. They ring on two persistent `CyPlate`s instead of one voice per hit, so a
