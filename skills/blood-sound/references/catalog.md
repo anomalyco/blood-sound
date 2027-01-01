@@ -54,6 +54,12 @@ Pieces, written as `DrumPiece` variants:
   `TriangleOpen` `TriangleMuted` `Woodblock` `Claves` `SleighBells` `Ratchet` `MarkTree` `BellTree`
   `FingerCymbal` `Gong` `Anvil` `ConcertBass` `RopeSnare`
 
+`ConcertBass` (and `Kick` in `orchestral`) is struck with a soft beater, or with a wooden snare stick
+when the hit sets `zone` above 0.55.
+
+`Snare` in `orchestral` is a concert snare drum, made for rolls: see `roll` in
+[first-piece.md](first-piece.md#write-a-drum-roll). `RopeSnare` is a field drum.
+
 ```sh
 ./scripts/sounds drums --style jazz_brush --out target/brushes.wav
 ```
