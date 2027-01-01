@@ -1,0 +1,266 @@
+/// Triggerable stereo tape/vinyl brake and spin-up transition effect ([[TapeStop]]).
+/// Uses `f64`-indexed cubic-Hermite interpolation, pitch-coupled HF darkening, click-free
+/// stop muting and spin-up crossfade, and exact zero-latency pass-through while idle.
+/// (16-step rhythmic gating lives in [[Slicer]] in `phaser_pan.blood`.)
+namespace sounds
+
+priv const MFX_MAX_BUF_S: f64 = 4.5
+priv const MFX_XFADE_MS: f32 = 25.0
+
+/// Brake and spin-up easing curve for [[TapeStop]].
+@derive(Copy, Eq, Show)
+pub enum TapeStopCurve {
+    /// Fast initial drop, long tail (classic mechanical motor-off feel).
+    Exponential
+    /// Constant-rate deceleration and acceleration.
+    Linear
+    /// Smooth cubic ease-in and ease-out.
+    SCurve
+}
+
+/// Configuration for [[TapeStop]] (`Copy`, 20 bytes).
+@derive(Copy, Eq, Show)
+pub struct TapeStopSpec {
+    /// When true, brakes playback to a stop; when false, spins back up to real time.
+    pub engaged: bool = false
+    pub curve: TapeStopCurve = .Exponential
+    /// Brake duration in ms (`30..4000`).
+    pub stop_ms: f32 = 600.0
+    /// Spin-up duration in ms (`30..4000`).
+    pub start_ms: f32 = 400.0
+    /// Pitch-coupled high-frequency darkening while slowed (`0..1`).
+    pub darken: f32 = 0.7
+    /// Dry/wet blend (`0..1`).
+    pub mix: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+priv enum MfxState {
+    Idle
+    Braking
+    SpinUp
+    CatchUp
+}
+
+/// Triggerable stereo tape-brake and spin-up effect (`Module` + `Effect`, zero latency).
+pub struct TapeStop {
+    priv spec: TapeStopSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv buf_l: Vec<f32> = []
+    priv buf_r: Vec<f32> = []
+    priv mask: u64 = 0
+    priv head: u64 = 0
+    priv state: MfxState = .Idle
+    priv prog: f64 = 0.0
+    priv delay: f64 = 0.0
+    priv xfade: f64 = 0.0
+    priv stop_inc: f64 = 0.0001
+    priv start_inc: f64 = 0.0001
+    priv xfade_inc: f64 = 0.001
+    priv lp_l: RatePole = RatePole.new()
+    priv lp_r: RatePole = RatePole.new()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mfx_ease(t: f64, curve: TapeStopCurve) -> f64 {
+    let u = clamp_f64(t, 0.0, 1.0)
+    match curve {
+        .Linear => u
+        .SCurve => u * u * (3.0 - 2.0 * u)
+        .Exponential => {
+            let inv = 1.0 - u
+            1.0 - inv * inv * inv
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn mfx_read_hermite(buf: [f32], mask: u64, head: u64, delay: f64) -> f32 {
+    if buf.len() < 4 { return 0.0 }
+    let max_d = (mask - 3).to_f64()
+    let dc = clamp_f64(delay, 0.0, max_d)
+    if dc < 1.0 {
+        let f = dc.to_f32()
+        let y0 = buf[head & mask]
+        let y1 = buf[(head - 1) & mask]
+        return y0 + f * (y1 - y0)
+    }
+    let i = std.f64.floor(dc).to_u64()
+    let f = (dc - i.to_f64()).to_f32()
+    let ym1 = buf[(head - (i - 1)) & mask]
+    let y0 = buf[(head - i) & mask]
+    let y1 = buf[(head - (i + 1)) & mask]
+    let y2 = buf[(head - (i + 2)) & mask]
+    let c1 = 0.5 * (y1 - ym1)
+    let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+    let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1)
+    ((c3 * f + c2) * f + c1) * f + y0
+}
+
+priv fn mfx_recalc(mut t: TapeStop) {
+    let stop_f = std.num.max(t.rate.frames_ms(peq_san_f32(t.spec.stop_ms, 600.0, 30.0, 4000.0)), 16u64)
+    let start_f = std.num.max(t.rate.frames_ms(peq_san_f32(t.spec.start_ms, 400.0, 30.0, 4000.0)), 16u64)
+    let xf_f = std.num.max(t.rate.frames_ms(MFX_XFADE_MS), 16u64)
+    t.stop_inc = 1.0 / stop_f.to_f64()
+    t.start_inc = 1.0 / start_f.to_f64()
+    t.xfade_inc = 1.0 / xf_f.to_f64()
+}
+
+/// Creates a [[TapeStop]] from `spec` (call `prepare` before `process`).
+pub fn TapeStop.new(spec: TapeStopSpec) -> TapeStop {
+    let t = TapeStop { spec }
+    mfx_recalc(mut t)
+    t
+}
+
+/// Updates live tape-stop parameters (including `engaged`) with zero heap allocations.
+pub fn TapeStop.set_spec(mut t: TapeStop, spec: TapeStopSpec) {
+    t.spec = spec
+    mfx_recalc(mut t)
+}
+
+/// Returns `true` when playback is parked in exact zero-latency pass-through.
+@inline
+pub fn TapeStop.is_idle(t: TapeStop) -> bool { t.state is .Idle }
+
+impl Module for TapeStop {
+    fn prepare(mut t: Self, spec: StreamSpec) {
+        t.rate = spec.rate
+        let want = std.num.max(spec.rate.frames(MFX_MAX_BUF_S), 256u64)
+        let cap = fft_next_pow2(want)
+        t.buf_l = Vec.filled(cap, 0.0)
+        t.buf_r = Vec.filled(cap, 0.0)
+        t.mask = cap - 1
+        mfx_recalc(mut t)
+        t.reset(spec.seed)
+    }
+
+    fn reset(mut t: Self, _seed: u64) {
+        for e in mut t.buf_l { e = 0.0 }
+        for e in mut t.buf_r { e = 0.0 }
+        t.head = 0
+        t.state = .Idle
+        t.prog = 0.0
+        t.delay = 0.0
+        t.xfade = 0.0
+        t.lp_l.reset(); t.lp_r.reset()
+    }
+
+    fn describe(t: Self, mut rows: Vec<ParamDesc>) {
+        let s = t.spec
+        let cv = match s.curve { .Exponential => 0.0, .Linear => 1.0, .SCurve => 2.0 }
+        rows.push(ParamDesc { key: "engaged", label: "Stop", lo: 0.0, hi: 1.0, nominal: if s.engaged { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "curve", label: "Curve", lo: 0.0, hi: 2.0, nominal: cv, scale: .Choice, role: .Mix, choices: "Exp|Linear|SCurve" })
+        rows.push(ParamDesc { key: "stop_ms", label: "Stop Time", lo: 30.0, hi: 4000.0, nominal: s.stop_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "start_ms", label: "Start Time", lo: 30.0, hi: 4000.0, nominal: s.start_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "darken", label: "Darken", lo: 0.0, hi: 1.0, nominal: s.darken, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+    }
+
+    fn configure(mut t: Self, v: [f32]) {
+        if v.len() < 6 { return }
+        let s = t.spec
+        s.engaged = v[0] >= 0.5
+        s.curve = if v[1] < 0.5 { .Exponential } else if v[1] < 1.5 { .Linear } else { .SCurve }
+        s.stop_ms = v[2]; s.start_ms = v[3]; s.darken = v[4]; s.mix = v[5]
+        t.set_spec(s)
+    }
+}
+
+impl Effect for TapeStop {
+    @budget(max_heap_allocs: 0)
+    fn process(mut t: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || t.buf_l.len() < 4 { return }
+        if lo == 0 { t.lp_l.flush(); t.lp_r.flush() }
+        let engaged = t.spec.engaged
+        let curve = t.spec.curve
+        let darken = peq_san_f32(t.spec.darken, 0.7, 0.0, 1.0)
+        let mx = peq_san_f32(t.spec.mix, 1.0, 0.0, 1.0)
+        let dry_g = 1.0 - mx
+        let mask = t.mask
+        let max_d = (mask - 4).to_f64()
+        let nyq = std.f32.max(t.rate.hz_f32() * 0.45, 500.0)
+
+        for i in lo..hi {
+            let xl = fmd_safe(io.l[i])
+            let xr = fmd_safe(io.r[i])
+            let h = (t.head + 1) & mask
+            t.head = h
+            t.buf_l[h] = xl
+            t.buf_r[h] = xr
+
+            if engaged && !(t.state is .Braking) {
+                if t.state is .Idle {
+                    t.prog = 0.0; t.delay = 0.0
+                    t.lp_l.set_alpha(1.0); t.lp_r.set_alpha(1.0)
+                    let _ = t.lp_l.step_lp(xl)
+                    let _ = t.lp_r.step_lp(xr)
+                }
+                t.state = .Braking
+            } else if !engaged && (t.state is .Braking) {
+                t.state = .SpinUp
+            }
+
+            if t.state is .Idle {
+                io.l[i] = xl; io.r[i] = xr
+                continue
+            }
+
+            let speed = 1.0
+            let live_w: f32 = 0.0
+            match t.state {
+                .Braking => {
+                    t.prog = std.f64.min(1.0, t.prog + t.stop_inc)
+                    speed = 1.0 - mfx_ease(t.prog, curve)
+                    t.delay = std.f64.min(max_d, t.delay + (1.0 - speed))
+                }
+                .SpinUp => {
+                    t.prog = std.f64.max(0.0, t.prog - t.start_inc)
+                    speed = 1.0 - mfx_ease(t.prog, curve)
+                    t.delay = std.f64.min(max_d, t.delay + (1.0 - speed))
+                    if t.prog <= 0.0 {
+                        t.state = .CatchUp
+                        t.xfade = 0.0
+                    }
+                }
+                .CatchUp => {
+                    t.xfade = std.f64.min(1.0, t.xfade + t.xfade_inc)
+                    let u = t.xfade
+                    live_w = (u * u * (3.0 - 2.0 * u)).to_f32()
+                    if t.xfade >= 1.0 {
+                        t.state = .Idle
+                        t.delay = 0.0
+                        io.l[i] = xl; io.r[i] = xr
+                        continue
+                    }
+                }
+                .Idle => {}
+            }
+
+            let bl = t.buf_l.view_of()
+            let br = t.buf_r.view_of()
+            let rl = mfx_read_hermite(bl, mask, h, t.delay)
+            let rr = mfx_read_hermite(br, mask, h, t.delay)
+            let sf = speed.to_f32()
+            let fc = 220.0 + (nyq - 220.0) * (1.0 - darken * (1.0 - sf * sf))
+            t.lp_l.set_lp(t.rate, fc)
+            t.lp_r.set_lp(t.rate, fc)
+            let fl = t.lp_l.step_lp(rl)
+            let fr = t.lp_r.step_lp(rr)
+            // Smoothly mute near zero speed so a parked non-zero sample never holds DC.
+            let stop_g = if sf >= 0.06 { 1.0 } else {
+                let u = clamp_f32(sf / 0.06, 0.0, 1.0)
+                u * u * (3.0 - 2.0 * u)
+            }
+            let wl = (1.0 - live_w) * (fl * stop_g) + live_w * xl
+            let wr = (1.0 - live_w) * (fr * stop_g) + live_w * xr
+            io.l[i] = if mx <= 0.0 { xl } else { arr_flush_out(dry_g * xl + mx * wl) }
+            io.r[i] = if mx <= 0.0 { xr } else { arr_flush_out(dry_g * xr + mx * wr) }
+        }
+    }
+}
