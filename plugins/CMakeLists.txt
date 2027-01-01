@@ -174,7 +174,7 @@ if(BS_BUILD_CLAP OR BS_BUILD_VST3 OR BS_BUILD_AUV2 OR BS_BUILD_STANDALONE)
     endif()
 
     # Omit AUV2_MANUFACTURER_CODE so clap-wrapper probes BloodSound.clap's
-    # clap.plugin-factory-info-as-auv2.draft0 factory and emits all 25 AUv2 entries.
+    # clap.plugin-factory-info-as-auv2.draft0 factory and emits all AUv2 entries.
     make_clapfirst_plugins(
         TARGET_NAME blood_sound
         IMPL_TARGET bs_clap_impl
