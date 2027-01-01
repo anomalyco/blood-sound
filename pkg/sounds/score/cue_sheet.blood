@@ -1,0 +1,636 @@
+/// Offline batched renderer for [[CueSheet]]: groups instrument notes by `(id, bus, gain_db, pan)`
+/// and drum hits by `(kit, bus, gain_db, pan)`, places SFX at exact sample frames with equal-power
+/// panning and raised-cosine fades, and returns a mastered mix, optional pre-master stems, and
+/// [[SyncReport]] (`namespace sounds`, `caps: []`).
+namespace sounds
+
+@derive(Copy)
+priv struct CueResolvedNote {
+    at_s: f64
+    dur_s: f64
+    midi: f32
+    vel: f32
+    pressure: Option<f32>
+    bright: Option<f32>
+    place: Option<f32>
+}
+
+@derive(Copy)
+priv struct CueSpan {
+    cue_idx: u64
+    start_frame: u64
+    end_frame: u64
+}
+
+priv struct CueNoteGroup {
+    id: str
+    bus_idx: u64
+    gain_db: f32
+    pan: f32
+    min_frame: u64
+    max_end_s: f64
+    notes: Vec<CueResolvedNote>
+    spans: Vec<CueSpan>
+}
+
+priv struct CueDrumGroup {
+    style: DrumKitStyle
+    bus_idx: u64
+    gain_db: f32
+    pan: f32
+    min_frame: u64
+    max_end_s: f64
+    hits: Vec<DrumHit>
+    spans: Vec<CueSpan>
+}
+
+priv struct CueSfxItem {
+    cue_idx: u64
+    bus_idx: u64
+    at_s: f64
+    gain_db: f32
+    pan: f32
+    fade_in_s: f64
+    fade_out_s: f64
+    max_dur_s: f64
+    clip: AudioBuffer
+}
+
+priv fn cue_intern_bus(mut names: Vec<str>, name: str) -> u64 {
+    for i in 0..names.len() {
+        if names[i] == name { return i }
+    }
+    let idx = names.len()
+    names.push(name.clone())
+    idx
+}
+
+@inline
+priv fn cue_mix_seed(base: u64, tag: u64) -> u64 {
+    let x = base ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15u64).wrapping_add(0xBF58_476D_1CE4_E5B9u64)
+    if x == 0 { 1 } else { x }
+}
+
+priv fn cue_find_note_group(
+    mut groups: Vec<CueNoteGroup>,
+    id: str,
+    bus_idx: u64,
+    gain_db: f32,
+    pan: f32,
+    start_frame: u64,
+) -> u64 {
+    for i in 0..groups.len() {
+        let g = groups.view_of()[i]
+        if g.bus_idx == bus_idx && g.id == id && g.gain_db == gain_db && g.pan == pan {
+            return i
+        }
+    }
+    let idx = groups.len()
+    groups.push(CueNoteGroup {
+        id: id.clone(),
+        bus_idx,
+        gain_db,
+        pan,
+        min_frame: start_frame,
+        max_end_s: 0.0,
+        notes: [],
+        spans: [],
+    })
+    idx
+}
+
+priv fn cue_find_drum_group(
+    mut groups: Vec<CueDrumGroup>,
+    style: DrumKitStyle,
+    bus_idx: u64,
+    gain_db: f32,
+    pan: f32,
+    start_frame: u64,
+) -> u64 {
+    for i in 0..groups.len() {
+        let g = groups.view_of()[i]
+        if g.bus_idx == bus_idx && g.style == style && g.gain_db == gain_db && g.pan == pan {
+            return i
+        }
+    }
+    let idx = groups.len()
+    groups.push(CueDrumGroup {
+        style,
+        bus_idx,
+        gain_db,
+        pan,
+        min_frame: start_frame,
+        max_end_s: 0.0,
+        hits: [],
+        spans: [],
+    })
+    idx
+}
+
+priv fn cue_resolve_drum_piece(c: Cue, lbl: str) -> DrumPiece fails { SoundError } {
+    let has_name = !c.piece.is_empty()
+    let has_gm = c.gm_note is .Some(_)
+    if has_name && has_gm {
+        fail sound_err("${lbl}: set only one of piece or gm_note")
+    }
+    if has_name {
+        return drum_piece(c.piece) catch {
+            SoundError { detail } => fail sound_err("${lbl}: ${detail}")
+        }
+    }
+    if c.gm_note is .Some(n) {
+        let .Some(p) = gm_note_to_drum_piece(n, .None) else {
+            fail sound_err("${lbl}: unsupported GM drum note ${n}")
+        }
+        return p
+    }
+    fail sound_err("${lbl}: drum cue requires piece or gm_note")
+}
+
+priv fn cue_collect_notes(c: Cue, base_s: f64, bpm: f64, lbl: str) -> Vec<CueResolvedNote> fails { SoundError } {
+    let def_dur = cue_resolve_dur(c.dur_s, c.dur_beat, bpm, 0.25, lbl)?
+    cue_check_opt_01(c.pressure, "${lbl}.pressure")?
+    cue_check_opt_01(c.bright, "${lbl}.bright")?
+    cue_check_opt_01(c.place, "${lbl}.place")?
+    let out: Vec<CueResolvedNote> = []
+    if c.notes.is_empty() {
+        if !std.f32.is_finite(c.midi) || c.midi < 0.0 || c.midi > 127.0 {
+            fail sound_err("${lbl}: midi must be finite in [0.0, 127.0]")
+        }
+        out.push(CueResolvedNote {
+            at_s: base_s,
+            dur_s: def_dur,
+            midi: c.midi,
+            vel: c.vel,
+            pressure: c.pressure,
+            bright: c.bright,
+            place: c.place,
+        })
+        return out
+    }
+    for ni in 0..c.notes.len() {
+        let n = c.notes.view_of()[ni]
+        let nlbl = "${lbl}.notes[${ni}]"
+        let off = cue_resolve_offset(n.offset_s, n.offset_beat, bpm, nlbl)?
+        let dur = cue_resolve_dur(n.dur_s, n.dur_beat, bpm, def_dur, nlbl)?
+        if !std.f32.is_finite(n.midi) || n.midi < 0.0 || n.midi > 127.0 {
+            fail sound_err("${nlbl}: midi must be finite in [0.0, 127.0]")
+        }
+        if !std.f32.is_finite(n.vel) || n.vel < 0.0 || n.vel > 1.0 {
+            fail sound_err("${nlbl}: vel must be finite in [0.0, 1.0]")
+        }
+        cue_check_opt_01(n.pressure, "${nlbl}.pressure")?
+        cue_check_opt_01(n.bright, "${nlbl}.bright")?
+        cue_check_opt_01(n.place, "${nlbl}.place")?
+        let at_s = base_s + off
+        if !std.f64.is_finite(at_s) || at_s > CUE_MAX_DUR_S {
+            fail sound_err("${nlbl}: resolved note start exceeds ${CUE_MAX_DUR_S} s")
+        }
+        out.push(CueResolvedNote {
+            at_s,
+            dur_s: dur,
+            midi: n.midi,
+            vel: n.vel,
+            pressure: if n.pressure is .Some(_) { n.pressure } else { c.pressure },
+            bright: if n.bright is .Some(_) { n.bright } else { c.bright },
+            place: if n.place is .Some(_) { n.place } else { c.place },
+        })
+    }
+    out
+}
+
+priv fn cue_render_sfx_clip(c: Cue, rate: SampleRate, base_seed: u64, idx: u64, lbl: str) -> AudioBuffer fails { SoundError } {
+    if !std.f64.is_finite(c.fade_in_s) || c.fade_in_s < 0.0 {
+        fail sound_err("${lbl}: fade_in_s must be finite and >= 0")
+    }
+    if !std.f64.is_finite(c.fade_out_s) || c.fade_out_s < 0.0 {
+        fail sound_err("${lbl}: fade_out_s must be finite and >= 0")
+    }
+    if !std.f64.is_finite(c.max_dur_s) || c.max_dur_s < 0.0 || c.max_dur_s > CUE_MAX_DUR_S {
+        fail sound_err("${lbl}: max_dur_s must be finite in [0, ${CUE_MAX_DUR_S}]")
+    }
+    let .Some(entry) = sfx_catalog_find(c.id) else {
+        fail sound_err("${lbl}: unknown sfx preset '${c.id}'")
+    }
+    if c.vel <= 0.0 {
+        return AudioBuffer.silent(rate.hz_u32(), 0)
+    }
+    let seed = if c.seed is .Some(s) { s } else { cue_mix_seed(base_seed, idx + 1) }
+    let opts = SfxRenderOptions {
+        vel: clamp_f32(c.vel, 0.01, 1.0),
+        dur_s: if c.max_dur_s > 0.0 { c.max_dur_s.to_f32() } else { 0.0 },
+        seed,
+    }
+    let render_rate = if !entry.rate_aware && !rate.is_studio() { SampleRate.studio() } else { rate }
+    let .Some(raw) = render_sfx_by_id(c.id, opts, render_rate) else {
+        fail sound_err("${lbl}: failed to render sfx preset '${c.id}'")
+    }
+    if raw.sample_rate != rate.hz_u32() && raw.frames() > 0 {
+        resample_buffer(raw, rate)
+    } else {
+        raw
+    }
+}
+
+priv fn cue_build_group_tl(
+    id: str,
+    notes: [CueResolvedNote],
+    start_frame: u64,
+    rate: SampleRate,
+    grp_dur_s: f64,
+) -> Timeline {
+    let tl = Timeline.new()
+    let pmode = catalog_pressure_mode(id)
+    let swell_spans: Vec<(f64, f64, f32)> = []
+    let had_bend = false
+    let sr_f = rate.hz()
+    for i in 0..notes.len() {
+        let nt = notes[i]
+        if nt.vel <= 0.0 { continue }
+        let nf = rate.frames(nt.at_s)
+        let rel_f = if nf >= start_frame { nf - start_frame } else { 0 }
+        let at = rel_f.to_f64() / sr_f
+        if at >= grp_dur_s { continue }
+        let rounded = std.f32.floor(nt.midi + 0.5)
+        let key = clamp_f32(rounded, 0.0, 127.0).to_u8()
+        let resid = clamp_f32(nt.midi - rounded, -0.5, 0.5)
+        let vel = clamp_f32(nt.vel, 0.01, 1.0)
+        tl.note(at, nt.dur_s, key, vel)
+        if nt.pressure is .Some(p) {
+            if pmode is .Swell {
+                let end = std.num.min(grp_dur_s, at + std.num.max(0.001, nt.dur_s))
+                swell_spans.push((at, end, clamp_f32(p, 0.0, 1.0)))
+            } else {
+                tl.touch(key, .Pressure, at, 0.0, clamp_f32(p, 0.0, 1.0))
+            }
+        } else {
+            match pmode {
+                .None => {}
+                .Swell => {
+                    let end = std.num.min(grp_dur_s, at + std.num.max(0.001, nt.dur_s))
+                    swell_spans.push((at, end, clamp_f32(0.25 + 0.70 * vel, 0.05, 1.0)))
+                }
+                .Breath => {
+                    // Snap Pressure at note onset so breath/bowed engines never start silently at 0.
+                    tl.touch(key, .Pressure, at, 0.0, vel)
+                    let d = std.num.min(nt.dur_s, grp_dur_s - at)
+                    if d > 0.35 {
+                        let peak = std.num.min(0.98, vel * 1.08)
+                        tl.touch(key, .Pressure, at + 0.03, 0.36 * d, peak)
+                        tl.touch(key, .Pressure, at + 0.50 * d, 0.42 * d, clamp_f32(vel * 0.80, 0.01, 0.98))
+                    }
+                }
+            }
+        }
+        if nt.bright is .Some(b) {
+            tl.touch(key, .Bright, at, 0.0, clamp_f32(b, 0.0, 1.0))
+        }
+        if nt.place is .Some(pl) {
+            tl.touch(key, .Place, at, 0.0, clamp_f32(pl, 0.0, 1.0))
+        }
+        if resid.abs() > 0.0005 {
+            tl.bend(key, at, 0.0, resid)
+            had_bend = true
+        } else if had_bend {
+            tl.bend(key, at, 0.0, 0.0)
+            had_bend = false
+        }
+    }
+    if pmode is .Swell && !swell_spans.is_empty() {
+        cue_emit_merged_swell(mut tl, mut swell_spans)
+    }
+    tl
+}
+
+priv fn cue_render_note_group(
+    g: CueNoteGroup,
+    rate: SampleRate,
+    bpm: f32,
+    grp_frames: u64,
+    seed: u64,
+) -> AudioBuffer fails { SoundError } {
+    if grp_frames == 0 {
+        return AudioBuffer.silent(rate.hz_u32(), 0)
+    }
+    let grp_dur_s = grp_frames.to_f64() / rate.hz()
+    if cue_is_score_synth(g.id) {
+        let sn: Vec<SynthNote> = Vec.with_capacity(g.notes.len())
+        let sr_f = rate.hz()
+        for i in 0..g.notes.len() {
+            let nt = g.notes[i]
+            if nt.vel <= 0.0 { continue }
+            let nf = rate.frames(nt.at_s)
+            let rel_f = if nf >= g.min_frame { nf - g.min_frame } else { 0 }
+            sn.push(SynthNote {
+                at_s: rel_f.to_f64() / sr_f,
+                dur_s: nt.dur_s,
+                midi: nt.midi,
+                vel: nt.vel,
+            })
+        }
+        let spec = SynthRenderSpec { rate, bpm, seed }
+        let raw = render_instrument_notes(g.id, sn.view_of(), [], grp_dur_s, spec)?
+        return smx_fit_frames(move raw, rate, grp_frames)
+    }
+    let tl = cue_build_group_tl(g.id, g.notes.view_of(), g.min_frame, rate, grp_dur_s)
+    let spec = CatalogRenderSpec { rate, seed, bpm }
+    let raw = catalog_render(g.id, tl, grp_dur_s, spec)?
+    smx_fit_frames(move raw, rate, grp_frames)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cue_window_peak(src: AudioBuffer, lo: u64, hi: u64, gl: f32, gr: f32) -> f32 {
+    let n = src.frames()
+    let end = std.num.min(hi, n)
+    if lo >= end { return 0.0 }
+    let pk: f32 = 0.0
+    for i in lo..end {
+        let l = (smx_finite_f32(src.samples[i * 2]) * gl).abs()
+        let r = (smx_finite_f32(src.samples[i * 2 + 1]) * gr).abs()
+        if l > pk { pk = l }
+        if r > pk { pk = r }
+    }
+    pk
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cue_sum_at_frame(mut dst: AudioBuffer, src: AudioBuffer, dst_start: u64, gl: f32, gr: f32) {
+    let df = dst.frames()
+    if dst_start >= df || (gl == 0.0 && gr == 0.0) { return }
+    let count = std.num.min(src.frames(), df - dst_start)
+    for i in 0..count {
+        let si = i * 2
+        let di = (dst_start + i) * 2
+        dst.samples[di] = dst.samples[di] + smx_finite_f32(src.samples[si]) * gl
+        dst.samples[di + 1] = dst.samples[di + 1] + smx_finite_f32(src.samples[si + 1]) * gr
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cue_sfx_placed_peak(src: AudioBuffer, rate: SampleRate, place: SmxPlacement, total_frames: u64) -> f32 {
+    let .Some(w) = smx_clip_window(src.frames(), total_frames, rate, place) else { return 0.0 }
+    let g = smx_gain_db_lin(place.gain_db)
+    if g == 0.0 { return 0.0 }
+    let (gl, gr) = smx_pan_gains(place.pan_law, g, place.pan)
+    let pk: f32 = 0.0
+    for i in 0..w.count {
+        let k = w.skip + i
+        let env_in = if w.fade_in > 0 && k < w.fade_in { smx_raised_cos_in(k, w.fade_in) } else { 1.0 }
+        let from_end = w.play_len - 1 - k
+        let env_out = if w.fade_out > 0 && from_end < w.fade_out { smx_raised_cos_in(from_end, w.fade_out) } else { 1.0 }
+        let env = env_in * env_out
+        let si = (w.src_off + k) * 2
+        let l = (smx_finite_f32(src.samples[si]) * gl * env).abs()
+        let r = (smx_finite_f32(src.samples[si + 1]) * gr * env).abs()
+        if l > pk { pk = l }
+        if r > pk { pk = r }
+    }
+    pk
+}
+
+priv fn cue_record_span_peaks(
+    mut events: Vec<SyncEvent>,
+    spans: [CueSpan],
+    src: AudioBuffer,
+    grp_start: u64,
+    gl: f32,
+    gr: f32,
+    pad_frames: u64,
+) {
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        let lo = if sp.start_frame >= grp_start { sp.start_frame - grp_start } else { 0 }
+        let hi_abs = sp.end_frame + pad_frames
+        let hi = if hi_abs > grp_start { hi_abs - grp_start } else { lo }
+        let pk = cue_window_peak(src, lo, hi, gl, gr)
+        events[sp.cue_idx].peak_dbfs = cue_safe_db(lin_to_db(pk.to_f64()))
+    }
+}
+
+priv fn cue_group_frames(min_frame: u64, max_end_s: f64, tail_s: f64, total_frames: u64, rate: SampleRate) -> u64 {
+    if min_frame >= total_frames { return 0 }
+    let ring = std.num.max(tail_s, 1.0)
+    let want_end = std.num.min(total_frames, rate.frames(max_end_s + ring))
+    if want_end <= min_frame { 0 } else { want_end - min_frame }
+}
+
+/// Renders `sheet` offline into a deterministic stereo mix, optional per-bus pre-master stems
+/// (all matching `mix.frames()` and summing to the pre-master mix), and an exact [[SyncReport]].
+pub fn render_cue_sheet(sheet: CueSheet, want_stems: bool = false) -> CueRender fails { SoundError } {
+    let rate = cue_validate_header(sheet)?
+    let sr = rate.hz_u32()
+    let bus_names: Vec<str> = []
+    let note_groups: Vec<CueNoteGroup> = []
+    let drum_groups: Vec<CueDrumGroup> = []
+    let sfx_items: Vec<CueSfxItem> = []
+    let events: Vec<SyncEvent> = Vec.with_capacity(sheet.cues.len())
+    let markers: Vec<SyncMarker> = Vec.with_capacity(sheet.markers.len())
+    let max_end_s: f64 = 0.0
+
+    for i in 0..sheet.markers.len() {
+        let m = sheet.markers.view_of()[i]
+        let t = cue_resolve_time(m.at_s, m.at_frame, m.at_beat, sheet.fps, sheet.bpm, "marker[${i}]")?
+        if t > max_end_s { max_end_s = t }
+        let fr = t * sheet.fps
+        markers.push(SyncMarker {
+            name: m.name.clone(),
+            time_s: t,
+            sample: rate.frames(t),
+            frame: fr,
+            frame_round: cue_round_u64(fr),
+            note: m.note.clone(),
+        })
+    }
+
+    for i in 0..sheet.cues.len() {
+        let c = sheet.cues.view_of()[i]
+        let lbl = "cue[${i}]"
+        let at_s = cue_resolve_time(c.at_s, c.at_frame, c.at_beat, sheet.fps, sheet.bpm, lbl)?
+        if !std.f32.is_finite(c.gain_db) || c.gain_db < -120.0 || c.gain_db > 36.0 {
+            fail sound_err("${lbl}: gain_db must be finite in [-120.0, 36.0]")
+        }
+        if !std.f32.is_finite(c.pan) || c.pan < -1.0 || c.pan > 1.0 {
+            fail sound_err("${lbl}: pan must be finite in [-1.0, 1.0]")
+        }
+        if !std.f32.is_finite(c.vel) || c.vel < 0.0 || c.vel > 1.0 {
+            fail sound_err("${lbl}: vel must be finite in [0.0, 1.0]")
+        }
+        let start_frame = rate.frames(at_s)
+        if c.kind == "sfx" {
+            let clip = cue_render_sfx_clip(c, rate, sheet.seed, i, lbl)?
+            let raw_dur = clip.frames().to_f64() / rate.hz()
+            let eff_dur = if c.max_dur_s > 0.0 { std.num.min(raw_dur, c.max_dur_s) } else { raw_dur }
+            let end_s = at_s + eff_dur
+            if end_s > max_end_s { max_end_s = end_s }
+            let bus = if c.bus.is_empty() { "sfx" } else { c.bus.clone() }
+            let bus_idx = cue_intern_bus(mut bus_names, bus)
+            sfx_items.push(CueSfxItem {
+                cue_idx: i, bus_idx, at_s, gain_db: c.gain_db, pan: c.pan,
+                fade_in_s: c.fade_in_s, fade_out_s: c.fade_out_s, max_dur_s: c.max_dur_s,
+                clip: move clip,
+            })
+            events.push(SyncEvent {
+                sample: start_frame, time_s: at_s, frame: at_s * sheet.fps, end_s,
+                bus, kind: "sfx", id: c.id.clone(), peak_dbfs: -120.0,
+            })
+        } else if c.kind == "note" || c.kind == "notes" {
+            if !is_known_instrument(c.id) {
+                fail sound_err("${lbl}: unknown instrument '${c.id}'")
+            }
+            let rnotes = cue_collect_notes(c, at_s, sheet.bpm, lbl)?
+            let cue_end = at_s
+            let cue_min_f = start_frame
+            for ni in 0..rnotes.len() {
+                let rn = rnotes[ni]
+                let e = rn.at_s + rn.dur_s
+                if e > cue_end { cue_end = e }
+                let nf = rate.frames(rn.at_s)
+                if ni == 0 || nf < cue_min_f { cue_min_f = nf }
+            }
+            if cue_end > max_end_s { max_end_s = cue_end }
+            let bus = if c.bus.is_empty() { "music" } else { c.bus.clone() }
+            let bus_idx = cue_intern_bus(mut bus_names, bus)
+            let gi = cue_find_note_group(mut note_groups, c.id, bus_idx, c.gain_db, c.pan, cue_min_f)
+            if cue_min_f < note_groups[gi].min_frame { note_groups[gi].min_frame = cue_min_f }
+            if cue_end > note_groups[gi].max_end_s { note_groups[gi].max_end_s = cue_end }
+            for ni in 0..rnotes.len() { note_groups[gi].notes.push(rnotes[ni]) }
+            note_groups[gi].spans.push(CueSpan { cue_idx: i, start_frame: cue_min_f, end_frame: rate.frames(cue_end) })
+            events.push(SyncEvent {
+                sample: start_frame, time_s: at_s, frame: at_s * sheet.fps, end_s: cue_end,
+                bus, kind: c.kind.clone(), id: c.id.clone(), peak_dbfs: -120.0,
+            })
+        } else if c.kind == "drum" {
+            let kit_name = if c.kit.is_empty() { "studio_tight" } else { c.kit.clone() }
+            let style = drum_kit_style(kit_name) catch {
+                SoundError { detail } => fail sound_err("${lbl}: ${detail}")
+            }
+            let piece = cue_resolve_drum_piece(c, lbl)?
+            let end_s = at_s + 0.5
+            if end_s > max_end_s { max_end_s = end_s }
+            let bus = if c.bus.is_empty() { "drums" } else { c.bus.clone() }
+            let bus_idx = cue_intern_bus(mut bus_names, bus)
+            if c.vel > 0.0 {
+                let gi = cue_find_drum_group(mut drum_groups, style, bus_idx, c.gain_db, c.pan, start_frame)
+                if start_frame < drum_groups[gi].min_frame { drum_groups[gi].min_frame = start_frame }
+                if end_s > drum_groups[gi].max_end_s { drum_groups[gi].max_end_s = end_s }
+                drum_groups[gi].hits.push(DrumHit { at_s, piece, vel: clamp_f32(c.vel, 0.01, 1.0) })
+                drum_groups[gi].spans.push(CueSpan { cue_idx: i, start_frame, end_frame: rate.frames(end_s) })
+            }
+            events.push(SyncEvent {
+                sample: start_frame, time_s: at_s, frame: at_s * sheet.fps, end_s,
+                bus, kind: "drum", id: "${style.name()}:${piece.name()}", peak_dbfs: -120.0,
+            })
+        } else {
+            fail sound_err("${lbl}: unknown cue kind '${c.kind}' (expected sfx, note, notes, or drum)")
+        }
+    }
+
+    let total_dur_s = if sheet.duration_s > 0.0 {
+        sheet.duration_s
+    } else if sheet.cues.is_empty() && sheet.markers.is_empty() {
+        0.0
+    } else {
+        max_end_s + sheet.tail_s
+    }
+    if !std.f64.is_finite(total_dur_s) || total_dur_s > CUE_MAX_DUR_S {
+        fail sound_err("cue_sheet: total duration exceeds ${CUE_MAX_DUR_S} s")
+    }
+    let total_frames = rate.frames(total_dur_s)
+    if total_frames > CUE_MAX_FRAMES {
+        fail sound_err("cue_sheet: total frame count ${total_frames} exceeds limit ${CUE_MAX_FRAMES}")
+    }
+
+    let bus_bufs: Vec<AudioBuffer> = []
+    if want_stems {
+        for _bi in 0..bus_names.len() {
+            bus_bufs.push(AudioBuffer.silent(sr, total_frames))
+        }
+    }
+    let pre_mix = AudioBuffer.silent(sr, total_frames)
+    let pad_frames = rate.frames(0.1)
+
+    for si in 0..sfx_items.len() {
+        let it = sfx_items.view_of()[si]
+        let place = SmxPlacement {
+            at_s: it.at_s,
+            dur_s: it.max_dur_s,
+            gain_db: it.gain_db,
+            pan: it.pan,
+            fade_in_ms: (it.fade_in_s * 1000.0).to_f32(),
+            fade_out_ms: (it.fade_out_s * 1000.0).to_f32(),
+            pan_law: .EqualPower,
+        }
+        let pk = cue_sfx_placed_peak(it.clip, rate, place, total_frames)
+        events[it.cue_idx].peak_dbfs = cue_safe_db(lin_to_db(pk.to_f64()))
+        if want_stems {
+            smx_sum_placed_at_rate(it.clip, rate, place, mut bus_bufs[it.bus_idx], total_frames)
+        } else {
+            smx_sum_placed_at_rate(it.clip, rate, place, mut pre_mix, total_frames)
+        }
+    }
+
+    let bpm_f32 = sheet.bpm.to_f32()
+    for gi in 0..note_groups.len() {
+        let g = note_groups.view_of()[gi]
+        let gf = cue_group_frames(g.min_frame, g.max_end_s, sheet.tail_s, total_frames, rate)
+        if gf == 0 { continue }
+        let seed = cue_mix_seed(sheet.seed, 1000 + gi)
+        let buf = cue_render_note_group(g, rate, bpm_f32, gf, seed)?
+        let (gl, gr) = smx_pan_gains(.EqualPower, smx_gain_db_lin(g.gain_db), g.pan)
+        cue_record_span_peaks(mut events, g.spans.view_of(), buf, g.min_frame, gl, gr, pad_frames)
+        if want_stems {
+            cue_sum_at_frame(mut bus_bufs[g.bus_idx], buf, g.min_frame, gl, gr)
+        } else {
+            cue_sum_at_frame(mut pre_mix, buf, g.min_frame, gl, gr)
+        }
+    }
+
+    for di in 0..drum_groups.len() {
+        let g = drum_groups.view_of()[di]
+        let gf = cue_group_frames(g.min_frame, g.max_end_s, sheet.tail_s, total_frames, rate)
+        if gf == 0 { continue }
+        let sr_f = rate.hz()
+        let shifted: Vec<DrumHit> = Vec.with_capacity(g.hits.len())
+        for hi in 0..g.hits.len() {
+            let h = g.hits[hi]
+            let hf = rate.frames(h.at_s)
+            let rel_f = if hf >= g.min_frame { hf - g.min_frame } else { 0 }
+            shifted.push(DrumHit { at_s: rel_f.to_f64() / sr_f, piece: h.piece, vel: h.vel })
+        }
+        let dspec = DrumKitSpec { style: g.style, seed: cue_mix_seed(sheet.seed, 2000 + di) }
+        let raw = render_drum_kit(shifted.view_of(), gf.to_f64() / sr_f, rate, dspec)
+        let buf = smx_fit_frames(move raw, rate, gf)
+        let (gl, gr) = smx_pan_gains(.EqualPower, smx_gain_db_lin(g.gain_db), g.pan)
+        cue_record_span_peaks(mut events, g.spans.view_of(), buf, g.min_frame, gl, gr, pad_frames)
+        if want_stems {
+            cue_sum_at_frame(mut bus_bufs[g.bus_idx], buf, g.min_frame, gl, gr)
+        } else {
+            cue_sum_at_frame(mut pre_mix, buf, g.min_frame, gl, gr)
+        }
+    }
+
+    let stems: Vec<CueStem> = []
+    if want_stems {
+        for bi in 0..bus_names.len() {
+            smx_sum_into(mut pre_mix, bus_bufs[bi], 1.0)
+            stems.push(CueStem { name: bus_names[bi].clone(), audio: smx_clone_buf(bus_bufs[bi]) })
+        }
+    }
+
+    let (mix, mix_lufs, mix_peak_dbfs) = cue_master_mix(move pre_mix, sheet.normalize, sheet.target_lufs, sheet.ceiling_dbtp)
+    let actual_dur_s = total_frames.to_f64() / rate.hz()
+    let sync = SyncReport {
+        fps: sheet.fps,
+        sample_rate: sr,
+        total_frames,
+        duration_s: actual_dur_s,
+        video_frames: cue_video_frames(actual_dur_s, sheet.fps),
+        beats: build_beat_map(sheet.bpm, sheet.beats_per_bar, actual_dur_s, sheet.fps, sr),
+        markers,
+        events,
+        channels: [],
+        mix_lufs,
+        mix_peak_dbfs,
+    }
+    CueRender { mix, stems, sync }
+}

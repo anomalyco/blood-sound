@@ -1,0 +1,338 @@
+/// `lab render-midi` and `lab render-cues` subcommands: deterministic offline Standard MIDI File
+/// and JSON `CueSheet` rendering to WAV, optional per-stem WAVs, and JSON `SyncReport` / beat map.
+namespace sounds_cli.lab_midi_cue
+
+priv fn lmc_midi_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: lab render-midi <in.mid> <out.wav> [--instrument <id>] [--map 0=jazz_grand,1=upright_bass] [--kit <style>] [--stems <dir>] [--sr 48000] [--lufs -16] [--raw] [--beat-map <out.json>] [--fps 60] [--tail 2.0]")
+}
+
+priv fn lmc_cues_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: lab render-cues <cues.json> <out.wav> [--stems <dir>] [--sync-out <report.json>] [--fps 60] [--sr 48000] [--raw]")
+}
+
+priv fn lmc_parse_f64(cmd: str, label: str, s: str) -> Option<f64> needs { std.sys.Stdio } {
+    let v = std.num.parse_f64(s.trim()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("${cmd}: ${label} must be a finite number (got '${s}')")
+            return .None
+        }
+    }
+    if !std.f64.is_finite(v) {
+        std.sys.Stdio.eprintln("${cmd}: ${label} must be a finite number (got '${s}')")
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn lmc_opt_f64(flags: sounds_cli.lab_flags.LabFlags, cmd: str, flag: str, def: f64) -> Option<f64> needs { std.sys.Stdio } {
+    match flags.val(flag) {
+        .Some(s) => lmc_parse_f64(cmd, flag, s)
+        .None => .Some(def)
+    }
+}
+
+priv fn lmc_parse_channel_map(cmd: str, raw: str) -> Option<Vec<sounds.MidiChannelMap>> needs { std.sys.Stdio } {
+    let out: Vec<sounds.MidiChannelMap> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        std.sys.Stdio.eprintln("${cmd}: --map must not be empty (expected e.g. 0=jazz_grand,1=upright_bass)")
+        return .None
+    }
+    let parts = trimmed.split(",")
+    let seen: u32 = 0u32
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        let kv = item.split("=")
+        if kv.len() != 2 {
+            std.sys.Stdio.eprintln("${cmd}: invalid --map entry '${item}' (expected <0..15>=<instrument_id>)")
+            return .None
+        }
+        let ch_s = kv[0].trim()
+        let inst = kv[1].trim()
+        let .Some(ch_u) = sounds_cli.lab_flags.parse_u64(cmd, "--map channel", ch_s) else { return .None }
+        if ch_u > 15 {
+            std.sys.Stdio.eprintln("${cmd}: --map channel ${ch_u} out of range 0..=15")
+            return .None
+        }
+        if inst.is_empty() {
+            std.sys.Stdio.eprintln("${cmd}: --map entry '${item}' missing instrument id")
+            return .None
+        }
+        let bit = 1u32 << ch_u.to_u32()
+        if (seen & bit) != 0u32 {
+            std.sys.Stdio.eprintln("${cmd}: duplicate --map channel ${ch_u}")
+            return .None
+        }
+        seen = seen | bit
+        out.push(sounds.MidiChannelMap { channel: ch_u.to_u8(), instrument: inst.clone() })
+    }
+    .Some(out)
+}
+
+priv fn lmc_sanitize_stem_name(name: str, fallback_idx: u64) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum || b == '_' || b == '-' {
+            bytes.push(b)
+        } else {
+            bytes.push('_')
+        }
+    }
+    let s = std.text.from_utf8(bytes) ?? ""
+    if s.is_empty() { "stem_${fallback_idx}" } else { s }
+}
+
+priv fn lmc_write_stems(cmd: str, dir: str, stems: [sounds.CueStem]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if dir.trim().is_empty() {
+        std.sys.Stdio.eprintln("${cmd}: --stems directory must not be empty")
+        return false
+    }
+    let ok_dir = try { std.sys.Fs.make_dir_all(dir)?; true } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${cmd}: failed to create stems directory '${dir}'")
+            false
+        }
+    }
+    if !ok_dir { return false }
+    let used: Vec<str> = []
+    for i in 0..stems.len() {
+        let base = lmc_sanitize_stem_name(stems[i].name, i)
+        let fname = base.clone()
+        let suffix: u64 = 1
+        while true {
+            let clash = for j in 0..used.len() {
+                if used[j] == fname { break true }
+            } else { false }
+            if !clash { break }
+            fname = "${base}_${suffix}"
+            suffix += 1
+        }
+        used.push(fname.clone())
+        let path = "${dir}/${fname}.wav"
+        if !sounds.stage.io.write_wav_ok(path, stems[i].audio) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lmc_print_summary(label: str, out_wav: str, sync: sounds.SyncReport, stem_count: u64) needs { std.sys.Stdio } {
+    let dur = sounds.fmt_fixed(sync.duration_s.to_f32(), 3u32)
+    let lufs = sounds.fmt_fixed(sync.mix_lufs, 2u32)
+    let pk = sounds.fmt_fixed(sync.mix_peak_dbfs, 2u32)
+    sounds.stage.io.println(
+        "${label} -> ${out_wav} (${dur}s, ${sync.sample_rate} Hz, ${sync.total_frames} frames, stems=${stem_count}, lufs=${lufs}, peak=${pk} dBFS)"
+    )
+}
+
+/// Runs `lab render-midi <in.mid> <out.wav> [flags]`.
+pub fn cmd_render_midi(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = "lab render-midi"
+    if args.len() < 3 {
+        lmc_midi_usage()
+        return 1u8
+    }
+    if !sounds_cli.lab_flags.check_positionals(cmd, args, 1, 3) { return 2u8 }
+    let in_mid = args[1]
+    let out_wav = args[2]
+    let .Some(flags) = sounds_cli.lab_flags.parse(
+        cmd,
+        args,
+        3,
+        ["--raw"],
+        ["--instrument", "--map", "--kit", "--stems", "--sr", "--lufs", "--beat-map", "--fps", "--tail"],
+    ) else { return 2u8 }
+
+    let .Some(sr_u64) = flags.opt_u64(cmd, "--sr", sounds.SR.to_u64()) else { return 2u8 }
+    if sr_u64 > 4_294_967_295u64 {
+        std.sys.Stdio.eprintln("${cmd}: --sr out of u32 range")
+        return 2u8
+    }
+    let .Some(lufs) = lmc_opt_f64(flags, cmd, "--lufs", -16.0) else { return 2u8 }
+    let .Some(fps) = lmc_opt_f64(flags, cmd, "--fps", 60.0) else { return 2u8 }
+    let .Some(tail_s) = lmc_opt_f64(flags, cmd, "--tail", 2.0) else { return 2u8 }
+    let channel_map: Vec<sounds.MidiChannelMap> = match flags.val("--map") {
+        .Some(raw) => {
+            let .Some(m) = lmc_parse_channel_map(cmd, raw) else { return 2u8 }
+            m
+        }
+        .None => []
+    }
+    let stems_dir = flags.val("--stems")
+    let beat_map_out = flags.val("--beat-map")
+    let kit = flags.val("--kit") ?? "studio_tight"
+
+    let bytes = std.sys.Fs.read(in_mid) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${cmd}: failed to read '${in_mid}'")
+            return 1u8
+        }
+    }
+    let spec = sounds.MidiRenderSpec {
+        sample_rate: sr_u64.to_u32(),
+        instrument_override: flags.val("--instrument"),
+        channel_map,
+        drum_kit: kit,
+        tail_s,
+        normalize: !flags.has("--raw"),
+        target_lufs: lufs,
+        want_stems: stems_dir is .Some(_),
+        fps,
+    }
+    let res = sounds.render_midi_bytes(bytes.view_of(), spec) catch {
+        sounds.SoundError { detail } => {
+            std.sys.Stdio.eprintln("${cmd}: ${detail}")
+            return 1u8
+        }
+    }
+    if !sounds.stage.io.write_wav_ok(out_wav, res.mix) { return 1u8 }
+    if stems_dir is .Some(dir) {
+        if !lmc_write_stems(cmd, dir, res.stems.view_of()) { return 1u8 }
+    }
+    if beat_map_out is .Some(path) {
+        let js = "${sounds.encode_sync_report(res.sync)}\n"
+        if !sounds.stage.io.write_text_ok(path, js) { return 1u8 }
+    }
+    lmc_print_summary("render-midi ${in_mid}", out_wav, res.sync, res.stems.len())
+    0u8
+}
+
+/// Runs `lab render-cues <cues.json> <out.wav> [flags]`.
+pub fn cmd_render_cues(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = "lab render-cues"
+    if args.len() < 3 {
+        lmc_cues_usage()
+        return 1u8
+    }
+    if !sounds_cli.lab_flags.check_positionals(cmd, args, 1, 3) { return 2u8 }
+    let in_json = args[1]
+    let out_wav = args[2]
+    let .Some(flags) = sounds_cli.lab_flags.parse(
+        cmd,
+        args,
+        3,
+        ["--raw"],
+        ["--stems", "--sync-out", "--fps", "--sr"],
+    ) else { return 2u8 }
+
+    let fps_override: Option<f64> = match flags.val("--fps") {
+        .Some(s) => {
+            let .Some(v) = lmc_parse_f64(cmd, "--fps", s) else { return 2u8 }
+            .Some(v)
+        }
+        .None => .None
+    }
+    let sr_override: Option<u32> = match flags.val("--sr") {
+        .Some(s) => {
+            let .Some(v) = sounds_cli.lab_flags.parse_u32(cmd, "--sr", s) else { return 2u8 }
+            .Some(v)
+        }
+        .None => .None
+    }
+    let text = std.sys.Fs.read_text(in_json) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("${cmd}: failed to read '${in_json}'")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("${cmd}: invalid UTF-8 in '${in_json}'")
+            return 1u8
+        }
+    }
+    let sheet = sounds.parse_cue_sheet(text) catch {
+        sounds.SoundError { detail } => {
+            std.sys.Stdio.eprintln("${cmd}: ${detail}")
+            return 1u8
+        }
+    }
+    if fps_override is .Some(fps) { sheet.fps = fps }
+    if sr_override is .Some(sr) { sheet.sample_rate = sr }
+    if flags.has("--raw") { sheet.normalize = false }
+
+    let stems_dir = flags.val("--stems")
+    let sync_out = flags.val("--sync-out")
+    let res = sounds.render_cue_sheet(sheet, stems_dir is .Some(_)) catch {
+        sounds.SoundError { detail } => {
+            std.sys.Stdio.eprintln("${cmd}: ${detail}")
+            return 1u8
+        }
+    }
+    if !sounds.stage.io.write_wav_ok(out_wav, res.mix) { return 1u8 }
+    if stems_dir is .Some(dir) {
+        if !lmc_write_stems(cmd, dir, res.stems.view_of()) { return 1u8 }
+    }
+    if sync_out is .Some(path) {
+        let js = "${sounds.encode_sync_report(res.sync)}\n"
+        if !sounds.stage.io.write_text_ok(path, js) { return 1u8 }
+    }
+    lmc_print_summary("render-cues ${in_json}", out_wav, res.sync, res.stems.len())
+    0u8
+}
+
+test "cli.lab_midi_cue: render-midi and render-cues flags, errors, stems, and sync JSON" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert cmd_render_midi(["render-midi"]) == 1u8
+        assert cmd_render_midi(["render-midi", "--raw", "/out.wav"]) == 2u8
+        assert cmd_render_midi(["render-midi", "/in.mid", "/out.wav", "--bogus"]) == 2u8
+        assert cmd_render_midi(["render-midi", "/in.mid", "/out.wav", "--lufs", "nan"]) == 2u8
+        assert cmd_render_midi(["render-midi", "/in.mid", "/out.wav", "--fps", "inf"]) == 2u8
+        assert cmd_render_midi(["render-midi", "/in.mid", "/out.wav", "--map", "16=kalimba"]) == 2u8
+        assert cmd_render_midi(["render-midi", "/in.mid", "/out.wav", "--map", "0=kalimba,0=marimba"]) == 2u8
+        assert cmd_render_midi(["render-midi", "/in.mid", "/out.wav", "--map", "bad"]) == 2u8
+        assert cmd_render_midi(["render-midi", "/missing.mid", "/out.wav"]) == 1u8
+
+        std.sys.Fs.write("/bad.mid", std.bytes.of_str("not a midi file"))?
+        assert cmd_render_midi(["render-midi", "/bad.mid", "/out.wav"]) == 1u8
+
+        let mf = sounds.MidiFile {
+            format: 0u16,
+            ppqn: 480u16,
+            tracks: [sounds.MidiTrack {
+                name: "t0",
+                events: [
+                    sounds.MidiEvent { tick: 0, kind: .Tempo { us_per_quarter: 500_000u32 } },
+                    sounds.MidiEvent { tick: 0, kind: .ProgramChange { ch: 0u8, program: 108u8 } },
+                    sounds.MidiEvent { tick: 0, kind: .NoteOn { ch: 0u8, key: 60u8, vel: 100u8 } },
+                    sounds.MidiEvent { tick: 240, kind: .NoteOff { ch: 0u8, key: 60u8, vel: 64u8 } },
+                ],
+            }],
+        }
+        let mid_bytes = sounds.encode_midi(mf) catch { sounds.SoundError { .. } => { assert false; return } }
+        std.sys.Fs.write("/ok.mid", mid_bytes)?
+        assert cmd_render_midi(["render-midi", "/ok.mid", "/out.wav", "--instrument", "no_such_inst"]) == 1u8
+        assert cmd_render_midi([
+            "render-midi", "/ok.mid", "/m/out.wav",
+            "--map", "0=fm_pluck", "--stems", "/m/stems", "--beat-map", "/m/beats.json",
+            "--tail", "0.25", "--fps", "30", "--raw",
+        ]) == 0u8
+        assert std.sys.Fs.exists("/m/out.wav")?
+        assert std.sys.Fs.exists("/m/stems/ch00_fm_pluck.wav")?
+        assert std.sys.Fs.exists("/m/beats.json")?
+        let bm_txt = std.sys.Fs.read_text("/m/beats.json")?
+        let bm = std.json.decode<sounds.SyncReport>(bm_txt) catch { std.json.Bad { .. } => { assert false; return } }
+        assert bm.fps == 30.0 && bm.channels.len() == 1 && bm.channels[0].instrument == "fm_pluck"
+
+        assert cmd_render_cues(["render-cues"]) == 1u8
+        assert cmd_render_cues(["render-cues", "--raw", "/c.wav"]) == 2u8
+        assert cmd_render_cues(["render-cues", "/c.json", "/c.wav", "--fps", "nan"]) == 2u8
+        assert cmd_render_cues(["render-cues", "/missing.json", "/c.wav"]) == 1u8
+        std.sys.Fs.write("/bad.json", std.bytes.of_str("{nope"))?
+        assert cmd_render_cues(["render-cues", "/bad.json", "/c.wav"]) == 1u8
+
+        let cjson = "{\"fps\":60,\"bpm\":120,\"tail_s\":0.2,\"cues\":[{\"kind\":\"sfx\",\"id\":\"ui_click\",\"at_frame\":6,\"bus\":\"ui/fx\"},{\"kind\":\"note\",\"id\":\"fm_pluck\",\"at_beat\":0.5,\"midi\":64,\"dur_s\":0.2}]}"
+        std.sys.Fs.write("/cues.json", std.bytes.of_str(cjson))?
+        assert cmd_render_cues([
+            "render-cues", "/cues.json", "/c/out.wav",
+            "--stems", "/c/stems", "--sync-out", "/c/sync.json", "--raw",
+        ]) == 0u8
+        assert std.sys.Fs.exists("/c/out.wav")?
+        assert std.sys.Fs.exists("/c/stems/ui_fx.wav")?
+        assert std.sys.Fs.exists("/c/stems/music.wav")?
+        assert std.sys.Fs.exists("/c/sync.json")?
+        let sync_txt = std.sys.Fs.read_text("/c/sync.json")?
+        let sr = std.json.decode<sounds.SyncReport>(sync_txt) catch { std.json.Bad { .. } => { assert false; return } }
+        assert sr.events.len() == 2 && sr.events[0].sample == 4800
+    }
+}
