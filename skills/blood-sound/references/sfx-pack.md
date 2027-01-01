@@ -1,7 +1,7 @@
 # Procedural SFX & Foley Pack
 
 Eight rate-aware, zero-allocation physical-modeling SFX synths in `pkg/sounds/phys/foley/`
-(84 new presets, 100% procedural, `caps: []`, zero samples). Every synth implements `FoleyModel`,
+(84 new presets, 100% procedural, `caps: []`, no sampled audio). Every synth implements `FoleyModel`,
 supports `44100`, `48000`, and `96000` Hz via `prepare(rate)` and `render_*(spec, rate)`, and is
 exposed through `sfx_catalog()` and `./scripts/sounds sfx` (alongside the 18 existing `tactile`
 and 10 `whoosh` presets, 112 total).
