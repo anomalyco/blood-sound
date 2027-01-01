@@ -19,8 +19,13 @@ All notable changes to `blood-sound` are documented in this file.
   and a short lift at the end of quick strokes. Vibrato carries over from note to note, held notes move,
   no key is almost a pure tone any more, and a slur no longer pops when it lands at the end of a block.
   The stroke is fitted from five notes of an openly licensed recording (parametric table only, 808
-  bytes). `BowStrokeSpec` holds the controls, neutral by default. `viola`, `bowed_cello`, and
+  bytes). `BowStrokeSpec` holds the controls, neutral by default. `bowed_cello` and
   `chamber_strings` sound as before.
+- **Viola with the same kind of bow:** `viola` stops a string when the next stroke starts on it, speaks
+  at once after a short pause, and has its vibrato from the first moment of a phrase. The hair is its own,
+  from its own table, under a catch that rises and clears. The keys around E4 and F#5 are no longer almost
+  a pure tone. Slow strokes turn with less scrape, and without vibrato they start softly and their hair
+  keeps moving. No new data.
 
 ## [0.2.0] - 2027-01-01
 
