@@ -1,0 +1,596 @@
+/// Real-time zero-allocation wow and flutter stabilizer (`LiveDeWow`,
+/// `LiveDeWowSpec`). Tracks common-mode fractional pitch drift across up to 12
+/// tonal spectral peaks using one forward mono Hann FFT per hop (`N = 1024`
+/// below `72 kHz`, `2048` at `72..144 kHz`, `4096` at `>= 144 kHz`,
+/// `hop = N / 4`) with weighted-median outlier rejection so melody steps are
+/// ignored. Applies lookahead-aligned 9-tap zero-phase Gaussian smoothing and
+/// drives a stereo 4-point Hermite `RateDelay` centered at exact constant
+/// latency `d0 = 2 * N` frames with `DryLine`-aligned `mix`
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const DWW_IN_CLAMP: f32 = 32.0
+priv const DWW_MAX_PEAKS: u64 = 12
+priv const DWW_RING_LEN: u64 = 16
+priv const DWW_RING_MASK: u64 = 15
+priv const DWW_KERN_LEN: u64 = 9
+priv const DWW_LN2: f64 = 0.6931471805599453
+
+/// Configuration for [[LiveDeWow]] (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeWowSpec {
+    /// Pitch-drift compensation strength in `0..=1`.
+    pub strength: f32 = 1.0
+    /// Maximum tracked pitch deviation in cents (`5..=100`).
+    pub max_cents: f32 = 50.0
+    /// Lowest corrected wow modulation rate in Hz (`0.05..=2.0`).
+    pub rate_lo_hz: f32 = 0.2
+    /// Highest corrected flutter modulation rate in Hz (`1.0..=20.0`).
+    pub rate_hi_hz: f32 = 10.0
+    /// Minimum tonal confidence required to track drift (`0..=1`).
+    pub confidence: f32 = 0.35
+    /// Latency-aligned dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// General-purpose stabilization for analog tape wow and mild flutter.
+pub fn LiveDeWowSpec.tape_wow_tame() -> LiveDeWowSpec {
+    LiveDeWowSpec {
+        strength: 1.0, max_cents: 50.0, rate_lo_hz: 0.2, rate_hi_hz: 10.0,
+        confidence: 0.35, mix: 1.0,
+    }
+}
+
+/// Gentle correction for slow off-center turntable and disc-warp drift.
+pub fn LiveDeWowSpec.vinyl_gentle() -> LiveDeWowSpec {
+    LiveDeWowSpec {
+        strength: 0.75, max_cents: 25.0, rate_lo_hz: 0.3, rate_hi_hz: 4.0,
+        confidence: 0.45, mix: 1.0,
+    }
+}
+
+/// Wide-bandwidth tracking focused on faster transport flutter.
+pub fn LiveDeWowSpec.flutter_lock() -> LiveDeWowSpec {
+    LiveDeWowSpec {
+        strength: 0.95, max_cents: 40.0, rate_lo_hz: 0.5, rate_hi_hz: 18.0,
+        confidence: 0.30, mix: 1.0,
+    }
+}
+
+/// Deep stabilization for unsteady portable cassette and field recordings.
+pub fn LiveDeWowSpec.field_recorder_rescue() -> LiveDeWowSpec {
+    LiveDeWowSpec {
+        strength: 1.0, max_cents: 85.0, rate_lo_hz: 0.1, rate_hi_hz: 12.0,
+        confidence: 0.25, mix: 1.0,
+    }
+}
+
+/// Real-time lookahead wow and flutter stabilizer (`Module` + `Effect`).
+pub struct LiveDeWow {
+    priv spec: LiveDeWowSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv d0: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv k_min: u64
+    priv k_max: u64
+    priv plan: FftPlan
+    priv in_m: Vec<f32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv prev_re: Vec<f32>
+    priv prev_im: Vec<f32>
+    priv mag: Vec<f32>
+    priv dl: RateDelay
+    priv dr: RateDelay
+    priv dry: DryLine
+    priv prev_f: [f64; 12]
+    priv prev_n: u64
+    priv v_ring: [f64; 16]
+    priv v_head: u64
+    priv kern: [f64; 9]
+    priv bin_hz: f64
+    priv strength: f64
+    priv v_max: f64
+    priv max_step: f64
+    priv a_lo: f64
+    priv a_lp: f64
+    priv d_leak: f64
+    priv max_d: f64
+    priv v_raw: f64
+    priv v_lp: f64
+    priv v_play: f64
+    priv v_step: f64
+    priv d_off: f64
+    priv conf_thr: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv use_lp: bool
+    priv has_fft: bool
+    priv has_prev: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dww_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 4096 } else if hz >= 72000u32 { 2048 } else { 1024 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dww_soft_bound(x: f64, max_d: f64) -> f64 {
+    let knee = max_d * 0.8
+    let ax = x.abs()
+    if ax <= knee { return x }
+    let room = max_d - knee
+    let ex = ax - knee
+    let lim = knee + room * (ex / (ex + room))
+    if x < 0.0 { -lim } else { lim }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dww_eval_kern(e: LiveDeWow, center: u64) -> f64 {
+    let sum: f64 = 0.0
+    for t in 0..DWW_KERN_LEN {
+        let idx = (center + DWW_RING_LEN + t - 4) & DWW_RING_MASK
+        sum = sum + e.v_ring[idx] * e.kern[t]
+    }
+    sum
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dww_recalc(mut e: LiveDeWow) {
+    let sp = e.spec
+    let sr = e.rate.hz()
+    let nf = std.f64.max(e.n.to_f64(), 16.0)
+    let hop = if e.hop == 0 { 256 } else { e.hop }
+    let hop_s = hop.to_f64() / sr
+    let hop_hz = sr / hop.to_f64()
+    let bin_hz = sr / nf
+    let half = e.n >> 1
+    let hi_lim = if half > 6 { half - 3 } else { 3 }
+
+    let k_lo_f = std.f64.floor(100.0 / bin_hz)
+    let k_hi_f = std.f64.floor(4000.0 / bin_hz + 0.5)
+    let k_lo = if k_lo_f < 3.0 { 3 } else { std.num.min(k_lo_f.to_u64(), hi_lim) }
+    let k_hi = if k_hi_f < k_lo.to_f64() { k_lo } else { std.num.min(k_hi_f.to_u64(), hi_lim) }
+    e.k_min = k_lo
+    e.k_max = k_hi
+    e.bin_hz = bin_hz
+
+    e.strength = peq_san_f32(sp.strength, 1.0, 0.0, 1.0).to_f64()
+    let cents = peq_san_f32(sp.max_cents, 50.0, 5.0, 100.0).to_f64()
+    let r_lo = peq_san_f32(sp.rate_lo_hz, 0.2, 0.05, 2.0).to_f64()
+    let r_hi = std.f64.max(peq_san_f32(sp.rate_hi_hz, 10.0, 1.0, 20.0).to_f64(), r_lo)
+    e.conf_thr = peq_san_f32(sp.confidence, 0.35, 0.0, 1.0)
+
+    let v_max = std.f64.pow(2.0, cents / 1200.0) - 1.0
+    e.v_max = v_max
+    e.max_step = std.f64.min(0.025, v_max * std.f64.TAU * r_hi * hop_s * 2.5 + 0.002)
+    e.a_lo = clamp_f64(1.0 - std.f64.exp(-std.f64.TAU * r_lo * hop_s), 1.0e-5, 0.5)
+    e.use_lp = r_hi < 5.0
+    e.a_lp = clamp_f64(1.0 - std.f64.exp(-std.f64.TAU * r_hi * hop_s), 0.001, 1.0)
+    e.d_leak = clamp_f64(1.0 - std.f64.TAU * (0.5 * r_lo) / sr, 0.9, 1.0)
+    e.max_d = if e.d0 > 64 { (e.d0 - 32).to_f64() } else { 32.0 }
+
+    let sigma = clamp_f64(0.1325 * hop_hz / r_hi, 0.45, 5.0)
+    let inv_s = 1.0 / sigma
+    let w_sum: f64 = 0.0
+    for t in 0..DWW_KERN_LEN {
+        let j = t.to_f64() - 4.0
+        let u = j * inv_s
+        let w = std.f64.exp(-0.5 * u * u)
+        e.kern[t] = w
+        w_sum = w_sum + w
+    }
+    let inv_w = if w_sum > 0.0 { 1.0 / w_sum } else { 1.0 }
+    for t in 0..DWW_KERN_LEN {
+        e.kern[t] = e.kern[t] * inv_w
+    }
+
+    e.mix_tgt = peq_san_f32(sp.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(10.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dww_pick_peaks(e: LiveDeWow, mut pk_k: [u64; 12], mut pk_m: [f32; 12]) -> (u64, f32) {
+    let k_min = e.k_min
+    let k_max = e.k_max
+    let mag_floor = 1.0e-4 * e.n.to_f32()
+    let total_e: f64 = 0.0
+    let peak_e: f64 = 0.0
+    let pk_n: u64 = 0
+
+    for k in k_min..(k_max + 1) {
+        let mk = e.mag[k]
+        let md = mk.to_f64()
+        total_e = total_e + md * md
+        let ml = e.mag[k - 1]
+        let mr = e.mag[k + 1]
+        if mk > ml && mk >= mr && mk > mag_floor {
+            let fl = 1.75 * (e.mag[k - 3] + e.mag[k + 3])
+            if mk > fl {
+                let mld = ml.to_f64()
+                let mrd = mr.to_f64()
+                peak_e = peak_e + mld * mld + md * md + mrd * mrd
+                if pk_n < DWW_MAX_PEAKS {
+                    pk_k[pk_n] = k
+                    pk_m[pk_n] = mk
+                    pk_n += 1
+                } else {
+                    let min_i: u64 = 0
+                    let min_v = pk_m[0]
+                    for j in 1..DWW_MAX_PEAKS {
+                        if pk_m[j] < min_v {
+                            min_v = pk_m[j]
+                            min_i = j
+                        }
+                    }
+                    if mk > min_v {
+                        pk_k[min_i] = k
+                        pk_m[min_i] = mk
+                    }
+                }
+            }
+        }
+    }
+
+    let conf = clamp_f32((peak_e / (total_e + 1.0e-18)).to_f32(), 0.0, 1.0)
+    (pk_n, conf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dww_weighted_median(mut vals: [f64; 12], mut wts: [f64; 12], count: u64) -> f64 {
+    for i in 1..count {
+        let kv = vals[i]
+        let kw = wts[i]
+        let j = i
+        while j > 0 && vals[j - 1] > kv {
+            vals[j] = vals[j - 1]
+            wts[j] = wts[j - 1]
+            j -= 1
+        }
+        vals[j] = kv
+        wts[j] = kw
+    }
+    let w_tot: f64 = 0.0
+    for i in 0..count { w_tot = w_tot + wts[i] }
+    let half_w = 0.5 * w_tot
+    let acc: f64 = 0.0
+    for i in 0..count {
+        acc = acc + wts[i]
+        if acc >= half_w { return vals[i] }
+    }
+    vals[count - 1]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dww_update_drift(mut e: LiveDeWow, cur_f: [f64; 12], cur_w: [f64; 12], cur_n: u64, conf: f32) {
+    if e.has_prev && conf >= e.conf_thr && cur_n > 0 && e.prev_n > 0 {
+        let m_lr: [f64; 12] = [0.0; 12]
+        let m_w: [f64; 12] = [0.0; 12]
+        let m_n: u64 = 0
+        let max_step = e.max_step
+        for i in 0..cur_n {
+            let fi = cur_f[i]
+            let best_f = e.prev_f[0]
+            let best_d = (fi - best_f).abs()
+            for j in 1..e.prev_n {
+                let pj = e.prev_f[j]
+                let d = (fi - pj).abs()
+                if d < best_d {
+                    best_d = d
+                    best_f = pj
+                }
+            }
+            if best_f > 20.0 {
+                let lr = std.f64.log2(fi / best_f) * DWW_LN2
+                if std.f64.is_finite(lr) && lr.abs() <= max_step {
+                    m_lr[m_n] = lr
+                    m_w[m_n] = cur_w[i]
+                    m_n += 1
+                }
+            }
+        }
+        if m_n > 0 {
+            let r_common = dww_weighted_median(mut m_lr, mut m_w, m_n)
+            e.v_raw = clamp_f64(e.v_raw * (1.0 - e.a_lo) + r_common, -e.v_max, e.v_max)
+        } else {
+            e.v_raw = e.v_raw * (1.0 - std.f64.min(e.a_lo * 2.0, 0.5))
+        }
+    } else {
+        e.v_raw = e.v_raw * (1.0 - std.f64.max(e.a_lo, 0.05))
+    }
+
+    if !std.f64.is_finite(e.v_raw) || e.v_raw.abs() < 1.0e-15 { e.v_raw = 0.0 }
+
+    if e.has_fft && conf >= e.conf_thr && cur_n > 0 {
+        for i in 0..cur_n { e.prev_f[i] = cur_f[i] }
+        e.prev_n = cur_n
+        e.has_prev = true
+    } else {
+        e.prev_n = 0
+        e.has_prev = false
+    }
+    e.has_fft = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dww_analyze(mut e: LiveDeWow) {
+    let n = e.n
+    let mask = e.mask
+    let half = n >> 1
+    let base = e.pos
+
+    for k in 0..n {
+        e.re[k] = e.in_m[(base + k) & mask] * e.plan.win[k]
+        e.im[k] = 0.0
+    }
+    e.plan.exec(mut e.re, mut e.im)
+
+    for k in 0..(half + 1) {
+        let r = e.re[k]
+        let im = e.im[k]
+        e.mag[k] = std.f32.sqrt(r * r + im * im)
+    }
+
+    let pk_k: [u64; 12] = [0; 12]
+    let pk_m: [f32; 12] = [0.0; 12]
+    let (pk_n, conf) = dww_pick_peaks(e, mut pk_k, mut pk_m)
+
+    let cur_f: [f64; 12] = [0.0; 12]
+    let cur_w: [f64; 12] = [0.0; 12]
+    let cur_n: u64 = 0
+    if e.has_fft && pk_n > 0 {
+        let half_pi = 0.5 * std.f64.PI
+        let inv_tau = 1.0 / std.f64.TAU
+        let bin_hz = e.bin_hz
+        for p in 0..pk_n {
+            let k = pk_k[p]
+            let rk = e.re[k].to_f64(); let ik = e.im[k].to_f64()
+            let pr = e.prev_re[k].to_f64(); let pi = e.prev_im[k].to_f64()
+            let cm = pk_m[p].to_f64()
+            let ml = e.mag[k - 1].to_f64(); let mr = e.mag[k + 1].to_f64()
+            let ce = rk * rk + ik * ik + ml * ml + mr * mr
+            let prm = e.prev_re[k - 1].to_f64(); let pim = e.prev_im[k - 1].to_f64()
+            let prp = e.prev_re[k + 1].to_f64(); let pip = e.prev_im[k + 1].to_f64()
+            let pe = pr * pr + pi * pi + prm * prm + pim * pim + prp * prp + pip * pip
+            // 3-bin lobe energy gate (0.95 power ~ 0.975 amp): rejects onset/offset edges while staying invariant to pitch motion.
+            if pe >= 0.95 * ce && ce >= 0.95 * pe {
+                let zr = rk * pr + ik * pi
+                let zi = ik * pr - rk * pi
+                let raw_dphi = std.f64.atan2(zi, zr)
+                let exp_dphi = half_pi * k.to_f64()
+                let d = raw_dphi - exp_dphi
+                let diff = d - std.f64.TAU * std.f64.floor((d + std.f64.PI) * inv_tau)
+                let f_inst = (k.to_f64() + diff / half_pi) * bin_hz
+                if std.f64.is_finite(f_inst) && f_inst > 20.0 {
+                    cur_f[cur_n] = f_inst
+                    cur_w[cur_n] = cm
+                    cur_n += 1
+                }
+            }
+        }
+    }
+
+    for k in 0..(half + 1) {
+        e.prev_re[k] = e.re[k]
+        e.prev_im[k] = e.im[k]
+    }
+
+    dww_update_drift(mut e, cur_f, cur_w, cur_n, conf)
+
+    let v_push = if e.use_lp {
+        e.v_lp = e.v_lp + e.a_lp * (e.v_raw - e.v_lp)
+        e.v_lp
+    } else {
+        e.v_lp = e.v_raw
+        e.v_raw
+    }
+    let h = (e.v_head + 1) & DWW_RING_MASK
+    e.v_head = h
+    e.v_ring[h] = v_push
+
+    // Align 9-tap zero-phase smoothed drift to the read head at t - 8*hop
+    // (5.5 hops behind v_head at t, advancing to 4.5 hops behind at t + hop).
+    let v_m6 = dww_eval_kern(e, (h + DWW_RING_LEN - 6) & DWW_RING_MASK)
+    let v_m5 = dww_eval_kern(e, (h + DWW_RING_LEN - 5) & DWW_RING_MASK)
+    let v_m4 = dww_eval_kern(e, (h + DWW_RING_LEN - 4) & DWW_RING_MASK)
+    let v_start = 0.5 * (v_m6 + v_m5)
+    let v_end = 0.5 * (v_m5 + v_m4)
+    e.v_play = v_start
+    e.v_step = (v_end - v_start) / e.hop.to_f64()
+}
+
+/// Creates a new [[LiveDeWow]]; call `prepare` before `process`.
+pub fn LiveDeWow.new(spec: LiveDeWowSpec) -> LiveDeWow {
+    let rate = SampleRate.studio()
+    let n = dww_fft_len(rate)
+    let d0 = n << 1
+    let e = LiveDeWow {
+        spec, rate, n, mask: n - 1, hop: n >> 2, d0,
+        pos: 0, hop_cnt: 0, k_min: 3, k_max: 85,
+        plan: FftPlan.new(2),
+        in_m: [], re: [], im: [], prev_re: [], prev_im: [], mag: [],
+        dl: RateDelay.new(), dr: RateDelay.new(), dry: DryLine.new(),
+        prev_f: [0.0; 12], prev_n: 0,
+        v_ring: [0.0; 16], v_head: 0, kern: [0.0; 9],
+        bin_hz: 46.875, strength: 1.0, v_max: 0.0293, max_step: 0.025,
+        a_lo: 0.0067, a_lp: 0.28, d_leak: 0.999987, max_d: (d0 - 32).to_f64(),
+        v_raw: 0.0, v_lp: 0.0, v_play: 0.0, v_step: 0.0, d_off: 0.0,
+        conf_thr: 0.35,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.002,
+        use_lp: false, has_fft: false, has_prev: false, ready: false,
+    }
+    dww_recalc(mut e)
+    e.mix_cur = e.mix_tgt
+    e
+}
+
+/// Updates de-wow parameters live without allocating or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeWow.set_spec(mut e: LiveDeWow, spec: LiveDeWowSpec) {
+    e.spec = spec
+    dww_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeWowSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeWow.spec(e: LiveDeWow) -> LiveDeWowSpec {
+    e.spec
+}
+
+impl Module for LiveDeWow {
+    fn prepare(mut e: LiveDeWow, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = dww_fft_len(spec.rate)
+        let hop = n >> 2
+        let d0 = n << 1
+        let bins = (n >> 1) + 1
+        e.n = n; e.mask = n - 1; e.hop = hop; e.d0 = d0
+        e.plan = FftPlan.new(n)
+        e.in_m = Vec.filled(n, 0.0)
+        e.re = Vec.filled(n, 0.0)
+        e.im = Vec.filled(n, 0.0)
+        e.prev_re = Vec.filled(bins, 0.0)
+        e.prev_im = Vec.filled(bins, 0.0)
+        e.mag = Vec.filled(bins, 0.0)
+        let d_cap = (d0 << 1) + 64
+        e.dl.prepare_samples(d_cap)
+        e.dr.prepare_samples(d_cap)
+        e.dry.prepare(d0.to_u32())
+        e.ready = true
+        dww_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeWow, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.prev_f = [0.0; 12]
+        e.prev_n = 0
+        e.v_ring = [0.0; 16]
+        e.v_head = 0
+        e.v_raw = 0.0
+        e.v_lp = 0.0
+        e.v_play = 0.0
+        e.v_step = 0.0
+        e.d_off = 0.0
+        e.has_fft = false
+        e.has_prev = false
+        for v in mut e.in_m { v = 0.0 }
+        for v in mut e.prev_re { v = 0.0 }
+        for v in mut e.prev_im { v = 0.0 }
+        for v in mut e.mag { v = 0.0 }
+        e.dl.reset()
+        e.dr.reset()
+        e.dry.reset()
+        e.mix_cur = e.mix_tgt
+    }
+
+    fn describe(e: LiveDeWow, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "strength", label: "Strength", lo: 0.0, hi: 1.0, nominal: s.strength, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "max_cents", label: "Max Depth", lo: 5.0, hi: 100.0, nominal: s.max_cents, unit: .Cents, role: .Mix })
+        rows.push(ParamDesc { key: "rate_lo_hz", label: "Rate Low", lo: 0.05, hi: 2.0, nominal: s.rate_lo_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "rate_hi_hz", label: "Rate High", lo: 1.0, hi: 20.0, nominal: s.rate_hi_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "confidence", label: "Confidence", lo: 0.0, hi: 1.0, nominal: s.confidence, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeWow, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = e.spec
+        s.strength = v[0]; s.max_cents = v[1]
+        s.rate_lo_hz = v[2]; s.rate_hi_hz = v[3]
+        s.confidence = v[4]; s.mix = v[5]
+        s.bypass = v[6] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeWow {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeWow, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let d0 = e.d0
+        let d0_f = d0.to_f64()
+        let max_d = e.max_d
+        let d_cap = max_d * 1.5
+        let d_leak = e.d_leak
+        let strength = e.strength
+        let mtgt = e.mix_tgt
+        let ma = e.mix_a
+        let bypass = e.spec.bypass
+
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let xcl = clamp_f32(xl, -DWW_IN_CLAMP, DWW_IN_CLAMP)
+            let xcr = clamp_f32(xr, -DWW_IN_CLAMP, DWW_IN_CLAMP)
+            e.dl.write(xcl)
+            e.dr.write(xcr)
+            let (dry_l, dry_r) = e.dry.step(xl, xr)
+
+            e.in_m[e.pos] = 0.5 * (xcl + xcr)
+            e.pos = (e.pos + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                dww_analyze(mut e)
+            }
+
+            let vp = e.v_play
+            e.v_play = vp + e.v_step
+            let doff = clamp_f64(e.d_off * d_leak + strength * vp, -d_cap, d_cap)
+            e.d_off = if !std.f64.is_finite(doff) || doff.abs() < 1.0e-18 { 0.0 } else { doff }
+            let d_read = dww_soft_bound(e.d_off, max_d)
+
+            let wl: f32 = if d_read.abs() < 1.0e-9 {
+                e.dl.read_int(d0)
+            } else {
+                e.dl.read_hermite((d0_f + d_read).to_f32())
+            }
+            let wr: f32 = if d_read.abs() < 1.0e-9 {
+                e.dr.read_int(d0)
+            } else {
+                e.dr.read_hermite((d0_f + d_read).to_f32())
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dry_l
+                io.r[i] = dry_r
+            } else {
+                let mx = e.mix_cur
+                if mx >= 0.999999 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(dry_l * dg + wl * mx)
+                    io.r[i] = arr_flush_out(dry_r * dg + wr * mx)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveDeWow) -> u32 { e.d0.to_u32() }
+    fn tail_s(e: LiveDeWow) -> f32 { (e.d0.to_f64() / e.rate.hz()).to_f32() }
+}
