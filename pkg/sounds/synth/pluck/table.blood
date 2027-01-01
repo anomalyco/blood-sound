@@ -1,0 +1,587 @@
+/// Compact base64-encoded parametric stereo plucked-string table (`AruPlkBank`) and
+/// fixed-frequency body-curve helpers for [[PluckedEngine]] (prefix `aru_` / `ARU_`).
+/// Zero raw PCM; every take stores sparse harmonic-indexed partials (up to 128, 22 knots
+/// spanning 0..4.92 s) with true stereo L/R balance (early + late) and interchannel phase,
+/// plus a single-layer stereo [[HitTable]] for deduplicated, harmonic-leak-free residual
+/// modes and 24-band stereo noise.
+namespace sounds
+
+/// Maximum harmonic slots per plucked note (32 SIMD `f32x4` quads).
+priv const ARU_PLK_MAX_P: u64 = 128
+/// Number of log-spaced envelope/phase knots per partial (0 .. 4.92 s).
+priv const ARU_PLK_KNOTS: u64 = 22
+/// Fixed-frequency body-curve bins (24 bins/octave from 28 Hz to ~18.1 kHz).
+priv const ARU_PLK_BODY_BINS: u64 = 224
+/// Lowest body-curve bin frequency (Hz).
+priv const ARU_PLK_BODY_LO_HZ: f32 = 28.0
+/// Body-curve resolution (bins per octave).
+priv const ARU_PLK_BODY_BPO: f32 = 24.0
+/// Binary row header size in bytes (format v4).
+priv const ARU_PLK_HEAD_BYTES: u64 = 16
+/// Binary bytes per live partial: `h_idx, hz_lo, hz_hi, start_l, bal_e, bal_l, dph, lvl[22], adv[21]`.
+priv const ARU_PLK_PART_BYTES: u64 = 50
+
+/// Time of knot `k` in seconds (`0.0` at `k=0`, `2.90` at `k=19`, `4.92` at `k=21`).
+@inline
+priv fn aru_plk_knot_s(k: u64) -> f64 {
+    0.02 * (std.f64.pow(1.3, k.to_f64()) - 1.0)
+}
+
+/// Decodes a companded `u8` phase advance back to turns in `[-5, +5]`.
+@inline
+priv fn aru_plk_dec_adv(code: u8) -> f64 {
+    let u = (code.to_f64() - 128.0) / 127.0
+    let sgn = if u < 0.0 { -1.0 } else { 1.0 }
+    sgn * 5.0 * std.f64.pow(u.abs(), 1.8)
+}
+
+/// Decodes an R/L balance `u8` back to dB (`20*log10(|R|/|L|)`).
+@inline
+priv fn aru_plk_dec_bal(code: u8) -> f32 {
+    (code.to_f32() - 128.0) * 0.25
+}
+
+/// Encodes a wide dual-mic R/L balance in dB (`[-64, +63.5]`, 0.5 dB steps) to `u8`.
+@inline
+priv fn aru_plk_enc_bal_wide(db: f64) -> u8 {
+    clamp_f64(std.f64.round(128.0 + 2.0 * clamp_f64(db, -64.0, 63.5)), 0.0, 255.0).to_u8()
+}
+
+/// Decodes a wide dual-mic R/L balance `u8` back to dB (`[-64, +63.5]`).
+@inline
+priv fn aru_plk_dec_bal_wide(code: u8) -> f32 {
+    (code.to_f32() - 128.0) * 0.5
+}
+
+/// Decodes a 224-bin base64 body curve into dB values (all 0.0 when `s` is empty).
+priv fn aru_plk_decode_body(s: str) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(ARU_PLK_BODY_BINS, 0.0)
+    if s.is_empty() { return out }
+    let raw: Vec<u8> = Vec.filled(ARU_PLK_BODY_BINS, 128u8)
+    let got = h2_b64_decode_into(s, mut raw[0..raw.len()])
+    for i in 0..std.num.min(got, ARU_PLK_BODY_BINS) {
+        out[i] = (raw[i].to_f32() - 128.0) * 0.25
+    }
+    out
+}
+
+/// Samples a 224-bin fixed-frequency body curve (dB) at `hz`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn aru_plk_sample_body(body: [f32], hz: f32) -> f32 {
+    if body.len() < ARU_PLK_BODY_BINS { return 0.0 }
+    if !(hz > ARU_PLK_BODY_LO_HZ) { return body[0] }
+    let pos = ARU_PLK_BODY_BPO * std.f32.log2(hz / ARU_PLK_BODY_LO_HZ)
+    let last = (ARU_PLK_BODY_BINS - 1).to_f32()
+    if pos >= last { return body[ARU_PLK_BODY_BINS - 1] }
+    let i = pos.to_u64()
+    let u = pos - i.to_f32()
+    body[i] + u * (body[i + 1] - body[i])
+}
+
+/// One decoded parametric plucked-string take (anchor pitch, velocity, round-robin).
+priv struct AruPlkTake {
+    key: f32 = 60.0
+    nom_midi: u8 = 60u8
+    vel: f32 = 0.7
+    rr: u8 = 0u8
+    string_id: u8 = 0u8
+    is_stereo: bool = false
+    is_open: bool = false
+    dual_mic: bool = false
+    loud_db: f32 = -20.0
+    b_inh: f32 = 0.0
+    n_live: u64 = 0
+    max_h: u64 = 0
+    /// Dense lookup: harmonic slot `0..128` -> index in `0..n_live`, or `255` if absent.
+    slot_of: [u8; 128] = [255u8; 128]
+    h_idx: Vec<u8> = []
+    hz: Vec<f32> = []
+    start_l: Vec<f32> = []
+    bal_e: Vec<f32> = []
+    bal_l: Vec<f32> = []
+    dph: Vec<f32> = []
+    /// RMS stereo level `sqrt(0.5*(|L|^2+|R|^2))` in dBFS, `n_live * 22`.
+    level: Vec<f32> = []
+    /// Detuning in Hz across segment `k -> k+1`, `n_live * 22`.
+    detune: Vec<f32> = []
+    hit: HitTable = HitTable.empty()
+}
+
+/// Decodes one base64-encoded v4 take row. Returns an empty take (`n_live == 0`) on malformed input.
+priv fn aru_plk_decode_take(b64: str) -> AruPlkTake {
+    let t = AruPlkTake {}
+    if b64.len() < 24 { return t }
+    let cap = (b64.len() / 4 + 1) * 3
+    let raw: Vec<u8> = Vec.filled(cap, 0u8)
+    let n = h2_b64_decode_into(b64, mut raw[0..raw.len()])
+    if n < ARU_PLK_HEAD_BYTES || raw[0] != 4u8 { return t }
+    let flags = raw[1]
+    let key_u = raw[2].to_u32() | (raw[3].to_u32() << 8u32)
+    let nl = std.num.min(ARU_PLK_MAX_P, raw[7].to_u64())
+    let nl_raw = raw[7].to_u64()
+    let loud_u = raw[8].to_u32() | (raw[9].to_u32() << 8u32)
+    let bi_u = raw[10].to_u32() | (raw[11].to_u32() << 8u32)
+    let hw = (raw[12].to_u64()) | (raw[13].to_u64() << 8u64)
+    let nk = raw[15].to_u64()
+    if nk != ARU_PLK_KNOTS { return t }
+    let p_end = ARU_PLK_HEAD_BYTES + nl_raw * ARU_PLK_PART_BYTES
+    if n < p_end + hw * 2 { return t }
+
+    t.is_stereo = (flags & 1u8) != 0u8
+    t.is_open = (flags & 2u8) != 0u8
+    t.dual_mic = (flags & 4u8) != 0u8
+    t.key = key_u.to_f32() * 0.01
+    t.nom_midi = raw[4]
+    t.vel = clamp_f32(raw[5].to_f32() * 0.005, 0.01, 1.0)
+    t.rr = raw[6]
+    t.loud_db = -(loud_u.to_f32() * 0.01)
+    t.b_inh = bi_u.to_f32() * 1.0e-7
+    t.string_id = raw[14]
+
+    let dt_k: [f32; 22] = [1.0; 22]
+    for k in 0..(ARU_PLK_KNOTS - 1) {
+        dt_k[k] = (aru_plk_knot_s(k + 1) - aru_plk_knot_s(k)).to_f32()
+    }
+    t.h_idx = Vec.with_capacity(nl)
+    t.hz = Vec.with_capacity(nl)
+    t.start_l = Vec.with_capacity(nl)
+    t.bal_e = Vec.with_capacity(nl)
+    t.bal_l = Vec.with_capacity(nl)
+    t.dph = Vec.with_capacity(nl)
+    t.level = Vec.with_capacity(nl * ARU_PLK_KNOTS)
+    t.detune = Vec.with_capacity(nl * ARU_PLK_KNOTS)
+    let mh: u64 = 0
+    let kept: u64 = 0
+    for i in 0..nl {
+        let at = ARU_PLK_HEAD_BYTES + i * ARU_PLK_PART_BYTES
+        let hi = raw[at]
+        if hi.to_u64() >= ARU_PLK_MAX_P { continue }
+        let hc = (raw[at + 1].to_u32() | (raw[at + 2].to_u32() << 8u32)).to_u16()
+        let fhz = hit_fine_hz(hc).to_f32()
+        if !(fhz > 1.0) { continue }
+        t.slot_of[hi.to_u64()] = kept.to_u8()
+        t.h_idx.push(hi)
+        t.hz.push(fhz)
+        t.start_l.push(raw[at + 3].to_f32() / 256.0)
+        t.bal_e.push(if t.dual_mic { aru_plk_dec_bal_wide(raw[at + 4]) } else { aru_plk_dec_bal(raw[at + 4]) })
+        t.bal_l.push(if t.dual_mic { aru_plk_dec_bal_wide(raw[at + 5]) } else { aru_plk_dec_bal(raw[at + 5]) })
+        t.dph.push(raw[at + 6].to_f32() / 256.0)
+        for k in 0..ARU_PLK_KNOTS {
+            let lv = -0.5 * raw[at + 7 + k].to_f32()
+            t.level.push(if raw[at + 7 + k] == 255u8 { -140.0 } else { lv })
+            if k + 1 < ARU_PLK_KNOTS {
+                let turns = aru_plk_dec_adv(raw[at + 7 + ARU_PLK_KNOTS + k])
+                t.detune.push((turns.to_f32()) / dt_k[k])
+            } else {
+                t.detune.push(0.0)
+            }
+        }
+        if hi.to_u64() + 1 > mh { mh = hi.to_u64() + 1 }
+        kept += 1
+    }
+    t.n_live = kept
+    t.max_h = mh
+    if hw >= HIT_TABLE_HEAD {
+        let words: Vec<u16> = Vec.with_capacity(hw)
+        for w in 0..hw {
+            let o = p_end + w * 2
+            words.push((raw[o].to_u32() | (raw[o + 1].to_u32() << 8u32)).to_u16())
+        }
+        t.hit = HitTable.decode(words.view_of())
+    }
+    t
+}
+
+/// Decoded multi-anchor, multi-velocity, multi-round-robin table plus fixed-Hz body curve.
+priv struct AruPlkBank {
+    body_db: Vec<f32> = []
+    takes: Vec<AruPlkTake> = []
+    /// Sorted unique nominal anchor MIDI pitches.
+    anchors: Vec<u8> = []
+    /// Range `[start, end)` in `anchor_takes` for each anchor.
+    a_off: Vec<u64> = []
+    a_len: Vec<u64> = []
+    a_idx: Vec<u64> = []
+    /// Optional release-noise `HitTable`s (e.g. archtop finger-lift brush).
+    releases: Vec<HitTable> = []
+    /// `train`-only paired-velocity delta curves (computed once on decode).
+    vel_pairs: Vec<AruVelPair> = []
+}
+
+/// One `train`-measured paired-velocity delta curve (dB per unit velocity, normalized to `loud_db`)
+/// across 8 log-harmonic bands and 3 time regions (early/mid/late), plus residual noise/thump slope.
+priv struct AruVelPair {
+    midi: f32 = 60.0
+    d_early: [f32; 8] = [0.0; 8]
+    d_mid: [f32; 8] = [0.0; 8]
+    d_late: [f32; 8] = [0.0; 8]
+    d_noise: f32 = 0.0
+    d_thump: f32 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn aru_plk_hband(h: u64) -> u64 {
+    if h == 0 { 0 } else if h == 1 { 1 } else if h < 4 { 2 } else if h < 8 { 3 }
+    else if h < 16 { 4 } else if h < 32 { 5 } else if h < 64 { 6 } else { 7 }
+}
+
+priv fn aru_plk_hit_rms_db(tk: AruPlkTake) -> (f32, f32) {
+    if tk.hit.layers.is_empty() { return (-120.0, -120.0) }
+    let ns: f64 = 0.0; let nc: f64 = 0.0
+    for b in 6..HIT_BANDS {
+        for k in 0..5 {
+            let idx = b * HIT_KNOTS + k
+            if idx < tk.hit.noise.len() {
+                let d = tk.hit.noise[idx].to_f64()
+                if d > -115.0 { ns += std.f64.pow(10.0, 0.1 * d); nc += 1.0 }
+            }
+        }
+    }
+    let ndb = if nc > 0.0 && ns > 1.0e-14 { (10.0 * std.f64.log10(ns / nc)).to_f32() - tk.loud_db } else { -120.0 }
+    let ms: f64 = 0.0
+    for m in 0..tk.hit.modes {
+        let a = tk.hit.mode[m * 6 + 1].to_f64()
+        ms += a * a
+    }
+    let mdb = if ms > 1.0e-14 { (10.0 * std.f64.log10(ms)).to_f32() - tk.loud_db } else { -120.0 }
+    (ndb, mdb)
+}
+
+priv fn aru_plk_build_vel_pairs(mut b: AruPlkBank) {
+    b.vel_pairs.clear()
+    for ai in 0..b.anchors.len() {
+        let off = b.a_off[ai]; let len = b.a_len[ai]
+        if len < 2 { continue }
+        let t_lo = b.takes[b.a_idx[off]]
+        let t_hi = b.takes[b.a_idx[off + len - 1]]
+        let dv = t_hi.vel - t_lo.vel
+        if dv < 0.10 { continue }
+        let inv = 1.0 / dv
+        let se: [f32; 8] = [0.0; 8]; let ce: [f32; 8] = [0.0; 8]
+        let sm: [f32; 8] = [0.0; 8]; let cm: [f32; 8] = [0.0; 8]
+        let sl: [f32; 8] = [0.0; 8]; let cl: [f32; 8] = [0.0; 8]
+        for h in 0..ARU_PLK_MAX_P {
+            let s0 = t_lo.slot_of[h]; let s1 = t_hi.slot_of[h]
+            if s0 == 255u8 && s1 == 255u8 { continue }
+            let hb = aru_plk_hband(h)
+            for k in 0..ARU_PLK_KNOTS {
+                let x0 = if s0 != 255u8 { t_lo.level[s0.to_u64() * ARU_PLK_KNOTS + k] - t_lo.loud_db } else { -999.0 }
+                let x1 = if s1 != 255u8 { t_hi.level[s1.to_u64() * ARU_PLK_KNOTS + k] - t_hi.loud_db } else { -999.0 }
+                if x0 < -78.0 && x1 < -78.0 { continue }
+                let a0 = if x0 < -78.0 { std.num.max(-78.0, x1 - 16.0) } else { x0 }
+                let a1 = if x1 < -78.0 { std.num.max(-78.0, x0 - 16.0) } else { x1 }
+                let d = clamp_f32((a1 - a0) * inv, -55.0, 55.0)
+                if k < 6 { se[hb] += d; ce[hb] += 1.0 }
+                else if k < 13 { sm[hb] += d; cm[hb] += 1.0 }
+                else { sl[hb] += d; cl[hb] += 1.0 }
+            }
+        }
+        let vp = AruVelPair { midi: b.anchors[ai].to_f32() }
+        let le: f32 = 0.0; let lm: f32 = 0.0; let ll: f32 = 0.0
+        for hb in 0..8 {
+            if ce[hb] > 0.0 { le = se[hb] / ce[hb] }
+            if cm[hb] > 0.0 { lm = sm[hb] / cm[hb] }
+            if cl[hb] > 0.0 { ll = sl[hb] / cl[hb] }
+            vp.d_early[hb] = le; vp.d_mid[hb] = lm; vp.d_late[hb] = ll
+        }
+        let (n0, m0) = aru_plk_hit_rms_db(t_lo)
+        let (n1, m1) = aru_plk_hit_rms_db(t_hi)
+        if n0 > -100.0 && n1 > -100.0 { vp.d_noise = clamp_f32((n1 - n0) * inv, -35.0, 35.0) }
+        if m0 > -100.0 && m1 > -100.0 { vp.d_thump = clamp_f32((m1 - m0) * inv, -35.0, 35.0) }
+        b.vel_pairs.push(vp)
+    }
+}
+
+/// Evaluates the Gaussian-smoothed `train`-only paired-velocity slope around `midi` (zero-alloc).
+@budget(max_heap_allocs: 0)
+priv fn aru_plk_vel_slope(bank: AruPlkBank, midi: f32, sigma_st: f32) -> (bool, AruVelPair) {
+    let np = bank.vel_pairs.len()
+    if np == 0 { return (false, AruVelPair {}) }
+    let sig = clamp_f32(sigma_st, 2.5, 48.0)
+    let inv2 = 0.5 / (sig * sig)
+    let out = AruVelPair { midi }
+    let ws: f32 = 0.0
+    for i in 0..np {
+        let dm = midi - bank.vel_pairs[i].midi
+        let w = fast_exp(-std.num.min(18.0, dm * dm * inv2))
+        if w < 1.0e-5 { continue }
+        for hb in 0..8 {
+            out.d_early[hb] += w * bank.vel_pairs[i].d_early[hb]
+            out.d_mid[hb] += w * bank.vel_pairs[i].d_mid[hb]
+            out.d_late[hb] += w * bank.vel_pairs[i].d_late[hb]
+        }
+        out.d_noise += w * bank.vel_pairs[i].d_noise; out.d_thump += w * bank.vel_pairs[i].d_thump
+        ws += w
+    }
+    if !(ws > 1.0e-5) { return (false, out) }
+    let iw = 1.0 / ws
+    for hb in 0..8 {
+        out.d_early[hb] *= iw; out.d_mid[hb] *= iw; out.d_late[hb] *= iw
+    }
+    out.d_noise *= iw; out.d_thump *= iw
+    (true, out)
+}
+
+/// Returns a copy of `src` with all takes at nominal MIDI `excl_midi` removed (for LOO evaluation).
+priv fn aru_plk_bank_exclude_midi(src: AruPlkBank, excl_midi: u8) -> AruPlkBank {
+    let b = AruPlkBank { body_db: src.body_db.clone() }
+    for i in 0..src.takes.len() {
+        if src.takes[i].nom_midi != excl_midi { b.takes.push(src.takes[i].clone()) }
+    }
+    aru_plk_index_bank(mut b)
+    b
+}
+
+priv fn aru_plk_index_bank(mut b: AruPlkBank) {
+    b.anchors.clear(); b.a_off.clear(); b.a_len.clear(); b.a_idx.clear()
+    let seen: [bool; 128] = [false; 128]
+    for i in 0..b.takes.len() {
+        let m = b.takes[i].nom_midi.to_u64()
+        if m < 128 { seen[m] = true }
+    }
+    for m in 0..128 {
+        if !seen[m] { continue }
+        let mu = m.to_u8()
+        let off = b.a_idx.len()
+        for i in 0..b.takes.len() {
+            if b.takes[i].nom_midi == mu { b.a_idx.push(i) }
+        }
+        let end = b.a_idx.len()
+        for i in (off + 1)..end {
+            let j = i
+            while j > off {
+                let ta = b.takes[b.a_idx[j - 1]]; let tb = b.takes[b.a_idx[j]]
+                if tb.vel < ta.vel || (tb.vel == ta.vel && tb.rr < ta.rr) {
+                    b.a_idx.swap(j, j - 1); j -= 1
+                } else { break }
+            }
+        }
+        b.anchors.push(mu); b.a_off.push(off); b.a_len.push(end - off)
+    }
+    aru_plk_build_vel_pairs(mut b)
+}
+/// Builds a [[AruPlkBank]] from a base64 body curve and base64 take rows.
+priv fn aru_plk_decode_bank(body_b64: str, rows: [str]) -> AruPlkBank {
+    let b = AruPlkBank { body_db: aru_plk_decode_body(body_b64) }
+    for r in rows {
+        let tk = aru_plk_decode_take(r)
+        if tk.n_live > 0 { b.takes.push(tk) }
+    }
+    aru_plk_index_bank(mut b)
+    b
+}
+
+/// Returns `(a_lo, a_hi, u)` bracketing anchor indices for `midi` (zero-alloc).
+@budget(max_heap_allocs: 0)
+priv fn aru_plk_bracket(bank: AruPlkBank, midi: f32) -> (u64, u64, f32) {
+    let na = bank.anchors.len()
+    if na == 0 { return (0, 0, 0.0) }
+    if na == 1 || midi <= bank.anchors[0].to_f32() { return (0, 0, 0.0) }
+    if midi >= bank.anchors[na - 1].to_f32() { return (na - 1, na - 1, 0.0) }
+    for i in 0..(na - 1) {
+        let m0 = bank.anchors[i].to_f32(); let m1 = bank.anchors[i + 1].to_f32()
+        if midi >= m0 && midi <= m1 {
+            let u = if m1 > m0 { (midi - m0) / (m1 - m0) } else { 0.0 }
+            return (i, i + 1, u)
+        }
+    }
+    (na - 1, na - 1, 0.0)
+}
+
+/// Picks `(take_lo, take_hi, u_vel)` inside anchor `ai` for velocity `vel` and round-robin counter `rr_pick`.
+@budget(max_heap_allocs: 0)
+priv fn aru_plk_pick_vel(bank: AruPlkBank, ai: u64, vel: f32, rr_pick: u64) -> (u64, u64, f32) {
+    let off = bank.a_off[ai]; let len = bank.a_len[ai]
+    if len == 0 { return (0, 0, 0.0) }
+    // Group distinct velocity buckets (within 0.03), at most 8 buckets.
+    let bv: [f32; 8] = [0.0; 8]; let bo: [u64; 8] = [0; 8]; let bl: [u64; 8] = [0; 8]
+    let nb: u64 = 0
+    for k in 0..len {
+        let ti = bank.a_idx[off + k]
+        let tv = bank.takes[ti].vel
+        if nb > 0 && (tv - bv[nb - 1]).abs() < 0.035 {
+            bl[nb - 1] += 1
+        } else if nb < 8 {
+            bv[nb] = tv; bo[nb] = off + k; bl[nb] = 1; nb += 1
+        }
+    }
+    if nb == 1 || vel <= bv[0] {
+        let ti = bank.a_idx[bo[0] + (rr_pick % bl[0])]
+        return (ti, ti, 0.0)
+    }
+    if vel >= bv[nb - 1] {
+        let ti = bank.a_idx[bo[nb - 1] + (rr_pick % bl[nb - 1])]
+        return (ti, ti, 0.0)
+    }
+    for b in 0..(nb - 1) {
+        if vel >= bv[b] && vel <= bv[b + 1] {
+            let t0 = bank.a_idx[bo[b] + (rr_pick % bl[b])]
+            let t1 = bank.a_idx[bo[b + 1] + (rr_pick % bl[b + 1])]
+            let u = (vel - bv[b]) / std.num.max(1.0e-4, bv[b + 1] - bv[b])
+            return (t0, t1, u)
+        }
+    }
+    let ti = bank.a_idx[bo[nb - 1] + (rr_pick % bl[nb - 1])]
+    (ti, ti, 0.0)
+}
+
+/// Counts `(total_modes, exact_duplicate_modes, total_partials)` across a decoded [[AruPlkBank]].
+priv fn aru_plk_bank_stats(bank: AruPlkBank) -> (u64, u64, u64) {
+    let tm: u64 = 0; let dups: u64 = 0; let tp: u64 = 0
+    for tk in bank.takes {
+        tp += tk.n_live
+        let nm = tk.hit.modes
+        if tk.hit.layers.is_empty() { continue }
+        for i in 0..nm {
+            let fi = tk.hit.mode[i * 6]
+            if !(fi > 1.0) { continue }
+            tm += 1
+            for j in (i + 1)..nm {
+                let fj = tk.hit.mode[j * 6]
+                if fj > 1.0 && (fi - fj).abs() < 0.05 { dups += 1; break }
+            }
+        }
+    }
+    (tm, dups, tp)
+}
+
+/// Returns `(take_count, min_partials, max_partials)` for `midi` in `bank`.
+priv fn aru_plk_midi_partials(bank: AruPlkBank, midi: u8) -> (u64, u64, u64) {
+    let cnt: u64 = 0; let mn: u64 = std.u64.MAX; let mx: u64 = 0
+    for tk in bank.takes {
+        if tk.nom_midi == midi {
+            cnt += 1
+            if tk.n_live < mn { mn = tk.n_live }
+            if tk.n_live > mx { mx = tk.n_live }
+        }
+    }
+    (cnt, if cnt == 0 { 0 } else { mn }, mx)
+}
+
+/// Shared post-knot (`t > knots[21]`) decay slope in dB/s (always negative).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn aru_plk_tail_slope(
+    f_hz: f32, d17: f32, d20: f32, d21: f32, t17: f32, t20: f32, t21: f32,
+    tail_t60_s: f32, tail_f_exp: f32, wide: bool,
+) -> f32 {
+    let dt_last = std.num.max(1.0e-4, t21 - t20)
+    if !(tail_t60_s > 0.01) { return std.num.min(-2.0, d21 - d20) / dt_last }
+    let sl_last = (d21 - d20) / dt_last
+    let sl_wide = if wide { (d21 - d17) / std.num.max(1.0e-4, t21 - t17) } else { sl_last }
+    let fc = clamp_f32(f_hz, 55.0, 8000.0)
+    let max_t60 = clamp_f32(tail_t60_s, 0.4, 30.0) * std.f32.pow(110.0 / fc, clamp_f32(tail_f_exp, 0.0, 1.0))
+    let min_sl = -60.0 / std.num.max(0.35, max_t60)
+    std.num.min(min_sl, std.num.min(sl_last, sl_wide))
+}
+
+/// Caps residual `HitTable` mode T60 across all takes so unpitched modes cannot linger past the string.
+priv fn aru_plk_clamp_hit_t60(mut bank: AruPlkBank, max_t60_s: f32) {
+    if !(max_t60_s > 0.01) { return }
+    let lim = clamp_f32(max_t60_s, 0.05, 30.0)
+    for ti in 0..bank.takes.len() {
+        let nm = bank.takes[ti].hit.layers.len() * bank.takes[ti].hit.modes
+        for m in 0..nm {
+            let idx = m * 6 + 2
+            if bank.takes[ti].hit.mode[idx] > lim { bank.takes[ti].hit.mode[idx] = lim }
+        }
+    }
+}
+
+/// Estimates the longest undamped decay time (s) to reach `-72 dB` below `loud_db` across `bank`.
+priv fn aru_plk_max_tail_s(bank: AruPlkBank, ring: f32, tail_t60_s: f32, tail_f_exp: f32, wide: bool) -> f32 {
+    let t17 = aru_plk_knot_s(17).to_f32()
+    let t20 = aru_plk_knot_s(20).to_f32()
+    let t21 = aru_plk_knot_s(21).to_f32()
+    let thr: f32 = -72.0
+    let best: f32 = 0.0
+    for tk in bank.takes {
+        for si in 0..tk.n_live {
+            let base = si * ARU_PLK_KNOTS
+            let d21 = tk.level[base + 21] - tk.loud_db
+            if d21 > thr {
+                let d20 = tk.level[base + 20] - tk.loud_db
+                let d17 = tk.level[base + 17] - tk.loud_db
+                let sl = aru_plk_tail_slope(tk.hz[si], d17, d20, d21, t17, t20, t21, tail_t60_s, tail_f_exp, wide)
+                let te = t21 + (thr - d21) / sl
+                if te > best { best = te }
+            } else {
+                let k: u64 = 20
+                while k > 0 {
+                    let dk = tk.level[base + k] - tk.loud_db
+                    if dk > thr {
+                        let tk1 = aru_plk_knot_s(k + 1).to_f32()
+                        if tk1 > best { best = tk1 }
+                        break
+                    }
+                    k -= 1
+                }
+            }
+        }
+    }
+    clamp_f32(best * clamp_f32(ring, 0.02, 8.0), 0.2, 45.0)
+}
+
+/// Clamps low-frequency (`< lo_hz`) residual `HitTable` mode IPD to `[-0.55, +0.55]` rad and
+/// floors negative per-band noise ICC at `0.0` (mono-safe sub-body wavelengths on spaced pairs).
+priv fn aru_plk_clamp_lo_stereo(mut bank: AruPlkBank, lo_hz: f32, max_rad: f64, max_ild_db: f32) {
+    if !(lo_hz > 20.0) { return }
+    let lh = lo_hz.to_f64()
+    let do_ild = max_ild_db >= 0.0
+    let r_hi = if do_ild { std.f64.pow(10.0, clamp_f64(max_ild_db.to_f64(), 0.0, 24.0) / 20.0) } else { 1.0e6 }
+    let r_lo = 1.0 / r_hi
+    for ti in 0..bank.takes.len() {
+        if bank.takes[ti].dual_mic || !bank.takes[ti].is_stereo { continue }
+        for b in 0..HIT_BANDS {
+            if hit_band_hz(b) >= lh { continue }
+            if bank.takes[ti].hit.icc[b] < 0.0 { bank.takes[ti].hit.icc[b] = 0.0 }
+            if do_ild {
+                let gl = bank.takes[ti].hit.left[b].to_f64()
+                let gr = bank.takes[ti].hit.right[b].to_f64()
+                let pw = gl * gl + gr * gr
+                if pw > 1.0e-18 {
+                    let rat = clamp_f64(gr / std.num.max(1.0e-9, gl), r_lo, r_hi)
+                    let nl = std.f64.sqrt(pw / (1.0 + rat * rat))
+                    bank.takes[ti].hit.left[b] = nl.to_f32()
+                    bank.takes[ti].hit.right[b] = (nl * rat).to_f32()
+                }
+            }
+        }
+        let nm = bank.takes[ti].hit.layers.len() * bank.takes[ti].hit.modes
+        for m in 0..nm {
+            let i = m * 6
+            let f = bank.takes[ti].hit.mode[i]
+            if !(f > 1.0 && f < lo_hz) { continue }
+            let re = bank.takes[ti].hit.mode[i + 4].to_f64()
+            let im = bank.takes[ti].hit.mode[i + 5].to_f64()
+            let g0 = std.f64.sqrt(re * re + im * im)
+            let ph0 = std.f64.atan2(im, re)
+            let ph = clamp_f64(ph0, -max_rad, max_rad)
+            let g = if do_ild { clamp_f64(g0, r_lo, r_hi) } else { g0 }
+            if (ph - ph0).abs() > 1.0e-6 || (g - g0).abs() > 1.0e-6 {
+                if do_ild && (g - g0).abs() > 1.0e-6 {
+                    // Preserve total L^2 + R^2 mode power while clamping R/L ILD.
+                    let al = bank.takes[ti].hit.mode[i + 1].to_f64()
+                    let sc = std.f64.sqrt((1.0 + g0 * g0) / (1.0 + g * g))
+                    bank.takes[ti].hit.mode[i + 1] = (al * sc).to_f32()
+                }
+                let (sn, cs) = std.f64.sin_cos(ph)
+                bank.takes[ti].hit.mode[i + 4] = (g * cs).to_f32()
+                bank.takes[ti].hit.mode[i + 5] = (g * sn).to_f32()
+            }
+        }
+    }
+}
+
+/// Converts R/L balance in dB (`20*log10(|R|/|L|)`) to power-preserving `(g_l, g_r)`
+/// such that `0.5 * (g_l^2 + g_r^2) == 1.0`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn aru_plk_bal_gains(bal_db: f32) -> (f32, f32) {
+    let r = fast_exp2(clamp_f32(bal_db, -64.0, 64.0) * 0.16609640474436813)
+    let r2 = r * r
+    let inv = 2.0 / (1.0 + r2)
+    (std.f32.sqrt(inv), std.f32.sqrt(r2 * inv))
+}

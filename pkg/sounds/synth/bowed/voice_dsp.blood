@@ -1,0 +1,670 @@
+/// Zero-allocation control-rate and sample-rate SIMD DSP for `ArsBowedVoice`:
+/// - SMS v4 `16x20` PCHIP trajectory (`h4_eval_traj_v4`, `2..2200 ms`) or AR5 `12x16` PCHIP
+/// - 64-channel 16-sample sub-rate (3 kHz) Fitz-Haken BWE with separate `beta_atk` and `beta_sus`
+/// - Zero-steady-bias 512-bin carved-wood + optional high-Q plate-ripple vibrato AM shimmer
+/// - Measured `rel_ph[24]`/`ph_coh[24]` + 16-band slow phase evolution (`h4_phase_delta`)
+/// - 32-band `atk -> sus -> rel` rosin & wooden-box residual with tunable `sub_cut_db`/`sub_body_db`
+///   and 8-group RMS-preserving `h5_psync_gate`
+namespace sounds
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ars_traj_at(tl: [f32], wl0: f32, wl1: f32, wl2: f32, k: u64, b: u64) -> f32 {
+    let tn = ARS_FRAMES * ARS_TBANDS
+    let i = k * ARS_TBANDS + b
+    wl0 * tl[i] + wl1 * tl[tn + i] + wl2 * tl[2 * tn + i]
+}
+
+/// Evaluates the AR5 3-layer-morphed 12-keyframe trajectory using monotone PCHIP (`h4_pchip_seg`).
+@budget(max_heap_allocs: 0)
+priv fn ars_eval_traj_pchip(
+    tl: [f32],
+    wl0: f32, wl1: f32, wl2: f32,
+    ta: f32,
+    traj_amt: f32,
+    is_slur: bool,
+    mut out_db: [f32; 16],
+) -> f32 {
+    let t_last = ARS_FRAME_S[ARS_FRAMES - 1]
+    let raw_b: [f32; 16] = [0.0; 16]
+    let settle: f32 = 1.0
+    if ta <= ARS_FRAME_S[0] {
+        for b in 0..ARS_TBANDS { raw_b[b] = ars_traj_at(tl, wl0, wl1, wl2, 0, b) }
+    } else if ta >= t_last {
+        for b in 0..ARS_TBANDS { raw_b[b] = ars_traj_at(tl, wl0, wl1, wl2, ARS_FRAMES - 1, b) }
+        settle = 1.0 - h2_smooth((ta - t_last) / 0.85)
+    } else {
+        let k0: u64 = 0
+        for k in 0..(ARS_FRAMES - 1) {
+            if ta >= ARS_FRAME_S[k] && ta < ARS_FRAME_S[k + 1] { k0 = k; break }
+        }
+        let k1 = k0 + 1
+        let h0 = std.num.max(1.0e-4, ARS_FRAME_S[k1] - ARS_FRAME_S[k0])
+        let u = clamp_f32((ta - ARS_FRAME_S[k0]) / h0, 0.0, 1.0)
+        let has_m = k0 > 0
+        let has_p = k1 + 1 < ARS_FRAMES
+        let hm = if has_m { std.num.max(1.0e-4, ARS_FRAME_S[k0] - ARS_FRAME_S[k0 - 1]) } else { h0 }
+        let hp = if has_p { std.num.max(1.0e-4, ARS_FRAME_S[k1 + 1] - ARS_FRAME_S[k1]) } else { h0 }
+        for b in 0..ARS_TBANDS {
+            let y0 = ars_traj_at(tl, wl0, wl1, wl2, k0, b)
+            let y1 = ars_traj_at(tl, wl0, wl1, wl2, k1, b)
+            let ym = if has_m { ars_traj_at(tl, wl0, wl1, wl2, k0 - 1, b) } else { y0 }
+            let yp = if has_p { ars_traj_at(tl, wl0, wl1, wl2, k1 + 1, b) } else { y1 }
+            raw_b[b] = h4_pchip_seg(ym, y0, y1, yp, hm, h0, hp, has_m, has_p, u)
+        }
+    }
+    let m_s: f32 = 0.0
+    for b in 0..6u64 { m_s += raw_b[b] }
+    let m_avg = m_s / 6.0
+    let ta_c = clamp_f32(traj_amt, 0.0, 1.25)
+    let early_k = 0.65 + 0.35 * clamp_f32(ta / 0.045, 0.0, 1.0)
+    let sl_k: f32 = if is_slur { 0.35 } else { 1.0 }
+    let tw = ta_c * early_k * settle * sl_k
+    let sw_t = (0.65 + 0.35 * std.num.min(ta_c, 1.0)) * settle * sl_k
+    for b in 0..ARS_TBANDS {
+        out_db[b] = clamp_f32((raw_b[b] - m_avg) * sw_t + m_avg * tw, -38.0, 8.0)
+    }
+    clamp_f32(m_avg * tw, -22.0, 6.0)
+}
+
+/// Once-per-quantum (or mid-quantum `NoteOn` with `steps = QUANTUM - (frame & 63)`) control update.
+/// If called a second time at `v.age == 0` (e.g. after same-frame `Touch` at `ctx.lo == 0`), it
+/// refreshes targets with the snapped `Touch` values without double-stepping envelopes or `life`.
+@budget(max_heap_allocs: 0)
+priv fn ars_bow_control(
+    mut v: ArsBowedVoice,
+    tbl: ArsBowedTable,
+    body_db: [f32],
+    body_ph: [f32],
+    stereo_db: [f32],
+    steps: u64,
+    apply_body: bool,
+) {
+    if !v.active { return }
+    let sr = v.rate.hz()
+    let srf = v.rate.hz_f32()
+    let dt = steps.to_f32() / srf
+    let age_s = v.age.to_f32() / srf
+    let rel_s = v.rel_age.to_f32() / srf
+    let inv_s = 1.0 / std.num.max(1u64, steps).to_f32()
+    let is_t0 = v.age == 0
+    let adv = !(is_t0 && v.t0_primed)
+    if is_t0 { v.t0_primed = true }
+
+    // Smooth pressure (bow force/loudness) and pitch glide (snap at t = 0).
+    if !v.releasing {
+        if is_t0 { v.press_sm = v.press }
+        else { v.press_sm += (v.press - v.press_sm) * (1.0 - fast_exp(-dt / 0.011)) }
+    }
+    let pr = clamp_f32(v.press_sm, 0.0, 1.0)
+    if adv {
+        if (v.f0_tgt - v.f0_cur).abs() > 1.0e-4 {
+            v.f0_cur += (v.f0_tgt - v.f0_cur) * v.glide_a_q
+        } else { v.f0_cur = v.f0_tgt }
+        v.scoop_c *= v.scoop_dec_q
+        if v.flat_c.abs() > 1.0e-3 { v.flat_c *= v.flat_dec_q } else { v.flat_c = 0.0 }
+        if v.slur_dip > 1.0e-4 { v.slur_dip *= fast_exp(-dt / 0.022) } else { v.slur_dip = 0.0 }
+        if v.slur_x < 1.0 { v.slur_x = std.num.min(1.0, v.slur_x + dt / 0.022) }
+    }
+
+    // Automatic subtle bow-change on very long held notes (no abrupt pi phase flip).
+    let bc_g: f32 = 1.0; let bc_n_db: f32 = 0.0
+    if adv && !v.releasing && v.spec.bow_change_s > 0.5 {
+        v.bow_time_s += dt
+        if v.bc_rem_s > 0.0 {
+            v.bc_rem_s -= dt
+            let u = clamp_f32(1.0 - v.bc_rem_s / v.bc_dur_s, 0.0, 1.0)
+            let dip = fast_sin01(u * 0.5)
+            let bcd = clamp_f32(v.spec.bc_dip, 0.0, 0.65)
+            bc_g = 1.0 - bcd * dip * dip
+            bc_n_db = clamp_f32(v.spec.bc_n_db, -2.0, 8.0) * dip
+        } else if v.bow_time_s >= v.spec.bow_change_s {
+            v.bow_time_s = 0.0; v.bc_rem_s = v.bc_dur_s; v.down_bow = !v.down_bow
+        }
+    }
+
+    // Step `HornV4Life` + 4th-order bandpass shimmer/wander + swell + quiver.
+    if adv {
+        let f_bw = v.f0_cur.to_f32() * clamp_f32(v.spec.bw_fc_mul, 0.06, 4.0)
+        ars_life_step(mut v.life, dt, srf, f_bw, mut v.rng)
+    }
+    let d_amt = clamp_f32(v.spec.drift, 0.0, 2.5)
+
+    // Organic per-cycle irregular delayed vibrato (zero on lowest open string when `open_no_vib`).
+    let vib_c: f32 = 0.0
+    let vib_amp_c: f32 = 0.0
+    let is_low_open = v.is_open && v.str_idx == 0u8
+    let block_vib = v.is_open && v.spec.open_no_vib && (is_low_open || v.place < 0.52)
+    if !block_vib && v.place > 0.005 && v.spec.vib_cents > 0.05 {
+        let d_s = v.spec.vib_delay_ms * 0.001 * (if v.is_slur { 0.40 } else { 1.0 })
+        let want_ve = if v.releasing { 0.0 } else if age_s > d_s {
+            h2_smooth((age_s - d_s) / 0.42)
+        } else { 0.0 }
+        let irr = if d_amt > 0.0 { clamp_f32(v.spec.vib_irreg, 0.0, 1.0) } else { 0.0 }
+        if adv {
+            v.vib_env += (want_ve - v.vib_env) * (1.0 - fast_exp(-dt / 0.055))
+            let r_mod = clamp_f32(
+                1.0 + irr * (0.34 * v.life.vib_rate_ou + 0.20 * v.life.vib_jit_ou + 0.28 * (v.life.vib_cyc_r - 1.0))
+                    + 0.04 * v.life.wand_bp * d_amt,
+                0.55, 1.55,
+            )
+            v.vib_ph += v.spec.vib_hz * r_mod * dt
+            if v.vib_ph >= 1.0 {
+                v.vib_ph -= std.f32.floor(v.vib_ph)
+                v.life.h4.vc_r_to = 1.0 + 0.55 * rng_bipolar(mut v.rng)
+                v.life.h4.vc_d_to = 1.0 + 0.65 * rng_bipolar(mut v.rng)
+            }
+        }
+        let d_mod = clamp_f32(
+            1.0 + irr * (0.48 * v.life.vib_amp_ou + 0.42 * (v.life.vib_cyc_d - 1.0))
+                + 0.10 * v.life.vib_mod * d_amt,
+            0.18, 1.85,
+        )
+        let o_sc = if is_low_open { 0.30 } else { 1.0 }
+        let depth = v.spec.vib_cents * (v.place * 2.0) * v.vib_env * o_sc * d_mod
+        vib_amp_c = depth
+        let asym = 0.03 + 0.035 * irr
+        let vw = fast_sin01(v.vib_ph) + asym * fast_sin01(wrap01(2.0 * v.vib_ph + 0.16)) - 0.06
+        vib_c = depth * vw
+    } else { v.vib_env = 0.0 }
+
+    // 4th-order bandpass F0 wander + subtle cycle-rate quiver.
+    let d_sc = if block_vib { 0.25 } else if is_low_open { 0.45 } else { 1.0 }
+    let w_gain = clamp_f32(d_amt * 1.45, 0.0, 1.45) * clamp_f32(v.spec.waver_mul, 0.0, 3.0)
+    let shake = d_amt * (1.0 + 1.0 * std.num.max(0.0, 0.5 - pr)) * v.life.quiver
+    let wand_c = h5_soft_knee(v.note_waver_c * w_gain * v.life.wand_bp * d_sc + 0.22 * shake * d_sc, 6.5, 11.5)
+    // Causal early-stroke window (1.0 on 0..atk_eq_ms detached, fades to 0 on sustain; stays on short release).
+    let aeq_s = clamp_f32(v.spec.atk_eq_ms, 25.0, 320.0) * 0.001
+    let sp_w = if v.releasing { v.short_u }
+        else if v.is_slur { 0.0 }
+        else { 1.0 - h2_smooth((age_s - aeq_s * 0.55) / (aeq_s * 0.85)) }
+    let mv_eff = (v.spec.micro_vib_c + sp_w * v.spec.atk_mvib_c) * v.poly_mvib
+    let mv_c: f32 = 0.0
+    if mv_eff > 0.05 {
+        if adv {
+            let mr = clamp_f32(1.0 + 0.18 * v.life.vib_rate_ou, 0.72, 1.32)
+            v.mvib_ph = wrap01(v.mvib_ph + v.mvib_hz * mr * dt)
+        }
+        let me = h2_smooth(age_s / 0.055) * (if v.releasing { fast_exp(-rel_s / 0.18) } else { 1.0 })
+        let mo: f32 = if v.is_open { 0.28 } else { 1.0 }
+        let ma = mv_eff * me * mo * (1.0 - 0.65 * clamp_f32(v.vib_env, 0.0, 1.0))
+        mv_c = ma * (0.72 * fast_sin01(v.mvib_ph) + 0.35 * v.life.vib_mod)
+        vib_amp_c = std.f32.sqrt(vib_amp_c * vib_amp_c + ma * ma)
+    }
+    let lift_c = if v.releasing && v.spec.lift_pitch_c.abs() > 0.05 {
+        v.spec.lift_pitch_c * h2_smooth(rel_s / 0.045) * (0.4 + 0.6 * v.short_u)
+    } else { 0.0 }
+    let tot_c = vib_c + mv_c + v.scoop_c + v.flat_c + lift_c + wand_c + v.bend_st * 100.0
+    let amp_oct = std.num.max(vib_amp_c, v.note_waver_c * w_gain * 0.65 * d_sc) / 1200.0
+    let f0_inst = v.f0_cur * fast_exp2(tot_c / 1200.0).to_f64()
+
+    // Renormalize fundamental rotator to exact unit circle each quantum.
+    let w0 = std.f64.TAU * f0_inst / sr
+    v.dphi = w0
+    let (s0, c0) = std.f64.sin_cos(v.phi)
+    v.rc = c0.to_f32(); v.rs = s0.to_f32()
+    let (ds, dc) = std.f64.sin_cos(w0)
+    v.dc = dc.to_f32(); v.ds = ds.to_f32()
+
+    // Bow-engagement, trajectory clock, and release envelopes.
+    let am = clamp_f32(v.spec.attack_mul, 0.25, 3.0)
+    let spd_m = 0.68 + 0.64 * v.speed
+    let asym_r = if v.down_bow { 1.0 - 0.10 * v.spec.bow_asym } else { 1.0 + 0.14 * v.spec.bow_asym }
+    let age_next = age_s + dt
+    if !v.releasing {
+        if v.use_sms {
+            if adv {
+                let early_s = clamp_f32(v.rise_s, 0.015, 0.075)
+                let on_w = h2_smooth(v.traj_age / 0.004)
+                let aw = on_w * (1.0 - h2_smooth((v.traj_age - early_s) / 0.030))
+                let atk_sc = clamp_f32(spd_m / (am * asym_r), 0.35, 2.8)
+                v.traj_age += dt * (1.0 + aw * (atk_sc - 1.0))
+            }
+            let base_ms: f32 = match v.spec.kind { .Violin => 34.0, .Viola => 38.0, .Cello => 42.0 }
+            let gms_eff = if v.gate_ov_ms > 0.1 { v.gate_ov_ms } else { v.spec.gate_ms }
+            let tone_on_s = if gms_eff > 0.1 {
+                clamp_f32(gms_eff * 0.001 * asym_r / spd_m, 0.002, 0.120)
+            } else {
+                clamp_f32(base_ms * 0.00078 * am * asym_r / spd_m, 0.005, 0.065)
+            }
+            let ped = clamp_f32(v.spec.atk_ped, 0.0, 0.45)
+            let use_blm = v.spec.bloom_ms > 0.1 || ped > 0.001
+            v.bow_env = if v.is_slur { std.num.min(1.0, v.bow_env + dt / tone_on_s) }
+                else if use_blm {
+                    let bs = if v.spec.bloom_ms > 0.1 {
+                        clamp_f32(v.spec.bloom_ms * 0.001 * asym_r / spd_m, 0.003, 0.220)
+                    } else { tone_on_s }
+                    let p_on = h2_smooth(age_next / 0.0016)
+                    let b_on = h2_smooth(age_next / bs)
+                    ped * p_on + (1.0 - ped) * b_on
+                } else {
+                    let t_lag: f32 = if v.spec.traj_skip_ms > 0.5 || v.spec.gate_ms > 0.1 { 0.0003 } else { 0.0015 }
+                    h2_smooth((age_next - t_lag) / tone_on_s)
+                }
+            v.noise_env = v.bow_env
+        } else if adv {
+            let ta_w = clamp_f32(v.spec.traj_amt, 0.0, 1.0)
+            let gate_s = clamp_f32((0.011 - 0.005 * v.vel) * am, 0.003, 0.045)
+            let tau_raw = std.num.max(0.0035, v.rise_s * 0.34 * asym_r / spd_m)
+            let tau = tau_raw * (1.0 - 0.80 * ta_w) + gate_s * (0.80 * ta_w)
+            let tau_k = std.num.min(0.0028, tau * 0.32)
+            v.bow_e1 += (1.0 - v.bow_e1) * (1.0 - fast_exp(-dt / tau_k))
+            v.bow_env += (v.bow_e1 - v.bow_env) * (1.0 - fast_exp(-dt / tau))
+            v.noise_env += (1.0 - v.noise_env) * (1.0 - fast_exp(-dt / std.num.max(0.0025, tau * 0.60)))
+            v.traj_age = if age_s < 0.20 * am { age_s / am } else { 0.20 + (age_s - 0.20 * am) }
+        }
+    } else if adv {
+        v.noise_env *= v.noise_lift_q
+        let sh_ms = v.spec.stac_hold_ms * v.short_u
+        if sh_ms > 0.5 && rel_s < sh_ms * 0.001 {
+            let rk = 0.22 + 0.78 * h2_smooth(rel_s / (sh_ms * 0.001))
+            for b in 0..ARS_TBANDS {
+                v.rel_fast[b] *= 1.0 - rk * (1.0 - v.rel_df_q[b])
+                v.rel_slow[b] *= 1.0 - rk * (1.0 - v.rel_ds_q[b])
+            }
+        } else {
+            for b in 0..ARS_TBANDS {
+                v.rel_fast[b] *= v.rel_df_q[b]
+                v.rel_slow[b] *= v.rel_ds_q[b]
+            }
+        }
+    }
+
+    // Continuous dynamic-layer bracket (l0, l1, lm).
+    let (l0, l1, lm) = ars_layer_mix(v.lay_vel, v.nl, pr)
+
+    // PCHIP bow-stroke trajectory (SMS 16x20 or AR5 12x16).
+    let tr_db: [f32; 16] = [0.0; 16]
+    let tr4_db: [f32; 20] = [0.0; 20]
+    let tr_env_db: f32 = 0.0
+    if !v.releasing {
+        if v.use_sms {
+            let h_ta = v.traj_age + clamp_f32(v.spec.h_skip_ms, 0.0, 45.0) * 0.001
+            h4_eval_traj_v4(v.traj4_lay.view_of(), l0, l1, lm, h_ta, mut tr4_db)
+            let ta_c = clamp_f32(v.spec.traj_amt, 0.0, 1.25)
+            let sl_k: f32 = if v.is_slur { 0.35 } else { 1.0 }
+            let ms: f32 = 0.0
+            for b in 0..6u64 { ms += tr4_db[b] }
+            let ma = ms / 6.0
+            if (ta_c * sl_k - 1.0).abs() > 0.01 {
+                for b in 0..H4_TBANDS { tr4_db[b] = tr4_db[b] * ta_c * sl_k }
+            }
+            tr_env_db = clamp_f32(ma * ta_c * sl_k, -22.0, 6.0)
+        } else {
+            let wl0 = if l0 == 0 { 1.0 - lm } else if l1 == 0 { lm } else { 0.0 }
+            let wl1 = if l0 == 1 { 1.0 - lm } else if l1 == 1 { lm } else { 0.0 }
+            let wl2 = if l0 == 2 { 1.0 - lm } else if l1 == 2 { lm } else { 0.0 }
+            tr_env_db = ars_eval_traj_pchip(v.traj_lay.view_of(), wl0, wl1, wl2, v.traj_age, v.spec.traj_amt, v.is_slur, mut tr_db)
+        }
+    }
+
+    // Subtle wolf & bloom coupling near B1+ resonance.
+    let wolf_db: f32 = 0.0
+    if v.spec.bloom_amt > 0.01 {
+        let wf = match v.spec.kind { .Cello => 178.0, .Viola => 410.0, .Violin => 515.0 }
+        let dw = (f0_inst.to_f32() - wf).abs() / (wf * 0.045)
+        if dw < 1.0 {
+            if adv { v.wolf_ph = wrap01(v.wolf_ph + 5.2 * dt) }
+            wolf_db = (1.0 - dw) * v.spec.bloom_amt * 1.4 * fast_sin01(v.wolf_ph)
+        }
+    }
+
+    // Global loudness (including slow bow-arm swell) & dynamic/touch tilt.
+    let sub_u = std.num.max(0.0, (0.38 - pr) / 0.38)
+    let swell_d = if v.releasing { 0.0 } else {
+        let sw_k = if v.use_sms { 0.38 * v.note_swell_db } else { 1.0 }
+        h5_soft_knee(v.life.swell * sw_k * v.spec.swell_db * d_amt, 1.8, 2.8)
+    }
+    let (hi_lv_db, hi_hf_d) = ars_v7_hi_tame(v.midi, v.spec.hi_tame_db, v.spec.hi_hf_db)
+    let loud_db = (pr - 0.65) * v.spec.loud_db + swell_d + hi_lv_db
+    let pr_g = if pr < 0.002 { 0.0 } else { ars_db_lin(loud_db) * std.num.min(1.0, pr * 20.0) }
+    v.pr_g_cur = pr_g
+    let trem_g: f32 = 1.0; let trem_n: f32 = 0.0
+    if v.spec.trem_amt > 0.005 && !v.releasing {
+        let ta = clamp_f32(v.spec.trem_amt, 0.0, 1.0)
+        if adv {
+            let thz = clamp_f32(v.spec.trem_hz, 5.0, 18.0) * (1.0 + 0.14 * v.life.vib_jit_ou)
+            v.trem_ph = wrap01(v.trem_ph + thz * dt)
+        }
+        let tw = fast_sin01(v.trem_ph).abs()
+        trem_g = 1.0 - ta * 0.62 * (1.0 - tw)
+        trem_n = ta * 3.5 * (1.0 - tw)
+    }
+    let bp_off = clamp_f32(v.spec.bow_pos, -1.0, 1.0)
+    let env_g = v.bow_env * (1.0 - v.slur_dip) * bc_g * trem_g * pr_g * v.out_g
+    let asym_t = if v.down_bow { -0.35 * v.spec.bow_asym } else { 0.35 * v.spec.bow_asym }
+    let sub_dark = 2.4 * sub_u * sub_u
+    let prod_p = if !v.spec.dry { v.spec.prod_pres_db } else { 0.0 }
+    let prod_a = if !v.spec.dry { v.spec.prod_air_db } else { 0.0 }
+    let pres_eff = v.spec.pres_db + prod_p + sp_w * v.spec.atk_pres_db + v.poly_pres + hi_hf_d * 0.55
+    let air_eff = v.spec.air_db + prod_a + sp_w * v.spec.atk_air_db + v.poly_air + hi_hf_d
+    let wrip_eff = std.num.max(0.0, v.spec.wood_ripple_db + sp_w * v.spec.atk_wrip_db)
+    let tilt = v.spec.tilt_db + sp_w * v.spec.atk_tilt_db + (pr - 0.62) * v.spec.dyn_bright_db + (v.bright - 0.5) * 9.0 + bp_off * 6.5 + v.rr_tilt + asym_t - sub_dark
+    let beta_bow = clamp_f32(0.115 - 0.045 * (v.bright - 0.5) - 0.030 * (pr - 0.62) - 0.065 * bp_off, 0.035, 0.24)
+    let comb_on = v.spec.comb_amt > 0.01 && (beta_bow - 0.115).abs() > 0.004
+    let nyq = std.num.min(0.44 * srf, 19400.0)
+    let ceil_band = std.num.min(900.0, 0.08 * nyq)
+    let plock = clamp_f32(v.spec.phase_lock, 0.0, 1.0)
+    let sw_amt = if apply_body { clamp_f32(v.spec.stereo_width, 0.0, 1.2) } else { 0.0 }
+    let tmix_base = clamp_f32(v.spec.tail_mix, 0.0, 0.70)
+    let tmix = tmix_base + v.short_u * (clamp_f32(v.spec.stac_tail_mix, 0.0, 0.75) - tmix_base)
+    let has_ph = apply_body && body_ph.len() == ARS_BODY_N
+    let has_bd = apply_body && body_db.len() == ARS_BODY_N
+    let has_fn = v.spec.body_sharp.abs() > 0.01 && tbl.fine_db.len() == ARS_BODY_N
+    let has_rip = wrip_eff > 0.01 || v.spec.static_rip_db.abs() > 0.01
+    let r_life = clamp_f32(v.spec.rel_life, 0.0, 1.5)
+    let r_bk = clamp_f32(v.spec.rel_beta_k, 0.0, 1.5)
+    let sl_u = h2_smooth(v.slur_x)
+    let has_st = sw_amt > 1.0e-4 && stereo_db.len() == ARS_STEREO_N
+    let aw_s = clamp_f32(v.spec.atk_w_ms, 8.0, 140.0) * 0.001
+    let atk_w = if v.releasing { 0.0 }
+        else if v.is_slur { clamp_f32(v.spec.slur_atk, 0.0, 1.0) * (1.0 - sl_u) }
+        else { 1.0 - h2_smooth((v.traj_age - 0.008) / aw_s) }
+    let rel_w = if v.releasing { h2_smooth(rel_s / 0.028) } else { 0.0 }
+    let sr_w = v.short_u * rel_w
+    v.stac_body_g = if v.releasing { sr_w * clamp_f32(v.spec.stac_body_mix, 0.0, 1.5) } else { 0.0 }
+    v.stac_air_w = if v.releasing { sr_w } else { 0.0 }
+    let st_ph = sr_w * clamp_f32(v.spec.stac_ph_k, 0.0, 3.0)
+    let ph_depth = clamp_f32(d_amt * 1.15 * v.spec.ph_mul + st_ph * 0.65, 0.0, 2.6) * (1.0 + 0.55 * sub_u + 0.70 * atk_w + 0.45 * v.slur_dip + st_ph)
+    let b_mul = std.num.max(0.0, v.spec.beta_mul * v.poly_beta)
+    let abeta_eff = v.spec.atk_beta * v.poly_abeta
+    let st_badd = sr_w * clamp_f32(v.spec.stac_beta_add, 0.0, 0.85)
+    let bw_on = b_mul > 1.0e-4 && d_amt > 1.0e-4
+    v.bw_on = bw_on
+    let f0f = f0_inst.to_f32()
+    let l2_f = std.f32.log2(std.num.max(20.0, f0f) / 60.0)
+    let pi_f: f32 = 3.14159265
+    let inv_tau: f32 = 0.15915494
+    let can_hr = v.spec.half_rate_ctrl && steps == QUANTUM && !is_t0 && age_s > 0.045
+        && (!v.releasing || rel_s > 0.035) && v.slur_x >= 0.999
+    let skip_h = can_hr && v.ctrl_skip
+    let h_inv = if can_hr && !v.ctrl_skip { inv_s * 0.5 } else { inv_s }
+    v.ctrl_skip = can_hr && !v.ctrl_skip
+    let iv = std.simd.f32x4.splat(h_inv)
+    let z4 = std.simd.f32x4.splat(0.0)
+    let odd_db = v.spec.odd_db
+    let o0 = l0 * ARS_MAX_H; let o1 = l1 * ARS_MAX_H
+    let bo0 = l0 * 16; let bo1 = l1 * 16
+    let l2_mid: f32 = match v.spec.kind { .Cello => 2.8744691, .Viola => 3.2730185, .Violin => 3.5849625 }
+    let has_mid = v.spec.mid_db.abs() > 0.01
+    let st_tr_w = if !v.releasing && !v.is_slur { clamp_f32(v.spec.stac_traj_w, 0.0, 1.5) } else { 0.0 }
+    let st_trd: [f32; 16] = [0.0; 16]
+    if !skip_h && st_tr_w > 0.001 { ars_stac_eval_traj_d(v.spec.kind, age_s, mut st_trd) }
+    let sfw_r = v.short_u * clamp_f32(std.num.max(v.spec.stac_fit_w, v.spec.stac_nrel_w), 0.0, 1.0)
+    let st_tilt = v.short_u * rel_w * clamp_f32(v.spec.stac_tilt_db, -6.0, 6.0)
+    let t_hsl = clamp_f32(v.spec.stac_tail_h, 0.0, 0.5)
+    let r_shim = clamp_f32(v.spec.rel_shimmer, 0.0, 1.5)
+    let zm = clamp_f32(v.spec.rip_zm, 0.0, 1.0)
+    let (j0a, j0b, j0c): (f32, f32, f32) = if !skip_h && has_rip && zm > 0.001 && amp_oct > 1.0e-4 { ars_wood_j0_trio(amp_oct) } else { (1.0, 1.0, 1.0) }
+    let fcap = clamp_f32(v.spec.fine_cap_db, 2.0, 16.0)
+    let fn_v = tbl.fine_db.view_of()
+    let lf_mod = ArsLifeMod {
+        note_drift_db: v.drift_db, note_shim_db: v.shim_db, drift_sc: d_amt,
+        eig_mul: v.spec.eig_mul, shim_mul: v.spec.shim_mul, press: pr,
+    }
+    let sh_cfg = ArsShimmerConfig {
+        has_fn, has_rip, kind: v.spec.kind, body_sharp: v.spec.body_sharp,
+        wood_rip_db: wrip_eff, static_rip_db: v.spec.static_rip_db,
+        rip_lo_hz: v.spec.rip_lo_hz, amp_oct, zm, cap_db: fcap, j0a, j0b, j0c,
+    }
+
+    // Update active SIMD harmonic quadrature targets + Fitz-Haken BWE (bc, bs) weights.
+    let has_srel = v.releasing && v.short_u > 0.01 && (v.spec.stac_lo_db.abs() > 0.01 || v.spec.stac_pres_db.abs() > 0.01 || v.spec.stac_d2_k > 0.01)
+    let last_act: u64 = if skip_h { v.act_quads } else { 0 }
+    let q_lim = if skip_h { 0u64 } else { v.n_quads }
+    for q in 0..q_lim {
+        let tca: [f32; 4] = [0.0; 4]; let tsa: [f32; 4] = [0.0; 4]; let swa: [f32; 4] = [0.0; 4]
+        let bca: [f32; 4] = [1.0; 4]; let bsa: [f32; 4] = [0.0; 4]
+        let q_live = false
+        for l in 0..4u64 {
+            let h = q * 4 + l
+            if h >= v.n_harm { continue }
+            let hf = (h + 1).to_f32()
+            let fh = hf * f0f
+            let lim = clamp_f32((nyq - fh) / ceil_band, 0.0, 1.0)
+            if lim <= 0.0 { continue }
+            let b0 = v.h_tb0[h].to_u64(); let b1 = v.h_tb1[h].to_u64(); let bu = v.h_tbu[h]
+            let a_pk: f32 = if v.releasing {
+                if v.prev_amp[h] < 1.0e-8 { continue }
+                let rf = v.rel_fast[b0] + bu * (v.rel_fast[b1] - v.rel_fast[b0])
+                let rs = v.rel_slow[b0] + bu * (v.rel_slow[b1] - v.rel_slow[b0])
+                let hsl = 0.14 + v.short_u * (t_hsl - 0.14)
+                let tm_h = tmix * clamp_f32(1.0 - (hf - 1.0) * hsl, 0.0, 1.0)
+                let re = (1.0 - tm_h) * rf + tm_h * rs
+                let sd = if has_srel || v.stac_w > 0.01 || st_tilt.abs() > 0.01 || (h == 0 && v.short_u > 0.01 && v.spec.stac_h1_db.abs() > 0.05) {
+                    let sv0 = v.stac_db[b0] + bu * (v.stac_db[b1] - v.stac_db[b0])
+                    let sv = if sfw_r > 0.001 {
+                        let sf0 = ars_stac_h_d(v.spec.kind, b0); let sf1 = ars_stac_h_d(v.spec.kind, b1)
+                        sv0 + sfw_r * (sf0 + bu * (sf1 - sf0) - sv0)
+                    } else { sv0 }
+                    let h1d = if h == 0 { v.spec.stac_h1_db * v.short_u } else { 0.0 }
+                    let std_t = if st_tilt.abs() > 0.01 { let l8 = l2_f + v.log2_k[h]; let lc = if l8 > 0.4150375 { l8 } else { 0.4150375 }; clamp_f32(st_tilt * (lc - 3.9068906), -9.0, 9.0) } else { 0.0 }
+                    let v7d = if has_srel { ars_v7_short_rel_db(fh, l2_f + v.log2_k[h], rel_s, v.short_u, rel_w, v.spec.stac_lo_db, v.spec.stac_pres_db, v.spec.stac_d2_k) } else { 0.0 }
+                    ars_db_lin((sv * v.stac_w * 0.45 + h1d) * rel_w + std_t + v7d)
+                } else { 1.0 }
+                let rl_g = if (r_life > 0.01 || r_shim > 0.01) && v.prev_amp[h] > 1.0e-7 {
+                    let l2 = l2_f + v.log2_k[h]
+                    let dr_d = if r_life > 0.01 {
+                        let hwr = clamp_f32((l2 - 2.7369656) * 0.33333334, 0.0, 1.25)
+                        let dr_now = ars_life_partial_db(v.life, h, l2, hwr, b0, b1, bu, lf_mod)
+                        (dr_now - v.rel_dr0[h]) * r_life
+                    } else { 0.0 }
+                    let sh_d = if r_shim > 0.01 {
+                        let sh_now = ars_eval_shimmer_db(
+                            fn_v, sh_cfg, h, fh, hf * v.f0_nom,
+                            l2, v.l2_nom + v.log2_k[h], v.fine_nom[h], v.rip_nom[h],
+                        )
+                        let bt_hz = 1.6 + 1.9 * (0.5 + 0.5 * v.ph_rand[h]) + 0.22 * std.num.min(hf, 12.0)
+                        let pol_b = 1.35 * rel_w * fast_sin01(wrap01(rel_s * bt_hz + 0.5 * v.ph_rand[h]))
+                        ((sh_now - v.rel_sh0[h]) * 0.75 + pol_b) * r_shim
+                    } else { 0.0 }
+                    ars_db_lin(clamp_f32(dr_d + sh_d, -8.0, 6.0))
+                } else { 1.0 }
+                v.prev_amp[h] * re * sd * rl_g * lim
+            } else {
+                let sdb = v.src_lay[o0 + h] + lm * (v.src_lay[o1 + h] - v.src_lay[o0 + h])
+                let l2 = l2_f + v.log2_k[h]
+                let bd = if has_bd { ars_sample_body_l2(body_db, l2) } else { 0.0 }
+                if sdb + bd < -105.0 { v.prev_amp[h] = 0.0; continue }
+                let fn_d = ars_eval_shimmer_db(
+                    fn_v, sh_cfg, h, fh, hf * v.f0_nom,
+                    l2, v.l2_nom + v.log2_k[h], v.fine_nom[h], v.rip_nom[h],
+                )
+                let rp_d: f32 = 0.0
+                let td0 = if v.use_sms {
+                    let i4 = v.h_t4i[h].to_u64(); let u4 = v.h_t4u[h]
+                    tr4_db[i4] + u4 * (tr4_db[i4 + 1] - tr4_db[i4])
+                } else {
+                    tr_db[b0] + bu * (tr_db[b1] - tr_db[b0])
+                }
+                let td = if st_tr_w > 0.001 {
+                    td0 + st_tr_w * (st_trd[b0] + bu * (st_trd[b1] - st_trd[b0]))
+                } else { td0 }
+                let ntb = (v.note_tb[b0] + bu * (v.note_tb[b1] - v.note_tb[b0]))
+                    + atk_w * (v.note_atk_tb[b0] + bu * (v.note_atk_tb[b1] - v.note_atk_tb[b0]))
+                let hw_f = clamp_f32((l2 - 2.7369656) * 0.33333334, 0.0, 1.25)
+                let dr = ars_life_partial_db(v.life, h, l2, hw_f, b0, b1, bu, lf_mod)
+                let eq_d = ars_voice_eq_db_l2(v.spec.kind, fh, l2, tilt, v.spec.warm_db, v.spec.nasal_db, pres_eff, air_eff)
+                let md_d = if has_mid {
+                    let l4 = if l2 > -0.5849625 { l2 } else { -0.5849625 }
+                    let mo = l4 - l2_mid; let m2 = mo * mo * 1.8
+                    if m2 < 12.0 { v.spec.mid_db * ars_exp2(-m2 * 1.44269504) } else { 0.0 }
+                } else { 0.0 }
+                let oe_d = if odd_db.abs() > 0.01 && h >= 1 && h < 14 {
+                    if (h & 1u64) == 0u64 { odd_db } else { -0.5 * odd_db }
+                } else { 0.0 }
+                let cm = if comb_on {
+                    let s_new = fast_sin01(wrap01(hf * beta_bow * 0.5)).abs() + 0.22
+                    let s_nom = fast_sin01(wrap01(hf * 0.115 * 0.5)).abs() + 0.22
+                    clamp_f32(8.6 * std.f32.log2(s_new / s_nom) * v.spec.comb_amt, -6.0, 4.0)
+                } else { 0.0 }
+                let blm = if !v.use_sms && h < 2 && age_s < 0.12 { -2.2 * v.spec.bloom_amt * (1.0 - age_s / 0.12) } else { 0.0 }
+                let wf_d = if h < 2 { wolf_db } else { 0.0 }
+                let amp0 = ars_db_lin(clamp_f32(sdb + bd + fn_d + rp_d + td + ntb + dr + eq_d + md_d + oe_d + cm + blm + wf_d, -130.0, 14.0))
+                    * ARS_SQRT2 * env_g * lim
+                let amp = if sl_u < 0.999 { v.slur_from[h] + sl_u * (amp0 - v.slur_from[h]) } else { amp0 }
+                v.prev_amp[h] = amp
+                v.rel_dr0[h] = dr
+                v.rel_sh0[h] = fn_d
+                amp
+            }
+            if a_pk < 1.0e-8 { continue }
+            q_live = true
+            if bw_on {
+                let (bi0, bi1, biu) = if v.use_sms {
+                    let k2 = v.h_b0[h].to_u64()
+                    (k2, k2 + 1, v.h_bu[h])
+                } else { (b0, b1, bu) }
+                let bs0 = v.beta_lay[bo0 + bi0] + lm * (v.beta_lay[bo1 + bi0] - v.beta_lay[bo0 + bi0])
+                let bs1 = v.beta_lay[bo0 + bi1] + lm * (v.beta_lay[bo1 + bi1] - v.beta_lay[bo0 + bi1])
+                let b_sus = bs0 + biu * (bs1 - bs0)
+                let ba0 = v.beta_atk_lay[bo0 + bi0] + lm * (v.beta_atk_lay[bo1 + bi0] - v.beta_atk_lay[bo0 + bi0])
+                let ba1 = v.beta_atk_lay[bo0 + bi1] + lm * (v.beta_atk_lay[bo1 + bi1] - v.beta_atk_lay[bo0 + bi1])
+                let b_atk = ba0 + biu * (ba1 - ba0)
+                let k_gate = clamp_f32((h.to_f32() + 0.3) / 6.0, 0.08, 1.0)
+                let b_raw = b_sus + atk_w * (b_atk - b_sus + abeta_eff * k_gate) + 0.06 * v.slur_dip * k_gate
+                let h_gate: f32 = if h == 0 { clamp_f32(v.spec.h1_beta_k + sp_w * v.spec.atk_h1_beta, 0.0, 1.0) }
+                    else if h == 1 { clamp_f32(v.spec.h2_beta_k + atk_w * v.spec.atk_h2_beta, 0.0, 1.0) }
+                    else { 1.0 }
+                let rel_b = 1.0 + rel_w * (r_bk - 1.0)
+                let sb_k = if h == 0 { 0.45 } else if h == 1 { 0.75 } else { 1.0 }
+                let beta = clamp_f32(b_raw * b_mul * h_gate * rel_b + st_badd * sb_k, 0.0, 0.90)
+                bca[l] = std.f32.sqrt(1.0 - beta)
+                bsa[l] = std.f32.sqrt(beta)
+            }
+            let dph = h4_phase_delta(v.life.h4, h, b0, bu, ph_depth)
+            let psi = if v.use_sms {
+                let bph = if has_ph && h >= H4_PH_N { ars_sample_body_l2(body_ph, l2_f + v.log2_k[h]) } else { 0.0 }
+                v.bow_pol_ph + v.base_ph[h] + bph + dph
+            } else {
+                let bph = if has_ph { ars_sample_body_l2(body_ph, l2_f + v.log2_k[h]) } else { 0.0 }
+                let hw = clamp_f32((hf - 1.0) / 8.0, 0.0, 1.0)
+                let disp = (1.0 - plock) * (0.35 + 0.65 * hw) * pi_f * v.ph_rand[h] + (1.0 - plock) * 0.08 * hf * v.log2_k[h]
+                v.bow_pol_ph + bph + disp + dph
+            }
+            let pu = psi * inv_tau
+            let sp = ars_sin01(pu)
+            let cp = ars_sin01(pu + 0.25)
+            tca[l] = a_pk * sp; tsa[l] = a_pk * cp
+            if has_st {
+                let sd = ars_sample_stereo_l2(stereo_db, l2_f + v.log2_k[h]) * sw_amt
+                let dir = clamp_f32((fh - 135.0) / 260.0, 0.0, 1.0) * (1.0 - 0.35 * clamp_f32((fh - 2200.0) / 6500.0, 0.0, 1.0))
+                let sgn_h: f32 = if (h & 1u64) == 0u64 { 1.0 } else { -1.0 }
+                let gr = clamp_f32(sd * 0.04, -0.22, 0.22)
+                let sv = clamp_f32(dir * (sw_amt * (0.42 * sgn_h + 0.12 * v.ph_rand[h]) + gr), -0.72, 0.72)
+                let nm = 1.0 / std.f32.sqrt(1.0 + sv * sv)
+                tca[l] *= nm; tsa[l] *= nm; swa[l] = sv
+            }
+        }
+        let bcv = std.simd.f32x4.from_array(bca)
+        let bsv = std.simd.f32x4.from_array(bsa)
+        let prev_e = if q_live { 1.0 } else {
+            let acq = v.ac[q]; let asq = v.as_[q]
+            std.simd.f32x4.reduce_add(acq * acq + asq * asq)
+        }
+        if q_live || prev_e > 1.0e-15 {
+            last_act = q + 1
+            v.dac[q] = (std.simd.f32x4.from_array(tca) - v.ac[q]) * iv
+            v.das[q] = (std.simd.f32x4.from_array(tsa) - v.as_[q]) * iv
+            if is_t0 {
+                v.bw_c[q] = bcv; v.bw_s[q] = bsv; v.dbw_c[q] = z4; v.dbw_s[q] = z4
+            } else {
+                v.dbw_c[q] = (bcv - v.bw_c[q]) * iv
+                v.dbw_s[q] = (bsv - v.bw_s[q]) * iv
+            }
+            v.sw[q] = std.simd.f32x4.from_array(swa)
+        } else {
+            v.ac[q] = z4; v.as_[q] = z4; v.dac[q] = z4; v.das[q] = z4
+            v.bw_c[q] = bcv; v.bw_s[q] = bsv; v.dbw_c[q] = z4; v.dbw_s[q] = z4
+            v.sw[q] = z4
+        }
+    }
+    v.act_quads = last_act
+
+    // 32-band rosin & wooden-box residual (atk -> sus -> rel, latched release, no NoteOff jump).
+    let ntgt: [f32; 32] = [0.0; 32]
+    let n_tr = if v.releasing {
+        v.rel_n_tr
+    } else {
+        let nt = ars_db_lin(clamp_f32(tr_env_db * clamp_f32(v.spec.n_tr_k, 0.0, 1.0), -16.0, 4.0))
+        v.last_n_tr = nt
+        nt
+    }
+    let rel_air_env = if v.releasing {
+        let rf_m = 0.5 * (v.rel_fast[0] + v.rel_fast[2])
+        let rs_m = 0.5 * (v.rel_slow[0] + v.rel_slow[2])
+        let rm_e = (1.0 - 0.35 * tmix) * rf_m + 0.35 * tmix * rs_m
+        let ra_p = clamp_f32(v.spec.rel_air, 0.25, 1.5)
+        let ra_m = clamp_f32(v.spec.rel_air_mix, 0.0, 1.2)
+        ra_m * std.f32.pow(std.num.max(rm_e, 1.0e-7), ra_p) * n_tr
+    } else { 0.0 }
+    let on_gate = if v.releasing {
+        std.num.max(v.noise_env * n_tr, rel_air_env)
+    } else if v.is_slur {
+        (0.45 + 0.55 * v.bow_env) * n_tr
+    } else {
+        h2_smooth(age_next / (clamp_f32(v.spec.n_gate_ms, 1.5, 45.0) * 0.001)) * (0.30 + 0.70 * v.noise_env) * n_tr
+    }
+    let n_env_u = on_gate * (1.0 - 0.45 * v.slur_dip) * pr_g * (0.75 + 0.50 * v.speed)
+    let n_env = n_env_u * v.out_g
+    if !skip_h && n_env_u > 2.0e-5 && v.out_g > 0.0 {
+        let st_air = if v.releasing { v.short_u * v.spec.stac_air_db * rel_w } else { 0.0 }
+        let r_off = v.spec.rosin_db + v.poly_rosin + bc_n_db + trem_n + st_air + bp_off.abs() * 1.4
+        let snaw = clamp_f32(v.spec.stac_natk_w, 0.0, 1.5)
+        let sub_air = v.spec.sub_air_db * sub_u
+        let no0 = l0 * 96; let no1 = l1 * 96
+        let sc_ex = std.num.max(atk_w, v.short_u * rel_w) * v.spec.stac_sub_db
+        let sc_db = clamp_f32(v.spec.sub_cut_db + sc_ex, -36.0, 0.0)
+        let sb_db = v.spec.sub_body_db
+        let (a0_lo, a0_hi): (f32, f32) = match v.spec.kind {
+            .Cello => (62.0, 290.0)
+            .Viola => (115.0, 420.0)
+            .Violin => (175.0, 560.0)
+        }
+        let sfr_f0 = clamp_f32(v.spec.sub_f0_r, 0.45, 0.92) * f0f
+        let l2_sfr = std.f32.log2(std.num.max(20.0, sfr_f0) / 60.0)
+        for b in 0..ARS_NBANDS {
+            let nad = if snaw > 0.001 { snaw * ars_stac_n_atk_d(v.spec.kind, b) } else { 0.0 }
+            let nrd = if sfw_r > 0.001 { sfw_r * ars_stac_n_rel_d(v.spec.kind, b) } else { 0.0 }
+            let a_d = v.n_lay[no0 + b] + lm * (v.n_lay[no1 + b] - v.n_lay[no0 + b]) + v.spec.atk_rosin_db + nad
+            let s_d = v.n_lay[no0 + 32 + b] + lm * (v.n_lay[no1 + 32 + b] - v.n_lay[no0 + 32 + b])
+            let r_d = v.n_lay[no0 + 64 + b] + lm * (v.n_lay[no1 + 64 + b] - v.n_lay[no0 + 64 + b]) + nrd
+            let nb = s_d + atk_w * (a_d - s_d)
+            let nd = nb + rel_w * (r_d - nb)
+            let fc = ARS_NB_HZ[b]
+            let l2_b = -0.1255309 + b.to_f32() * 0.27201136
+            let sub_w = if b < 5 { 0.0 } else if b < 8 { (b - 4).to_f32() * 0.25 } else { 1.0 }
+            let lf_cut = if sc_db < -0.05 && fc < sfr_f0 {
+                let slp: f32 = if sc_db < -20.0 { -30.0 } else { -18.0 }
+                clamp_f32(slp * (l2_sfr - l2_b), sc_db, 0.0)
+            } else { 0.0 }
+            let wb_d = if sb_db.abs() > 0.05 && fc >= a0_lo && fc <= a0_hi && fc < 0.85 * f0f {
+                sb_db
+            } else { 0.0 }
+            let rlp = (if rel_w > 0.001 && v.spec.rel_air_lp_db.abs() > 0.05 && fc > 2400.0 {
+                rel_w * v.spec.rel_air_lp_db * clamp_f32((fc - 2400.0) / 5600.0, 0.0, 1.0)
+            } else { 0.0 }) + (if st_tilt.abs() > 0.01 { let lc = if l2_b > 0.4150375 { l2_b } else { 0.4150375 }; clamp_f32(st_tilt * 0.65 * (lc - 3.9068906), -8.0, 8.0) } else { 0.0 })
+            let eq_n = ars_voice_eq_db_l2(v.spec.kind, fc, l2_b, tilt * 0.65, v.spec.warm_db * 0.5, v.spec.nasal_db * 0.5, pres_eff * 0.6, air_eff)
+            ntgt[b] = ars_db_lin(clamp_f32(nd + r_off + sub_air * sub_w + lf_cut + wb_d + rlp + eq_n, -130.0, -2.0)) * n_env
+        }
+    }
+    if !skip_h {
+        let n_steps = if can_hr { steps * 2 } else { steps }
+        ars_nb_aim(mut v.nbank, ntgt, n_steps)
+    }
+
+    // Per-group 8-band RMS-preserving 2-harmonic pitch-synchronous Helmholtz slip-pulse gating.
+    let ps_hold = 1.0 - rel_w
+    let pm = clamp_f32(v.spec.psync_mul, 0.0, 2.0)
+    let ps1_base = clamp_f32((v.ps1_lay[l0] + lm * (v.ps1_lay[l1] - v.ps1_lay[l0])) * pm, 0.0, 0.75)
+    let ps2_base = clamp_f32((v.ps2_lay[l0] + lm * (v.ps2_lay[l1] - v.ps2_lay[l0])) * pm, 0.0, 0.40)
+    for g in 0..8u64 {
+        let fc_g = ARS_NB_HZ[g * 4 + 1]
+        let no_fold = clamp_f32((fc_g / std.num.max(40.0, f0f) - 1.8) / 1.5, 0.0, 1.0)
+        let pw = v.n_ps_w[g] * ps_hold * no_fold
+        let g1 = ps1_base * pw; let g2 = ps2_base * pw
+        v.ps1_g[g] = g1; v.ps2_g[g] = g2; v.pn_g[g] = h5_psync_norm(g1, g2)
+    }
+}
+
+// Sample-rate stepping (`ars_bow_step`, `ars_bow_end_quantum`) lives in `bowed/step.blood`.

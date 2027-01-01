@@ -1,0 +1,629 @@
+/// Shared rate-aware, zero-allocation stereo plucked-string `Playable` (`PluckedEngine`):
+/// `Mandolin`, `ConcertHarp`, `FolkHarp`, `Psaltery`, `PsalterySpic`,
+/// and simultaneous dual-mic `JazzGuitar` (electric pickup + acoustic body mic).
+///
+/// Touch lanes follow the plucked-string contract: `Pressure` = palm mute, `Bright` = tilt
+/// (neutral 0.5), `Place` = vibrato depth, `Speed > 0.15` = alternating-pick tremolo (6-14 Hz)
+/// in mandolin course mode (`string_mode == 2`), `Bend` = `+-12 st`.
+/// Zero raw PCM; sub-block bit-identical; prefix `aru_` / `ARU_`.
+namespace sounds
+
+priv const ARU_PE_MAX_SLOTS: u64 = 16
+priv const ARU_PE_TREM_GATE: f32 = 0.15
+
+priv struct AruPeSlot {
+    active: bool = false, held: bool = false, sustained: bool = false
+    note: NoteRef = NoteRef { key: 0u8, channel: 0u8 }
+    base_hz: f32 = 440.0, vel: f32 = 0.75, stamp: u64 = 0
+    cur_a: u64 = 0, up_stroke: bool = false
+    wait_b: u32 = 0u32, pend_hz: f32 = 440.0, pend_vel: f32 = 0.0, pend_seed: u64 = 1, pend_rr: u64 = 0
+    trem_wait: u32 = 0u32
+    bend: RdRamp = RdRamp {}, palm: RdRamp = RdRamp {}
+    bright: RdRamp = RdRamp {}, place: RdRamp = RdRamp {}, speed: RdRamp = RdRamp {}
+}
+
+/// Rate-aware, zero-allocation stereo plucked-string [[Playable]].
+pub struct PluckedEngine {
+    priv spec: PluckedSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1
+    priv clock: u64 = 0
+    priv rr_cnt: u64 = 0
+    priv sustain: bool = false
+    priv hand_pos: f32 = 3.0
+    priv last_on_frame: u64 = 0
+    priv has_prev: bool = false
+    priv dual_mic: bool = false
+    priv n_slots: u64 = 16
+    priv has_course: bool = false
+    priv undamped_tail_s: f32 = 0.0
+    priv hv: HvBank = HvBank {}
+    priv bank: AruPlkBank = AruPlkBank {}
+    priv slots: Vec<AruPeSlot> = []
+    /// Primary voices: 2 overlap voices per slot (`slot * 2 + cur_a`) for click-free restrikes.
+    priv voices: Vec<AruPlkVoice> = []
+    /// Optional 2nd-string unison course voices (1 per slot, allocated only when `course_mix > 0.001`).
+    priv c_voices: Vec<AruPlkVoice> = []
+    /// Last emitted stereo sample per 2nd-course voice and 4 ms steal-residual latch.
+    priv c_last_l: Vec<f32> = []
+    priv c_last_r: Vec<f32> = []
+    priv c_steal_l: f32 = 0.0
+    priv c_steal_r: f32 = 0.0
+    priv c_steal_dec: f32 = 0.96
+    priv last_fret: i32 = 0
+    priv last_str: u64 = 0
+    priv symp: AruPlkSymp = AruPlkSymp {}
+    priv top: AruPlkTopModes = AruPlkTopModes {}
+    priv fret_n: AruPlkFretNoise = AruPlkFretNoise {}
+    priv brush: AruPlkBrush = AruPlkBrush {}
+    priv pbrush: AruPlkBrush = AruPlkBrush {}
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv tone: Chain
+    priv room: Chain
+}
+
+/// Creates a new [[PluckedEngine]] using the embedded table for `spec.model`.
+pub fn PluckedEngine.new(spec: PluckedSpec) -> PluckedEngine {
+    let bank = aru_plk_load_bank(spec.model)
+    aru_plk_with_bank(spec, move bank)
+}
+
+/// Creates a new [[PluckedEngine]] from a pre-decoded [[AruPlkBank]] (avoids re-decoding during sweeps).
+priv fn aru_plk_with_bank(spec: PluckedSpec, move bank: AruPlkBank) -> PluckedEngine {
+    let ts = ChainSpec.new()
+    let need_eq = spec.eq_hp_hz > 21.0 || spec.eq_lp_hz < 19500.0
+        || spec.eq_lo_db.abs() > 0.02 || spec.eq_mid_db.abs() > 0.02
+        || spec.eq_mid2_db.abs() > 0.02 || spec.eq_hi_db.abs() > 0.02
+    if need_eq {
+        ts.then(.Eq(EqSpec {
+            hp_hz: spec.eq_hp_hz, low_hz: spec.eq_lo_hz, low_db: spec.eq_lo_db,
+            mid1_hz: spec.eq_mid_hz, mid1_q: spec.eq_mid_q, mid1_db: spec.eq_mid_db,
+            mid2_hz: spec.eq_mid2_hz, mid2_q: spec.eq_mid2_q, mid2_db: spec.eq_mid2_db,
+            high_hz: spec.eq_hi_hz, high_db: spec.eq_hi_db, lp_hz: spec.eq_lp_hz,
+        }))
+    }
+    if !spec.dry && spec.prod_warmth > 0.01 {
+        ts.then(.Comp(CompSpec { thresh_db: -11.0, ratio: 1.55, attack_ms: 20.0, release_ms: 170.0, knee_db: 6.0, hp_hz: 70.0 }))
+    }
+    let rs = ChainSpec.new()
+    if !spec.dry && spec.room_mix > 0.001 {
+        rs.blend(.Room(RoomSpec {
+            t60_s: clamp_f32(spec.room_t60, 0.25, 3.0), size: 0.56,
+            predelay_ms: 8.0, damp: 0.46, hp_hz: 90.0,
+        }), clamp_f32(spec.room_mix, 0.0, 0.6), .DryUnity)
+    }
+    let dm = spec.model is .JazzGuitar && !bank.takes.is_empty() && bank.takes[0].dual_mic
+    if !dm && spec.mono_lo_hz > 20.0 { aru_plk_clamp_lo_stereo(mut bank, spec.mono_lo_hz, 0.55, spec.mono_lo_ild_db) }
+    if spec.hit_max_t60_s > 0.01 { aru_plk_clamp_hit_t60(mut bank, spec.hit_max_t60_s) }
+    let ut: f32 = if spec.undamped {
+        let r_eff = spec.ring * std.num.max(1.0, spec.open_ring)
+        let st = aru_plk_max_tail_s(bank, r_eff, spec.tail_t60_s, spec.tail_f_exp, spec.tail_wide_slope)
+        let sy: f32 = if spec.sympathy > 0.0001 {
+            let base_sy: f32 = if aru_pe_symp_kind(spec.model) == 0u8 { 4.8 } else { 3.8 }
+            base_sy * clamp_f32(spec.symp_t60_sc, 0.2, 3.0)
+        } else { 0.0 }
+        std.num.max(st, sy)
+    } else { 0.0 }
+    let ns: u64 = if spec.string_mode == 1u8 { 6 } else if spec.string_mode == 2u8 { 8 } else { ARU_PE_MAX_SLOTS }
+    let hc = spec.course_mix > 0.001
+    PluckedEngine {
+        spec: spec.clone(), dual_mic: dm, n_slots: ns, has_course: hc, undamped_tail_s: ut, bank,
+        tone: Chain.from_spec(ts), room: Chain.from_spec(rs),
+    }
+}
+
+/// Sets global tuning ratio (zero-alloc when called after `prepare`).
+@budget(max_heap_allocs: 0)
+pub fn PluckedEngine.set_pitch(mut p: PluckedEngine, ratio: f64) {
+    if !std.f64.is_finite(ratio) { return }
+    let next = clamp_f64(ratio, 0.5, 2.0)
+    let chg = next != p.pitch
+    p.pitch = next
+    if chg && !p.slots.is_empty() && p.spec.sympathy > 0.0001 {
+        let sk = aru_pe_symp_kind(p.spec.model)
+        aru_ps_prepare(mut p.symp, p.rate, sk, p.pitch, p.spec.symp_t60_sc.to_f64(), p.spec.stereo_width)
+    }
+}
+
+@inline
+priv fn aru_pe_symp_kind(m: PluckedModel) -> u8 {
+    match m {
+        .ConcertHarp | .FolkHarp => 0u8
+        .Psaltery | .PsalterySpic => 1u8
+        .Mandolin => 2u8
+        .JazzGuitar => 3u8
+    }
+}
+
+@inline
+priv fn aru_pe_is_open(m: PluckedModel, key: u8) -> bool {
+    let k = key.to_i32()
+    match m {
+        .Mandolin => k == 55 || k == 62 || k == 69 || k == 76
+        .JazzGuitar => k == 40 || k == 45 || k == 50 || k == 55 || k == 59 || k == 64
+        _ => true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_pe_pick_slot(p: PluckedEngine, note: NoteRef, is_chord: bool) -> u64 {
+    if p.spec.string_mode == 1u8 {
+        // 6 persistent guitar strings (E2=40, A2=45, D3=50, G3=55, B3=59, E4=64).
+        let k = note.key.to_i32()
+        if note.channel >= 1u8 && note.channel <= 6u8 {
+            return (note.channel - 1u8).to_u64()
+        }
+        if k < 40 { return 0 }
+        let best: u64 = 5; let bc: f32 = 1.0e9
+        for s in 0..6 {
+            let fr = k - ARU_PS_GTR_OPEN[s].to_i32()
+            if fr < 0 || fr > 22 { continue }
+            let ff = fr.to_f32()
+            let c0 = if fr == 0 { 0.4 } else { (ff - p.hand_pos).abs() + 0.14 * ff }
+            let busy = p.slots[s].active && p.slots[s].held
+            let c = if is_chord && busy { c0 + 18.0 } else { c0 }
+            if c < bc { bc = c; best = s }
+        }
+        return best
+    }
+    // Reuse same-key slot first, then idle slot, then oldest released, then oldest active.
+    for i in 0..p.n_slots {
+        if p.slots[i].active && p.slots[i].note.key == note.key && p.slots[i].note.channel == note.channel {
+            return i
+        }
+    }
+    for i in 0..p.n_slots {
+        if !p.slots[i].active { return i }
+    }
+    let best: u64 = 0; let bs: u64 = std.u64.MAX; let found_rel = false
+    for i in 0..p.n_slots {
+        if !p.slots[i].held && !p.slots[i].sustained && p.slots[i].stamp < bs {
+            bs = p.slots[i].stamp; best = i; found_rel = true
+        }
+    }
+    if found_rel { return best }
+    for i in 0..p.n_slots { if p.slots[i].stamp < bs { bs = p.slots[i].stamp; best = i } }
+    best
+}
+
+@derive(Copy)
+priv struct AruPePick {
+    up: bool
+    is_trem: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_pe_fire(mut p: PluckedEngine, si: u64, hz: f32, vel: f32, pick: AruPePick) {
+    let sp = p.spec
+    let prev_vi = si * 2 + p.slots[si].cur_a
+    if p.voices[prev_vi].live {
+        aru_pv_stop(mut p.voices[prev_vi], p.hv, if pick.is_trem { 0.072 } else { 0.065 })
+    }
+    let next_a = 1 - p.slots[si].cur_a
+    p.slots[si].cur_a = next_a
+    let vi = si * 2 + next_a
+    let nseed = splitmix64_next(mut p.seed)
+    let rr = if sp.rr_cycle {
+        let r = p.rr_cnt; p.rr_cnt = r.wrapping_add(1u64); r
+    } else { nseed }
+    let key = p.slots[si].note.key
+    let is_op = aru_pe_is_open(sp.model, key)
+    let aim = if is_op || sp.aim_cents <= 0.01 { 0.0 } else { sp.aim_cents * rng_bipolar(mut p.seed) }
+    let d_hz_c = if p.has_course && sp.detune_hz > 0.001 { 1200.0 * std.f32.log2(1.0 + clamp_f32(sp.detune_hz, 0.0, 8.0) / std.num.max(80.0, hz)) } else { 0.0 }
+    let det_c = if p.has_course { 0.5 * clamp_f32(sp.detune_cents + d_hz_c, 0.0, 18.0) * (if pick.up { 1.0 } else { -1.0 }) } else { 0.0 }
+    let hz_a = hz * fast_exp2((aim - det_c) / 1200.0)
+    let sw = if p.dual_mic { 1.0 } else { sp.stereo_width }
+    let p_tilt: f32 = if sp.pitch_tilt_db.abs() > 0.001 { sp.pitch_tilt_db * clamp_f32((key.to_f32() - 67.0) / 12.0, -2.5, 2.5) } else { 0.0 }
+    let up_tilt: f32 = (if pick.is_trem && pick.up { 0.45 } else { 0.0 }) + p_tilt
+    let st = AruPlkStroke {
+        midi: key, hz: hz_a, vel, seed: nseed, rr_pick: rr,
+        level_db: sp.level_db, dyn_db: sp.dyn_db,
+        thump_db: sp.thump_db, noise_db: sp.noise_db, snap: sp.snap,
+        tilt: sp.tilt_db + up_tilt, ring: sp.ring, loose: sp.loose,
+        body_comp: sp.body_comp, body_clamp_db: sp.body_clamp_db,
+        bracket_interp: sp.bracket_interp, fixed_hit: sp.fixed_hit,
+        open_ring: sp.open_ring, target_open: is_op,
+        atk_ms: if pick.is_trem { sp.atk_ms + 0.8 } else { sp.atk_ms },
+        atk_hi_ms: sp.atk_hi_ms, atk_xover_hz: sp.atk_xover_hz, vel_atk_ms: sp.vel_atk_ms,
+        hit_atk_ms: sp.hit_atk_ms, vel_tilt_db: sp.vel_tilt_db, vel_res_db: sp.vel_res_db,
+        vel_pair_amt: sp.vel_pair_amt, vel_pair_sigma: sp.vel_pair_sigma,
+        bal_interp: sp.bal_interp, bal_clamp_db: sp.bal_clamp_db,
+        pos_pan: sp.pos_pan, pos_pan_span_db: sp.pos_pan_span_db, pos_itd_ms: sp.pos_itd_ms,
+        br_ceil_hz: sp.br_ceil_hz,
+        pol2_amt: sp.pol2_amt, pol2_hz: sp.pol2_hz, pol2_onset_s: sp.pol2_onset_s,
+        live_amt: sp.live_amt, stereo_w: sw, hit_tail: sp.hit_tail,
+        vib_cents: if is_op { 0.0 } else { sp.vib_cents },
+        vib_hz: sp.vib_hz, vib_delay_s: sp.vib_delay_ms * 0.001,
+        pitch_ring_exp: sp.pitch_ring_exp,
+        vel_pair_hit: sp.vel_pair_hit, vel_h_damp_db: sp.vel_h_damp_db, vel_h_decay: sp.vel_h_decay,
+        hit_tilt_db: sp.hit_tilt_db, max_ipd_turns: sp.max_ipd_turns,
+        h2_db: sp.h2_db, h_hi_db: sp.h_hi_db, h_hi_decay: sp.h_hi_decay,
+        dual_bal_interp: sp.dual_bal_interp, br_miss_db: sp.br_miss_db, vel_res_max_db: sp.vel_res_max_db,
+        tail_t60_s: sp.tail_t60_s, tail_f_exp: sp.tail_f_exp, tail_wide_slope: sp.tail_wide_slope,
+        vel_pair_max_db: sp.vel_pair_max_db, vel_pair_late_max_db: sp.vel_pair_late_max_db, vel_pair_min_db: sp.vel_pair_min_db,
+        pp_dark_db: sp.pp_dark_db, h3_db: sp.h3_db, pp_tail_db_s: sp.pp_tail_db_s,
+    }
+    aru_pv_strike(mut p.voices[vi], p.hv, p.bank, st)
+    if sp.body_tap > 0.0005 {
+        let bt_sc = if sp.body_tap_hi.abs() > 0.001 { clamp_f32(1.0 + sp.body_tap_hi * ((key.to_f32() - 64.0) / 14.0), 0.15, 4.0) } else { 1.0 }
+        let ta = sp.body_tap * bt_sc * (0.03 + 0.14 * vel * vel) * (if pick.is_trem { 0.55 } else { 1.0 }) * (0.85 + 0.30 * rng_u01(mut p.seed))
+        aru_top_kick(mut p.top, ta)
+    }
+    if sp.pick_brush > 0.001 {
+        let pa = sp.pick_brush * (0.006 + 0.024 * vel * vel) * (0.85 + 0.30 * rng_u01(mut p.seed))
+        aru_brush_trig(mut p.pbrush, pa)
+    }
+    if p.has_course {
+        let j = 0.72 + 0.56 * rng_u01(mut p.seed)
+        let wf = std.num.max(1u64, p.rate.frames(clamp_f32(sp.stagger_ms, 0.0, 12.0).to_f64() * 0.001 * j.to_f64())).to_u32()
+        p.slots[si].wait_b = wf
+        p.slots[si].pend_hz = hz * fast_exp2((aim + det_c) / 1200.0)
+        p.slots[si].pend_vel = clamp_f32(vel * (0.90 + 0.14 * rng_u01(mut p.seed)), 0.02, 1.0)
+        p.slots[si].pend_seed = splitmix64_next(mut p.seed)
+        p.slots[si].pend_rr = if sp.course_sync { rr } else { rr.wrapping_add(1u64) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_pe_note_on(mut p: PluckedEngine, note: NoteRef, vel: f32, frame: u64) {
+    if p.slots.is_empty() { return }
+    let v = clamp_f32(if std.f32.is_finite(vel) { vel } else { 0.0 }, 0.0, 1.0)
+    if !(v > 0.0) { aru_pe_note_off(mut p, note); return }
+    let dt = if p.has_prev && frame >= p.last_on_frame { (frame - p.last_on_frame).to_f64() * p.rate.dt() } else { 1.0 }
+    let is_chord = p.has_prev && dt < 0.045
+    p.last_on_frame = frame; p.has_prev = true
+    let si = aru_pe_pick_slot(p, note, is_chord)
+    if p.spec.string_mode == 1u8 {
+        let fr = note.key.to_i32() - ARU_PS_GTR_OPEN[si].to_i32()
+        if p.spec.fret_noise > 0.001 && !is_chord && dt < 0.75 && fr > 0 && p.last_fret > 0 && si <= 3 {
+            let df = (fr - p.last_fret).abs()
+            if (si == p.last_str && df >= 2) || (si != p.last_str && df >= 3) {
+                let su = clamp_f32(df.to_f32() / 6.0, 0.25, 1.0)
+                let sa = p.spec.fret_noise * 0.018 * su * (0.5 + 0.5 * v)
+                aru_fret_trig(mut p.fret_n, p.rate, sa, note.key, true)
+            }
+        }
+        if fr > 0 {
+            p.hand_pos = clamp_f32(0.6 * p.hand_pos + 0.4 * fr.to_f32(), 1.0, 15.0)
+            p.last_fret = fr; p.last_str = si
+        }
+    }
+    p.clock = p.clock.wrapping_add(1u64)
+    let hz = (440.0 * std.f64.pow(2.0, (note.key.to_f64() - 69.0) / 12.0) * p.pitch).to_f32()
+    p.slots[si].active = true; p.slots[si].held = true; p.slots[si].sustained = false
+    p.slots[si].note = note; p.slots[si].base_hz = hz; p.slots[si].vel = v
+    p.slots[si].stamp = p.clock; p.slots[si].up_stroke = false; p.slots[si].trem_wait = 0u32
+    rd_ramp_set(mut p.slots[si].bend, 0.0); rd_ramp_set(mut p.slots[si].palm, 0.0)
+    rd_ramp_set(mut p.slots[si].bright, 0.5); rd_ramp_set(mut p.slots[si].place, 0.0)
+    rd_ramp_set(mut p.slots[si].speed, 0.0)
+    aru_pe_fire(mut p, si, hz, v, AruPePick { up: false, is_trem: false })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aru_pe_note_off(mut p: PluckedEngine, note: NoteRef) {
+    let t60 = 0.001 * clamp_f32(p.spec.release_ms, 25.0, 4000.0)
+    for si in 0..p.n_slots {
+        if !p.slots[si].active || !p.slots[si].held { continue }
+        if p.slots[si].note.key != note.key || p.slots[si].note.channel != note.channel { continue }
+        p.slots[si].held = false; p.slots[si].trem_wait = 0u32
+        if p.spec.undamped {
+            // Free-ringing harp/zither string: keep ringing until Pressure, restrike, or AllNotesOff.
+        } else if p.sustain {
+            p.slots[si].sustained = true
+        } else {
+            let vi = si * 2 + p.slots[si].cur_a
+            let en = p.voices[vi].energy_est
+            aru_pv_stop(mut p.voices[si * 2], p.hv, t60)
+            aru_pv_stop(mut p.voices[si * 2 + 1], p.hv, t60)
+            if p.has_course { p.slots[si].wait_b = 0u32; aru_pv_stop(mut p.c_voices[si], p.hv, t60) }
+            if en > 0.006 && !aru_pe_is_open(p.spec.model, note.key) {
+                if p.spec.rel_brush > 0.001 {
+                    aru_brush_trig(mut p.brush, clamp_f32(en * 0.16 * p.spec.rel_brush, 0.0, 0.018))
+                }
+                if p.spec.fret_noise > 0.001 {
+                    aru_fret_trig(mut p.fret_n, p.rate, clamp_f32(en * 0.28 * p.spec.fret_noise, 0.0, 0.032), note.key, false)
+                }
+            }
+        }
+        break
+    }
+}
+
+impl Playable for PluckedEngine {
+    fn supports(_p: Self, _rate: SampleRate) -> bool { true }
+
+    fn prepare(mut p: Self, spec: StreamSpec) {
+        p.rate = spec.rate
+        hv_prepare(mut p.hv, p.rate)
+        p.slots.clear(); p.voices.clear(); p.c_voices.clear()
+        p.c_last_l.clear(); p.c_last_r.clear()
+        p.c_steal_dec = spec.rate.radius(0.004)
+        for _ in 0..p.n_slots {
+            p.slots.push(AruPeSlot {})
+            let v0 = AruPlkVoice {}; aru_pv_prepare(mut v0); p.voices.push(v0)
+            let v1 = AruPlkVoice {}; aru_pv_prepare(mut v1); p.voices.push(v1)
+            if p.has_course {
+                let vc = AruPlkVoice {}; aru_pv_prepare(mut vc); p.c_voices.push(vc)
+                p.c_last_l.push(0.0); p.c_last_r.push(0.0)
+            }
+        }
+        if p.spec.sympathy > 0.0001 {
+            aru_ps_prepare(mut p.symp, p.rate, aru_pe_symp_kind(p.spec.model), p.pitch, p.spec.symp_t60_sc.to_f64(), p.spec.stereo_width)
+        }
+        aru_top_prepare(mut p.top, p.rate, p.spec.body_tap_hz_sc, p.spec.body_tap, p.spec.body_feed)
+        aru_fret_prepare(mut p.fret_n, p.rate)
+        aru_brush_prepare(mut p.brush, p.rate, 2400.0, 1.3, 0.038)
+        aru_brush_prepare(mut p.pbrush, p.rate, 3800.0, 1.1, 0.010)
+        p.dc_l.prepare(p.rate, 12.0); p.dc_r.prepare(p.rate, 12.0)
+        p.tone.prepare(spec); p.room.prepare(spec)
+        p.reset(spec.seed)
+    }
+
+    fn reset(mut p: Self, seed: u64) {
+        p.seed = if seed == 0 { 1u64 } else { seed }
+        p.clock = 0; p.rr_cnt = seed; p.sustain = false; p.hand_pos = 3.0
+        p.last_on_frame = 0; p.has_prev = false; p.last_fret = 0; p.last_str = 0
+        for i in 0..p.slots.len() { p.slots[i] = AruPeSlot {} }
+        for i in 0..p.voices.len() { aru_pv_reset(mut p.voices[i]) }
+        for i in 0..p.c_voices.len() { aru_pv_reset(mut p.c_voices[i]); p.c_last_l[i] = 0.0; p.c_last_r[i] = 0.0 }
+        p.c_steal_l = 0.0; p.c_steal_r = 0.0
+        aru_ps_reset(mut p.symp); aru_top_reset(mut p.top, p.seed); aru_fret_reset(mut p.fret_n, p.seed)
+        p.brush.env = 0.0; p.brush.seed = p.seed ^ 0x1234_5678u64; p.brush.bp.reset()
+        p.pbrush.env = 0.0; p.pbrush.seed = p.seed ^ 0x8765_4321u64; p.pbrush.bp.reset()
+        p.dc_l.reset(); p.dc_r.reset()
+        p.tone.reset(p.seed); p.room.reset(p.seed)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut p: Self, g: Gesture, frame: u64) {
+        let sr = p.rate.hz_f32()
+        match g {
+            .NoteOn { note, vel } => aru_pe_note_on(mut p, note, vel.raw(), frame)
+            .NoteOff { note, .. } => aru_pe_note_off(mut p, note)
+            .Touch { note, axis, to, over_ms } => {
+                let val = clamp_f32(to.raw(), 0.0, 1.0)
+                for si in 0..p.n_slots {
+                    if !p.slots[si].active { continue }
+                    if note is .Some(nr) {
+                        if p.slots[si].note.key != nr.key || p.slots[si].note.channel != nr.channel { continue }
+                    }
+                    match axis {
+                        .Pressure => rd_ramp_aim(mut p.slots[si].palm, val, over_ms, sr)
+                        .Bright => rd_ramp_aim(mut p.slots[si].bright, val, over_ms, sr)
+                        .Place => rd_ramp_aim(mut p.slots[si].place, val, over_ms, sr)
+                        .Speed => rd_ramp_aim(mut p.slots[si].speed, val, over_ms, sr)
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                let val = clamp_f32(if std.f32.is_finite(semitones) { semitones } else { 0.0 }, -12.0, 12.0)
+                for si in 0..p.n_slots {
+                    if !p.slots[si].active { continue }
+                    if note is .Some(nr) {
+                        if p.slots[si].note.key != nr.key || p.slots[si].note.channel != nr.channel { continue }
+                    }
+                    rd_ramp_aim(mut p.slots[si].bend, val, over_ms, sr)
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    p.sustain = down
+                    if !down {
+                        let t60 = 0.001 * clamp_f32(p.spec.release_ms, 25.0, 4000.0)
+                        for si in 0..p.n_slots {
+                            if p.slots[si].sustained && !p.slots[si].held {
+                                p.slots[si].sustained = false
+                                aru_pv_stop(mut p.voices[si * 2], p.hv, t60)
+                                aru_pv_stop(mut p.voices[si * 2 + 1], p.hv, t60)
+                                if p.has_course { aru_pv_stop(mut p.c_voices[si], p.hv, t60) }
+                            }
+                        }
+                    }
+                }
+            }
+            .AllNotesOff => {
+                p.sustain = false
+                for si in 0..p.n_slots {
+                    p.slots[si].held = false; p.slots[si].sustained = false
+                    p.slots[si].wait_b = 0u32; p.slots[si].trem_wait = 0u32
+                    aru_pv_stop(mut p.voices[si * 2], p.hv, 0.04)
+                    aru_pv_stop(mut p.voices[si * 2 + 1], p.hv, 0.04)
+                    if p.has_course { aru_pv_stop(mut p.c_voices[si], p.hv, 0.04) }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut p: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 {
+            aru_ps_flush(mut p.symp); aru_top_flush(mut p.top); aru_fret_flush(mut p.fret_n)
+            p.brush.bp.flush(); p.pbrush.bp.flush()
+            p.dc_l.flush(); p.dc_r.flush()
+            if !(p.c_steal_l.abs() > 1.0e-18) { p.c_steal_l = 0.0 }
+            if !(p.c_steal_r.abs() > 1.0e-18) { p.c_steal_r = 0.0 }
+        }
+        let sp = p.spec
+        let cm = clamp_f32(sp.course_mix, 0.0, 1.0)
+        let ca = if p.has_course { 1.0 / std.f32.sqrt(1.0 + cm * cm) } else { 1.0 }
+        let cb = cm * ca
+        let cp = clamp_f32(sp.course_pan, 0.0, 0.6)
+        let mb = clamp_f32(sp.mic_blend, 0.0, 1.0)
+        let me = 1.0 - mb; let ma = mb
+        let m_norm = 1.0 / std.f32.sqrt(std.num.max(0.05, me * me + ma * ma))
+        let ms = clamp_f32(sp.mic_spread, 0.0, 0.8)
+        let force_mono = !p.dual_mic && sp.stereo_width <= 0.001 && cp <= 0.001
+        let sr_f = p.rate.hz_f32()
+
+        for i in ctx.lo..hi {
+            let sl: f32 = 0.0; let sr: f32 = 0.0; let any_open = p.sustain
+            for si in 0..p.n_slots {
+                if !p.slots[si].active { continue }
+                if p.slots[si].held || p.slots[si].sustained || sp.undamped { any_open = true }
+                let bd = rd_ramp_step(mut p.slots[si].bend)
+                let pm = rd_ramp_step(mut p.slots[si].palm)
+                let br = 2.0 * rd_ramp_step(mut p.slots[si].bright) - 1.0
+                let pl = rd_ramp_step(mut p.slots[si].place)
+                let spd = rd_ramp_step(mut p.slots[si].speed)
+
+                // Mandolin alternating-pick tremolo when Speed > 0.15 and held.
+                if sp.string_mode == 2u8 && p.slots[si].held && spd > ARU_PE_TREM_GATE {
+                    if p.slots[si].trem_wait == 0u32 {
+                        let u = (spd - ARU_PE_TREM_GATE) / (1.0 - ARU_PE_TREM_GATE)
+                        let thz = 6.0 + 8.0 * u
+                        let j = 0.90 + 0.20 * rng_u01(mut p.seed)
+                        p.slots[si].trem_wait = std.num.max(64u32, (sr_f / thz * j).to_u32())
+                    } else {
+                        p.slots[si].trem_wait -= 1u32
+                        if p.slots[si].trem_wait == 0u32 {
+                            let up = !p.slots[si].up_stroke
+                            p.slots[si].up_stroke = up
+                            let tv = clamp_f32(p.slots[si].vel * (if up { 0.80 } else { 0.96 }) * (0.92 + 0.16 * rng_u01(mut p.seed)), 0.05, 1.0)
+                            let bhz = p.slots[si].base_hz
+                            aru_pe_fire(mut p, si, bhz, tv, AruPePick { up, is_trem: true })
+                        }
+                    }
+                }
+                // Delayed 2nd-string unison course strike.
+                if p.has_course && p.slots[si].wait_b > 0u32 {
+                    p.slots[si].wait_b -= 1u32
+                    if p.slots[si].wait_b == 0u32 {
+                        let key = p.slots[si].note.key
+                        let is_op = aru_pe_is_open(sp.model, key)
+                        let st = AruPlkStroke {
+                            midi: key, hz: p.slots[si].pend_hz, vel: p.slots[si].pend_vel,
+                            seed: p.slots[si].pend_seed, rr_pick: p.slots[si].pend_rr,
+                            level_db: sp.level_db, dyn_db: sp.dyn_db,
+                            thump_db: sp.thump_db - 4.0, noise_db: sp.noise_db - 3.0, snap: sp.snap * 0.8,
+                            tilt: sp.tilt_db + (if sp.pitch_tilt_db.abs() > 0.001 { sp.pitch_tilt_db * clamp_f32((key.to_f32() - 67.0) / 12.0, -2.5, 2.5) } else { 0.0 }),
+                            ring: sp.ring, loose: sp.loose,
+                            body_comp: sp.body_comp, body_clamp_db: sp.body_clamp_db,
+                            bracket_interp: sp.bracket_interp, fixed_hit: sp.fixed_hit,
+                            open_ring: sp.open_ring, target_open: is_op,
+                            atk_ms: sp.atk_ms, atk_hi_ms: sp.atk_hi_ms, atk_xover_hz: sp.atk_xover_hz,
+                            vel_atk_ms: sp.vel_atk_ms, hit_atk_ms: sp.hit_atk_ms,
+                            vel_tilt_db: sp.vel_tilt_db, vel_res_db: sp.vel_res_db,
+                            vel_pair_amt: sp.vel_pair_amt, vel_pair_sigma: sp.vel_pair_sigma,
+                            bal_interp: sp.bal_interp, bal_clamp_db: sp.bal_clamp_db,
+                            pos_pan: sp.pos_pan, pos_pan_span_db: sp.pos_pan_span_db, pos_itd_ms: sp.pos_itd_ms,
+                            br_ceil_hz: sp.br_ceil_hz,
+                            pol2_amt: 0.0, live_amt: sp.live_amt,
+                            stereo_w: if p.dual_mic { 1.0 } else { sp.stereo_width },
+                            hit_tail: sp.hit_tail, pitch_ring_exp: sp.pitch_ring_exp,
+                            vel_pair_hit: sp.vel_pair_hit, vel_h_damp_db: sp.vel_h_damp_db, vel_h_decay: sp.vel_h_decay,
+                            hit_tilt_db: sp.hit_tilt_db, max_ipd_turns: sp.max_ipd_turns,
+                            h2_db: sp.h2_db, h_hi_db: sp.h_hi_db, h_hi_decay: sp.h_hi_decay,
+                            dual_bal_interp: sp.dual_bal_interp, br_miss_db: sp.br_miss_db, vel_res_max_db: sp.vel_res_max_db,
+                            tail_t60_s: sp.tail_t60_s, tail_f_exp: sp.tail_f_exp, tail_wide_slope: sp.tail_wide_slope,
+                            vel_pair_max_db: sp.vel_pair_max_db, vel_pair_late_max_db: sp.vel_pair_late_max_db, vel_pair_min_db: sp.vel_pair_min_db,
+                            pp_dark_db: sp.pp_dark_db, h3_db: sp.h3_db, pp_tail_db_s: sp.pp_tail_db_s,
+                        }
+                        if p.c_voices[si].live {
+                            p.c_steal_l += p.c_last_l[si]
+                            p.c_steal_r += p.c_last_r[si]
+                        }
+                        p.c_last_l[si] = 0.0; p.c_last_r[si] = 0.0
+                        aru_pv_strike(mut p.c_voices[si], p.hv, p.bank, st)
+                    }
+                }
+                let br_rat = if bd.abs() > 1.0e-4 { fast_exp2(bd / 12.0) } else { 1.0 }
+                let v0 = si * 2; let v1 = v0 + 1
+                let live_any = false
+                if p.voices[v0].live {
+                    p.voices[v0].ratio = br_rat
+                    aru_pv_touch(mut p.voices[v0], pm, br, pl)
+                    let (a, b) = aru_pv_step(mut p.voices[v0], p.hv)
+                    sl += a * ca * (1.0 + cp); sr += b * ca * (1.0 - cp)
+                    if p.voices[v0].live { live_any = true }
+                }
+                if p.voices[v1].live {
+                    p.voices[v1].ratio = br_rat
+                    aru_pv_touch(mut p.voices[v1], pm, br, pl)
+                    let (a, b) = aru_pv_step(mut p.voices[v1], p.hv)
+                    sl += a * ca * (1.0 + cp); sr += b * ca * (1.0 - cp)
+                    if p.voices[v1].live { live_any = true }
+                }
+                if p.has_course && p.c_voices[si].live {
+                    p.c_voices[si].ratio = br_rat
+                    aru_pv_touch(mut p.c_voices[si], pm, br, pl)
+                    let (a, b) = aru_pv_step(mut p.c_voices[si], p.hv)
+                    let cl = a * cb * (1.0 - cp); let cr = b * cb * (1.0 + cp)
+                    sl += cl; sr += cr
+                    if p.c_voices[si].live { p.c_last_l[si] = cl; p.c_last_r[si] = cr; live_any = true }
+                    else { p.c_last_l[si] = 0.0; p.c_last_r[si] = 0.0 }
+                }
+                if !live_any && !p.slots[si].held && p.slots[si].wait_b == 0u32 {
+                    p.slots[si].active = false
+                }
+            }
+            if p.has_course && (p.c_steal_l != 0.0 || p.c_steal_r != 0.0) {
+                sl += p.c_steal_l; sr += p.c_steal_r
+                p.c_steal_l *= p.c_steal_dec; p.c_steal_r *= p.c_steal_dec
+            }
+            let br_n = aru_brush_step(mut p.brush) + aru_brush_step(mut p.pbrush) + aru_fret_step(mut p.fret_n)
+            let (yl, yr) = if p.dual_mic {
+                let el = sl * me * m_norm; let ac = sr * ma * m_norm
+                (el * (1.0 + 0.35 * ms) + ac * (1.0 - 0.55 * ms) + br_n,
+                 el * (1.0 - 0.35 * ms) + ac * (1.0 + 0.55 * ms) + br_n)
+            } else if force_mono {
+                let m = 0.5 * (sl + sr) + br_n; (m, m)
+            } else {
+                (sl + br_n, sr + br_n)
+            }
+            let mid_y = 0.5 * (yl + yr)
+            let top_y = aru_top_step(mut p.top, mid_y)
+            let (sy_l, sy_r) = aru_ps_step(mut p.symp, mid_y, sp.sympathy, any_open)
+            let ol = (if force_mono { yl + 0.5 * (sy_l + sy_r) } else { yl + sy_l }) + top_y
+            let or_ = if force_mono { ol } else { yr + sy_r + top_y }
+            // Subtle clean-tube 2nd-harmonic asymmetry before DC blocker when prod_warmth > 0.
+            let ew = if !sp.dry && sp.prod_warmth > 0.01 { clamp_f32(sp.prod_warmth, 0.0, 1.0) * 0.14 } else { 0.0 }
+            let tl = if ew > 0.0 { ol + ew * ol * ol } else { ol }
+            let tr = if ew > 0.0 { or_ + ew * or_ * or_ } else { or_ }
+            out.l[i] = p.dc_l.step(tl); out.r[i] = p.dc_r.step(tr)
+        }
+        let quiet = StereoBlock {}
+        p.tone.process(ctx, quiet, mut out)
+        p.room.process(ctx, quiet, mut out)
+        let gain = db_to_lin(sp.gain_db)
+        let warm = if !sp.dry { clamp_f32(sp.prod_warmth, 0.0, 1.0) * 0.16 } else { 0.0 }
+        for i in ctx.lo..hi {
+            let xl = out.l[i] * gain; let xr = out.r[i] * gain
+            if warm > 0.001 {
+                xl = xl + warm * (tanh7(xl * 1.8) * 0.555 - xl)
+                xr = xr + warm * (tanh7(xr * 1.8) * 0.555 - xr)
+            }
+            let al = xl.abs(); let ar = xr.abs()
+            out.l[i] = if al <= 0.78 { xl } else { (if xl < 0.0 { -1.0 } else { 1.0 }) * (0.78 + 0.20 * tanh7((al - 0.78) * 5.0)) }
+            out.r[i] = if ar <= 0.78 { xr } else { (if xr < 0.0 { -1.0 } else { 1.0 }) * (0.78 + 0.20 * tanh7((ar - 0.78) * 5.0)) }
+        }
+    }
+
+    fn latency(p: Self) -> u32 { p.tone.latency() + p.room.latency() }
+    fn tail_s(p: Self) -> f32 {
+        let rel = 0.001 * clamp_f32(p.spec.release_ms, 25.0, 4000.0) * 1.6
+        p.room.tail_s() + std.num.max(rel, p.undamped_tail_s) + 0.05
+    }
+}
+
+/// Renders [[PluckedEngine]] offline with an explicit [[PluckedSpec]].
+pub fn render_plucked(
+    tl: Timeline, dur_s: f64, pspec: PluckedSpec, rate: SampleRate, seed: u64, bpm: f32, cents: f64,
+) -> AudioBuffer fails { SoundError } {
+    let clean_dur = if std.f64.is_finite(dur_s) && dur_s > 0.0 { dur_s } else { 0.0 }
+    let total = rate.frames(clean_dur)
+    if total == 0 || total > 0x1FFF_FFFFu64 { return AudioBuffer.silent(rate.hz_u32(), 0) }
+    let inst = PluckedEngine.new(pspec)
+    let tc = if std.f64.is_finite(cents) { cents } else { 0.0 }
+    inst.set_pitch(std.f64.pow(2.0, tc / 1200.0))
+    let stream = Stream.open(move inst, StreamSpec { rate, taps: .Off, seed, trace_s: 0.0 }) catch {
+        RateError { hz } => fail sound_err("unsupported sample rate: $hz")
+    }
+    stream.set_bpm(bpm)
+    stream.bounce(tl, clean_dur).audio
+}

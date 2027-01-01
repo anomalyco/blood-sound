@@ -25,6 +25,10 @@ The only embedded acoustic filter or impulse-response data in `pkg/sounds` are:
    (`ARE_CAB_{CENTER,LEFT,RIGHT}`) and `pkg/sounds/dsp/data/cab_4x12_tight.blood`
    (`ARE_CAB_TIGHT_{CENTER,LEFT,RIGHT}`), preserving recorded reflection phase (CC0 1.0; nine
    embedded speaker-cabinet IRs in total alongside the three in `cab_irs.blood`; see Section 2).
+5. Six short, 256-tap (5.3 ms at 48 kHz) minimum-phase LTI mute and stopped-bell transfer FIRs in
+   `pkg/sounds/synth/data/hn_mute.blood` (`ARH_STEM_IR_{SOFT,LOUD}`, `ARH_STR_IR_{SOFT,LOUD}`,
+   `ARH_FH_STOP_{SOFT,LOUD}`), deconvolved strictly from SNR-gated harmonics of `train`-split
+   VSCO 2 Community Edition (CC0 1.0) matched open/muted pairs (zero raw PCM).
 
 Zero WAV or other standalone audio files are bundled anywhere in this repository. The 13-slot
 foley kit used by `examples/runner.blood` and the `examples/scores/` demos is synthesized
@@ -114,6 +118,26 @@ used.
 | [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL) | `pkg/sounds/phys/data/piano_stn.blood` (grand rows) | Versilian Studios and VCSL contributors. `train` splits only; reduced to 16-band short-tail piano STN envelopes (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | [D. Smolken Double Bass](https://github.com/sfzinstruments/dsmolken.double-bass) | `pkg/sounds/synth/data/double_bass.blood` | Drogomir Smolken (Karoryfer Samples). `train` splits only; reduced to parametric tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | `pkg/sounds/synth/data/double_bass.blood` | University of Iowa Electronic Music Studios (Lawrence Fritts). `train` splits only; reduced to parametric tables (zero raw PCM retained). | Unrestricted |
+
+### 1.2 Studio-Engine Parametric Tables (Strings, Horns, Winds, and Plucks)
+
+The promoted studio-engine parametric tables for bowed and pizzicato strings, horns and brass,
+woodwinds and reeds, and plucked strings add 35 files under `pkg/sounds/synth/data/` (zero raw PCM,
+zero granular fragments, zero per-sample residuals; fitted strictly from `train` splits; none of the
+source recordings are redistributed). Every source is CC0 1.0, CC BY 4.0, or unrestricted (UIowa
+MIS); no NC, SA, GPL, or CC Sampling Plus material is used.
+
+| Source / Corpus | File(s) | Attribution & Modification Note | License |
+| --- | --- | --- | --- |
+| [TinySOL v6.0](https://zenodo.org/records/3685367) | `pkg/sounds/synth/data/hn_{trumpet,trumpet_solo,alto,fhorn,trombone,tuba}.blood`, `pkg/sounds/synth/data/st_{violin,viola,cello}.blood` | DOI `10.5281/zenodo.3685367`; Carmine-Emanuele Cella, Daniele Ghisi, Vincent Lostanlen, Fabien Lévy, Joshua Fineberg, and Yan Maresz (2020), derived from IRCAM Studio On Line. `train` splits only. Modifications: reduced to parametric harmonic-plus-noise-plus-transient (H+N+T) and bowed-string tables (zero raw PCM retained). | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [MTG Solo Saxophones](https://github.com/sfzinstruments/MTG.SoloSax) | `pkg/sounds/synth/data/hn_{alto,tenor,bari}.blood` | Music Technology Group, Universitat Pompeu Fabra (SFZ/FLAC packaging by kinwie). `train` splits only. Modifications: reduced to parametric H+N+T, breath, and key-click tables (zero raw PCM retained). | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE) | `pkg/sounds/synth/data/hn_{trumpet,fhorn,trombone,tuba,stac,mute}.blood`, `pkg/sounds/synth/data/st_{violin,pizz_violin,stac}.blood`, `pkg/sounds/synth/data/ww_stac_{bassoon,clarinet,flute,oboe,piccolo}.blood`, `pkg/sounds/synth/data/ww_sus_piccolo.blood`, `pkg/sounds/synth/data/plk_concert_harp.blood` | Versilian Studios (Sam Hebert). `train` splits only; reduced to parametric tables (zero raw PCM retained). `hn_mute.blood` also holds the six 256-tap minimum-phase mute and stopped-bell transfer FIRs listed in the opening summary. | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL) | `pkg/sounds/synth/data/hn_{tenor,stac}.blood`, `pkg/sounds/synth/data/ww_stac_{harmonica,ocarina,recorder}.blood`, `pkg/sounds/synth/data/ww_sus_{harmonica,ocarina,recorder}.blood`, `pkg/sounds/synth/data/plk_{concert_harp,folk_harp,psaltery,psaltery_spic}.blood` | Versilian Studios and VCSL contributors. `train` splits only; reduced to parametric tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [FreePats Ocarina (`ocarina1`)](http://freepats.zenvoid.org/) | `pkg/sounds/synth/data/ww_sus_ocarina.blood` | FreePats project, Version 2024-10-02, recorded January 2019 by Xavimart (Javier), Gonzalo, and Roberto. 9 `train`-split mono 48 kHz takes combined with VCSL CC0 `train` takes (23 takes total) and reduced to 16 parametric H+N+T rows (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [Karoryfer Weresax](https://github.com/sfzinstruments/karoryfer.weresax), [Bear Sax](https://github.com/sfzinstruments/karoryfer.bear-sax), [War Tuba](https://github.com/sfzinstruments/karoryfer.war-tuba), [Shinyguitar v1.002](https://github.com/sfzinstruments/karoryfer.shinyguitar), [Karoryfer x bigcat Cello](https://github.com/sfzinstruments/karoryfer-bigcat.cello) | `pkg/sounds/synth/data/hn_{trumpet,trumpet_solo,fhorn,trombone,alto,bari,tuba,stac}.blood` (War Tuba breath/click in `hn_{trumpet,trumpet_solo,fhorn,trombone,tuba}.blood`), `pkg/sounds/synth/data/plk_jazz_guitar.blood`, `pkg/sounds/synth/data/st_{cello,pizz_cello,stac}.blood` | Karoryfer Samples / Karoryfer Lecolds, Drogomir Smolken, bigcat instruments (War Tuba performed by Jakub Lewicki; Cello performed by Kamila Borowiak). `train` splits only; reduced to parametric tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | `pkg/sounds/synth/data/hn_{trumpet,alto}.blood`, `pkg/sounds/synth/data/st_{violin,viola,cello,pizz_violin,pizz_viola,pizz_cello}.blood` | University of Iowa Electronic Music Studios (Lawrence Fritts). `train` splits only; reduced to parametric tables (zero raw PCM retained). | Unrestricted |
+| [ferrosintesis mandolin-src](https://github.com/0x4D44/ferrosintesis/blob/3a928e5af71259a9aaa672280f3867e039bb15c3/crates/ferrosintesis-samples-mandolin/PROVENANCE.md) | `pkg/sounds/synth/data/plk_mandolin.blood` | Owner-recorded; path-local `LICENSE-CC0` at commit `3a928e5`. 28 `train`-split takes, reduced to parametric plucked-string tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 

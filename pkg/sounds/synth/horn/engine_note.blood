@@ -1,0 +1,412 @@
+/// Per-note table lookup, layer/metadata blending, staccato caching, and closure-aligned
+/// harmonic phase reconstruction for [[ArhVoice]]. Zero heap allocations.
+namespace sounds
+
+/// Returns `(l0, l1, mix)` bracketing `press` across `v.lay_vel[0..v.nl]`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_layer_mix(v: ArhVoice, press: f32) -> (u64, u64, f32) {
+    if v.nl <= 1 { return (0, 0, 0.0) }
+    if press <= v.lay_vel[0] { return (0, 1, 0.0) }
+    let lo: u64 = 0
+    while lo + 2 < v.nl && press > v.lay_vel[lo + 1] { lo += 1 }
+    let v0 = v.lay_vel[lo]; let v1 = v.lay_vel[lo + 1]
+    let d = std.num.max(1.0e-4, v1 - v0)
+    (lo, lo + 1, clamp_f32((press - v0) / d, 0.0, 1.0))
+}
+
+/// Register-break-aware bracket that also respects wider gaps (up to 6.5 st) when `use_arh` is set.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_bracket_break(t: HornV2Table, layer: u64, midi: f32, break_midi: f32, wide: bool) -> (u64, u64, f32) {
+    let (lo, hi, u) = t.bracket(layer, midi)
+    let lim = if wide { 6.5 } else { 3.5 }
+    if break_midi > 0.0 && lo != hi {
+        let ml = t.midi[lo]; let mh = t.midi[hi]
+        if ml < break_midi && mh >= break_midi && (mh - ml) <= lim {
+            if midi < break_midi { return (lo, lo, 0.0) }
+            return (hi, hi, 0.0)
+        }
+    }
+    (lo, hi, u)
+}
+
+/// Extrapolates source harmonic `kf > 192` smoothly from `k = 140..192` slope (for 256-partial mode).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arh_row_src_fp(t: HornV2Table, row: u64, kf: f32, ratio: f32, dens_db: f32) -> f32 {
+    if kf <= H2_MAX_H.to_f32() {
+        return h5_row_src_fp(t, row, kf, ratio, dens_db)
+    }
+    let s192 = h5_row_src_fp(t, row, 192.0, ratio, dens_db)
+    let s136 = h5_row_src_fp(t, row, 136.0, ratio, dens_db)
+    // log2(192/136) = 0.4975 oct; clamp slope to [-24, -3] dB/oct so extrapolated tail stays clean.
+    let slope = clamp_f32((s192 - s136) * 2.01, -24.0, -3.0)
+    clamp_f32(s192 + slope * std.f32.log2(kf / 192.0), -120.0, 12.0)
+}
+
+/// Recomputes per-layer mute-path loudness normalization `lay_norm_mute`.
+@budget(max_heap_allocs: 0)
+priv fn arh_recalc_mute_norm(mut v: ArhVoice, hz: f32) {
+    let ceil = v.rate.ceiling().to_f32()
+    let l2_f0 = std.f32.log2(std.num.max(20.0, hz) / 60.0)
+    let is_ded = v.table.is_dedicated_mute
+    let has_ir = v.ir.has_mute()
+    for li in 0..v.nl {
+        if is_ded && !has_ir {
+            v.lay_norm_mute[li] = v.lay_norm[li]
+            continue
+        }
+        let mu = hm_dyn_mix(v.lay_vel[li])
+        let sum_m: f32 = 1.0e-9
+        for k in 0..v.n {
+            let fk = (k + 1).to_f32() * hz
+            if fk >= ceil { break }
+            let l2 = l2_f0 + v.log2_k[k]
+            let sd = v.src_lay[li * ARH_MAX_H + k]
+            let bd = arh_body_at_hz(v.table, v.ext_body.view_of(), fk, l2)
+            let md = if has_ir { v.ir.mute_db_at_l2(l2, mu) } else { v.mute.db_at_l2(l2, mu, 0.0) }
+            sum_m += fast_exp2(2.0 * clamp_f32(sd + bd + md, -120.0, 24.0) * ARH_L2_DB)
+        }
+        v.lay_norm_mute[li] = clamp_f32(-10.0 * std.f32.log10(sum_m), -24.0, 24.0)
+    }
+}
+
+/// Caches per-layer envelopes, metadata, optional staccato row, and partial phases for `(hz, vel)`.
+@budget(max_heap_allocs: 0)
+priv fn arh_voice_prepare_note(mut v: ArhVoice, hz: f32, vel: f32, phase_vel: f32) {
+    let midi = 69.0 + 12.0 * std.f32.log2(hz / 440.0)
+    let ceil = v.rate.ceiling().to_f32()
+    let cap_h = if v.config.max_h_256 { ARH_MAX_H } else { H2_MAX_H }
+    let top = std.num.min(cap_h, (ceil / hz).to_u64() + 1)
+    v.n = std.num.max(4u64, (top + 3) / 4 * 4)
+    let nl = std.num.min(H2_MAX_LAYERS, v.table.layers())
+    v.nl = nl
+    let l2_f0 = std.f32.log2(std.num.max(20.0, hz) / 60.0)
+    let is_v4 = v.table.is_v4
+    let is_ded = v.table.is_dedicated_mute
+    let tn4 = H4_FRAMES * H4_TBANDS
+    let bn = 2 * H4_BETA_N
+    let nn = 3 * H2_NBANDS
+    let ps1_lay: [f32; 4] = [0.0; 4]; let ps2_lay: [f32; 4] = [0.0; 4]
+    let rise_lay: [f32; 4] = [30.0; 4]; let scoop_lay: [f32; 4] = [0.0; 4]; let sag_lay: [f32; 4] = [-4.0; 4]
+    let lo_lay: [u64; 4] = [0; 4]; let hi_lay: [u64; 4] = [0; 4]; let u_lay: [f32; 4] = [0.0; 4]
+    let warm_amt = if v.config.no_double_dark || v.config.per_model_dark { v.tune.warm_db } else if !v.prof.is_reed && !is_ded { 2.0 } else { 0.0 }
+    for li in 0..nl {
+        v.lay_vel[li] = v.table.layer_vel[li]
+        let (lo, hi, u) = arh_bracket_break(v.table, li, midi, v.prof.break_midi, v.config.use_extended_tables || v.config.no_double_dark)
+        lo_lay[li] = lo; hi_lay[li] = hi; u_lay[li] = u
+        let r_lo = clamp_f32(fast_exp2((midi - v.table.midi[lo]) / 12.0), 0.5, 2.0)
+        let r_hi = if hi == lo { r_lo } else { clamp_f32(fast_exp2((midi - v.table.midi[hi]) / 12.0), 0.5, 2.0) }
+        let d_lo = clamp_f32(3.01 * (midi - v.table.midi[lo]) / 12.0, -3.0, 3.0)
+        let d_hi = if hi == lo { d_lo } else { clamp_f32(3.01 * (midi - v.table.midi[hi]) / 12.0, -3.0, 3.0) }
+        let sum_o: f32 = 1.0e-9
+        for k in 0..cap_h {
+            let kf = (k + 1).to_f32()
+            let s0 = arh_row_src_fp(v.table, lo, kf, r_lo, d_lo)
+            let s1 = if hi == lo { s0 } else { arh_row_src_fp(v.table, hi, kf, r_hi, d_hi) }
+            let sd = s0 + u * (s1 - s0)
+            v.src_lay[li * ARH_MAX_H + k] = sd
+            let fk = kf * hz
+            if k < v.n && fk < ceil {
+                let l2 = l2_f0 + v.log2_k[k]
+                let bd = arh_body_at_hz(v.table, v.ext_body.view_of(), fk, l2)
+                let warm = if warm_amt != 0.0 && fk < 460.0 { warm_amt * (1.0 - clamp_f32((fk - 180.0) / 280.0, 0.0, 1.0)) } else { 0.0 }
+                sum_o += fast_exp2(2.0 * clamp_f32(sd + bd + warm, -120.0, 24.0) * ARH_L2_DB)
+            }
+        }
+        v.lay_norm[li] = clamp_f32(-10.0 * std.f32.log10(sum_o), -24.0, 24.0)
+        if is_v4 {
+            for j in 0..tn4 {
+                let a = v.table.traj4_db[lo * tn4 + j]; let b = v.table.traj4_db[hi * tn4 + j]
+                v.traj4_lay[li * tn4 + j] = a + u * (b - a)
+            }
+            for slot in 0..2u64 {
+                for tb in 0..H4_BETA_N {
+                    let a = h5_row_beta_fp(v.table, lo, slot, tb, r_lo)
+                    let b = if hi == lo { a } else { h5_row_beta_fp(v.table, hi, slot, tb, r_hi) }
+                    v.beta_lay[li * bn + slot * H4_BETA_N + tb] = a + u * (b - a)
+                }
+            }
+        }
+        for j in 0..nn {
+            let a = v.table.noise_db[lo * nn + j]; let b = v.table.noise_db[hi * nn + j]
+            v.noise_lay[li * nn + j] = a + u * (b - a)
+        }
+        rise_lay[li] = v.table.rise_ms[lo] + u * (v.table.rise_ms[hi] - v.table.rise_ms[lo])
+        if !v.table.scoop_cents.is_empty() {
+            let sc = v.table.scoop_cents[lo] + u * (v.table.scoop_cents[hi] - v.table.scoop_cents[lo])
+            scoop_lay[li] = clamp_f32(sc, -60.0, 30.0)
+        }
+        if is_v4 && !v.table.rel_sag_cents.is_empty() {
+            sag_lay[li] = clamp_f32(v.table.rel_sag_cents[lo] + u * (v.table.rel_sag_cents[hi] - v.table.rel_sag_cents[lo]), -20.0, 8.0)
+        } else {
+            sag_lay[li] = if v.prof.is_reed { -5.0 } else { -3.5 }
+        }
+        ps1_lay[li] = v.table.psync1[lo] + u * (v.table.psync1[hi] - v.table.psync1[lo])
+        ps2_lay[li] = v.table.psync2[lo] + u * (v.table.psync2[hi] - v.table.psync2[lo])
+    }
+    arh_recalc_mute_norm(mut v, hz)
+    let (l0, l1, lm) = arh_layer_mix(v, vel)
+    if nl > 0 {
+        v.note_rise_ms = clamp_f32(rise_lay[l0] + lm * (rise_lay[l1] - rise_lay[l0]), 4.0, 250.0)
+        v.note_scoop = scoop_lay[l0] + lm * (scoop_lay[l1] - scoop_lay[l0])
+        v.note_rel_sag = sag_lay[l0] + lm * (sag_lay[l1] - sag_lay[l0])
+        arh_blend_meta(mut v, lo_lay[l0], hi_lay[l0], u_lay[l0], lo_lay[l1], hi_lay[l1], u_lay[l1], lm)
+        let ap = v.config.aperture_pulse
+        let pm = v.config.psync_mul * v.tune.psync_scale
+        for li in 0..nl {
+            let p1_w11 = clamp_f32((0.25 * v.prof.psync1 + 0.75 * ps1_lay[li]) * pm, 0.06, 0.78)
+            let p2_w11 = clamp_f32((0.25 * v.prof.psync2 + 0.75 * ps2_lay[li]) * pm, 0.02, 0.45)
+            let p1_raw = clamp_f32((0.08 * v.prof.psync1 + 0.92 * ps1_lay[li]) * pm, 0.04, 0.92)
+            let p2_raw = clamp_f32((0.08 * v.prof.psync2 + 0.92 * ps2_lay[li]) * pm, 0.01, 0.60)
+            v.lay_ps1[li] = p1_w11 + ap * (p1_raw - p1_w11)
+            v.lay_ps2[li] = p2_w11 + ap * (p2_raw - p2_w11)
+        }
+        v.note_ps1 = v.lay_ps1[l0] + lm * (v.lay_ps1[l1] - v.lay_ps1[l0])
+        v.note_ps2 = v.lay_ps2[l0] + lm * (v.lay_ps2[l1] - v.lay_ps2[l0])
+    }
+    for k in 0..ARH_MAX_H { v.weight[k] = h2_weight((k + 1).to_f32() * hz) }
+    for g in 0..ARH_GROUPS {
+        let f_mid = (g * 4 + 2).to_f32() * hz
+        v.g_ngrp[g] = arh_hz_to_ngroup(f_mid).to_u8()
+    }
+    // Cache staccato row if active and available.
+    v.stac_on = v.config.use_stac_table && (v.note_artic is .Staccato) && v.stac_tbl.rows > 0
+    if v.stac_on {
+        let (s0, s1, sw) = arh_stac_pick(v.stac_tbl, midi, vel)
+        let stn = ARH_STAC_FRAMES * H4_TBANDS
+        for j in 0..stn {
+            v.stac_traj[j] = v.stac_tbl.traj_db[s0 * stn + j] + sw * (v.stac_tbl.traj_db[s1 * stn + j] - v.stac_tbl.traj_db[s0 * stn + j])
+        }
+        for tb in 0..H4_TBANDS {
+            v.stac_spec[tb] = v.stac_tbl.spec_db[s0 * H4_TBANDS + tb] + sw * (v.stac_tbl.spec_db[s1 * H4_TBANDS + tb] - v.stac_tbl.spec_db[s0 * H4_TBANDS + tb])
+            v.stac_rel[tb] = v.stac_tbl.rel_mult[s0 * H4_TBANDS + tb] + sw * (v.stac_tbl.rel_mult[s1 * H4_TBANDS + tb] - v.stac_tbl.rel_mult[s0 * H4_TBANDS + tb])
+        }
+        let snn = ARH_STAC_NSLOTS * H2_NBANDS
+        for j in 0..snn {
+            v.stac_noise[j] = v.stac_tbl.noise_db[s0 * snn + j] + sw * (v.stac_tbl.noise_db[s1 * snn + j] - v.stac_tbl.noise_db[s0 * snn + j])
+        }
+        v.stac_rise_ms = v.stac_tbl.rise_ms[s0] + sw * (v.stac_tbl.rise_ms[s1] - v.stac_tbl.rise_ms[s0])
+        v.stac_peak_ms = v.stac_tbl.peak_ms[s0] + sw * (v.stac_tbl.peak_ms[s1] - v.stac_tbl.peak_ms[s0])
+        v.stac_decay_ms = v.stac_tbl.decay_ms[s0] + sw * (v.stac_tbl.decay_ms[s1] - v.stac_tbl.decay_ms[s0])
+    }
+    // Scale key/valve click gently with tube length when dual_mode_slur is active.
+    if v.config.dual_mode_slur {
+        arh_set_click_coeffs(mut v, fast_exp2((midi - 60.0) / 48.0))
+    }
+    // Key nearest-row phase pick off un-jittered velocity so RR takes never flip closure rows.
+    let (pl0, pl1, plm) = if nl > 1 && (phase_vel - vel).abs() > 1.0e-4 {
+        let pv = clamp_f32(phase_vel, 0.0, 1.0)
+        arh_layer_mix(v, pv)
+    } else { (l0, l1, lm) }
+    arh_build_phases(mut v, hz, midi, phase_vel, pl0, pl1, plm, lo_lay, hi_lay, u_lay)
+}
+
+/// Blends per-note v4 release slopes, `has_beta`, life stats, and 8-group `psync_ph`.
+@budget(max_heap_allocs: 0)
+priv fn arh_blend_meta(
+    mut v: ArhVoice,
+    lo0: u64, hi0: u64, u0: f32,
+    lo1: u64, hi1: u64, u1: f32,
+    lm: f32,
+) {
+    let w = clamp_f32(lm, 0.0, 1.0); let iw = 1.0 - w
+    let min_rm: f32 = 10.0
+    if v.table.is_v4 {
+        for tb in 0..H4_TBANDS {
+            let r0 = v.table.rel4_mult[lo0 * H4_TBANDS + tb] + u0 * (v.table.rel4_mult[hi0 * H4_TBANDS + tb] - v.table.rel4_mult[lo0 * H4_TBANDS + tb])
+            let r1 = v.table.rel4_mult[lo1 * H4_TBANDS + tb] + u1 * (v.table.rel4_mult[hi1 * H4_TBANDS + tb] - v.table.rel4_mult[lo1 * H4_TBANDS + tb])
+            let rm = r0 + w * (r1 - r0)
+            v.rel4_mult[tb] = rm
+            if rm < min_rm { min_rm = rm }
+        }
+        v.min_rel_mult = clamp_f32(min_rm, 0.25, 4.0)
+        let hb0 = v.table.has_beta[lo0] && v.table.has_beta[hi0]
+        let hb1 = v.table.has_beta[lo1] && v.table.has_beta[hi1]
+        v.note_has_beta = if w <= 0.001 { hb0 } else if w >= 0.999 { hb1 } else { hb0 && hb1 }
+        let (d0, s0, w0, sw0) = h5_layer_life(v.table, v.prof, lo0, hi0, u0)
+        let (d1, s1, w1, sw1) = h5_layer_life(v.table, v.prof, lo1, hi1, u1)
+        v.note_drift_db = clamp_f32(d0 + w * (d1 - d0), 0.15, 2.5)
+        v.note_shim_db = clamp_f32(s0 + w * (s1 - s0), 0.10, 2.2)
+        v.note_waver_c = clamp_f32(w0 + w * (w1 - w0), 0.8, 10.5)
+        v.note_swell_db = clamp_f32(sw0 + w * (sw1 - sw0), 0.25, 2.5)
+        for g in 0..H2_NGROUPS {
+            let (c0, sn0) = h5_circ_lerp_cs(v.table.psync_ph[lo0 * H2_NGROUPS + g], v.table.psync_ph[hi0 * H2_NGROUPS + g], 1.0 - u0, u0)
+            let (c1, sn1) = h5_circ_lerp_cs(v.table.psync_ph[lo1 * H2_NGROUPS + g], v.table.psync_ph[hi1 * H2_NGROUPS + g], 1.0 - u1, u1)
+            let (cx, sx) = h5_vec_lerp_cs(c0, sn0, c1, sn1, iw, w)
+            v.note_ps_cr[g] = cx; v.note_ps_ci[g] = sx
+        }
+    } else {
+        v.min_rel_mult = 1.0; v.note_has_beta = false
+    }
+}
+
+/// Builds per-partial relative phases `(cos_to, sin_to)` and coherence `coh_k`.
+/// Supports W11 fallback (`closure_phase == 0`) and closure-instant-aligned reconstruction
+/// (`closure_phase > 0`) with optional `k = 1..64` [[ArhPhaseExt]] rows.
+@budget(max_heap_allocs: 0)
+priv fn arh_build_phases(
+    mut v: ArhVoice, hz: f32, midi: f32, vel: f32,
+    l0: u64, l1: u64, lm: f32,
+    lo_lay: [u64; 4], hi_lay: [u64; 4], u_lay: [f32; 4],
+) {
+    let n = std.num.min(v.n, ARH_MAX_H)
+    let is_v4 = v.table.is_v4
+    let smear = std.f32.PI * v.prof.smear
+    let prand = v.prof.phase_rand * clamp_f32(v.spec.drift, 0.0, 1.5)
+    let nep: f32 = 0.115129255 * 2.0 / ARH_HILBERT.to_f32()
+    let hp0 = is_v4 && v.nl > 0 && v.table.has_phase[lo_lay[l0]] && v.table.has_phase[hi_lay[l0]]
+    let hp1 = is_v4 && v.nl > 0 && v.table.has_phase[lo_lay[l1]] && v.table.has_phase[hi_lay[l1]]
+    let use_mph = if lm <= 0.001 { hp0 } else if lm >= 0.999 { hp1 } else { hp0 && hp1 }
+    let cl_w = if v.config.closure_ov >= 0.0 { clamp_f32(v.config.closure_ov, 0.0, 1.0) } else { clamp_f32(v.config.closure_phase * v.tune.closure_w, 0.0, 1.0) }
+    let rpm: u8 = if v.config.reed_phase_mode > 0u8 { v.config.reed_phase_mode } else if v.config.refined_voicing { v.tune.reed_phase_mode } else { 0u8 }
+    let (has_ext, ext_r) = if cl_w > 0.0 { arh_find_phase_ext_row(v.ph_ext, midi, vel) } else { (false, 0u64) }
+    for k in 0..n {
+        let s0 = v.src_lay[l0 * ARH_MAX_H + k]; let s1 = v.src_lay[l1 * ARH_MAX_H + k]
+        v.cos_to[k] = std.num.max(-64.0, s0 + lm * (s1 - s0))
+        v.coh_k[k] = if k < 3 { 0.95 } else { 0.45 }
+    }
+    let m_ph: [f32; 64] = [0.0; 64]
+    let m_coh: [f32; 64] = [0.0; 64]
+    let m_amp: [f32; 64] = [-60.0; 64]
+    let n_meas: u64 = if has_ext { std.num.min(n, ARH_PH_N) } else if use_mph { std.num.min(n, H4_PH_N) } else { 0 }
+    if has_ext {
+        for k in 0..n_meas {
+            m_ph[k] = v.ph_ext.rel_ph[ext_r * ARH_PH_N + k]
+            m_coh[k] = v.ph_ext.ph_coh[ext_r * ARH_PH_N + k]
+            m_amp[k] = v.cos_to[k]
+            v.coh_k[k] = m_coh[k]
+        }
+    } else if use_mph {
+        // When closure_phase is enabled, prefer the dominant nearest row's phase instead of
+        // circularly averaging two rows with slightly different closure instants (which smears!).
+        let use_near = cl_w > 0.5
+        let nr = if lm < 0.5 {
+            if u_lay[l0] < 0.5 { lo_lay[l0] } else { hi_lay[l0] }
+        } else {
+            if u_lay[l1] < 0.5 { lo_lay[l1] } else { hi_lay[l1] }
+        }
+        for k in 0..n_meas {
+            let (bp, ch) = if use_near && v.table.has_phase[nr] {
+                if k == 0 { (0.0f32, 1.0f32) } else { (v.table.rel_ph[nr * H4_PH_N + k], v.table.ph_coh[nr * H4_PH_N + k]) }
+            } else {
+                h5_blend_rel_phase(v.table, k, lo_lay[l0], hi_lay[l0], u_lay[l0], lo_lay[l1], hi_lay[l1], u_lay[l1], lm)
+            }
+            m_ph[k] = bp; m_coh[k] = ch; m_amp[k] = v.cos_to[k]
+            v.coh_k[k] = ch
+        }
+    }
+    let (tau_c, tau_r) = if (cl_w > 0.0 || rpm > 0u8) && n_meas >= 4 {
+        arh_estimate_closure_slope(m_ph, m_coh, m_amp, n_meas)
+    } else { (0.0f32, 0.0f32) }
+    v.note_closure = tau_c
+    // Reference phase at last measured harmonic so k > n_meas joins continuously with zero jump.
+    let anchor_k = if n_meas >= 2 { n_meas - 1 } else { 0 }
+    let anchor_ph = if n_meas >= 2 { m_ph[anchor_k] } else { 0.0 }
+    let anchor_coh = if n_meas >= 2 { m_coh[anchor_k] } else { 0.5 }
+    let anchor_min: f32 = if (cl_w > 0.0 || rpm > 0u8) && n_meas >= 2 {
+        let s: f32 = 0.0; let j: u64 = 1; let ka = anchor_k + 1
+        while j < ARH_HILBERT / 2 {
+            let up = std.num.min(n, ka + j) - 1
+            let dn = std.num.min(n, std.num.max(1u64, if ka >= j { ka - j } else { j - ka })) - 1
+            s += (v.cos_to[dn] - v.cos_to[up]) * v.cot[j]
+            j += 2
+        }
+        -s * nep + v.table.body_phase_hz(ka.to_f32() * hz)
+    } else { 0.0 }
+    let disp_k = v.config.phase_disp * (0.5 + 0.5 * v.tune.bore_disp / 0.012)
+    let shock_u = if !v.prof.is_reed { clamp_f32(v.config.shock_phase * v.tune.shock_scale * std.num.max(0.0, (vel - 0.55) / 0.45), 0.0, 0.85) } else { 0.0 }
+    let rp_ctx = ArhReedPhaseContext { n_meas, anchor_k, tau_c, anchor_ph, anchor_min, disp_k, prand, mode: rpm }
+    for k in 1..=n {
+        if k <= n_meas && rpm != 3u8 {
+            let coh = m_coh[k - 1]
+            let rjm = if k >= 2 { rng_bipolar(mut v.seed) } else { 0.0 }
+            if rpm > 0u8 {
+                v.sin_to[k - 1] = arh_v7_reed_phase(rp_ctx, k, m_ph[k - 1], coh, 0.0, rjm)
+                continue
+            }
+            let j_sc = if cl_w > 0.0 { 0.45 * (1.0 - 0.6 * cl_w) } else { 1.1 }
+            let ph0 = m_ph[k - 1] + (1.0 - coh) * j_sc * prand * rjm
+            // Optional gentle ff shock-front phase tightening toward linear closure phase.
+            let ph = if shock_u > 0.0 && k >= 3 && tau_r > 0.25 {
+                let target = (k - 1).to_f32() * tau_c
+                ph0 + shock_u * 0.45 * arh_wrap_pi(target - ph0)
+            } else { ph0 }
+            v.sin_to[k - 1] = ph
+            continue
+        }
+        let s: f32 = 0.0; let j: u64 = 1
+        while j < ARH_HILBERT / 2 {
+            let up = std.num.min(n, k + j) - 1
+            let dn = std.num.min(n, std.num.max(1u64, if k >= j { k - j } else { j - k })) - 1
+            s += (v.cos_to[dn] - v.cos_to[up]) * v.cot[j]
+            j += 2
+        }
+        let i = (k - 1).to_f32()
+        let fk = k.to_f32() * hz
+        let min_ph = -s * nep + v.table.body_phase_hz(fk)
+        let rj = rng_bipolar(mut v.seed)
+        if rpm > 0u8 {
+            v.sin_to[k - 1] = arh_v7_reed_phase(rp_ctx, k, 0.0, 0.7, min_ph, rj)
+            v.coh_k[k - 1] = 0.72
+        } else if cl_w <= 1.0e-4 {
+            let jitter_ph = if k >= 3 { prand * clamp_f32((i - 1.0) / 8.0, 0.0, 1.0) * rj } else { 0.0 }
+            let cav_ph = if v.prof.is_muted && k >= 3 {
+                let jj = i - 1.0; 0.145 * jj * jj + 0.90 * std.f32.sin(jj * 1.618034)
+            } else if k >= 4 {
+                let jj = i - 2.0; 0.068 * jj * jj + 0.42 * std.f32.sin(jj * 1.618034)
+            } else { 0.0 }
+            v.sin_to[k - 1] = min_ph - smear * i * i / (i + 9.0) + cav_ph + jitter_ph
+            v.coh_k[k - 1] = 0.35
+        } else {
+            // Closure-locked continuation: linear closure slope + differential minimum-phase
+            // + mild physical bore dispersion (no unbounded Schroeder impulse destruction!).
+            let dk = (k - 1 - anchor_k).to_f32()
+            let coh_ext = clamp_f32(anchor_coh * fast_exp(-dk / (if v.prof.is_reed { 55.0 } else { 42.0 })), 0.12, 0.92)
+            v.coh_k[k - 1] = coh_ext
+            let bore_ph = disp_k * (1.0 - 0.65 * shock_u) * dk * std.f32.sqrt(1.0 + 0.15 * dk)
+            let jit = (1.0 - coh_ext) * (0.35 + 0.45 * (1.0 - cl_w)) * prand * rj
+            let ph_cl = if n_meas >= 2 {
+                anchor_ph + dk * tau_c + (min_ph - anchor_min) * 0.65 + bore_ph + jit
+            } else {
+                min_ph + bore_ph + jit
+            }
+            if cl_w >= 0.999 {
+                v.sin_to[k - 1] = ph_cl
+            } else {
+                let jj = std.num.max(0.0, i - 2.0)
+                let ph_old = min_ph - smear * i * i / (i + 9.0) + 0.045 * jj * jj + 0.4 * prand * rj
+                v.sin_to[k - 1] = ph_old + cl_w * arh_wrap_pi(ph_cl - ph_old)
+            }
+        }
+    }
+    for k in 0..n {
+        let ph = v.sin_to[k]
+        v.cos_to[k] = std.f32.cos(ph)
+        v.sin_to[k] = std.f32.sin(ph)
+    }
+}
+
+/// Triggers the subtle parametric 4-mode key-click (sax) or valve-click (brass).
+@budget(max_heap_allocs: 0)
+priv fn arh_trigger_click(mut v: ArhVoice, strength: f32) {
+    if strength <= 0.001 || v.spec.tongue <= 0.0 { return }
+    let eff_ld = (if v.config.dyn_floor_db > 0.01 { v.tune.dyn_loud_db } else { v.spec.loud_db }) * v.config.loud_mul
+    let ck_g = arh_v6_click_gain(v.vel, eff_ld, v.config.dyn_floor_db * v.tune.dyn_floor_scale, v.config.click_scale)
+    let oc = clamp_f32(v.config.onset_cohesion, 0.0, 1.0)
+    let ck_db = v.config.click_off_db + (if v.config.refined_voicing { v.tune.click_trim_db } else { 0.0 })
+    let ck_tr = if ck_db == 0.0 { 1.0 } else { fast_exp2(clamp_f32(ck_db, -48.0, 12.0) * ARH_L2_DB) }
+    let j1 = 0.6 * (1.0 - 0.65 * oc); let j2 = 0.5 * (1.0 - 0.65 * oc)
+    let s = strength * ck_g * ck_tr * ((1.0 - 0.5 * j1) + j1 * rng_u01(mut v.seed))
+    let ar: [f32; 4] = [0.0; 4]; let ai: [f32; 4] = [0.0; 4]
+    for m in 0..4 {
+        let a = v.prof.click.amp[m] * s * ((1.0 - 0.5 * j2) + j2 * rng_u01(mut v.seed))
+        ar[m] = 0.0
+        let _ = rng_bipolar(mut v.seed)
+        ai[m] = a * (if (m & 1) == 0 { 1.0 } else { -1.0 })
+    }
+    v.ck_r = v.ck_r + std.simd.f32x4.from_array(ar)
+    v.ck_i = v.ck_i + std.simd.f32x4.from_array(ai)
+    v.ck_env = std.num.max(v.ck_env, s)
+}

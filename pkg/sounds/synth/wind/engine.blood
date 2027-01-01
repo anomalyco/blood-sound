@@ -1,0 +1,640 @@
+/// Standalone `Playable` woodwind and free-reed engine [[Woodwind]]: 6-voice legato/polyphonic
+/// allocator, sample-accurate onset, optional `WIND_CUE_STACCATO` and `WIND_CUE_BREATH`, rate-aware
+/// LTI stereo-mic radiation (`WindStereoMic`), transparent safety leveler, and optional intimate
+/// chamber room (`dry: true` strips the chamber room).
+namespace sounds
+
+priv const ARW_VOICES: u64 = 6
+priv const ARW_ER_TAPS: u64 = 8
+// Prime-spaced early-reflection tap times (ms) and zero-mean unit-RMS alternating gains for the
+// strictly mono-safe side-only (M/S) diffuse radiation field: 0.5 * (L + R) == norm * mid.
+priv const ARW_ER_S_MS: [f32; 8] = [7.1, 11.3, 16.7, 23.3, 31.1, 38.9, 47.9, 57.7]
+priv const ARW_ER_S_G: [f32; 8] = [0.46, -0.42, 0.39, -0.36, 0.33, -0.30, 0.27, -0.24]
+
+/// Rate-aware, zero-allocation, strictly mono-safe LTI M/S stereo-mic radiation processor.
+/// Keeps `mid = tone + air` completely untouched (zero allpass, zero ITD, zero comb/notch on
+/// `L + R`) and synthesizes `side` from: M/S 2-band ILD, decorrelated high-passed breath air,
+/// 8-tap diffused early reflections, a short frequency-dependent tonal side, and a lightweight
+/// 2x2 Hadamard damped side-only feedback tail. Outputs `L = (mid + side) * norm`,
+/// `R = (mid - side) * norm`, so `0.5 * (L + R)` equals `norm * mid` identically.
+priv struct WindStereoMic {
+    priv spec: WindStereoSpec = WindStereoSpec {}
+    priv buf: Vec<f32> = []
+    priv mask: u64 = 0
+    priv wp: u64 = 0
+    priv tap_s: [u64; 8] = [1; 8]
+    priv tone_d1: u64 = 128
+    priv tone_d2: u64 = 256
+    // M/S 2-band ILD weights: (1 + k) / (1 - k) = 10^(ild_db / 20).
+    priv k_ild: f32 = 0.0
+    priv k_hf: f32 = 0.0
+    priv hf_lp: RatePole = RatePole.new()
+    // Side-only ER/tone shaping and 2-stage Schroeder allpass diffuser.
+    priv er_lp: RatePole = RatePole.new()
+    priv er_hp: RatePole = RatePole.new()
+    priv diff1: Vec<f32> = []
+    priv diff2: Vec<f32> = []
+    priv d1_len: u64 = 1
+    priv d2_len: u64 = 1
+    priv d1_p: u64 = 0
+    priv d2_p: u64 = 0
+    // Lightweight 2x2 Hadamard damped side-only close-room tail (replaces full Room FDN).
+    priv fdn0: Vec<f32> = []
+    priv fdn1: Vec<f32> = []
+    priv f0_len: u64 = 1
+    priv f1_len: u64 = 1
+    priv f0_p: u64 = 0
+    priv f1_p: u64 = 0
+    priv f0_lp: RatePole = RatePole.new()
+    priv f1_lp: RatePole = RatePole.new()
+    priv f_hp: RatePole = RatePole.new()
+    priv fb0: f32 = 0.0
+    priv fb1: f32 = 0.0
+    priv has_tail: bool = false
+    // Decorrelator for breath/jet air (high-passed so LF stays coherent).
+    priv air_hp: RatePole = RatePole.new()
+    priv air_buf: Vec<f32> = []
+    priv air_mask: u64 = 0
+    priv air_wp: u64 = 0
+    priv air_d1: u64 = 17
+    priv air_d2: u64 = 53
+    priv ap_a1: RateAllpass1 = RateAllpass1.new(0.58)
+    priv ap_a2: RateAllpass1 = RateAllpass1.new(-0.47)
+    priv ap_t1: RateAllpass1 = RateAllpass1.new(0.52)
+    priv ap_t2: RateAllpass1 = RateAllpass1.new(-0.43)
+    // Precomputed scalar side gains and constant equal-power output normalization.
+    priv q_hp: RatePole = RatePole.new()
+    priv er_hp_amt: f32 = 0.85
+    priv g_air: f32 = 0.0
+    priv g_tone: f32 = 0.0
+    priv g_quad: f32 = 0.0
+    priv g_er: f32 = 0.0
+    priv g_tail: f32 = 0.0
+    priv norm: f32 = 1.0
+    priv ready: bool = false
+}
+
+@inline
+priv fn arw_ild_to_k(db: f32) -> f32 {
+    let r = db_to_lin(clamp_f32(db, -12.0, 12.0))
+    (r - 1.0) / (r + 1.0)
+}
+
+priv fn arw_mic_prepare(mut m: WindStereoMic, spec: WindStereoSpec, stream: StreamSpec) {
+    m.spec = spec
+    if !spec.enabled {
+        m.ready = false; m.has_tail = false; m.norm = 1.0
+        return
+    }
+    let sr = stream.rate.hz_f32()
+    let sc = clamp_f32(spec.er_scale, 0.35, 2.0)
+    let max_ms = std.num.max(70.0, 62.0 * sc + 8.0)
+    let need = std.num.max(256u64, (max_ms * 0.001 * sr).to_u64() + 16)
+    let cap = fft_next_pow2(need)
+    m.buf = Vec.filled(cap, 0.0)
+    m.mask = cap - 1
+    m.wp = 0
+    for i in 0..ARW_ER_TAPS {
+        m.tap_s[i] = std.num.clamp((ARW_ER_S_MS[i] * sc * 0.001 * sr).to_u64(), 2u64, cap - 4)
+    }
+    m.tone_d1 = std.num.clamp((0.0029 * sr).to_u64(), 2u64, cap - 4)
+    m.tone_d2 = std.num.clamp((0.0053 * sr).to_u64(), 4u64, cap - 4)
+    m.d1_len = std.num.max(8u64, (0.0061 * sr).to_u64())
+    m.d2_len = std.num.max(8u64, (0.0137 * sr).to_u64())
+    m.diff1 = Vec.filled(m.d1_len, 0.0)
+    m.diff2 = Vec.filled(m.d2_len, 0.0)
+    m.d1_p = 0; m.d2_p = 0
+
+    let lf_air = spec.er_hp_hz < 160.0
+    let amax_s: f32 = if lf_air { 0.028 } else { 0.012 }
+    let aneed = std.num.max(128u64, (amax_s * sr).to_u64() + 8)
+    let acap = fft_next_pow2(aneed)
+    m.air_buf = Vec.filled(acap, 0.0)
+    m.air_mask = acap - 1
+    m.air_wp = 0
+    let ad1: f32 = if lf_air { 0.0113 } else { 0.0017 }
+    let ad2: f32 = if lf_air { 0.0239 } else { 0.0049 }
+    m.air_d1 = std.num.clamp((ad1 * sr).to_u64(), 2u64, acap - 4)
+    m.air_d2 = std.num.clamp((ad2 * sr).to_u64(), 4u64, acap - 4)
+
+    let k_lo = arw_ild_to_k(spec.ild_db)
+    let k_tot_hi = arw_ild_to_k(spec.ild_db + spec.hf_ild_db)
+    m.k_ild = k_lo
+    m.k_hf = k_tot_hi - k_lo
+    m.hf_lp.set_lp(stream.rate, 2200.0)
+
+    let damp = clamp_f32(spec.er_damp_hz, 800.0, 0.44 * sr)
+    m.er_lp.set_lp(stream.rate, damp)
+    let ehp = clamp_f32(spec.er_hp_hz, 60.0, 0.35 * sr)
+    m.er_hp.set_lp(stream.rate, ehp)
+    m.er_hp_amt = if ehp > 170.0 { 0.98 } else { 0.85 }
+    // DC-only block on the harmonic quadrature side (avoids 1-pole phase lead skewing ILD on low f0).
+    m.q_hp.set_lp(stream.rate, 20.0)
+    m.air_hp.set_lp(stream.rate, if ehp < 160.0 { ehp } else { 220.0 })
+
+    let nw = clamp_f32(spec.noise_width, 0.0, 1.8)
+    let tw = clamp_f32(spec.tone_width, 0.0, 1.8)
+    let qm = clamp_f32(spec.quad_mix, 0.0, 1.2)
+    let er = clamp_f32(spec.er_mix, 0.0, 1.4)
+    let tm = clamp_f32(spec.tail_mix, 0.0, 0.85)
+    m.g_air = nw * 0.85
+    m.g_tone = tw * 0.52
+    m.g_quad = qm * 0.65
+    m.g_er = er * 1.15
+    m.g_tail = tm * 0.85
+
+    if tm > 0.002 {
+        let t60 = clamp_f32(spec.tail_t60_s, 0.12, 2.0)
+        m.f0_len = std.num.max(16u64, (0.0293 * sr).to_u64())
+        m.f1_len = std.num.max(16u64, (0.0431 * sr).to_u64())
+        m.fdn0 = Vec.filled(m.f0_len, 0.0)
+        m.fdn1 = Vec.filled(m.f1_len, 0.0)
+        m.f0_p = 0; m.f1_p = 0
+        // -60 dB at t60: g = 10^(-3 * d / t60) = exp(-6.907755 * d / t60).
+        m.fb0 = clamp_f32(fast_exp(-6.907755 * (m.f0_len.to_f32() / sr) / t60), 0.05, 0.84)
+        m.fb1 = clamp_f32(fast_exp(-6.907755 * (m.f1_len.to_f32() / sr) / t60), 0.05, 0.84)
+        let td = clamp_f32(spec.tail_damp, 0.1, 0.92)
+        let t_fc = clamp_f32(11000.0 * fast_exp2(-2.2 * td), 1400.0, 0.42 * sr)
+        m.f0_lp.set_lp(stream.rate, t_fc)
+        m.f1_lp.set_lp(stream.rate, t_fc * 0.88)
+        m.f_hp.set_lp(stream.rate, clamp_f32(spec.tail_hp_hz, 60.0, 600.0))
+        m.has_tail = true
+    } else {
+        m.has_tail = false
+        m.fb0 = 0.0; m.fb1 = 0.0
+    }
+    // Constant scalar equal-power normalization (preserves exact zero-notch mono sum).
+    let s_est = m.k_ild * m.k_ild + m.g_quad * m.g_quad + 0.55 * (m.g_tone * m.g_tone + m.g_er * m.g_er) + 0.35 * m.g_tail * m.g_tail
+    m.norm = 1.0 / std.f32.sqrt(1.0 + clamp_f32(s_est, 0.0, 2.2))
+    m.ready = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arw_mic_reset(mut m: WindStereoMic) {
+    m.hf_lp.reset(); m.er_lp.reset(); m.er_hp.reset(); m.q_hp.reset(); m.air_hp.reset()
+    m.f0_lp.reset(); m.f1_lp.reset(); m.f_hp.reset()
+    m.ap_a1.reset(); m.ap_a2.reset(); m.ap_t1.reset(); m.ap_t2.reset()
+    if !m.ready { return }
+    for i in 0..m.buf.len() { m.buf[i] = 0.0 }
+    for i in 0..m.air_buf.len() { m.air_buf[i] = 0.0 }
+    for i in 0..m.diff1.len() { m.diff1[i] = 0.0 }
+    for i in 0..m.diff2.len() { m.diff2[i] = 0.0 }
+    for i in 0..m.fdn0.len() { m.fdn0[i] = 0.0 }
+    for i in 0..m.fdn1.len() { m.fdn1[i] = 0.0 }
+    m.wp = 0; m.air_wp = 0; m.d1_p = 0; m.d2_p = 0; m.f0_p = 0; m.f1_p = 0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn arw_mic_step(mut m: WindStereoMic, tone: f32, air: f32, quad: f32) -> (f32, f32) {
+    let mid = tone + air
+    if !m.ready { return (mid, mid) }
+    let cap = m.mask + 1
+    m.buf[m.wp] = mid
+    let side: f32 = 0.0
+    // 1. Strictly mono-safe 2-band M/S ILD.
+    if m.k_ild != 0.0 || m.k_hf != 0.0 {
+        let mid_hi = mid - m.hf_lp.step_lp(mid)
+        side += m.k_ild * mid + m.k_hf * mid_hi
+    }
+    // 2. Decorrelated high-passed breath/jet air (side-only; mid keeps 100% of original air).
+    if m.g_air > 0.001 {
+        let air_hi = air - m.air_hp.step_lp(air)
+        m.air_buf[m.air_wp] = air_hi
+        let acap = m.air_mask + 1
+        let d1 = m.air_buf[(m.air_wp + acap - m.air_d1) & m.air_mask]
+        let d2 = m.air_buf[(m.air_wp + acap - m.air_d2) & m.air_mask]
+        m.air_wp = (m.air_wp + 1) & m.air_mask
+        let dec = m.ap_a2.step(m.ap_a1.step(0.72 * d1 - 0.69 * d2))
+        side += dec * m.g_air
+    }
+    // 2b. Exact 90-degree quadrature tonal side: |1 +- j*g| = sqrt(1+g^2) -> zero ILD spike on pure
+    //     high-Q fundamentals while staying strictly mono-safe (0.5*(L+R) == norm*mid).
+    if m.g_quad > 0.001 {
+        let q_hi = quad - m.q_hp.step_lp(quad)
+        side += q_hi * m.g_quad
+    }
+    // 3. Short diffused tonal side + 8-tap prime-spaced diffuse early reflections (side-only).
+    let s_raw: f32 = 0.0
+    if m.g_tone > 0.001 {
+        let t1 = m.buf[(m.wp + cap - m.tone_d1) & m.mask]
+        let t2 = m.buf[(m.wp + cap - m.tone_d2) & m.mask]
+        s_raw += m.ap_t2.step(m.ap_t1.step(0.71 * t1 - 0.70 * t2)) * m.g_tone
+    }
+    if m.g_er > 0.001 {
+        let er_sum: f32 = 0.0
+        for i in 0..ARW_ER_TAPS {
+            er_sum += ARW_ER_S_G[i] * m.buf[(m.wp + cap - m.tap_s[i]) & m.mask]
+        }
+        s_raw += er_sum * m.g_er
+    }
+    if m.g_tone > 0.001 || m.g_er > 0.001 || m.has_tail {
+        // 2-stage Schroeder allpass diffuser (unit magnitude, smooths single-note comb nulls).
+        let b1 = m.diff1[m.d1_p]
+        let v1 = s_raw + 0.52 * b1
+        m.diff1[m.d1_p] = v1 + ARW_DENORM
+        m.d1_p += 1; if m.d1_p >= m.d1_len { m.d1_p = 0 }
+        let y1 = b1 - 0.52 * v1
+        let b2 = m.diff2[m.d2_p]
+        let v2 = y1 - 0.46 * b2
+        m.diff2[m.d2_p] = v2 + ARW_DENORM
+        m.d2_p += 1; if m.d2_p >= m.d2_len { m.d2_p = 0 }
+        let y2 = b2 + 0.46 * v2
+        let y_lp = m.er_lp.step_lp(y2)
+        let y_bp = y_lp - m.er_hp_amt * m.er_hp.step_lp(y_lp)
+        side += y_bp
+        // 4. Lightweight 2x2 Hadamard damped side-only close-room tail.
+        if m.has_tail {
+            let r0 = m.f0_lp.step_lp(m.fdn0[m.f0_p]) * m.fb0
+            let r1 = m.f1_lp.step_lp(m.fdn1[m.f1_p]) * m.fb1
+            let inj = 0.45 * y_bp + 0.20 * (mid - m.f_hp.step_lp(mid))
+            let h0 = 0.70710678 * (r0 + r1) + inj
+            let h1 = 0.70710678 * (r0 - r1) - inj
+            m.fdn0[m.f0_p] = h0 + ARW_DENORM
+            m.fdn1[m.f1_p] = h1 + ARW_DENORM
+            m.f0_p += 1; if m.f0_p >= m.f0_len { m.f0_p = 0 }
+            m.f1_p += 1; if m.f1_p >= m.f1_len { m.f1_p = 0 }
+            side += (r0 - r1) * 0.70710678 * m.g_tail
+        }
+    }
+    m.wp = (m.wp + 1) & m.mask
+    let n = m.norm
+    ((mid + side) * n, (mid - side) * n)
+}
+
+/// Standalone 6-voice `Playable` woodwind and free-reed engine.
+pub struct Woodwind {
+    priv spec: WoodwindSpec
+    priv prof: WindProfile
+    priv rate: SampleRate = SampleRate.studio()
+    priv voices: Vec<WindVoice> = []
+    priv mic: WindStereoMic = WindStereoMic {}
+    priv chain: Chain = Chain.empty()
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv seed: u64 = 1
+    priv next_stac: bool = false
+    priv next_draw: f32 = 0.0
+    priv next_cup: f32 = -1.0
+    priv last_voice: u64 = 0
+    priv last_on_frame: u64 = 0
+    priv has_last: bool = false
+    priv breath_env: f32 = 0.0
+    priv breath_t: f32 = 0.0
+    priv breath_dur: f32 = 0.16
+    priv breath_amp: f32 = 0.0
+    priv breath_svf: RateSvf = RateSvf.new()
+    priv breath_seed: u64 = 777
+    priv use_mic: bool = false
+    priv tune_mul: f32 = 1.0
+    priv last_t: [f32; 6] = [0.0; 6]
+    priv last_a: [f32; 6] = [0.0; 6]
+    priv last_q: [f32; 6] = [0.0; 6]
+    priv steal_t: f32 = 0.0
+    priv steal_a: f32 = 0.0
+    priv steal_q: f32 = 0.0
+    priv steal_dec: f32 = 0.96
+}
+
+/// Creates a [[Woodwind]] with the model's default [[WindProfile]].
+pub fn Woodwind.new(spec: WoodwindSpec) -> Woodwind {
+    let prof = woodwind_profile(spec.model)
+    Woodwind { spec: spec.clone(), prof }
+}
+
+/// Creates a [[Woodwind]] with an explicit [[WindProfile]] (used by offline experiments and tests).
+pub fn Woodwind.with_profile(spec: WoodwindSpec, prof: WindProfile) -> Woodwind {
+    Woodwind { spec: spec.clone(), prof: prof.clone() }
+}
+
+@inline
+priv fn arw_note_matches(v: WindVoice, note: Option<NoteRef>) -> bool {
+    match note {
+        .None => v.held || v.sounding
+        .Some(nr) => (v.held || v.sounding) && v.note.key == nr.key && v.note.channel == nr.channel
+    }
+}
+
+/// Allocates a voice using legato-line semantics: overlapping/touching single notes on the same
+/// channel slur (or re-tongue on same key) unless `want_stac` is true or struck simultaneously;
+/// separated notes pick a silent voice so the previous release tail rings cleanly without clicks.
+@budget(max_heap_allocs: 0)
+priv fn arw_dispatch_on(mut w: Woodwind, note: NoteRef, vel: f32, frame: u64) {
+    let want_stac = match w.spec.artic {
+        .Staccato => true
+        .Sustain => false
+        .Auto => w.next_stac
+    }
+    w.next_stac = false
+    let nv = w.voices.len()
+    if nv == 0 { return }
+    let nom_hz = midi_to_hz(note.key.to_f32()) * w.tune_mul
+    let chord_win = std.num.max(1u64, (0.006 * w.rate.hz_f32()).to_u64())
+    let same_time = w.has_last && frame <= w.last_on_frame + chord_win
+    let gap_pad = 2.0 * (ARW_STEP.to_f32() / w.rate.hz_f32()) + 0.001
+
+    // 1. Legato slur or same-key re-tongue onto the most recent active voice on the same channel.
+    if !want_stac && !same_time && w.has_last && w.last_voice < nv {
+        let li = w.last_voice
+        let same_ch = w.voices[li].note.channel == note.channel
+        let live_leg = w.voices[li].sounding && ((w.voices[li].held && w.voices[li].age > 0.008) || (!w.voices[li].held && w.voices[li].rel_age <= 0.015 + gap_pad))
+        if same_ch && live_leg {
+            arw_note_on(mut w.voices[li], note, nom_hz, nom_hz, vel, .Legato, frame)
+            if w.next_draw > 0.01 {
+                w.voices[li].is_draw = true
+                w.voices[li].scoop += 0.65 * w.prof.draw_bend_cents * w.next_draw
+            }
+            w.next_draw = 0.0
+            if w.next_cup >= 0.0 {
+                w.voices[li].touch_cup = w.next_cup
+                w.voices[li].cup_ramping = false
+                w.next_cup = -1.0
+            }
+            w.last_on_frame = frame
+            return
+        }
+    }
+    // 2. Pick a completely silent voice so prior tails ring naturally and onset is sample-exact.
+    let pick: u64 = nv
+    for i in 0..nv {
+        if !arw_is_live(w.voices[i]) { pick = i; break }
+    }
+    // 3. Otherwise steal the quietest (most decayed) releasing voice, else oldest.
+    if pick >= nv {
+        let best_db: f32 = 999.0
+        for i in 0..nv {
+            if !w.voices[i].held && w.voices[i].rel_db < best_db {
+                best_db = w.voices[i].rel_db; pick = i
+            }
+        }
+    }
+    if pick >= nv {
+        let oldest = w.voices[0].start_frame; pick = 0
+        for i in 1..nv {
+            if w.voices[i].start_frame < oldest { oldest = w.voices[i].start_frame; pick = i }
+        }
+    }
+    if arw_is_live(w.voices[pick]) {
+        // Latch the stolen voice's last emitted sample into a 4 ms residual and clear its
+        // buffered tail so arw_note_on starts the new note cleanly from zero without doubling.
+        w.steal_t += w.last_t[pick]
+        w.steal_a += w.last_a[pick]
+        w.steal_q += w.last_q[pick]
+        let z = std.simd.f32x4.splat(0.0)
+        w.voices[pick].ck_r = z; w.voices[pick].ck_i = z; w.voices[pick].ck_env = 0.0
+        w.voices[pick].sounding = false
+        w.voices[pick].at = ARW_STEP
+    }
+    w.last_t[pick] = 0.0; w.last_a[pick] = 0.0; w.last_q[pick] = 0.0
+    let mode: ArwOnsetMode = if want_stac { .Staccato } else { .Fresh }
+    arw_note_on(mut w.voices[pick], note, nom_hz, nom_hz, vel, mode, frame)
+    if w.next_draw > 0.01 {
+        w.voices[pick].is_draw = true
+        w.voices[pick].scoop += w.prof.draw_bend_cents * w.next_draw
+        w.voices[pick].scoop_slow += 0.35 * w.prof.draw_bend_cents * w.next_draw
+    }
+    w.next_draw = 0.0
+    if w.next_cup >= 0.0 { w.voices[pick].touch_cup = w.next_cup; w.voices[pick].cup_ramping = false; w.next_cup = -1.0 }
+    w.last_voice = pick
+    w.last_on_frame = frame
+    w.has_last = true
+}
+
+impl Playable for Woodwind {
+    fn prepare(mut w: Self, spec: StreamSpec) {
+        w.rate = spec.rate
+        w.steal_dec = spec.rate.radius(0.004)
+        let tc = if std.f32.is_finite(w.spec.tuning_cents) { clamp_f32(w.spec.tuning_cents, -200.0, 200.0) } else { 0.0 }
+        w.tune_mul = fast_exp2(tc / 1200.0)
+        w.voices.clear()
+        for i in 0..ARW_VOICES {
+            let tbl = arw_load_sus_table(w.spec.model, w.prof)
+            let stc = arw_load_stac_table(w.spec.model, w.prof)
+            let vs = StreamSpec { rate: spec.rate, taps: spec.taps, seed: hash_event_seed(spec.seed, 61u32, i.to_u32()), trace_s: spec.trace_s }
+            w.voices.push(arw_create_voice(w.spec, w.prof, vs, move tbl, move stc))
+        }
+        w.use_mic = w.spec.stereo_mic && w.prof.stereo.enabled
+        if w.use_mic {
+            arw_mic_prepare(mut w.mic, w.prof.stereo, spec)
+        } else {
+            arw_mic_prepare(mut w.mic, WindStereoSpec { enabled: false }, spec)
+        }
+        let cs = ChainSpec.new()
+        cs.then(.Comp(CompSpec { thresh_db: -5.5, ratio: 1.45, attack_ms: 24.0, release_ms: 180.0, knee_db: 10.0, hp_hz: 55.0 }))
+        if !w.spec.dry && w.spec.room_wet > 0.001 {
+            cs.blend(.Room(w.spec.room), clamp_f32(w.spec.room_wet, 0.0, 0.8), .DryUnity)
+        }
+        w.chain = Chain.from_spec(cs)
+        w.chain.prepare(spec)
+        w.dc_l.prepare(spec.rate, 14.0); w.dc_l.reset()
+        w.dc_r.prepare(spec.rate, 14.0); w.dc_r.reset()
+        w.breath_svf.set(spec.rate, 1650.0, 1.1)
+        w.reset(spec.seed)
+    }
+
+    fn reset(mut w: Self, seed: u64) {
+        w.seed = if seed == 0 { 1 } else { seed }
+        w.next_stac = false; w.next_draw = 0.0; w.next_cup = -1.0; w.last_voice = 0; w.last_on_frame = 0; w.has_last = false
+        w.breath_env = 0.0; w.breath_t = 0.0; w.breath_amp = 0.0
+        w.steal_t = 0.0; w.steal_a = 0.0; w.steal_q = 0.0
+        w.last_t = [0.0; 6]; w.last_a = [0.0; 6]; w.last_q = [0.0; 6]
+        w.breath_seed = w.seed ^ 0xB2EA7u64
+        w.breath_svf.reset()
+        for i in 0..w.voices.len() {
+            arw_reset_voice(mut w.voices[i], hash_event_seed(w.seed, 61u32, i.to_u32()))
+        }
+        arw_mic_reset(mut w.mic)
+        w.chain.reset(w.seed)
+        w.dc_l.reset(); w.dc_r.reset()
+    }
+
+    fn send(mut w: Self, ev: Gesture, frame: u64) {
+        match ev {
+            .Cue { slot, vel } => {
+                if slot == WIND_CUE_STACCATO {
+                    w.next_stac = vel.raw() >= 0.5
+                } else if slot == WIND_CUE_BREATH {
+                    w.breath_t = 0.0
+                    w.breath_dur = 0.14 + 0.08 * vel.raw()
+                    w.breath_amp = 0.0045 * vel.raw()
+                    w.breath_env = 1.0
+                } else if slot == WIND_CUE_DRAW {
+                    w.next_draw = clamp_f32(vel.raw(), 0.0, 1.0)
+                } else if slot == WIND_CUE_CUP {
+                    let cv = clamp_f32(vel.raw(), 0.0, 1.0)
+                    w.next_cup = cv
+                    for i in 0..w.voices.len() {
+                        if w.voices[i].held { w.voices[i].touch_cup = cv; w.voices[i].cup_ramping = false }
+                    }
+                }
+            }
+            .NoteOn { note, vel } => {
+                arw_dispatch_on(mut w, note, vel.raw(), frame)
+            }
+            .NoteOff { note, vel } => {
+                for i in 0..w.voices.len() {
+                    if w.voices[i].held && w.voices[i].note.key == note.key && w.voices[i].note.channel == note.channel {
+                        arw_note_off(mut w.voices[i], vel.raw())
+                    }
+                }
+            }
+            .Touch { note, axis, to, over_ms } => {
+                for i in 0..w.voices.len() {
+                    if arw_note_matches(w.voices[i], note) {
+                        arw_touch(mut w.voices[i], axis, to.raw(), over_ms)
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                if !std.f32.is_finite(semitones) { return }
+                let tgt = clamp_f32(semitones, -24.0, 24.0)
+                let dt = ARW_STEP.to_f32() / w.rate.hz_f32()
+                let steps = if std.f32.is_finite(over_ms) && over_ms > 1.5 { (over_ms * 0.001) / dt } else { 0.0 }
+                for i in 0..w.voices.len() {
+                    if arw_note_matches(w.voices[i], note) {
+                        if steps > 1.0 {
+                            w.voices[i].bend_to = tgt
+                            w.voices[i].bend_step = (tgt - w.voices[i].bend_st) / steps
+                        } else {
+                            w.voices[i].bend_st = tgt; w.voices[i].bend_to = tgt; w.voices[i].bend_step = 0.0
+                            let hz = w.voices[i].nom_hz * fast_exp2(tgt / 12.0)
+                            arw_tune(mut w.voices[i], hz)
+                        }
+                    }
+                }
+            }
+            .AllNotesOff => {
+                w.next_stac = false; w.next_draw = 0.0; w.next_cup = -1.0
+                for i in 0..w.voices.len() {
+                    if w.voices[i].held { arw_note_off(mut w.voices[i], 0.5) }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut w: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        let nv = w.voices.len()
+        if ctx.lo == 0 {
+            if !(w.steal_t.abs() > ARW_DENORM) { w.steal_t = 0.0 }
+            if !(w.steal_a.abs() > ARW_DENORM) { w.steal_a = 0.0 }
+            if !(w.steal_q.abs() > ARW_DENORM) { w.steal_q = 0.0 }
+        }
+        let dt_s = w.rate.dt_f32()
+        for i in ctx.lo..hi {
+            let st: f32 = w.steal_t
+            let sa: f32 = w.steal_a
+            let sq: f32 = w.steal_q
+            w.steal_t *= w.steal_dec; w.steal_a *= w.steal_dec; w.steal_q *= w.steal_dec
+            for vi in 0..nv {
+                if !arw_is_live(w.voices[vi]) { continue }
+                let (t, a, q) = arw_next_sample(mut w.voices[vi])
+                w.last_t[vi] = t; w.last_a[vi] = a; w.last_q[vi] = q
+                st += t; sa += a; sq += q
+            }
+            if w.breath_env > 0.0 {
+                w.breath_t += dt_s
+                if w.breath_t >= w.breath_dur {
+                    w.breath_env = 0.0
+                } else {
+                    let u = w.breath_t / w.breath_dur
+                    let env = fast_sin01(0.5 * u)
+                    sa += w.breath_svf.step_bp(rng_bipolar(mut w.breath_seed)) * w.breath_amp * env * env
+                }
+            }
+            if w.use_mic {
+                let (l, r) = arw_mic_step(mut w.mic, st, sa, sq)
+                out.l[i] = w.dc_l.step(l)
+                out.r[i] = w.dc_r.step(r)
+            } else {
+                let y = w.dc_l.step(st + sa)
+                out.l[i] = y
+                out.r[i] = y
+            }
+        }
+        let quiet = StereoBlock {}
+        w.chain.process(ctx, quiet, mut out)
+        let gain = db_to_lin(clamp_f32(w.spec.gain_db, -36.0, 18.0))
+        for i in ctx.lo..hi {
+            out.l[i] *= gain
+            out.r[i] *= gain
+        }
+        if hi == QUANTUM {
+            w.dc_l.flush(); w.dc_r.flush(); w.breath_svf.flush()
+            if w.use_mic {
+                w.mic.hf_lp.flush(); w.mic.er_lp.flush(); w.mic.er_hp.flush(); w.mic.q_hp.flush(); w.mic.air_hp.flush()
+                if w.mic.has_tail { w.mic.f0_lp.flush(); w.mic.f1_lp.flush(); w.mic.f_hp.flush() }
+            }
+        }
+    }
+
+    fn latency(w: Self) -> u32 { w.chain.latency() }
+    fn tail_s(w: Self) -> f32 {
+        let base = std.num.max(0.001 * w.spec.release_ms + 0.15, if w.prof.stac_two_stage { 0.55 } else { 0.20 })
+        let mic_t = if w.use_mic && w.prof.stereo.tail_mix > 0.002 { w.prof.stereo.tail_t60_s } else { 0.0 }
+        w.chain.tail_s() + std.num.max(base, mic_t)
+    }
+}
+
+/// Offline helper rendering a `Timeline` through [[Woodwind]] with an explicit [[WindProfile]].
+pub fn render_woodwind_with(
+    spec: WoodwindSpec, prof: WindProfile, tl: Timeline, dur_s: f64, rate: SampleRate, seed: u64,
+) -> AudioBuffer fails { SoundError } {
+    let inst = Woodwind.with_profile(spec, prof)
+    let ss = StreamSpec { rate, seed }
+    let st = Stream.open(move inst, ss) catch { RateError { hz } => fail sound_err("unsupported rate: ${hz}") }
+    let evs = tl.to_events(rate)
+    let frames = std.num.max(1u64, rate.frames(std.num.max(0.01, dur_s)))
+    st.bounce_events(evs.view_of(), frames).audio
+}
+
+/// Offline helper rendering a `Timeline` through [[Woodwind]] with the model's default profile.
+pub fn render_woodwind(
+    spec: WoodwindSpec, tl: Timeline, dur_s: f64, rate: SampleRate, seed: u64,
+) -> AudioBuffer fails { SoundError } {
+    let prof = woodwind_profile(spec.model)
+    render_woodwind_with(spec, prof, tl, dur_s, rate, seed)?
+}
+
+/// Builds a `Timeline` from expressive [[WindNote]]s (emitting `WIND_CUE_STACCATO` on explicit
+/// staccato notes, or short notes `dur_s <= stac_thresh_s` when `auto_stac` is true).
+pub fn woodwind_timeline(notes: [WindNote], auto_stac: bool, stac_thresh_s: f64) -> Timeline {
+    let tl = Timeline.new()
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let key_f = std.f32.round(clamp_f32(n.midi, 12.0, 120.0))
+        let key = key_f.to_u8()
+        let resid_st = (n.midi - key_f) + n.cents * 0.01
+        let is_st = n.staccato || (auto_stac && n.dur_s <= stac_thresh_s)
+        if is_st {
+            tl.cue(std.num.max(0.0, n.at_s), WIND_CUE_STACCATO, 1.0)
+        }
+        tl.note(std.num.max(0.0, n.at_s), std.num.max(0.015, n.dur_s), key, clamp_f32(n.vel, 0.01, 1.0))
+        if resid_st.abs() > 0.0005 {
+            tl.bend(key, std.num.max(0.0, n.at_s), 0.0, resid_st)
+        }
+        if (n.bright - 0.5).abs() > 0.005 {
+            tl.touch(key, .Bright, std.num.max(0.0, n.at_s), 0.0, n.bright)
+        }
+        if n.vib >= 0.0 {
+            tl.touch(key, .Place, std.num.max(0.0, n.at_s), 0.0, clamp_f32(n.vib, 0.0, 1.0))
+        }
+        if n.press_end >= 0.0 {
+            let t0 = std.num.max(0.0, n.at_s)
+            tl.touch(key, .Pressure, t0, 0.0, clamp_f32(n.vel, 0.01, 1.0))
+            tl.touch(key, .Pressure, t0 + 0.005, std.num.max(0.02, n.dur_s - 0.005), clamp_f32(n.press_end, 0.01, 1.0))
+        }
+    }
+    tl
+}
+
+/// Offline helper rendering [[WindNote]]s through [[Woodwind]].
+pub fn render_woodwind_notes(
+    spec: WoodwindSpec, notes: [WindNote], dur_s: f64, rate: SampleRate, seed: u64, auto_stac: bool,
+) -> AudioBuffer fails { SoundError } {
+    let tl = woodwind_timeline(notes, auto_stac, spec.stac_thresh_s)
+    render_woodwind(spec, tl, dur_s, rate, seed)?
+}
