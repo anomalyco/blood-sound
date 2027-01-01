@@ -203,6 +203,7 @@ raw audio, PCM, samples, or residual fragments are retained or redistributed in 
 | Studio keys, mallets, and plucked-string voicing refinements | `pkg/sounds/synth/{keys,mallet,guitar,heritage}/*.blood` | Freesound CC0 1.0 and University of Iowa MIS (unrestricted, tam-tam) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
 | Texture and hybrid synth voicing refinements | `pkg/sounds/synth/texture/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | World, orchestral, and folk voicing refinements | `pkg/sounds/synth/{world,orch,folk}/*.blood` | Freesound CC0 1.0 and University of Iowa MIS 2014 (unrestricted, bass clarinet and bassoon) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
+| Horizon world and cinematic pack F (plucks, hammered zither, balafon, drums, bowed saw) | `pkg/sounds/synth/horizon/*.blood` | Freesound CC0 1.0 and Wikimedia Commons Public Domain (guqin) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Public Domain |
 
 ### 1.5 Offline Parametric Tuning References (CC BY 3.0 / 4.0)
 
@@ -229,7 +230,7 @@ synthesized output).
 | [Freesound 342914](https://freesound.org/people/iternetcone/sounds/342914/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 342923](https://freesound.org/people/iternetcone/sounds/342923/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 342922](https://freesound.org/people/iternetcone/sounds/342922/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
-| [Freesound 125654](https://freesound.org/people/xserra/sounds/125654/) | xserra | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 125654](https://freesound.org/people/xserra/sounds/125654/) ("Santur.wav") | xserra | `hammered_dulcimer` (`pkg/sounds/synth/orch/`), `cimbalom` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 365190](https://freesound.org/people/fallbackcrush/sounds/365190/) | fallbackcrush | `hurdy_gurdy` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 352575](https://freesound.org/people/dobroide/sounds/352575/) | dobroide | `hurdy_gurdy` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 151312](https://freesound.org/people/rap2h/sounds/151312/) | rap2h | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
@@ -254,6 +255,12 @@ synthesized output).
 | [Freesound 546977](https://freesound.org/s/546977/) ("chinese_music_pipa_voice.wav") | mmiron | `pipa` (`pkg/sounds/synth/atlas/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 198852](https://freesound.org/s/198852/) ("Euphonium Fanfare") | bone666138 | `euphonium` (`pkg/sounds/synth/atlas/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 398954](https://freesound.org/s/398954/) ("EpicTrombone.wav") | nozefian | `bass_trombone` (`pkg/sounds/synth/atlas/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 262454](https://freesound.org/s/262454/) ("Balalaika loop") | paul_sutyrin | `balalaika` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 176266](https://freesound.org/s/176266/) ("Guqin-open-strings.wav") | RafaelCaro | `guqin` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 162029](https://freesound.org/s/162029/) ("guqin-concert-2.wav") | xserra | `guqin` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 825367](https://freesound.org/s/825367/) ("cimbalom street musician Wilhelminabrug 's-Hertogenbosch 1214 pm 250905_0012") | klankbeeld | `cimbalom` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 98724](https://freesound.org/s/98724/) ("ball 9.aiff") | marini24 | `balafon` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 679005](https://freesound.org/s/679005/) ("Edakka.wav") | prasad86 | `talking_drum` (`pkg/sounds/synth/horizon/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
