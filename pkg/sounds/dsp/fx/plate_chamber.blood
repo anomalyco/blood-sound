@@ -1,0 +1,667 @@
+/// Dispersive steel-plate reverb (`SteelPlatePreset`, `SteelPlateSpec`, `SteelPlate`) and
+/// warm plastered/tiled live echo chamber (`TileChamberPreset`, `TileChamberSpec`,
+/// `TileChamber`). Pure Blood, `caps: []`, rate-aware, mono-safe, zero-alloc inner loops.
+namespace sounds
+
+priv const ARR_PL_IN_AP: u64 = 12
+priv const ARR_PL_LP_AP: u64 = 3
+priv const ARR_PL_DIFF: u64 = 3
+priv const ARR_PL_MIN_MS: f64 = 9.7
+priv const ARR_PL_MAX_MS: f64 = 43.9
+
+/// Five calibrated dispersive steel-plate presets.
+@derive(Copy, Eq, Show)
+pub enum SteelPlatePreset {
+    Classic
+    WarmHorn
+    SnareTight
+    BrightVocal
+    DarkNoir
+}
+
+/// Configuration for [[SteelPlate]] (64 bytes or less, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SteelPlateSpec {
+    pub t60_low_s: f32 = 1.65
+    pub t60_high_s: f32 = 1.05
+    pub damp_hz: f32 = 4200.0
+    pub predelay_ms: f32 = 22.0
+    pub hp_hz: f32 = 190.0
+    pub lp_hz: f32 = 10500.0
+    /// HF-first bending-wave dispersion amount (`0..1`).
+    pub dispersion: f32 = 0.72
+    pub size: f32 = 1.0
+    pub mod_depth: f32 = 0.22
+    pub mod_rate_hz: f32 = 0.41
+    pub side_hp_hz: f32 = 165.0
+    pub coherence: f32 = 0.30
+    pub width: f32 = 0.96
+    pub gain_db: f32 = 0.0
+    pub mix: f32 = 1.0
+    pub seed: u32 = 1301u32
+}
+
+/// Returns the [[SteelPlateSpec]] for `preset`.
+pub fn SteelPlateSpec.from_preset(preset: SteelPlatePreset) -> SteelPlateSpec {
+    match preset {
+        .Classic => SteelPlateSpec {}
+        .WarmHorn => SteelPlateSpec {
+            t60_low_s: 1.85, t60_high_s: 0.92, damp_hz: 3400.0, predelay_ms: 22.0,
+            hp_hz: 190.0, lp_hz: 9200.0, dispersion: 0.78, size: 1.08,
+            mod_depth: 0.20, mod_rate_hz: 0.36, coherence: 0.32, width: 0.94, seed: 1302u32,
+        }
+        .SnareTight => SteelPlateSpec {
+            t60_low_s: 1.25, t60_high_s: 0.88, damp_hz: 4800.0, predelay_ms: 14.0,
+            hp_hz: 170.0, lp_hz: 11500.0, dispersion: 0.80, size: 0.92,
+            mod_depth: 0.22, mod_rate_hz: 0.45, coherence: 0.32, width: 0.95, seed: 1303u32,
+        }
+        .BrightVocal => SteelPlateSpec {
+            t60_low_s: 2.05, t60_high_s: 1.28, damp_hz: 4600.0, predelay_ms: 26.0,
+            hp_hz: 185.0, lp_hz: 12000.0, dispersion: 0.68, size: 1.12,
+            mod_depth: 0.24, mod_rate_hz: 0.39, coherence: 0.28, width: 0.98, seed: 1304u32,
+        }
+        .DarkNoir => SteelPlateSpec {
+            t60_low_s: 2.15, t60_high_s: 0.72, damp_hz: 2600.0, predelay_ms: 18.0,
+            hp_hz: 160.0, lp_hz: 6800.0, dispersion: 0.85, size: 1.15,
+            mod_depth: 0.20, mod_rate_hz: 0.31, coherence: 0.34, width: 0.92, seed: 1305u32,
+        }
+    }
+}
+
+/// Rate-invariant 1st-order allpass coefficient `a < 0` with HF-first group delay
+/// (`tau(0) / sr = 1 / (pi * fc)` seconds, `tau(HF) -> 0`).
+priv fn arr_plate_disp_a(rate: SampleRate, fc_hz: f64) -> f32 {
+    let sr = rate.hz()
+    let fc = clamp_f64(fc_hz, 250.0, 0.38 * sr)
+    let t = std.f64.tan(std.f64.PI * fc / sr)
+    clamp_f64((t - 1.0) / (t + 1.0), -0.96, -0.05).to_f32()
+}
+
+/// Instant-density, HF-first dispersive 16-line (`4 x f32x4`) steel-plate reverb.
+pub struct SteelPlate {
+    priv spec: SteelPlateSpec
+    priv rate: SampleRate
+    priv host_seed: u64
+    priv pre_l: RateDelay, priv pre_r: RateDelay, priv pre_samp: u64,
+    priv hp_l: RateBiquad64, priv hp_r: RateBiquad64,
+    priv lp_l: RateBiquad, priv lp_r: RateBiquad,
+    priv sheen_l: RateBiquad, priv sheen_r: RateBiquad,
+    priv side_hp1: RateBiquad64, priv side_hp2: RateBiquad64,
+    // 12-stage stereo HF-first bending-wave input dispersion (TDF-II 1st-order allpass).
+    priv in_ap_a: f32, priv in_ap_zl: [f32; 12], priv in_ap_zr: [f32; 12],
+    // 3-stage ultra-short 16-ch feedforward paraunitary Hadamard diffuser (instant density!).
+    priv df_ring: Vec<f32>, priv df_cap: u64, priv df_mask: u64, priv df_head: u64,
+    priv df_len: [u64; 48], priv df_sign: [simd<f32, 4>; 12],
+    // 16-line compact FDN + in-loop paraunitary scatter + 3-stage SIMD HF-first dispersion.
+    priv ring: Vec<f32>, priv line_cap: u64, priv line_mask: u64, priv head: u64, priv lens: [f32; 16],
+    priv sc_ring: Vec<f32>, priv sc_cap: u64, priv sc_mask: u64, priv sc_head: u64, priv sc_len: [u64; 16],
+    priv sc_sign: [simd<f32, 4>; 4], priv fb_sign: [simd<f32, 4>; 4],
+    priv lp_ap_a: simd<f32, 4>, priv lp_ap_z: [simd<f32, 4>; 12],
+    priv a_hi: simd<f32, 4>, priv g_lo: [simd<f32, 4>; 4], priv r_hi: [simd<f32, 4>; 4],
+    priv z_hi: [simd<f32, 4>; 4],
+    priv out_l: [simd<f32, 4>; 4], priv out_r: [simd<f32, 4>; 4],
+    priv lfo_ph: [f64; 4], priv lfo_inc: [f64; 4], priv mod_samp: f32, priv mod_cur: [f32; 16],
+    priv coh_m: f32, priv coh_s: f32, priv width: f32, priv out_g: f32, priv mix: f32,
+    priv tick: u64,
+}
+
+/// Creates an unprepared [[SteelPlate]].
+pub fn SteelPlate.new(spec: SteelPlateSpec) -> SteelPlate {
+    let z = std.simd.f32x4.splat(0.0); let one = std.simd.f32x4.splat(1.0)
+    let qtr = std.simd.f32x4.splat(ARR_INV_SQRT16); let id = RateBiquad.identity(); let id64 = RateBiquad64.identity()
+    SteelPlate {
+        spec, rate: SampleRate.studio(), host_seed: 1,
+        pre_l: RateDelay.new(), pre_r: RateDelay.new(), pre_samp: 0,
+        hp_l: id64, hp_r: id64, lp_l: id, lp_r: id, sheen_l: id, sheen_r: id,
+        side_hp1: id64, side_hp2: id64,
+        in_ap_a: -0.65, in_ap_zl: [0.0; 12], in_ap_zr: [0.0; 12],
+        df_ring: [], df_cap: 0, df_mask: 0, df_head: 0, df_len: [1; 48], df_sign: [qtr; 12],
+        ring: [], line_cap: 0, line_mask: 0, head: 0, lens: [32.0; 16],
+        sc_ring: [], sc_cap: 0, sc_mask: 0, sc_head: 0, sc_len: [4; 16],
+        sc_sign: [qtr; 4], fb_sign: [qtr; 4],
+        lp_ap_a: z, lp_ap_z: [z; 12],
+        a_hi: z, g_lo: [z; 4], r_hi: [one; 4], z_hi: [z; 4],
+        out_l: [z; 4], out_r: [z; 4],
+        lfo_ph: [0.0; 4], lfo_inc: [0.0; 4], mod_samp: 0.0, mod_cur: [0.0; 16],
+        coh_m: 1.0, coh_s: 1.0, width: 0.96, out_g: 1.0, mix: 1.0, tick: 0,
+    }
+}
+
+/// Convenience constructor from a [[SteelPlatePreset]].
+pub fn SteelPlate.from_preset(preset: SteelPlatePreset) -> SteelPlate {
+    SteelPlate.new(SteelPlateSpec.from_preset(preset))
+}
+
+priv fn arr_plate_recalc(mut p: SteelPlate) {
+    let rate = p.rate; let sr = rate.hz(); let s = p.spec
+    let t_lo = clamp_f64(if std.f32.is_finite(s.t60_low_s) { s.t60_low_s.to_f64() } else { 1.6 }, 0.08, 15.0)
+    let t_hi = clamp_f64(if std.f32.is_finite(s.t60_high_s) { s.t60_high_s.to_f64() } else { 1.0 }, 0.05, 15.0)
+    let fc_hi = clamp_f64(if std.f32.is_finite(s.damp_hz) { s.damp_hz.to_f64() } else { 4200.0 }, 1000.0, 12000.0)
+    let disp = clamp_f64(if std.f32.is_finite(s.dispersion) { s.dispersion.to_f64() } else { 0.72 }, 0.0, 1.0)
+    p.in_ap_a = if disp < 0.01 { 0.0 } else { arr_plate_disp_a(rate, 4800.0 - 3200.0 * disp) }
+    let la = if disp < 0.01 { 0.0 } else { arr_plate_disp_a(rate, 5800.0 - 3600.0 * disp) }
+    p.lp_ap_a = std.simd.f32x4.splat(la)
+    // Extra LF group delay of 3 in-loop allpasses at DC: 3 * (1 - la) / (1 + la) samples.
+    let ap_dc = if la < 0.0 { 3.0 * (1.0 - la.to_f64()) / std.f64.max(0.04, 1.0 + la.to_f64()) } else { 0.0 }
+    let sc_sum: f64 = 0.0
+    for k in 0..ARR_LINES { sc_sum += p.sc_len[k].to_f64() }
+    let sc_mean = sc_sum / ARR_LINES.to_f64()
+
+    let ah = arr_tpt_alpha(rate, fc_hi).to_f32()
+    p.a_hi = std.simd.f32x4.splat(ah)
+    let f_ref = std.f64.min(8000.0, 0.36 * sr)
+    let u = std.f64.tan(std.f64.PI * f_ref / sr) / std.f64.tan(std.f64.PI * clamp_f64(fc_hi, 1000.0, 0.44 * sr) / sr)
+    let u2 = u * u
+    for q in 0..ARR_QUADS {
+        let gl_a: [f32; 4] = [0.0; 4]; let rh_a: [f32; 4] = [1.0; 4]
+        for j in 0..4 {
+            let k = q * 4 + j
+            let d_lo = (p.lens[k].to_f64() + sc_mean + ap_dc) / sr
+            let d_hi = (p.lens[k].to_f64() + sc_mean) / sr
+            let gl = clamp_f64(std.f64.exp(-ARR_LN_1000 * d_lo / t_lo), 0.0, 0.9996)
+            let gh = clamp_f64(std.f64.exp(-ARR_LN_1000 * d_hi / t_hi), 0.0, 0.9996)
+            let rh = if gl > 1.0e-7 {
+                let tr = gh / gl
+                if tr < 0.999 && u2 > 0.25 {
+                    let num = tr * tr * (1.0 + u2) - 1.0
+                    if num > 0.0025 * u2 { std.f64.sqrt(num / u2) } else { 0.05 }
+                } else { clamp_f64(tr, 0.05, 0.9996 / gl) }
+            } else { 0.0 }
+            gl_a[j] = gl.to_f32()
+            rh_a[j] = clamp_f64(rh, 0.0, 0.9996 / std.f64.max(gl, 1.0e-6)).to_f32()
+        }
+        p.g_lo[q] = std.simd.f32x4.from_array(gl_a)
+        p.r_hi[q] = std.simd.f32x4.from_array(rh_a)
+    }
+
+    p.pre_samp = rate.frames_ms(clamp_f32(if std.f32.is_finite(s.predelay_ms) { s.predelay_ms } else { 16.0 }, 0.0, 120.0))
+    let hpf = RateBiquad64.highpass(rate, clamp_f32(s.hp_hz, 40.0, 800.0), 0.68)
+    p.hp_l.set_coeffs(hpf); p.hp_r.set_coeffs(hpf)
+    let lp_in = if std.f32.is_finite(s.lp_hz) { s.lp_hz } else { 14000.0 }
+    let lpf = RateBiquad.lowpass(rate, std.f32.min(clamp_f32(lp_in, 2500.0, 19000.0), (0.44 * sr).to_f32()), 0.65)
+    p.lp_l.set_coeffs(lpf); p.lp_r.set_coeffs(lpf)
+    // Subtle silky steel-plate shimmer (gentle +0.9 dB broad lift at 3.8 kHz).
+    let shf = RateBiquad.peak(rate, 3800.0, 0.55, 0.9)
+    p.sheen_l.set_coeffs(shf); p.sheen_r.set_coeffs(shf)
+    let shpf = RateBiquad64.highpass(rate, clamp_f32(s.side_hp_hz, 40.0, 350.0), 0.70710678)
+    p.side_hp1.set_coeffs(shpf); p.side_hp2.set_coeffs(shpf)
+
+    let mr = clamp_f64(s.mod_rate_hz.to_f64(), 0.05, 2.0)
+    let mults: [f64; 4] = [0.73, 0.97, 1.23, 1.51]
+    for q in 0..4 { p.lfo_inc[q] = mr * mults[q] * rate.dt() * 4.0 }
+    let md = clamp_f32(s.mod_depth, 0.0, 1.0)
+    p.mod_samp = clamp_f32((md.to_f64() * 0.11 * 0.001 * sr).to_f32(), 0.0, p.lens[0] * 0.12)
+
+    let rho = clamp_f64(s.coherence.to_f64(), 0.0, 0.85)
+    p.coh_m = std.f64.sqrt(1.0 + rho).to_f32(); p.coh_s = std.f64.sqrt(1.0 - rho).to_f32()
+    p.width = clamp_f32(s.width, 0.0, 1.5)
+    p.out_g = db_to_lin(clamp_f32(s.gain_db, -36.0, 24.0))
+    p.mix = clamp_f32(s.mix, 0.0, 1.0)
+}
+
+/// Updates live parameters with immediate `t = 0` snap (zero allocation).
+pub fn SteelPlate.set_spec(mut p: SteelPlate, spec: SteelPlateSpec) {
+    p.spec = spec
+    if p.line_cap > 0 { arr_plate_recalc(mut p) }
+}
+
+/// Advances the plate by one stereo sample (100% wet `(L, R)`).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn SteelPlate.step_stereo(mut p: SteelPlate, l_in: f32, r_in: f32) -> (f32, f32) {
+    if p.line_cap == 0 { return (0.0, 0.0) }
+    p.pre_l.write(p.hp_l.step(arr_clean(l_in)))
+    p.pre_r.write(p.hp_r.step(arr_clean(r_in)))
+    let xl = p.pre_l.read_int(p.pre_samp)
+    let xr = p.pre_r.read_int(p.pre_samp)
+
+    // 1. 12-stage HF-first bending-wave input dispersion: H(z) = (a + z^-1) / (1 + a z^-1), a < 0.
+    let ia = p.in_ap_a
+    if ia != 0.0 {
+        for s in 0..ARR_PL_IN_AP {
+            let yl = ia * xl + p.in_ap_zl[s]
+            p.in_ap_zl[s] = xl - ia * yl
+            xl = yl
+            let yr = ia * xr + p.in_ap_zr[s]
+            p.in_ap_zr[s] = xr - ia * yr
+            xr = yr
+        }
+    }
+
+    // 2. 3-stage ultra-short 16-ch feedforward Hadamard diffuser (instant silky density!).
+    let b0 = xl * 0.25; let b1 = xr * 0.25
+    let dv: [simd<f32, 4>; 4] = [
+        std.simd.f32x4.from_array([b0, b1, -b0, -b1]),
+        std.simd.f32x4.from_array([b1, -b0, b0, -b1]),
+        std.simd.f32x4.from_array([b0, b1, -b1, -b0]),
+        std.simd.f32x4.from_array([-b0, b1, b0, -b1]),
+    ]
+    let dcap = p.df_cap; let dmask = p.df_mask; let dh = p.df_head; let dw = dh & dmask
+    for st in 0..ARR_PL_DIFF {
+        let sb = st * ARR_LINES
+        for q in 0..ARR_QUADS {
+            let wa = std.simd.f32x4.to_array(dv[q])
+            let ib = sb + q * 4
+            let b_0 = ib * dcap; let b_1 = b_0 + dcap; let b_2 = b_1 + dcap; let b_3 = b_2 + dcap
+            p.df_ring[b_0 + dw] = wa[0]; p.df_ring[b_1 + dw] = wa[1]
+            p.df_ring[b_2 + dw] = wa[2]; p.df_ring[b_3 + dw] = wa[3]
+            dv[q] = std.simd.f32x4.from_array([
+                p.df_ring[b_0 + ((dh - p.df_len[ib]) & dmask)],
+                p.df_ring[b_1 + ((dh - p.df_len[ib + 1]) & dmask)],
+                p.df_ring[b_2 + ((dh - p.df_len[ib + 2]) & dmask)],
+                p.df_ring[b_3 + ((dh - p.df_len[ib + 3]) & dmask)],
+            ])
+        }
+        arr_fwht16(mut dv, [p.df_sign[st * 4], p.df_sign[st * 4 + 1], p.df_sign[st * 4 + 2], p.df_sign[st * 4 + 3]])
+    }
+    p.df_head = dh + 1
+
+    if (p.tick & 3) == 0 {
+        let qoff = std.simd.f32x4.from_array([0.0, 0.25, 0.5, 0.75])
+        let depth = std.simd.f32x4.splat(p.mod_samp)
+        for q in 0..4 {
+            let np = p.lfo_ph[q] + p.lfo_inc[q]
+            p.lfo_ph[q] = if np >= 1.0 { np - 1.0 } else { np }
+            let mv = std.simd.f32x4.to_array(fast_sin01_x4(std.simd.f32x4.splat(p.lfo_ph[q].to_f32()) + qoff) * depth)
+            let k0 = q * 4
+            p.mod_cur[k0] = mv[0]; p.mod_cur[k0 + 1] = mv[1]
+            p.mod_cur[k0 + 2] = mv[2]; p.mod_cur[k0 + 3] = mv[3]
+        }
+    }
+
+    // 3. 16-line compact FDN + 3-stage SIMD HF-first dispersion + 2-band damping.
+    let cap = p.line_cap; let mask = p.line_mask; let h = p.head
+    let bias = if (p.tick & 63) == 0 { denorm_bias4() } else { std.simd.f32x4.splat(0.0) }
+    let vecs: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    let acc_l = std.simd.f32x4.splat(0.0); let acc_r = std.simd.f32x4.splat(0.0)
+    let rv = p.ring.view_of()
+    let la = p.lp_ap_a
+    let dv_tap = std.simd.f32x4.splat(0.42)
+    for q in 0..4 {
+        let k0 = q * 4
+        let x = std.simd.f32x4.from_array([
+            arr_read_hermite(rv, k0 * cap, mask, h, p.lens[k0] + p.mod_cur[k0]),
+            arr_read_hermite(rv, (k0 + 1) * cap, mask, h, p.lens[k0 + 1] + p.mod_cur[k0 + 1]),
+            arr_read_hermite(rv, (k0 + 2) * cap, mask, h, p.lens[k0 + 2] + p.mod_cur[k0 + 2]),
+            arr_read_hermite(rv, (k0 + 3) * cap, mask, h, p.lens[k0 + 3] + p.mod_cur[k0 + 3]),
+        ])
+        for s in 0..ARR_PL_LP_AP {
+            let zi = q * ARR_PL_LP_AP + s
+            let y = la * x + p.lp_ap_z[zi]
+            p.lp_ap_z[zi] = x - la * y + bias
+            x = y
+        }
+        let y1 = x * p.g_lo[q]
+        let vhi = (y1 - p.z_hi[q]) * p.a_hi; let lph = vhi + p.z_hi[q]
+        p.z_hi[q] = lph + vhi + bias
+        let y2 = lph + (y1 - lph) * p.r_hi[q]
+        vecs[q] = y2
+        let tap = y2 + dv[q] * dv_tap
+        acc_l = acc_l + tap * p.out_l[q]; acc_r = acc_r + tap * p.out_r[q]
+    }
+
+    arr_fwht16(mut vecs, p.sc_sign)
+    let scap = p.sc_cap; let smask = p.sc_mask; let sh = p.sc_head; let sw = sh & smask
+    for q in 0..4 {
+        let wa = std.simd.f32x4.to_array(vecs[q]); let k0 = q * 4
+        let b_0 = k0 * scap; let b_1 = b_0 + scap; let b_2 = b_1 + scap; let b_3 = b_2 + scap
+        p.sc_ring[b_0 + sw] = wa[0]; p.sc_ring[b_1 + sw] = wa[1]
+        p.sc_ring[b_2 + sw] = wa[2]; p.sc_ring[b_3 + sw] = wa[3]
+        vecs[q] = std.simd.f32x4.from_array([
+            p.sc_ring[b_0 + ((sh - p.sc_len[k0]) & smask)],
+            p.sc_ring[b_1 + ((sh - p.sc_len[k0 + 1]) & smask)],
+            p.sc_ring[b_2 + ((sh - p.sc_len[k0 + 2]) & smask)],
+            p.sc_ring[b_3 + ((sh - p.sc_len[k0 + 3]) & smask)],
+        ])
+    }
+    p.sc_head = sh + 1
+    arr_fwht16(mut vecs, p.fb_sign)
+
+    let woff = h & mask
+    for q in 0..4 {
+        let wa = std.simd.f32x4.to_array(vecs[q] + dv[q]); let k0 = q * 4
+        p.ring[k0 * cap + woff] = denorm_guard(wa[0])
+        p.ring[(k0 + 1) * cap + woff] = denorm_guard(wa[1])
+        p.ring[(k0 + 2) * cap + woff] = denorm_guard(wa[2])
+        p.ring[(k0 + 3) * cap + woff] = denorm_guard(wa[3])
+    }
+    p.head = h + 1; p.tick += 1
+
+    let wl = p.lp_l.step(p.sheen_l.step(std.simd.f32x4.reduce_add(acc_l)))
+    let wr = p.lp_r.step(p.sheen_r.step(std.simd.f32x4.reduce_add(acc_r)))
+    let mid = 0.5 * (wl + wr) * p.coh_m
+    let side = p.side_hp2.step(p.side_hp1.step(0.5 * (wl - wr))) * p.coh_s * p.width
+    (arr_flush_out((mid + side) * p.out_g), arr_flush_out((mid - side) * p.out_g))
+}
+
+/// Offline stereo buffer helper.
+pub fn SteelPlate.process_buffer(mut p: SteelPlate, input: AudioBuffer) -> AudioBuffer {
+    let rate = SampleRate.from_hz(input.sample_rate) ?? SampleRate.studio()
+    let need = p.line_cap == 0 || rate.hz_u32() != p.rate.hz_u32()
+    arr_process_buf_fx(mut p, input, rate, need, p.host_seed)
+}
+
+impl Module for SteelPlate {
+    fn prepare(mut p: SteelPlate, spec: StreamSpec) {
+        p.rate = spec.rate; p.host_seed = spec.seed
+        let sr = spec.rate.hz()
+        let sz = clamp_f32(p.spec.size, 0.45, 1.8).to_f64()
+        let seed = arr_mix_seed(spec.seed, p.spec.seed.to_u64(), 0x57EE_191A_7E00_0001u64)
+        let rng = hash_event_seed(seed, 19u32, 5u32)
+        p.pre_l.prepare(spec.rate, 0.13); p.pre_r.prepare(spec.rate, 0.13)
+
+        let st_ms: [f64; 3] = [0.75, 2.2, 5.8]
+        let df_max: u64 = 8
+        for st in 0..ARR_PL_DIFF {
+            let prev: u64 = 0
+            for k in 0..ARR_LINES {
+                let u = (k.to_f64() + 0.15 + 0.70 * rng_u01(mut rng).to_f64()) / 16.0
+                let d = std.num.max(prev + 1, (u * st_ms[st] * (0.7 + 0.3 * sz) * 0.001 * sr + 0.5).to_u64())
+                p.df_len[st * 16 + k] = d; prev = d
+                if d > df_max { df_max = d }
+            }
+            for q in 0..4 {
+                let sg: [f32; 4] = [ARR_INV_SQRT16; 4]
+                for j in 0..4 { sg[j] = if rng_u01(mut rng) < 0.5 { -ARR_INV_SQRT16 } else { ARR_INV_SQRT16 } }
+                p.df_sign[st * 4 + q] = std.simd.f32x4.from_array(sg)
+            }
+        }
+        let dcap = arr_pow2(df_max + 8)
+        p.df_cap = dcap; p.df_mask = dcap - 1; p.df_ring = Vec.filled(48 * dcap, 0.0); p.df_head = 0
+
+        let ratio = ARR_PL_MAX_MS / ARR_PL_MIN_MS
+        let prev_p: u64 = 17; let max_l: u64 = 32
+        for k in 0..16 {
+            let u = k.to_f64() / 15.0
+            let jit = 0.96 + 0.08 * rng_u01(mut rng).to_f64()
+            let pr = arr_next_prime((ARR_PL_MIN_MS * std.f64.pow(ratio, u) * sz * jit * 0.001 * sr + 0.5).to_u64(), prev_p + 4)
+            p.lens[k] = pr.to_f32(); prev_p = pr
+            if pr > max_l { max_l = pr }
+        }
+        let lcap = arr_pow2(max_l + spec.rate.frames_ms(2.0) + 16)
+        p.line_cap = lcap; p.line_mask = lcap - 1; p.ring = Vec.filled(16 * lcap, 0.0); p.head = 0
+
+        let sc_prev: u64 = 2; let sc_max: u64 = 8
+        for k in 0..16 {
+            let ms = (0.25 + 2.4 * (k.to_f64() / 15.0)) * (0.7 + 0.3 * sz)
+            let pr = arr_next_prime((ms * 0.001 * sr + 0.5).to_u64(), sc_prev + 2)
+            p.sc_len[k] = pr; sc_prev = pr
+            if pr > sc_max { sc_max = pr }
+        }
+        let scap = arr_pow2(sc_max + 8)
+        p.sc_cap = scap; p.sc_mask = scap - 1; p.sc_ring = Vec.filled(16 * scap, 0.0); p.sc_head = 0
+
+        for q in 0..4 {
+            let ss: [f32; 4] = [ARR_INV_SQRT16; 4]; let fs: [f32; 4] = [ARR_INV_SQRT16; 4]
+            let ol: [f32; 4] = [0.0; 4]; let or: [f32; 4] = [0.0; 4]
+            for j in 0..4 {
+                let k = q * 4 + j
+                ss[j] = if rng_u01(mut rng) < 0.5 { -ARR_INV_SQRT16 } else { ARR_INV_SQRT16 }
+                fs[j] = if rng_u01(mut rng) < 0.5 { -ARR_INV_SQRT16 } else { ARR_INV_SQRT16 }
+                ol[j] = arr_walsh16(5, k) * ARR_INV_SQRT16
+                or[j] = arr_walsh16(12, k) * ARR_INV_SQRT16
+            }
+            p.sc_sign[q] = std.simd.f32x4.from_array(ss); p.fb_sign[q] = std.simd.f32x4.from_array(fs)
+            p.out_l[q] = std.simd.f32x4.from_array(ol); p.out_r[q] = std.simd.f32x4.from_array(or)
+            p.z_hi[q] = std.simd.f32x4.splat(0.0)
+            p.lfo_ph[q] = (q.to_f64() * 0.197) % 1.0
+        }
+        p.in_ap_zl = [0.0; 12]; p.in_ap_zr = [0.0; 12]
+        p.lp_ap_z = [std.simd.f32x4.splat(0.0); 12]; p.mod_cur = [0.0; 16]
+        p.hp_l.reset(); p.hp_r.reset(); p.lp_l.reset(); p.lp_r.reset()
+        p.sheen_l.reset(); p.sheen_r.reset(); p.side_hp1.reset(); p.side_hp2.reset()
+        p.tick = 0
+        arr_plate_recalc(mut p)
+    }
+
+    fn reset(mut p: SteelPlate, _seed: u64) {
+        p.pre_l.reset(); p.pre_r.reset()
+        for x in mut p.df_ring { x = 0.0 }
+        for x in mut p.ring { x = 0.0 }
+        for x in mut p.sc_ring { x = 0.0 }
+        p.df_head = 0; p.head = 0; p.sc_head = 0
+        p.in_ap_zl = [0.0; 12]; p.in_ap_zr = [0.0; 12]
+        let z = std.simd.f32x4.splat(0.0)
+        p.lp_ap_z = [z; 12]; p.z_hi = [z; 4]; p.mod_cur = [0.0; 16]
+        for q in 0..4 { p.lfo_ph[q] = (q.to_f64() * 0.197) % 1.0 }
+        p.hp_l.reset(); p.hp_r.reset(); p.lp_l.reset(); p.lp_r.reset()
+        p.sheen_l.reset(); p.sheen_r.reset(); p.side_hp1.reset(); p.side_hp2.reset()
+        p.tick = 0
+    }
+}
+
+impl Effect for SteelPlate {
+    @budget(max_heap_allocs: 0)
+    fn process(mut p: SteelPlate, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 {
+            p.hp_l.flush(); p.hp_r.flush(); p.lp_l.flush(); p.lp_r.flush()
+            p.sheen_l.flush(); p.sheen_r.flush(); p.side_hp1.flush(); p.side_hp2.flush()
+            for s in 0..ARR_PL_IN_AP {
+                p.in_ap_zl[s] = denorm_guard(p.in_ap_zl[s])
+                p.in_ap_zr[s] = denorm_guard(p.in_ap_zr[s])
+            }
+        }
+        let mx = p.mix; let dry = 1.0 - mx
+        for i in lo..hi {
+            let dl = io.l[i]; let dr = io.r[i]
+            let (wl, wr) = p.step_stereo(dl, dr)
+            io.l[i] = if mx >= 0.9999 { wl } else { dl * dry + wl * mx }
+            io.r[i] = if mx >= 0.9999 { wr } else { dr * dry + wr * mx }
+        }
+    }
+
+    fn tail_s(p: SteelPlate) -> f32 { std.f32.max(p.spec.t60_low_s, p.spec.t60_high_s) }
+}
+
+// =============================================================================
+// TileChamber (TileChamber): warm plastered/tiled live echo chamber
+// =============================================================================
+
+/// Four calibrated live echo-chamber presets.
+@derive(Copy, Eq, Show)
+pub enum TileChamberPreset {
+    WarmBallad
+    BrightTile
+    IntimatePlaster
+    WideHalo
+}
+
+/// Configuration for [[TileChamber]] (`Copy`).
+@derive(Copy, Eq, Show)
+pub struct TileChamberSpec {
+    pub predelay_ms: f32 = 26.0
+    pub t60_low_s: f32 = 1.95
+    pub t60_mid_s: f32 = 1.90
+    pub t60_high_s: f32 = 0.92
+    pub spk_hp_hz: f32 = 145.0
+    pub spk_lp_hz: f32 = 7400.0
+    /// Gentle loudspeaker-driver saturation warmth (`0..1`).
+    pub warmth: f32 = 0.16
+    pub size: f32 = 0.96
+    pub coherence: f32 = 0.34
+    pub width: f32 = 0.96
+    pub gain_db: f32 = 0.0
+    pub mix: f32 = 1.0
+    pub seed: u32 = 1401u32
+    /// Opt-in coupled early-shell gain (`0.0` = off).
+    pub shell_gain: f32 = 0.0
+    /// Coupled early-shell RT60 in seconds.
+    pub shell_t60_s: f32 = 0.32
+    /// Coupled early-shell aperture feed into the chamber tail (`0..0.65`).
+    pub shell_couple: f32 = 0.0
+}
+
+/// Returns the [[TileChamberSpec]] for `preset`.
+pub fn TileChamberSpec.from_preset(preset: TileChamberPreset) -> TileChamberSpec {
+    match preset {
+        .WarmBallad => TileChamberSpec {}
+        .BrightTile => TileChamberSpec {
+            predelay_ms: 20.0, t60_low_s: 1.72, t60_mid_s: 1.78, t60_high_s: 1.08,
+            spk_hp_hz: 150.0, spk_lp_hz: 8400.0, warmth: 0.14, size: 0.90,
+            coherence: 0.32, width: 0.98, seed: 1402u32,
+        }
+        .IntimatePlaster => TileChamberSpec {
+            predelay_ms: 18.0, t60_low_s: 1.78, t60_mid_s: 1.50, t60_high_s: 0.78,
+            spk_hp_hz: 110.0, spk_lp_hz: 6900.0, warmth: 0.20, size: 0.84,
+            coherence: 0.38, width: 0.92, seed: 1403u32,
+        }
+        .WideHalo => TileChamberSpec {
+            predelay_ms: 32.0, t60_low_s: 2.30, t60_mid_s: 2.28, t60_high_s: 1.05,
+            spk_hp_hz: 155.0, spk_lp_hz: 7600.0, warmth: 0.15, size: 1.12,
+            coherence: 0.30, width: 1.00, seed: 1404u32,
+        }
+    }
+}
+
+priv fn arr_chamber_room_spec(s: TileChamberSpec) -> HybridRoomSpec {
+    HybridRoomSpec {
+        preset: .ChamberHall, width_m: 8.6, depth_m: 6.2, height_m: 4.8,
+        t60_low_s: s.t60_low_s, t60_mid_s: s.t60_mid_s, t60_high_s: s.t60_high_s,
+        xover_low_hz: 260.0, xover_high_hz: 3200.0, air_abs: 1.05,
+        size: clamp_f32(s.size, 0.55, 1.5), predelay_ms: clamp_f32(s.predelay_ms, 0.0, 100.0),
+        er_gain: 0.14, velvet_gain: 0.70, late_gain: 1.05, diffusion: 0.97,
+        mod_depth: 0.18, mod_rate_hz: 0.31,
+        hp_hz: clamp_f32(s.spk_hp_hz * 0.85, 80.0, 400.0),
+        lp_hz: clamp_f32(s.spk_lp_hz * 1.08, 3000.0, 14000.0),
+        warmth_db: 0.6, air_tilt_db: -1.0,
+        side_hp_hz: 165.0, coherence: s.coherence, width: s.width,
+        gain_db: s.gain_db,
+        shell_gain: s.shell_gain, shell_t60_s: s.shell_t60_s, shell_couple: s.shell_couple,
+        shell_damp_hz: 3600.0,
+        loop_ap: 0.30, unitary_spin: 0.45, body_db: 2.0, body_hz: 210.0,
+        mid_dip_db: -1.4, mid_dip_hz: 2200.0, lf_mono_comp_db: 1.2,
+        mix: 1.0, seed: s.seed,
+    }
+}
+
+/// Warm plastered/tiled live echo chamber: speaker-in EQ & gentle warmth -> 16-line dense room -> mic-out EQ.
+pub struct TileChamber {
+    priv spec: TileChamberSpec
+    priv rate: SampleRate
+    priv host_seed: u64
+    priv spk_hp_l: RateBiquad64, priv spk_hp_r: RateBiquad64,
+    priv spk_dip_l: RateBiquad64, priv spk_dip_r: RateBiquad64,
+    priv spk_lp_l: RateBiquad, priv spk_lp_r: RateBiquad,
+    priv mic_pk_l: RateBiquad, priv mic_pk_r: RateBiquad,
+    priv dc_l: RateDc, priv dc_r: RateDc,
+    priv room: HybridRoom,
+    priv warm_k: f32, priv mix: f32, priv ready: bool,
+}
+
+/// Creates an unprepared [[TileChamber]].
+pub fn TileChamber.new(spec: TileChamberSpec) -> TileChamber {
+    let id = RateBiquad.identity()
+    TileChamber {
+        spec, rate: SampleRate.studio(), host_seed: 1,
+        spk_hp_l: RateBiquad64.identity(), spk_hp_r: RateBiquad64.identity(), spk_dip_l: RateBiquad64.identity(), spk_dip_r: RateBiquad64.identity(),
+        spk_lp_l: id, spk_lp_r: id, mic_pk_l: id, mic_pk_r: id,
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        room: HybridRoom.new(arr_chamber_room_spec(spec)),
+        warm_k: 0.0, mix: clamp_f32(spec.mix, 0.0, 1.0), ready: false,
+    }
+}
+
+/// Convenience constructor from a [[TileChamberPreset]].
+pub fn TileChamber.from_preset(preset: TileChamberPreset) -> TileChamber {
+    TileChamber.new(TileChamberSpec.from_preset(preset))
+}
+
+priv fn arr_chamber_recalc(mut c: TileChamber) {
+    let rate = c.rate; let sr = rate.hz(); let s = c.spec
+    let hp = RateBiquad64.highpass(rate, clamp_f32(s.spk_hp_hz, 80.0, 500.0), 0.70)
+    // Gentle 290 Hz dip keeps the chamber halo wrapping around horns without muddying piano.
+    let dip = RateBiquad64.peak(rate, 290.0, 0.9, -1.2)
+    let slp = if std.f32.is_finite(s.spk_lp_hz) { s.spk_lp_hz } else { 7500.0 }
+    let lp = RateBiquad.lowpass(rate, std.f32.min(clamp_f32(slp, 2500.0, 14000.0), (0.44 * sr).to_f32()), 0.66)
+    // Subtle luminous chamber-mic presence around 2.8 kHz.
+    let pk = RateBiquad.peak(rate, 2800.0, 0.75, 1.0)
+    c.spk_hp_l.set_coeffs(hp); c.spk_hp_r.set_coeffs(hp)
+    c.spk_dip_l.set_coeffs(dip); c.spk_dip_r.set_coeffs(dip)
+    c.spk_lp_l.set_coeffs(lp); c.spk_lp_r.set_coeffs(lp)
+    c.mic_pk_l.set_coeffs(pk); c.mic_pk_r.set_coeffs(pk)
+    c.warm_k = clamp_f32(s.warmth, 0.0, 1.0) * 0.22
+    c.mix = clamp_f32(s.mix, 0.0, 1.0)
+    c.room.set_spec(arr_chamber_room_spec(s))
+}
+
+/// Optional hybrid measured-IR blend inside the chamber (call after `prepare`).
+pub fn TileChamber.set_hybrid_ir(mut c: TileChamber, id: MeasuredIr, mix: f32, trim_db: f32) {
+    c.room.set_hybrid_ir(id, mix, trim_db)
+}
+
+/// Optional conditioned hybrid measured-IR blend inside the chamber (call after `prepare`).
+pub fn TileChamber.set_hybrid_ir_with(mut c: TileChamber, id: MeasuredIr, hs: HybridIrSpec) {
+    c.room.set_hybrid_ir_with(id, hs)
+}
+
+/// Flushes scalar filter subnormals.
+@budget(max_heap_allocs: 0)
+pub fn TileChamber.flush(mut c: TileChamber) {
+    c.spk_hp_l.flush(); c.spk_hp_r.flush(); c.spk_dip_l.flush(); c.spk_dip_r.flush()
+    c.spk_lp_l.flush(); c.spk_lp_r.flush(); c.mic_pk_l.flush(); c.mic_pk_r.flush()
+    c.dc_l.flush(); c.dc_r.flush(); c.room.flush()
+}
+
+/// Advances the echo chamber by one stereo sample (100% wet `(L, R)`).
+@budget(max_heap_allocs: 0)
+pub fn TileChamber.step_stereo(mut c: TileChamber, l_in: f32, r_in: f32) -> (f32, f32) {
+    let sl = c.spk_lp_l.step(c.spk_dip_l.step(c.spk_hp_l.step(arr_clean(l_in))))
+    let sr = c.spk_lp_r.step(c.spk_dip_r.step(c.spk_hp_r.step(arr_clean(r_in))))
+    let k = c.warm_k
+    // Input is already band-limited <= 7.5 kHz; gentle cubic/quadratic speaker warmth stays alias-free.
+    if k > 0.0001 {
+        let cl = clamp_f32(sl, -2.0, 2.0); let cr = clamp_f32(sr, -2.0, 2.0)
+        sl = c.dc_l.step(cl + k * (0.14 * cl * cl - 0.22 * cl * cl * cl))
+        sr = c.dc_r.step(cr + k * (0.14 * cr * cr - 0.22 * cr * cr * cr))
+    }
+    let (rl, rr) = c.room.step_stereo(sl, sr)
+    (arr_flush_out(c.mic_pk_l.step(rl)), arr_flush_out(c.mic_pk_r.step(rr)))
+}
+
+/// Offline stereo buffer helper.
+pub fn TileChamber.process_buffer(mut c: TileChamber, input: AudioBuffer) -> AudioBuffer {
+    let rate = SampleRate.from_hz(input.sample_rate) ?? SampleRate.studio()
+    let need = !c.ready || rate.hz_u32() != c.rate.hz_u32()
+    arr_process_buf_fx(mut c, input, rate, need, c.host_seed)
+}
+
+impl Module for TileChamber {
+    fn prepare(mut c: TileChamber, spec: StreamSpec) {
+        c.rate = spec.rate; c.host_seed = spec.seed
+        c.dc_l.prepare(spec.rate, 20.0); c.dc_r.prepare(spec.rate, 20.0)
+        c.room = HybridRoom.new(arr_chamber_room_spec(c.spec))
+        c.room.prepare(spec)
+        c.spk_hp_l.reset(); c.spk_hp_r.reset(); c.spk_dip_l.reset(); c.spk_dip_r.reset()
+        c.spk_lp_l.reset(); c.spk_lp_r.reset(); c.mic_pk_l.reset(); c.mic_pk_r.reset()
+        arr_chamber_recalc(mut c)
+        c.ready = true
+    }
+
+    fn reset(mut c: TileChamber, seed: u64) {
+        c.spk_hp_l.reset(); c.spk_hp_r.reset(); c.spk_dip_l.reset(); c.spk_dip_r.reset()
+        c.spk_lp_l.reset(); c.spk_lp_r.reset(); c.mic_pk_l.reset(); c.mic_pk_r.reset()
+        c.dc_l.reset(); c.dc_r.reset(); c.room.reset(seed)
+    }
+}
+
+impl Effect for TileChamber {
+    @budget(max_heap_allocs: 0)
+    fn process(mut c: TileChamber, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if lo >= hi { return }
+        if lo == 0 { c.flush() }
+        let mx = c.mix; let dry = 1.0 - mx
+        for i in lo..hi {
+            let dl = io.l[i]; let dr = io.r[i]
+            let (wl, wr) = c.step_stereo(dl, dr)
+            io.l[i] = if mx >= 0.9999 { wl } else { dl * dry + wl * mx }
+            io.r[i] = if mx >= 0.9999 { wr } else { dr * dry + wr * mx }
+        }
+    }
+
+    fn tail_s(c: TileChamber) -> f32 {
+        std.f32.max(c.spec.t60_low_s, std.f32.max(c.spec.t60_mid_s, c.spec.t60_high_s))
+    }
+}
