@@ -1,0 +1,458 @@
+/// Real-time zero-allocation low-latency STFT spectral noise suppressor (`LiveDeNoise`,
+/// `LiveDeNoiseSpec`). Uses pre-allocated 75%-overlap square-root-Hann overlap-add with
+/// `FftPlan` (`N = 512` at 44.1/48 kHz, `1024` at 96 kHz, constant latency `N` frames),
+/// manual `learn` and continuous `auto_floor` noise tracking, decision-directed Wiener
+/// gain, and frequency/time smoothing (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RDN_OLA_SCALE: f32 = 0.5
+priv const RDN_POW_FLOOR: f32 = 1.0e-20
+priv const RDN_SIL_POW: f32 = 1.0e-12
+priv const RDN_MED_N: u64 = 64
+
+/// Configuration for [[LiveDeNoise]] (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDeNoiseSpec {
+    /// Maximum spectral noise attenuation in dB (`0..=30`).
+    pub reduction_db: f32 = 14.0
+    /// Noise-threshold offset in dB (`-24..=+24`).
+    pub threshold_db: f32 = 0.0
+    /// Decision-directed and across-bin smoothing in `0..=1`.
+    pub smoothing: f32 = 0.5
+    /// Gain-release smoothing time in ms (`10..=500`).
+    pub release_ms: f32 = 80.0
+    /// Dry/wet blend in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, captures/updates the stationary noise profile from the incoming audio.
+    pub learn: bool = false
+    /// When true (and `learn` is false), continuously tracks the noise floor.
+    pub auto_floor: bool = true
+    /// When true, outputs only the removed noise residual (scaled by `mix`).
+    pub delta: bool = false
+    /// When true, outputs the latency-aligned dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced vocal room-noise suppression preset.
+pub fn LiveDeNoiseSpec.vocal() -> LiveDeNoiseSpec {
+    LiveDeNoiseSpec { reduction_db: 14.0, threshold_db: 0.0, smoothing: 0.55, release_ms: 80.0, auto_floor: true }
+}
+
+/// Gentle background-hiss reduction preset.
+pub fn LiveDeNoiseSpec.gentle() -> LiveDeNoiseSpec {
+    LiveDeNoiseSpec { reduction_db: 8.0, threshold_db: -2.0, smoothing: 0.65, release_ms: 110.0, auto_floor: true }
+}
+
+/// Strong stationary-noise reduction preset.
+pub fn LiveDeNoiseSpec.hard() -> LiveDeNoiseSpec {
+    LiveDeNoiseSpec { reduction_db: 24.0, threshold_db: 3.0, smoothing: 0.7, release_ms: 70.0, auto_floor: true }
+}
+
+/// Low-latency STFT spectral noise suppressor (`Module` + `Effect`).
+pub struct LiveDeNoise {
+    priv spec: LiveDeNoiseSpec
+    priv rate: SampleRate
+    priv n: u64
+    priv mask: u64
+    priv hop: u64
+    priv bins: u64
+    priv pos: u64
+    priv hop_cnt: u64
+    priv frames_seen: u64
+    priv learn_cnt: u64
+    priv has_profile: bool
+    priv learned: bool
+    priv plan: FftPlan
+    priv win: Vec<f32>
+    priv in_l: Vec<f32>
+    priv in_r: Vec<f32>
+    priv out_l: Vec<f32>
+    priv out_r: Vec<f32>
+    priv re_l: Vec<f32>
+    priv im_l: Vec<f32>
+    priv re_r: Vec<f32>
+    priv im_r: Vec<f32>
+    priv pow_cur: Vec<f32>
+    priv pow_sm: Vec<f32>
+    priv pow_prev: Vec<f32>
+    priv noise_psd: Vec<f32>
+    priv gain_raw: Vec<f32>
+    priv gain_prev: Vec<f32>
+    priv dry: DryLine
+    priv min_gain: f32
+    priv thr_pow: f32
+    priv dd_alpha: f32
+    priv freq_w: f32
+    priv a_psm: f32
+    priv a_down: f32
+    priv a_up: f32
+    priv a_att: f32
+    priv a_rel: f32
+    priv mix: f32
+    priv last_gr_db: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdn_fft_len(rate: SampleRate) -> u64 {
+    let hz = rate.hz_u32()
+    if hz >= 144000u32 { 2048 } else if hz >= 72000u32 { 1024 } else { 512 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdn_recalc(mut e: LiveDeNoise) {
+    let red = peq_san_f32(e.spec.reduction_db, 14.0, 0.0, 30.0)
+    e.min_gain = if red <= 0.0 { 1.0 } else { db_to_lin(-red) }
+    let tdb = peq_san_f32(e.spec.threshold_db, 0.0, -24.0, 24.0)
+    let tlin = db_to_lin(tdb)
+    e.thr_pow = tlin * tlin
+    let sm = peq_san_f32(e.spec.smoothing, 0.5, 0.0, 1.0)
+    e.dd_alpha = 0.84 + 0.13 * sm
+    e.freq_w = 0.15 * sm
+    let hop = if e.hop == 0 { 128 } else { e.hop }
+    let rel_ms = peq_san_f32(e.spec.release_ms, 80.0, 10.0, 500.0)
+    e.a_psm = e.rate.smooth_alpha(25.0, hop)
+    e.a_down = e.rate.smooth_alpha(70.0, hop)
+    e.a_up = e.rate.smooth_alpha(2500.0, hop)
+    e.a_att = e.rate.smooth_alpha(4.0, hop)
+    e.a_rel = e.rate.smooth_alpha(rel_ms, hop)
+    e.mix = peq_san_f32(e.spec.mix, 1.0, 0.0, 1.0)
+}
+
+/// Zero-alloc approximate median of `pow[1..bins]` over 64 evenly spaced bins.
+@budget(max_heap_allocs: 0)
+priv fn rdn_bin_median(pow: [f32], bins: u64) -> f32 {
+    if bins <= 2 { return 0.0 }
+    let arr: [f32; 64] = [0.0; 64]
+    let usable = bins - 1
+    let cnt = std.num.min(RDN_MED_N, usable)
+    for i in 0..cnt {
+        let idx = 1 + (i * usable) / cnt
+        arr[i] = pow[idx]
+    }
+    for i in 1..cnt {
+        let v = arr[i]
+        let j = i
+        while j > 0 && arr[j - 1] > v {
+            arr[j] = arr[j - 1]
+            j -= 1
+        }
+        arr[j] = v
+    }
+    arr[cnt / 2]
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rdn_process_frame(mut e: LiveDeNoise) {
+    let n = e.n
+    let mask = e.mask
+    let pos = e.pos
+    let bins = e.bins
+    for k in 0..n {
+        let idx = (pos + k) & mask
+        let w = e.win[k]
+        e.re_l[k] = e.in_l[idx] * w
+        e.im_l[k] = 0.0
+        e.re_r[k] = e.in_r[idx] * w
+        e.im_r[k] = 0.0
+    }
+    e.plan.exec(mut e.re_l, mut e.im_l)
+    e.plan.exec(mut e.re_r, mut e.im_r)
+
+    let total_p: f32 = 0.0
+    let a_psm = e.a_psm
+    for k in 0..bins {
+        let rl = e.re_l[k]; let il = e.im_l[k]
+        let rr = e.re_r[k]; let ir = e.im_r[k]
+        let p = 0.5 * (rl * rl + il * il + rr * rr + ir * ir)
+        let pf = if std.f32.is_finite(p) { p } else { 0.0 }
+        e.pow_cur[k] = pf
+        e.pow_sm[k] = e.pow_sm[k] + a_psm * (pf - e.pow_sm[k])
+        total_p += pf
+    }
+    e.frames_seen = e.frames_seen + 1
+    let full_win = e.frames_seen >= 4
+    let mean_p = total_p / bins.to_f32()
+    let active_frame = full_win && mean_p > RDN_SIL_POW
+
+    if e.spec.learn {
+        if active_frame {
+            let cnt = if e.learn_cnt < 64 { e.learn_cnt + 1 } else { 64 }
+            e.learn_cnt = cnt
+            let alpha = 1.0 / cnt.to_f32()
+            for k in 0..bins {
+                let cur = e.noise_psd[k]
+                e.noise_psd[k] = if cnt == 1 { e.pow_cur[k] } else { cur + alpha * (e.pow_cur[k] - cur) }
+            }
+            e.has_profile = true
+            e.learned = true
+        }
+    } else if e.spec.auto_floor && active_frame {
+        if !e.has_profile {
+            // Seed from across-bin median so isolated narrowband tones are not treated as noise.
+            let med = rdn_bin_median(e.pow_cur.view_of(), bins) * 1.45
+            let seed_v = std.f32.max(med, RDN_POW_FLOOR)
+            for k in 0..bins {
+                e.noise_psd[k] = seed_v
+                e.pow_sm[k] = e.pow_cur[k]
+            }
+            e.has_profile = true
+            e.learned = false
+        } else {
+            let ad = e.a_down
+            let au = e.a_up
+            for k in 0..bins {
+                let ps = e.pow_sm[k]
+                let np = e.noise_psd[k]
+                if ps < np {
+                    e.noise_psd[k] = std.f32.max(np + ad * (ps - np), RDN_POW_FLOOR)
+                } else {
+                    let capped = std.f32.min(ps, np * 3.0 + RDN_POW_FLOOR)
+                    e.noise_psd[k] = np + au * (capped - np)
+                }
+            }
+        }
+    }
+
+    let min_g = e.min_gain
+    let bias: f32 = if e.learned { 2.0 } else { 2.8 }
+    let scale_n = bias * e.thr_pow
+    let dd = e.dd_alpha
+    let one_m_dd = 1.0 - dd
+    if !e.has_profile || min_g >= 0.9999 {
+        for k in 0..bins { e.gain_raw[k] = 1.0 }
+    } else {
+        for k in 0..bins {
+            let n_eff = e.noise_psd[k] * scale_n + RDN_POW_FLOOR
+            let pk = e.pow_cur[k]
+            let gamma = pk / n_eff
+            let gp = e.gain_prev[k]
+            let prev_snr = (gp * gp * e.pow_prev[k]) / n_eff
+            let inst_snr = if gamma > 1.0 { gamma - 1.0 } else { 0.0 }
+            let xi = dd * prev_snr + one_m_dd * inst_snr
+            let g = xi / (xi + 1.0)
+            e.gain_raw[k] = clamp_f32(g, min_g, 1.0)
+        }
+    }
+
+    let fw = e.freq_w
+    let cw = 1.0 - 2.0 * fw
+    let aa = e.a_att
+    let ar = e.a_rel
+    let nyq_bin = n / 2
+    let g_sum: f32 = 0.0
+    for k in 0..bins {
+        let g0 = e.gain_raw[k]
+        let gm = if k > 0 { e.gain_raw[k - 1] } else { g0 }
+        let gp_b = if k + 1 < bins { e.gain_raw[k + 1] } else { g0 }
+        let g_sm = if fw > 0.0 { cw * g0 + fw * (gm + gp_b) } else { g0 }
+        let prev = e.gain_prev[k]
+        let a = if g_sm > prev { aa } else { ar }
+        let g = clamp_f32(prev + a * (g_sm - prev), min_g, 1.0)
+        e.gain_prev[k] = g
+        e.pow_prev[k] = e.pow_cur[k]
+        g_sum += g
+
+        e.re_l[k] = e.re_l[k] * g
+        e.im_l[k] = e.im_l[k] * g
+        e.re_r[k] = e.re_r[k] * g
+        e.im_r[k] = e.im_r[k] * g
+        if k > 0 && k < nyq_bin {
+            let mk = n - k
+            e.re_l[mk] = e.re_l[mk] * g
+            e.im_l[mk] = e.im_l[mk] * g
+            e.re_r[mk] = e.re_r[mk] * g
+            e.im_r[mk] = e.im_r[mk] * g
+        }
+    }
+    let avg_g = g_sum / bins.to_f32()
+    e.last_gr_db = if avg_g < 0.999 { -lin_to_db(avg_g.to_f64()) } else { 0.0 }
+
+    e.plan.exec_inv(mut e.re_l, mut e.im_l)
+    e.plan.exec_inv(mut e.re_r, mut e.im_r)
+    for k in 0..n {
+        let idx = (pos + k) & mask
+        let ws = e.win[k] * RDN_OLA_SCALE
+        e.out_l[idx] = e.out_l[idx] + e.re_l[k] * ws
+        e.out_r[idx] = e.out_r[idx] + e.re_r[k] * ws
+    }
+}
+
+/// Creates a [[LiveDeNoise]] from `spec` (call `prepare` before `process`).
+pub fn LiveDeNoise.new(spec: LiveDeNoiseSpec) -> LiveDeNoise {
+    let rate = SampleRate.studio()
+    let n = rdn_fft_len(rate)
+    let e = LiveDeNoise {
+        spec,
+        rate,
+        n,
+        mask: n - 1,
+        hop: n / 4,
+        bins: n / 2 + 1,
+        pos: 0,
+        hop_cnt: 0,
+        frames_seen: 0,
+        learn_cnt: 0,
+        has_profile: false,
+        learned: false,
+        plan: FftPlan.new(2),
+        win: [],
+        in_l: [], in_r: [], out_l: [], out_r: [],
+        re_l: [], im_l: [], re_r: [], im_r: [],
+        pow_cur: [], pow_sm: [], pow_prev: [],
+        noise_psd: [], gain_raw: [], gain_prev: [],
+        dry: DryLine.new(),
+        min_gain: 0.2, thr_pow: 1.0, dd_alpha: 0.9, freq_w: 0.075,
+        a_psm: 0.1, a_down: 0.04, a_up: 0.001, a_att: 0.5, a_rel: 0.03,
+        mix: 1.0, last_gr_db: 0.0, ready: false,
+    }
+    rdn_recalc(mut e)
+    e
+}
+
+/// Updates denoise parameters live without reallocating, resetting buffers, or changing latency.
+@budget(max_heap_allocs: 0)
+pub fn LiveDeNoise.set_spec(mut e: LiveDeNoise, spec: LiveDeNoiseSpec) {
+    let start_learn = spec.learn && !e.spec.learn
+    e.spec = spec
+    if start_learn { e.learn_cnt = 0 }
+    rdn_recalc(mut e)
+}
+
+/// Returns the current [[LiveDeNoiseSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDeNoise.spec(e: LiveDeNoise) -> LiveDeNoiseSpec {
+    e.spec
+}
+
+impl Module for LiveDeNoise {
+    fn prepare(mut e: LiveDeNoise, spec: StreamSpec) {
+        e.rate = spec.rate
+        let n = rdn_fft_len(spec.rate)
+        let bins = n / 2 + 1
+        e.n = n
+        e.mask = n - 1
+        e.hop = n / 4
+        e.bins = bins
+        e.plan = FftPlan.new(n)
+        e.win = fft_sqrt_hann(n)
+        e.in_l = Vec.filled(n, 0.0)
+        e.in_r = Vec.filled(n, 0.0)
+        e.out_l = Vec.filled(n, 0.0)
+        e.out_r = Vec.filled(n, 0.0)
+        e.re_l = Vec.filled(n, 0.0)
+        e.im_l = Vec.filled(n, 0.0)
+        e.re_r = Vec.filled(n, 0.0)
+        e.im_r = Vec.filled(n, 0.0)
+        e.pow_cur = Vec.filled(bins, 0.0)
+        e.pow_sm = Vec.filled(bins, 0.0)
+        e.pow_prev = Vec.filled(bins, 0.0)
+        e.noise_psd = Vec.filled(bins, 0.0)
+        e.gain_raw = Vec.filled(bins, 1.0)
+        e.gain_prev = Vec.filled(bins, 1.0)
+        e.dry.prepare(n.to_u32())
+        e.ready = true
+        rdn_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDeNoise, _seed: u64) {
+        e.pos = 0
+        e.hop_cnt = 0
+        e.frames_seen = 0
+        e.learn_cnt = 0
+        e.has_profile = false
+        e.learned = false
+        e.last_gr_db = 0.0
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.out_l { v = 0.0 }
+        for v in mut e.out_r { v = 0.0 }
+        for v in mut e.pow_cur { v = 0.0 }
+        for v in mut e.pow_sm { v = 0.0 }
+        for v in mut e.pow_prev { v = 0.0 }
+        for v in mut e.noise_psd { v = 0.0 }
+        for v in mut e.gain_raw { v = 1.0 }
+        for v in mut e.gain_prev { v = 1.0 }
+        e.dry.reset()
+    }
+
+    fn describe(e: LiveDeNoise, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "reduction_db", label: "Reduction", lo: 0.0, hi: 30.0, nominal: e.spec.reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -24.0, hi: 24.0, nominal: e.spec.threshold_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "smoothing", label: "Smoothing", lo: 0.0, hi: 1.0, nominal: e.spec.smoothing, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 500.0, nominal: e.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: e.spec.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "learn", label: "Learn", lo: 0.0, hi: 1.0, nominal: if e.spec.learn { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "auto_floor", label: "Auto Floor", lo: 0.0, hi: 1.0, nominal: if e.spec.auto_floor { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDeNoise, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.reduction_db = v[0]; s.threshold_db = v[1]; s.smoothing = v[2]
+        s.release_ms = v[3]; s.mix = v[4]
+        s.learn = v[5] >= 0.5; s.auto_floor = v[6] >= 0.5
+        s.delta = v[7] >= 0.5; s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDeNoise {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDeNoise, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        let mask = e.mask
+        let hop = e.hop
+        let mix = e.mix
+        let dry_g = 1.0 - mix
+        let pass = e.spec.bypass || mix <= 0.0
+        let delta = e.spec.delta
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let (dl, dr) = e.dry.step(xl, xr)
+            let p = e.pos
+            let wl = e.out_l[p]
+            let wr = e.out_r[p]
+            e.out_l[p] = 0.0
+            e.out_r[p] = 0.0
+            e.in_l[p] = xl
+            e.in_r[p] = xr
+            e.pos = (p + 1) & mask
+            e.hop_cnt += 1
+            if e.hop_cnt >= hop {
+                e.hop_cnt = 0
+                rdn_process_frame(mut e)
+            }
+            if pass {
+                io.l[i] = dl
+                io.r[i] = dr
+            } else {
+                if e.last_gr_db > 0.0 {
+                    m.record(i, e.last_gr_db)
+                }
+                if delta {
+                    io.l[i] = arr_flush_out((dl - wl) * mix)
+                    io.r[i] = arr_flush_out((dr - wr) * mix)
+                } else if mix >= 1.0 {
+                    io.l[i] = arr_flush_out(wl)
+                    io.r[i] = arr_flush_out(wr)
+                } else {
+                    io.l[i] = arr_flush_out(dl * dry_g + wl * mix)
+                    io.r[i] = arr_flush_out(dr * dry_g + wr * mix)
+                }
+            }
+        }
+    }
+
+    fn latency(e: LiveDeNoise) -> u32 { e.n.to_u32() }
+    fn tail_s(e: LiveDeNoise) -> f32 { e.n.to_f32() * e.rate.dt_f32() }
+}

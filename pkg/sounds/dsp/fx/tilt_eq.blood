@@ -1,0 +1,222 @@
+/// Low-CPU, zero-latency stereo spectral tilt equalizer ([[TiltEq]]) using `f64`
+/// analog-matched (de-cramped) shelving and contour filters, optional low/high cuts,
+/// and deterministic curve-based `auto_gain` with smoothed live gain updates.
+namespace sounds
+
+priv const TLQ_SHELF_Q: f64 = 0.45
+priv const TLQ_CONTOUR_Q: f64 = 0.45
+priv const TLQ_PROBES: [f64; 8] = [63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0]
+priv const TLQ_WEIGHTS: [f64; 8] = [0.40, 0.70, 0.90, 1.00, 1.00, 1.25, 1.35, 1.00]
+
+/// Configuration for [[TiltEq]] (`Copy`, 28 bytes).
+@derive(Copy, Eq, Show)
+pub struct TiltEqSpec {
+    /// Total spectral tilt in dB (`-12..+12`): applies `-0.5 * tilt_db` low shelf and
+    /// `+0.5 * tilt_db` de-cramped high shelf around `pivot_hz` (positive = brighter).
+    pub tilt_db: f32 = 0.0
+    /// Tilt and contour pivot frequency in Hz (`200..4000`).
+    pub pivot_hz: f32 = 1000.0
+    /// Broad mid-contour bell at `pivot_hz` in dB (`-12..+12`; negative = smile scoop, positive = mid push).
+    pub contour_db: f32 = 0.0
+    /// Optional 12 dB/oct highpass in Hz (`0` = off, `10..500`).
+    pub low_cut_hz: f32 = 0.0
+    /// Optional 12 dB/oct analog-matched lowpass in Hz (`0` = off, `1000..22000`).
+    pub high_cut_hz: f32 = 0.0
+    /// Output trim in dB (`-24..+12`).
+    pub output_db: f32 = 0.0
+    /// Compensates weighted broadband loudness shift of `tilt_db` and `contour_db` without pumping.
+    pub auto_gain: bool = false
+}
+
+/// Returns a flat, bit-exact unity [[TiltEqSpec]].
+pub fn TiltEqSpec.flat() -> TiltEqSpec { TiltEqSpec {} }
+
+/// Gentle warm tilt preset with subtle sub cleanup.
+pub fn TiltEqSpec.warm() -> TiltEqSpec {
+    TiltEqSpec { tilt_db: -4.0, pivot_hz: 900.0, contour_db: 0.5, low_cut_hz: 28.0, auto_gain: true }
+}
+
+/// Bright, open tilt preset with gentle smile contour.
+pub fn TiltEqSpec.bright_air() -> TiltEqSpec {
+    TiltEqSpec { tilt_db: 4.5, pivot_hz: 1100.0, contour_db: -1.5, low_cut_hz: 32.0, auto_gain: true }
+}
+
+/// Low-CPU stereo spectral tilt equalizer (`Module` + `Effect`, zero latency).
+pub struct TiltEq {
+    priv spec: TiltEqSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv ls_l: ArrBq64 = arr_bq64_id()
+    priv ls_r: ArrBq64 = arr_bq64_id()
+    priv hs_l: ArrBq64 = arr_bq64_id()
+    priv hs_r: ArrBq64 = arr_bq64_id()
+    priv pk_l: ArrBq64 = arr_bq64_id()
+    priv pk_r: ArrBq64 = arr_bq64_id()
+    priv hp_l: ArrBq64 = arr_bq64_id()
+    priv hp_r: ArrBq64 = arr_bq64_id()
+    priv lp_l: ArrBq64 = arr_bq64_id()
+    priv lp_r: ArrBq64 = arr_bq64_id()
+    priv has_tilt: bool = false
+    priv has_pk: bool = false
+    priv has_hp: bool = false
+    priv has_lp: bool = false
+    priv tgt_gain: f64 = 1.0
+    priv cur_gain: f64 = 1.0
+    priv sm_a: f64 = 0.02
+}
+
+priv fn tlq_mag2(c: ArrBq64, sr: f64, hz: f64) -> f64 {
+    let w = std.f64.TAU * hz / sr
+    let (s1, c1) = std.f64.sin_cos(w)
+    let (s2, c2) = std.f64.sin_cos(2.0 * w)
+    let nr = c.b0 + c.b1 * c1 + c.b2 * c2
+    let ni = -(c.b1 * s1 + c.b2 * s2)
+    let dr = 1.0 + c.a1 * c1 + c.a2 * c2
+    let di = -(c.a1 * s1 + c.a2 * s2)
+    (nr * nr + ni * ni) / std.f64.max(dr * dr + di * di, 1.0e-24)
+}
+
+priv fn tlq_recalc(mut eq: TiltEq) {
+    let sr = eq.rate.hz()
+    let tilt = peq_san_f32(eq.spec.tilt_db, 0.0, -12.0, 12.0).to_f64()
+    let pivot = peq_san_f32(eq.spec.pivot_hz, 1000.0, 200.0, 4000.0).to_f64()
+    let cont = peq_san_f32(eq.spec.contour_db, 0.0, -12.0, 12.0).to_f64()
+    let lc = if std.f32.is_finite(eq.spec.low_cut_hz) { eq.spec.low_cut_hz } else { 0.0 }
+    let hc = if std.f32.is_finite(eq.spec.high_cut_hz) { eq.spec.high_cut_hz } else { 0.0 }
+
+    eq.has_tilt = tilt.abs() >= 1.0e-4
+    let ls = if eq.has_tilt { arr_bq64_ls(sr, pivot, TLQ_SHELF_Q, -0.5 * tilt) } else { arr_bq64_id() }
+    let hs = if eq.has_tilt { arr_bq64_matched_hs(sr, pivot, TLQ_SHELF_Q, 0.5 * tilt) } else { arr_bq64_id() }
+    arr_bq64_set(mut eq.ls_l, ls); arr_bq64_set(mut eq.ls_r, ls)
+    arr_bq64_set(mut eq.hs_l, hs); arr_bq64_set(mut eq.hs_r, hs)
+
+    eq.has_pk = cont.abs() >= 1.0e-4
+    let pk = if eq.has_pk { arr_bq64_matched_pk(sr, pivot, TLQ_CONTOUR_Q, cont) } else { arr_bq64_id() }
+    arr_bq64_set(mut eq.pk_l, pk); arr_bq64_set(mut eq.pk_r, pk)
+
+    eq.has_hp = lc >= 10.0
+    let hp = if eq.has_hp { arr_bq64_hp(sr, clamp_f64(lc.to_f64(), 10.0, 500.0), 0.70710678) } else { arr_bq64_id() }
+    arr_bq64_set(mut eq.hp_l, hp); arr_bq64_set(mut eq.hp_r, hp)
+
+    let hc_max = std.f64.min(22000.0, 0.46 * sr)
+    eq.has_lp = hc >= 100.0 && hc.to_f64() < 0.48 * sr
+    let lp = if eq.has_lp { arr_bq64_matched_lp(sr, clamp_f64(hc.to_f64(), 1000.0, hc_max), 0.70710678) } else { arr_bq64_id() }
+    arr_bq64_set(mut eq.lp_l, lp); arr_bq64_set(mut eq.lp_r, lp)
+
+    let auto_g = 1.0
+    if eq.spec.auto_gain && (eq.has_tilt || eq.has_pk) {
+        let num = 0.0; let den = 0.0
+        for k in 0..8 {
+            let f = TLQ_PROBES[k]
+            if f >= 0.45 * sr { continue }
+            let w = TLQ_WEIGHTS[k]
+            let m2 = tlq_mag2(ls, sr, f) * tlq_mag2(hs, sr, f) * tlq_mag2(pk, sr, f)
+            num += w * m2; den += w
+        }
+        if den > 0.0 && num > 1.0e-12 {
+            auto_g = clamp_f64(1.0 / std.f64.sqrt(num / den), 0.25, 4.0)
+        }
+    }
+    let out_db = peq_san_f32(eq.spec.output_db, 0.0, -24.0, 12.0)
+    let out_g = if out_db.abs() < 1.0e-6 { 1.0 } else { db_to_lin(out_db).to_f64() }
+    eq.tgt_gain = auto_g * out_g
+    eq.sm_a = eq.rate.smooth_alpha(5.0, 1).to_f64()
+}
+
+/// Creates a [[TiltEq]] from `spec` (call `prepare` before `process`).
+pub fn TiltEq.new(spec: TiltEqSpec) -> TiltEq {
+    let eq = TiltEq { spec }
+    tlq_recalc(mut eq)
+    eq.cur_gain = eq.tgt_gain
+    eq
+}
+
+/// Updates live tilt EQ parameters with zero heap allocations.
+pub fn TiltEq.set_spec(mut eq: TiltEq, spec: TiltEqSpec) {
+    eq.spec = spec
+    tlq_recalc(mut eq)
+}
+
+impl Module for TiltEq {
+    fn prepare(mut eq: Self, spec: StreamSpec) {
+        eq.rate = spec.rate
+        tlq_recalc(mut eq)
+        eq.reset(spec.seed)
+    }
+
+    fn reset(mut eq: Self, _seed: u64) {
+        arr_bq64_reset(mut eq.ls_l); arr_bq64_reset(mut eq.ls_r)
+        arr_bq64_reset(mut eq.hs_l); arr_bq64_reset(mut eq.hs_r)
+        arr_bq64_reset(mut eq.pk_l); arr_bq64_reset(mut eq.pk_r)
+        arr_bq64_reset(mut eq.hp_l); arr_bq64_reset(mut eq.hp_r)
+        arr_bq64_reset(mut eq.lp_l); arr_bq64_reset(mut eq.lp_r)
+        eq.cur_gain = eq.tgt_gain
+    }
+
+    fn describe(eq: Self, mut rows: Vec<ParamDesc>) {
+        let s = eq.spec
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -12.0, hi: 12.0, nominal: s.tilt_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "pivot_hz", label: "Pivot", lo: 200.0, hi: 4000.0, nominal: s.pivot_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "contour_db", label: "Contour", lo: -12.0, hi: 12.0, nominal: s.contour_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "low_cut_hz", label: "Low Cut", lo: 0.0, hi: 500.0, nominal: s.low_cut_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_cut_hz", label: "High Cut", lo: 0.0, hi: 22000.0, nominal: s.high_cut_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -24.0, hi: 12.0, nominal: s.output_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "auto_gain", label: "Auto Gain", lo: 0.0, hi: 1.0, nominal: if s.auto_gain { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut eq: Self, v: [f32]) {
+        if v.len() < 7 { return }
+        let s = eq.spec
+        s.tilt_db = v[0]; s.pivot_hz = v[1]; s.contour_db = v[2]
+        s.low_cut_hz = v[3]; s.high_cut_hz = v[4]; s.output_db = v[5]
+        s.auto_gain = v[6] >= 0.5
+        eq.set_spec(s)
+    }
+}
+
+impl Effect for TiltEq {
+    @budget(max_heap_allocs: 0)
+    fn process(mut eq: Self, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            arr_bq64_flush(mut eq.ls_l); arr_bq64_flush(mut eq.ls_r)
+            arr_bq64_flush(mut eq.hs_l); arr_bq64_flush(mut eq.hs_r)
+            arr_bq64_flush(mut eq.pk_l); arr_bq64_flush(mut eq.pk_r)
+            arr_bq64_flush(mut eq.hp_l); arr_bq64_flush(mut eq.hp_r)
+            arr_bq64_flush(mut eq.lp_l); arr_bq64_flush(mut eq.lp_r)
+        }
+        let ht = eq.has_tilt; let hpk = eq.has_pk
+        let hhp = eq.has_hp; let hlp = eq.has_lp
+        let tg = eq.tgt_gain
+        let cg = eq.cur_gain
+        if !ht && !hpk && !hhp && !hlp && tg == 1.0 && (cg - 1.0).abs() < 1.0e-12 {
+            eq.cur_gain = 1.0
+            for i in lo..hi {
+                io.l[i] = fmd_safe(io.l[i])
+                io.r[i] = fmd_safe(io.r[i])
+            }
+            return
+        }
+        let a = eq.sm_a
+        for i in lo..hi {
+            let yl = peq_san_in(io.l[i])
+            let yr = peq_san_in(io.r[i])
+            if hhp { yl = arr_bq64_step(mut eq.hp_l, yl); yr = arr_bq64_step(mut eq.hp_r, yr) }
+            if ht {
+                yl = arr_bq64_step(mut eq.hs_l, arr_bq64_step(mut eq.ls_l, yl))
+                yr = arr_bq64_step(mut eq.hs_r, arr_bq64_step(mut eq.ls_r, yr))
+            }
+            if hpk { yl = arr_bq64_step(mut eq.pk_l, yl); yr = arr_bq64_step(mut eq.pk_r, yr) }
+            if hlp { yl = arr_bq64_step(mut eq.lp_l, yl); yr = arr_bq64_step(mut eq.lp_r, yr) }
+            cg += a * (tg - cg)
+            io.l[i] = arr_flush_out((yl * cg).to_f32())
+            io.r[i] = arr_flush_out((yr * cg).to_f32())
+        }
+        eq.cur_gain = cg
+    }
+
+    fn tail_s(eq: Self) -> f32 {
+        if eq.has_tilt || eq.has_pk || eq.has_hp || eq.has_lp { 0.01 } else { 0.0 }
+    }
+}

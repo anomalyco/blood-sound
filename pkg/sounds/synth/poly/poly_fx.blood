@@ -1,0 +1,283 @@
+/// Shared zero-allocation, rate-aware, sub-block bit-identical stereo finishing stage for
+/// `pkg/sounds/synth/poly/`. Reuses [[Chorus]] and [[FdnReverb]] from `pkg/sounds/dsp/fx/`,
+/// adds a gentle analog air rolloff, a mono-safe low-frequency side highpass, and a subtle
+/// warm low-mid clarity/presence polish. Completely bypassed when `dry` is set.
+namespace sounds
+
+/// Configuration for the shared poly-synth stereo finishing stage (56 bytes, `Copy`).
+@derive(Copy)
+priv struct AnpFinishConfig {
+    chorus_mix: f32 = 0.0
+    chorus_rate_hz: f32 = 0.55
+    chorus_depth_ms: f32 = 3.0
+    chorus_voices: u32 = 2u32
+    space_mix: f32 = 0.0
+    space_t60_s: f32 = 1.6
+    space_damp: f32 = 0.52
+    space_hp_hz: f32 = 180.0
+    air_hz: f32 = 20000.0
+    sub_hp_hz: f32 = 0.0
+    side_hp_hz: f32 = 120.0
+    mud_db: f32 = 0.0
+    tame_db: f32 = 0.0
+    warmth: f32 = 0.0
+}
+
+/// Shared stereo finishing stage (allocated in `anp_finish_prepare`, zero-alloc in `process`).
+priv struct AnpFinish {
+    cfg: AnpFinishConfig = AnpFinishConfig {}
+    chorus: Chorus = Chorus.new(ChorusSpec { mix: 0.0 })
+    rev: FdnReverb = FdnReverb.from_hall(HallSpec { t60_s: 1.6, predelay_ms: 16.0, damp: 0.52, size: 1.05, width: 0.92, mod_depth: 0.28, hp_hz: 180.0 })
+    chorus_ready: bool = false
+    rev_ready: bool = false
+    air_l: RateBiquad = RateBiquad.identity()
+    air_r: RateBiquad = RateBiquad.identity()
+    mud_l: RateBiquad = RateBiquad.identity()
+    mud_r: RateBiquad = RateBiquad.identity()
+    tame_l: RateBiquad = RateBiquad.identity()
+    tame_r: RateBiquad = RateBiquad.identity()
+    shp_l: RateBiquad = RateBiquad.identity()
+    shp_r: RateBiquad = RateBiquad.identity()
+    wdc_l: RateDc = RateDc.new()
+    wdc_r: RateDc = RateDc.new()
+    side_hp: RatePole = RatePole.new()
+    use_air: bool = false
+    use_shp: bool = false
+    use_mud: bool = false
+    use_tame: bool = false
+    use_side_hp: bool = false
+    scratch: StereoBlock = StereoBlock {}
+    key_blk: StereoBlock = StereoBlock {}
+    meter: Meter = Meter {}
+}
+
+priv fn anp_finish_chorus_spec(cfg: AnpFinishConfig) -> ChorusSpec {
+    let depth = clamp_f32(cfg.chorus_depth_ms / 8.5, 0.03, 0.72)
+    let nv = if cfg.chorus_voices < 2u32 { 2u32 } else if cfg.chorus_voices > 4u32 { 4u32 } else { cfg.chorus_voices }
+    ChorusSpec {
+        mode: .Classic,
+        voices: nv,
+        rate_hz: clamp_f32(cfg.chorus_rate_hz, 0.05, 4.0),
+        fast_hz: 4.2,
+        depth,
+        delay_ms: 10.5,
+        spread: 0.90,
+        hp_hz: 165.0,
+        lp_hz: 11500.0,
+        feedback: 0.02,
+        mix: clamp_f32(cfg.chorus_mix, 0.0, 1.0),
+    }
+}
+
+priv fn anp_finish_hall_spec(cfg: AnpFinishConfig) -> HallSpec {
+    let t60 = clamp_f32(cfg.space_t60_s, 0.25, 6.0)
+    let sz = clamp_f32(0.72 + t60 * 0.22, 0.65, 1.45)
+    let pre = clamp_f32(10.0 + t60 * 5.0, 8.0, 32.0)
+    HallSpec {
+        t60_s: t60,
+        predelay_ms: pre,
+        damp: clamp_f32(cfg.space_damp, 0.15, 0.88),
+        size: sz,
+        width: 0.88,
+        mod_depth: 0.30,
+        hp_hz: clamp_f32(cfg.space_hp_hz, 80.0, 500.0),
+    }
+}
+
+/// Allocates and configures the finishing stage. `always_alloc_chorus` is `1u8` when `chorus_mix`
+/// can be automated from zero during playback.
+priv fn anp_finish_prepare(mut fx: AnpFinish, spec: StreamSpec, cfg: AnpFinishConfig, always_alloc_chorus: u8) {
+    fx.cfg = cfg
+    let sr = spec.rate.hz_f32()
+    let want_ch = always_alloc_chorus != 0u8 || cfg.chorus_mix > 1.0e-4
+    fx.chorus.set_spec(anp_finish_chorus_spec(cfg))
+    if want_ch {
+        fx.chorus.prepare(spec)
+        fx.chorus_ready = true
+    } else {
+        fx.chorus_ready = false
+    }
+
+    let want_rev = cfg.space_mix > 1.0e-4
+    fx.rev.set_hall(anp_finish_hall_spec(cfg))
+    if want_rev {
+        fx.rev.prepare(spec)
+        fx.rev_ready = true
+    } else {
+        fx.rev_ready = false
+    }
+
+    let air_fc = clamp_f32(cfg.air_hz, 2500.0, 0.44 * sr)
+    fx.use_air = cfg.air_hz > 100.0 && cfg.air_hz < 19500.0
+    if fx.use_air {
+        fx.air_l = RateBiquad.lowpass(spec.rate, air_fc, 0.62)
+        fx.air_r = RateBiquad.lowpass(spec.rate, air_fc, 0.62)
+    }
+    fx.use_shp = cfg.sub_hp_hz >= 20.0
+    if fx.use_shp {
+        let sfc = clamp_f32(cfg.sub_hp_hz, 20.0, 260.0)
+        fx.shp_l = RateBiquad.highpass(spec.rate, sfc, 0.707)
+        fx.shp_r = RateBiquad.highpass(spec.rate, sfc, 0.707)
+    }
+    fx.wdc_l.prepare(spec.rate, 12.0)
+    fx.wdc_r.prepare(spec.rate, 12.0)
+    fx.use_mud = cfg.mud_db.abs() > 0.05
+    if fx.use_mud {
+        fx.mud_l = RateBiquad.peak(spec.rate, 210.0, 0.85, clamp_f32(cfg.mud_db, -6.0, 6.0))
+        fx.mud_r = RateBiquad.peak(spec.rate, 210.0, 0.85, clamp_f32(cfg.mud_db, -6.0, 6.0))
+    }
+    fx.use_tame = cfg.tame_db.abs() > 0.05
+    if fx.use_tame {
+        fx.tame_l = RateBiquad.peak(spec.rate, 3100.0, 0.90, clamp_f32(cfg.tame_db, -6.0, 6.0))
+        fx.tame_r = RateBiquad.peak(spec.rate, 3100.0, 0.90, clamp_f32(cfg.tame_db, -6.0, 6.0))
+    }
+    fx.use_side_hp = cfg.side_hp_hz > 20.0
+    if fx.use_side_hp {
+        fx.side_hp.set_lp(spec.rate, clamp_f32(cfg.side_hp_hz, 30.0, 320.0))
+    }
+}
+
+priv fn anp_finish_reset(mut fx: AnpFinish, seed: u64) {
+    if fx.chorus_ready { fx.chorus.reset(seed) }
+    if fx.rev_ready { fx.rev.reset(seed) }
+    fx.air_l.reset(); fx.air_r.reset()
+    fx.shp_l.reset(); fx.shp_r.reset()
+    fx.wdc_l.reset(); fx.wdc_r.reset()
+    fx.mud_l.reset(); fx.mud_r.reset()
+    fx.tame_l.reset(); fx.tame_r.reset()
+    fx.side_hp.reset()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn anp_finish_set_chorus_mix(mut fx: AnpFinish, mix: f32) {
+    let m = clamp_f32(mix, 0.0, 1.0)
+    if (m - fx.cfg.chorus_mix).abs() <= 1.0e-5 { return }
+    fx.cfg.chorus_mix = m
+    fx.chorus.set_spec(anp_finish_chorus_spec(fx.cfg))
+}
+
+/// Updates finishing-stage coefficients and already-prepared chorus/reverb specs without
+/// allocating or resetting filter/delay state. Chorus/reverb stages that were not allocated in
+/// `prepare()` stay bypassed until the next `prepare()`.
+@budget(max_heap_allocs: 0)
+priv fn anp_finish_set_cfg(mut fx: AnpFinish, rate: SampleRate, cfg: AnpFinishConfig) {
+    fx.cfg = cfg
+    let sr = rate.hz_f32()
+    fx.chorus.set_spec(anp_finish_chorus_spec(cfg))
+    fx.rev.set_hall(anp_finish_hall_spec(cfg))
+    fx.use_air = cfg.air_hz > 100.0 && cfg.air_hz < 19500.0
+    if fx.use_air {
+        let air_fc = clamp_f32(cfg.air_hz, 2500.0, 0.44 * sr)
+        let c = RateBiquad.lowpass(rate, air_fc, 0.62)
+        fx.air_l.set_coeffs(c); fx.air_r.set_coeffs(c)
+    }
+    fx.use_shp = cfg.sub_hp_hz >= 20.0
+    if fx.use_shp {
+        let c = RateBiquad.highpass(rate, clamp_f32(cfg.sub_hp_hz, 20.0, 260.0), 0.707)
+        fx.shp_l.set_coeffs(c); fx.shp_r.set_coeffs(c)
+    }
+    fx.use_mud = cfg.mud_db.abs() > 0.05
+    if fx.use_mud {
+        let c = RateBiquad.peak(rate, 210.0, 0.85, clamp_f32(cfg.mud_db, -6.0, 6.0))
+        fx.mud_l.set_coeffs(c); fx.mud_r.set_coeffs(c)
+    }
+    fx.use_tame = cfg.tame_db.abs() > 0.05
+    if fx.use_tame {
+        let c = RateBiquad.peak(rate, 3100.0, 0.90, clamp_f32(cfg.tame_db, -6.0, 6.0))
+        fx.tame_l.set_coeffs(c); fx.tame_r.set_coeffs(c)
+    }
+    fx.use_side_hp = cfg.side_hp_hz > 20.0
+    if fx.use_side_hp {
+        fx.side_hp.set_lp(rate, clamp_f32(cfg.side_hp_hz, 30.0, 320.0))
+    }
+}
+
+/// Snaps one `ParamTable` slot to `phys` without allocating and returns the stored physical value.
+@budget(max_heap_allocs: 0)
+priv fn anp_snap_param(mut table: ParamTable, idx: u64, phys: f32) -> f32 {
+    if idx >= table.len() { return phys }
+    let nm = table.descs_view()[idx].to_norm(phys)
+    table.snap_idx(idx, nm)
+    table.physical_at(idx)
+}
+
+/// Applies EQ polish, subtle even-harmonic warmth, stereo chorus, FDN space, mono-safe low-end
+/// side highpass, and final smooth soft-clip stage across `ctx.lo..hi`.
+@budget(max_heap_allocs: 0)
+priv fn anp_finish_run(mut fx: AnpFinish, ctx: ProcessContext, mut out: StereoBlock, dry_flag: u8) {
+    let lo = ctx.lo
+    let hi = std.num.min(ctx.hi, QUANTUM)
+    if lo >= hi { return }
+
+    if dry_flag != 0u8 {
+        for i in lo..hi {
+            out.l[i] = anp_soft_stage(out.l[i])
+            out.r[i] = anp_soft_stage(out.r[i])
+        }
+        return
+    }
+
+    let warm = clamp_f32(fx.cfg.warmth, 0.0, 1.0)
+    if fx.use_shp || fx.use_mud || fx.use_tame || fx.use_air || warm > 1.0e-4 {
+        let k = 1.0 + warm * 0.65
+        let inv_k = 1.0 / k
+        let b = warm * 0.06
+        let b0 = tanh7(b)
+        for i in lo..hi {
+            let yl = out.l[i]
+            let yr = out.r[i]
+            if fx.use_shp { yl = fx.shp_l.step(yl); yr = fx.shp_r.step(yr) }
+            if fx.use_mud { yl = fx.mud_l.step(yl); yr = fx.mud_r.step(yr) }
+            if fx.use_tame { yl = fx.tame_l.step(yl); yr = fx.tame_r.step(yr) }
+            if warm > 1.0e-4 {
+                // Gentle asymmetric soft-saturation adds subtle 2nd/3rd harmonic analog glue.
+                yl = fx.wdc_l.step((tanh7(yl * k + b) - b0) * inv_k)
+                yr = fx.wdc_r.step((tanh7(yr * k + b) - b0) * inv_k)
+            }
+            if fx.use_air { yl = fx.air_l.step(yl); yr = fx.air_r.step(yr) }
+            out.l[i] = yl
+            out.r[i] = yr
+        }
+    }
+
+    if fx.chorus_ready && fx.cfg.chorus_mix > 1.0e-4 {
+        fx.chorus.process(ctx, fx.key_blk, mut out, mut fx.meter)
+    }
+
+    let sm = clamp_f32(fx.cfg.space_mix, 0.0, 0.85)
+    if fx.rev_ready && sm > 1.0e-4 {
+        for i in lo..hi {
+            fx.scratch.l[i] = out.l[i]
+            fx.scratch.r[i] = out.r[i]
+        }
+        fx.rev.process(ctx, fx.key_blk, mut fx.scratch, mut fx.meter)
+        let dry_g = 1.0 - 0.16 * sm
+        let wet_g = sm * 0.74
+        for i in lo..hi {
+            out.l[i] = out.l[i] * dry_g + fx.scratch.l[i] * wet_g
+            out.r[i] = out.r[i] * dry_g + fx.scratch.r[i] * wet_g
+        }
+    }
+
+    for i in lo..hi {
+        let yl = out.l[i]
+        let yr = out.r[i]
+        if fx.use_side_hp {
+            let mid = 0.5 * (yl + yr)
+            let side = fx.side_hp.step_hp(0.5 * (yl - yr))
+            yl = mid + side
+            yr = mid - side
+        }
+        out.l[i] = anp_soft_stage(yl)
+        out.r[i] = anp_soft_stage(yr)
+    }
+
+    if hi == QUANTUM {
+        if fx.use_air { fx.air_l.flush(); fx.air_r.flush() }
+        if fx.use_shp { fx.shp_l.flush(); fx.shp_r.flush() }
+        if warm > 1.0e-4 { fx.wdc_l.flush(); fx.wdc_r.flush() }
+        if fx.use_mud { fx.mud_l.flush(); fx.mud_r.flush() }
+        if fx.use_tame { fx.tame_l.flush(); fx.tame_r.flush() }
+        if fx.use_side_hp { fx.side_hp.flush() }
+    }
+}

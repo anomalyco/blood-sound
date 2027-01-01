@@ -87,7 +87,9 @@ start pan, end pan and tag. `WhooshPreset.<Name>.to_u16()` gives the preset numb
 strong. Other stages (hum, plosive, noise and reverb removal, plus the rumble filter, compressor,
 narrator tone and soft sibilance pass) do not write separate `--removed` files, so compare the
 cleaned file directly against the original to check them. Other flags are `--dehum <hz>`, `--deplosive <0-10>`, `--dereverb <db>`, `--lufs <n>` and
-`--single-channel`.
+`--single-channel`. Optional pre-repair flags (all off by default so existing runs stay bit-identical)
+are `--declip`, `--decrackle`, `--dewind`, `--phase-rotate`, `--deharsh` and `--rider`; they run in
+that order before the main preset chain and also do not write `--removed` files.
 
 | Preset | Use for |
 | --- | --- |
@@ -99,6 +101,7 @@ cleaned file directly against the original to check them. Other flags are `--deh
 | `singing_clean` | Singing |
 | `room_rescue` | A roomy or noisy recording |
 | `percussive` | Beatboxing and mouth percussion |
+| `deep_natural` | Heavy mouth-click and trailing-sibilance repair (`VoiceRepairPreset.DeepNatural`; `--removed` writes `clicks.wav`, `ess.wav` and a silent `breaths.wav`) |
 
 Input must be between 0.25 and 900 seconds, at 16 to 192 kHz, and louder than about -60 LUFS. Shorter,
 longer or silent files fail with a `VoiceError`.
@@ -113,9 +116,12 @@ Mono loudness is measured as two equal channels, which reads 3.01 LU higher than
 ```
 
 Presets are `tune_natural`, `tune_firm`, `deeper`, `brighter`, `octave_down`, `harmony_third`,
-`double`, `vocoder`, `whisper` and `phone`. For `deeper`, `brighter` and `octave_down`, `--strength`
-scales both pitch and formant shifts. Use `0` to bypass the shift, `0.5` to halve the semitone
-amounts or `1` for the full shift. `--key` is a pitch class, where C is 0.
+`double`, `vocoder`, `whisper` and `phone`, plus the studio vocal FX presets `megaphone`,
+`walkie_talkie`, `am_radio`, `intercom`, `air_exciter`, `talkbox`, `vocoder32`, `doubler`,
+`harmony_dark_trio`, `harmony_octave`, `harmony_gospel`, `harmony_fifth` and `pitch_correct`. For
+`deeper`, `brighter` and `octave_down`, `--strength` scales both pitch and formant shifts (`0`
+bypasses, `0.5` halves, `1` applies the full shift). For the other presets, `--strength` (`0..1`)
+sets wet mix, double level or pitch-correction amount. `--key` is a pitch class, where C is 0.
 
 ## Melody, beats and prosody
 

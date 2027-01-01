@@ -1,0 +1,367 @@
+/// Shared zero-allocation, rate-aware Klatt/Fant cascade-parallel formant vocal-tract bank
+/// (`VfmTract`) for [[Choir]] and [[speak_phonemes]] / [[sing_text]].
+///
+/// Uses Cytomic TPT `RateSvf.step_lp` 2-pole resonators (exact unity DC gain, peak `Q = F / BW`,
+/// unconditionally stable under rapid formant modulation, and precision-safe at 44.1/48/96 kHz),
+/// three VTL-scaled higher-pole-correction resonators (F6..F8) plus a gentle Fant (1959) high-shelf
+/// tilt, a nasal pole + notch anti-resonator pair, a piriform-sinus notch (~4.4 kHz), and a subtle
+/// parallel upper-air formant (5.2..7.2 kHz) for realistic voiced/breathy sheen above the dip.
+namespace sounds
+
+priv const VFM_MIN_HZ: f32 = 120.0
+priv const VFM_MIN_BW: f32 = 34.0
+
+/// Per-quantum control frame for [[VfmTract]] (60 bytes, `Copy`).
+@derive(Copy)
+priv struct VfmFrame {
+    hz: [f32; 5] = [500.0, 1500.0, 2500.0, 3500.0, 4500.0]
+    bw: [f32; 5] = [60.0, 85.0, 115.0, 150.0, 200.0]
+    /// Vocal-tract-length frequency multiplier (`1.0 / tract_scale`).
+    fmul: f32 = 1.0
+    /// Nasal coupling amount (`0.0` oral .. `1.0` full nasal murmur).
+    nasal: f32 = 0.0
+    /// Nasal anti-formant (zero) frequency in Hz (before `fmul`, e.g. 850 /m/, 1500 /n/, 2600 /ng/).
+    fnz_hz: f32 = 950.0
+    /// Fant higher-pole-correction shelf boost in linear extra gain above ~2.2 kHz (`0.0..6.0`).
+    hpc_boost: f32 = 2.2
+    /// Parallel upper-formant sheen gain (`5.2..7.2 kHz`, `0.0..0.35`).
+    air_gain: f32 = 0.04
+}
+
+/// Rate-aware 8-pole cascade + nasal pole/zero + piriform notch + upper-air formant bank.
+priv struct VfmTract {
+    fm: [RateSvf; 5] = [RateSvf.new(); 5]
+    hp: [RateSvf; 3] = [RateSvf.new(); 3]
+    nas_p: RateSvf = RateSvf.new()
+    nas_z: RateSvf = RateSvf.new()
+    piri: RateSvf = RateSvf.new()
+    tilt: RateSvf = RateSvf.new()
+    air1: RateSvf = RateSvf.new()
+    air2: RateSvf = RateSvf.new()
+    nas_amt: f32 = 0.0
+    nas_z_k: f32 = 0.4
+    piri_k: f32 = 0.3125
+    piri_depth: f32 = 0.42
+    hpc_a: f32 = 3.2
+    hpc_m1: f32 = 2.88
+    air_g: f32 = 0.04
+    last_fmul: f32 = -1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_new() -> VfmTract {
+    VfmTract {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_prepare(mut t: VfmTract, rate: SampleRate, fmul: f32) {
+    let sr = rate.hz_f32()
+    let cap = std.num.min(16000.0, 0.44 * sr)
+    let sc = clamp_f32(fmul, 0.58, 1.75)
+    t.hp[0].set(rate, clamp_f32(5100.0 * sc, 2400.0, cap), 6.0)
+    t.hp[1].set(rate, clamp_f32(6200.0 * sc, 3000.0, cap), 5.5)
+    t.hp[2].set(rate, clamp_f32(7400.0 * sc, 3600.0, cap), 5.0)
+    t.piri.set(rate, clamp_f32(4350.0 * sc, 2200.0, cap), 3.2)
+    t.piri_k = 1.0 / 3.2
+    t.tilt.set(rate, clamp_f32(2250.0 * (0.65 + 0.35 * sc), 900.0, cap), 0.62)
+    t.air1.set(rate, clamp_f32(4900.0 * sc, 2600.0, cap), 1.65)
+    t.air2.set(rate, clamp_f32(7600.0 * sc, 3400.0, cap), 1.45)
+    t.nas_p.set(rate, clamp_f32(255.0 * sc, 150.0, 460.0), 3.2)
+    t.nas_z.set(rate, clamp_f32(950.0 * sc, 350.0, cap), 2.5)
+    t.nas_z_k = 1.0 / 2.5
+    t.last_fmul = sc
+    vfm_reset(mut t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_reset(mut t: VfmTract) {
+    for k in 0..5 { t.fm[k].reset() }
+    for k in 0..3 { t.hp[k].reset() }
+    t.nas_p.reset()
+    t.nas_z.reset()
+    t.piri.reset()
+    t.tilt.reset()
+    t.air1.reset()
+    t.air2.reset()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_flush(mut t: VfmTract) {
+    for k in 0..5 { t.fm[k].flush() }
+    for k in 0..3 { t.hp[k].flush() }
+    t.nas_p.flush()
+    t.nas_z.flush()
+    t.piri.flush()
+    t.tilt.flush()
+    t.air1.flush()
+    t.air2.flush()
+}
+
+/// Updates F1..F5, nasal pole/zero, and (when `fmul` changes) the higher-pole correction bank.
+@budget(max_heap_allocs: 0)
+priv fn vfm_set(mut t: VfmTract, rate: SampleRate, fr: VfmFrame) {
+    let sr = rate.hz_f32()
+    let cap = std.num.min(16000.0, 0.44 * sr)
+    let sc = clamp_f32(fr.fmul, 0.58, 1.75)
+    for k in 0..5 {
+        let f = clamp_f32(fr.hz[k], VFM_MIN_HZ, cap)
+        let bw = std.num.max(VFM_MIN_BW, fr.bw[k])
+        let q = clamp_f32(f / bw, 1.2, 32.0)
+        t.fm[k].set(rate, f, q)
+    }
+    if (sc - t.last_fmul).abs() > 0.008 {
+        t.hp[0].set(rate, clamp_f32(5100.0 * sc, 2400.0, cap), 6.0)
+        t.hp[1].set(rate, clamp_f32(6200.0 * sc, 3000.0, cap), 5.5)
+        t.hp[2].set(rate, clamp_f32(7400.0 * sc, 3600.0, cap), 5.0)
+        t.piri.set(rate, clamp_f32(4350.0 * sc, 2200.0, cap), 3.2)
+        t.tilt.set(rate, clamp_f32(2250.0 * (0.65 + 0.35 * sc), 900.0, cap), 0.62)
+        t.air1.set(rate, clamp_f32(5450.0 * sc, 2800.0, cap), 4.2)
+        t.air2.set(rate, clamp_f32(6950.0 * sc, 3400.0, cap), 3.6)
+        t.nas_p.set(rate, clamp_f32(255.0 * sc, 150.0, 460.0), 3.2)
+        t.last_fmul = sc
+    }
+    t.nas_amt = clamp_f32(fr.nasal, 0.0, 1.0)
+    if t.nas_amt > 0.005 {
+        let fz = clamp_f32(fr.fnz_hz * sc, 320.0, cap)
+        let qz: f32 = 2.4
+        t.nas_z.set(rate, fz, qz)
+        t.nas_z_k = 1.0 / qz
+    }
+    let ha = 1.0 + clamp_f32(fr.hpc_boost, 0.0, 10.0)
+    t.hpc_a = ha
+    t.hpc_m1 = (1.0 / 0.62) * std.f32.sqrt(ha)
+    t.air_g = clamp_f32(fr.air_gain, 0.0, 2.0)
+}
+
+/// Steps the cascade-parallel formant tract by one sample.
+/// `exc` is the glottal flow derivative `u'(t)` plus formant-shaped aspiration noise.
+/// `air_exc` is an optional extra high-frequency breath/harmonic excitation (usually `exc`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vfm_step(mut t: VfmTract, exc: f32, air_exc: f32) -> f32 {
+    // Cascade F1..F5 (exact all-pole vocal-tract transfer with automatic singer's-formant clustering).
+    let y = t.fm[0].step_lp(exc)
+    y = t.fm[1].step_lp(y)
+    y = t.fm[2].step_lp(y)
+    y = t.fm[3].step_lp(y)
+    y = t.fm[4].step_lp(y)
+    // Higher-pole correction (F6..F8) + smooth Fant (1959) high-shelf lift for k >= 9.
+    y = t.hp[0].step_lp(y)
+    y = t.hp[1].step_lp(y)
+    y = t.hp[2].step_lp(y)
+    let (y_lp, y_bp, y_hp) = t.tilt.step(y)
+    y = y_lp + t.hpc_m1 * y_bp + t.hpc_a * y_hp
+    // Piriform-sinus anti-resonance (~4.35 kHz * fmul) adds unmistakable human vocal cavity notch.
+    let p_bp = t.piri.step_bp(y)
+    y = y - t.piri_depth * t.piri_k * p_bp
+    // Optional nasal pole/zero coupling: attenuates oral output, carves FNZ, adds 255 Hz murmur.
+    let na = t.nas_amt
+    if na > 0.005 {
+        let z_bp = t.nas_z.step_bp(y)
+        let oral = (y - 0.90 * na * t.nas_z_k * z_bp) * (1.0 - 0.62 * na)
+        let murm = t.nas_p.step_lp(exc) * (0.95 * na)
+        y = oral + murm
+    }
+    // Subtle parallel upper-air resonances (5.45 / 6.95 kHz) above the piriform dip.
+    if t.air_g > 1.0e-4 {
+        let a1 = t.air1.step_bp(air_exc) * (1.0 / 1.65)
+        let a2 = t.air2.step_bp(air_exc) * (1.0 / 1.45)
+        y = y + (a1 - 0.48 * a2) * t.air_g * (1.0 - 0.72 * na)
+    }
+    y
+}
+
+/// Computes a Tuvan khoomei/sygyt overtone target frequency with gentle harmonic-locking
+/// across harmonics 6..13 so sweeping `Place` sings distinct, resonant overtone pitches.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vfm_throat_overtone_hz(f0: f32, h_pos: f32, hi_cap: f32) -> f32 {
+    let raw_h = 8.0 + 8.0 * clamp_f32(h_pos, 0.0, 1.0)
+    let near_h = std.f32.floor(raw_h + 0.5)
+    let harm = raw_h + 0.92 * (near_h - raw_h)
+    clamp_f32(f0 * harm, 1250.0, std.num.min(2750.0, hi_cap))
+}
+
+/// Gritty ventricular (false-fold) subharmonic pulse at `f0 / 2` for kargyraa throat singing.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vfm_false_fold(half_phase: f32, sub_amt: f32) -> f32 {
+    let s1 = fast_sin01(half_phase)
+    let s2 = fast_sin01(wrap01(half_phase * 2.0 + 0.12))
+    let s3 = fast_sin01(wrap01(half_phase * 3.0 + 0.27))
+    tanh7(1.45 * s1 + 1.05 * s2 + 0.38 * s3) * (0.14 * sub_amt)
+}
+/// Place-specific parallel fricative and plosive-burst noise branch (Klatt 1980/1990).
+/// Keeps unvoiced obstruents crisp and completely free of broadband glottal-static bleed.
+priv struct VfmNoise {
+    f1: RateSvf = RateSvf.new()
+    f2: RateSvf = RateSvf.new()
+    fhp: RateSvf = RateSvf.new()
+    b1: RateSvf = RateSvf.new()
+    b2: RateSvf = RateSvf.new()
+    f1_q: f32 = 1.8
+    f2_q: f32 = 1.6
+    f2_w: f32 = 0.65
+    use_hp: f32 = 0.0
+    b1_q: f32 = 1.2
+    b2_q: f32 = 1.4
+    b_env: f32 = 0.0
+    b_dec: f32 = 0.995
+    b_pop: f32 = 0.0
+    last_kind: u8 = 255u8
+    rng: u64 = 0x51B1_1A47u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_prepare(mut n: VfmNoise, rate: SampleRate, seed: u64) {
+    n.rng = if seed == 0 { 0x9E37_79B9u64 } else { seed ^ 0x51B1_1A47u64 }
+    let cap = std.num.min(16000.0, 0.43 * rate.hz_f32())
+    n.f1.set(rate, std.num.min(6000.0, cap), 1.8)
+    n.f2.set(rate, std.num.min(8200.0, cap), 1.6)
+    n.fhp.set(rate, std.num.min(4200.0, cap), 0.72)
+    n.b1.set(rate, std.num.min(3400.0, cap), 1.2)
+    n.b2.set(rate, std.num.min(5200.0, cap), 1.4)
+    n.f1.reset(); n.f2.reset(); n.fhp.reset(); n.b1.reset(); n.b2.reset()
+    n.b_env = 0.0; n.b_pop = 0.0; n.last_kind = 255u8
+}
+
+/// Configures fricative spectrum: `1`=/s,z/, `2`=/sh,zh,ch,jh/, `3`=/f,v/, `4`=/th,dh/.
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_set_fric(mut n: VfmNoise, rate: SampleRate, kind: u8, f_sc: f32) {
+    if kind == 0u8 || kind == n.last_kind { return }
+    n.last_kind = kind
+    let cap = std.num.min(15500.0, 0.43 * rate.hz_f32())
+    let sc = clamp_f32(0.62 + 0.38 * f_sc, 0.76, 1.28)
+    match kind {
+        1u8 => {
+            // Alveolar sibilant /s, z/: crisp, focused 5.5-9.0 kHz energy with steep low cut.
+            n.f1_q = 2.4; n.f2_q = 1.9; n.f2_w = 0.78; n.use_hp = 1.0
+            n.f1.set(rate, clamp_f32(6100.0 * sc, 2800.0, cap), n.f1_q)
+            n.f2.set(rate, clamp_f32(8300.0 * sc, 3800.0, cap), n.f2_q)
+            n.fhp.set(rate, clamp_f32(4300.0 * sc, 2200.0, cap), 0.75)
+        }
+        2u8 => {
+            // Postalveolar /sh, zh, ch, jh/: warm, rich 2.5-4.8 kHz sibilant.
+            n.f1_q = 2.2; n.f2_q = 1.9; n.f2_w = 0.68; n.use_hp = 1.0
+            n.f1.set(rate, clamp_f32(2850.0 * sc, 1500.0, cap), n.f1_q)
+            n.f2.set(rate, clamp_f32(4350.0 * sc, 2200.0, cap), n.f2_q)
+            n.fhp.set(rate, clamp_f32(1850.0 * sc, 1000.0, cap), 0.72)
+        }
+        3u8 => {
+            // Labiodental /f, v/: soft, broad, diffuse 2.2-8.5 kHz noise.
+            n.f1_q = 0.65; n.f2_q = 0.85; n.f2_w = 0.85; n.use_hp = 0.65
+            n.f1.set(rate, clamp_f32(3100.0 * sc, 1400.0, cap), n.f1_q)
+            n.f2.set(rate, clamp_f32(7200.0 * sc, 3000.0, cap), n.f2_q)
+            n.fhp.set(rate, clamp_f32(1600.0 * sc, 800.0, cap), 0.70)
+        }
+        _ => {
+            // Dental /th, dh/: very soft, flat, diffuse 1.8-6.5 kHz noise (distinct from crisp /s, z/).
+            n.f1_q = 0.50; n.f2_q = 0.60; n.f2_w = 0.55; n.use_hp = 0.45
+            n.f1.set(rate, clamp_f32(2600.0 * sc, 1200.0, cap), n.f1_q)
+            n.f2.set(rate, clamp_f32(5800.0 * sc, 2400.0, cap), n.f2_q)
+            n.fhp.set(rate, clamp_f32(1400.0 * sc, 700.0, cap), 0.68)
+        }
+    }
+}
+
+/// Triggers a place-specific plosive release burst: `1`=labial /p,b/, `2`=alveolar /t,d/,
+/// `3`=velar /k,g/ (coarticulated with `next_f2`), `4`=postalveolar /ch,jh/.
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_burst(mut n: VfmNoise, rate: SampleRate, place: u8, amp: f32, next_f2: f32, f_sc: f32) {
+    let cap = std.num.min(15000.0, 0.43 * rate.hz_f32())
+    let sc = clamp_f32(0.60 + 0.40 * f_sc, 0.74, 1.32)
+    let tau_s: f64 = match place {
+        1u8 => {
+            // Labial /p, b/: brief, diffuse low-frequency pop (600-1400 Hz).
+            n.b1_q = 0.85; n.b2_q = 0.95
+            n.b1.set(rate, clamp_f32(680.0 * sc, 320.0, cap), n.b1_q)
+            n.b2.set(rate, clamp_f32(1450.0 * sc, 600.0, cap), n.b2_q)
+            0.016
+        }
+        2u8 => {
+            // Alveolar /t, d/: crisp, bright 3.6-6.2 kHz snap.
+            n.b1_q = 1.45; n.b2_q = 1.55
+            n.b1.set(rate, clamp_f32(3850.0 * sc, 1800.0, cap), n.b1_q)
+            n.b2.set(rate, clamp_f32(6100.0 * sc, 2600.0, cap), n.b2_q)
+            0.022
+        }
+        3u8 => {
+            // Velar /k, g/: compact mid-band burst tracking the following vowel/glide F2 (distinct from /t/).
+            let vk = clamp_f32(if next_f2 > 1650.0 { 2250.0 } else if next_f2 < 1050.0 { 1380.0 } else { 1680.0 }, 1100.0, 2600.0)
+            n.b1_q = 3.6; n.b2_q = 3.2
+            n.b1.set(rate, clamp_f32(vk * sc, 650.0, cap), n.b1_q)
+            n.b2.set(rate, clamp_f32((vk * 1.18) * sc, 850.0, cap), n.b2_q)
+            0.032
+        }
+        _ => {
+            n.b1_q = 1.8; n.b2_q = 1.7
+            n.b1.set(rate, clamp_f32(3100.0 * sc, 1500.0, cap), n.b1_q)
+            n.b2.set(rate, clamp_f32(4700.0 * sc, 2200.0, cap), n.b2_q)
+            0.024
+        }
+    }
+    n.b_env = clamp_f32(amp, 0.0, 1.4)
+    n.b_dec = rate.radius(tau_s)
+    n.b_pop = if place == 1u8 { 0.35 * n.b_env } else { 0.18 * n.b_env }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_step(mut n: VfmNoise, fric_lvl: f32) -> f32 {
+    let out: f32 = 0.0
+    if fric_lvl > 1.0e-4 {
+        let wn = rng_bipolar(mut n.rng)
+        let src = if n.use_hp > 0.01 {
+            let hp = n.fhp.step_hp(wn)
+            wn * (1.0 - n.use_hp) + hp * n.use_hp
+        } else {
+            wn
+        }
+        let s1 = n.f1.step_bp(src) / n.f1_q
+        let s2 = n.f2.step_bp(src) / n.f2_q
+        out += (s1 + n.f2_w * s2) * fric_lvl
+    }
+    if n.b_env > 1.0e-4 {
+        let wn = rng_bipolar(mut n.rng) + n.b_pop
+        n.b_pop *= 0.65
+        let y1 = n.b1.step_bp(wn) / n.b1_q
+        let y2 = n.b2.step_bp(wn) / n.b2_q
+        out += (y1 + 0.62 * y2) * n.b_env
+        n.b_env *= n.b_dec
+    } else {
+        n.b_env = 0.0
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfm_noise_flush(mut n: VfmNoise) {
+    n.f1.flush(); n.f2.flush(); n.fhp.flush(); n.b1.flush(); n.b2.flush()
+}
+/// Applies a very subtle, strictly dual-mono studio vocal-booth reflection + gentle leveling
+/// to offline [[speak_phonemes]] output (preserves `L == R` and adds no audible echo).
+priv fn vfm_apply_booth(mut samples: Vec<f32>, total_frames: u64, rate: SampleRate, seed: u64, mix: f32) {
+    if mix <= 1.0e-4 || total_frames == 0 { return }
+    let rs = ChainSpec.new()
+    rs.then(.Room(RoomSpec { t60_s: 0.28, predelay_ms: 5.0, damp: 0.62, size: 0.45, width: 0.0, hp_hz: 160.0 }))
+    let room = Chain.from_spec(rs)
+    room.prepare(StreamSpec { rate, seed: seed ^ 0xB007_0001u64 })
+    let quiet = StereoBlock {}
+    let pos: u64 = 0
+    while pos < total_frames {
+        let n = std.num.min(QUANTUM, total_frames - pos)
+        let blk = StereoBlock {}
+        for k in 0..n {
+            let s = samples[(pos + k) * 2]
+            blk.l[k] = s; blk.r[k] = s
+        }
+        room.process(ProcessContext { frame: pos, lo: 0, hi: n, bpm: 120.0 }, quiet, mut blk)
+        for k in 0..n {
+            let wet = 0.5 * (blk.l[k] + blk.r[k])
+            let y = samples[(pos + k) * 2] + mix * wet
+            samples[(pos + k) * 2] = y
+            samples[(pos + k) * 2 + 1] = y
+        }
+        pos += n
+    }
+}

@@ -1,0 +1,246 @@
+/// Real-time zero-allocation dynamic plosive and mic-pop suppressor (`LiveDePlosive`,
+/// `LiveDePlosiveSpec`). Splits audio with a phase-coherent `f64` LR4 crossover and ducks
+/// sudden low-band air bursts relative to both the slower low baseline and mid/high energy
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+priv const RDP_BW_Q: f32 = 0.70710678
+priv const RDP_MIN_HZ: f32 = 60.0
+priv const RDP_MAX_HZ: f32 = 220.0
+
+/// Configuration for [[LiveDePlosive]] (20 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LiveDePlosiveSpec {
+    /// LR4 low/high crossover frequency in Hz (`60..=220`).
+    pub cutoff_hz: f32 = 130.0
+    /// Maximum low-band attenuation in dB (`0..=24`).
+    pub max_reduction_db: f32 = 15.0
+    /// Pop-detection sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.6
+    /// Gain-recovery release time in ms (`15..=400`).
+    pub release_ms: f32 = 80.0
+    /// When true, outputs only the removed low-band plosive energy.
+    pub delta: bool = false
+    /// When true, passes sanitized input through unchanged (0 latency).
+    pub bypass: bool = false
+}
+
+/// Balanced close-mic vocal plosive preset.
+pub fn LiveDePlosiveSpec.vocal() -> LiveDePlosiveSpec {
+    LiveDePlosiveSpec { cutoff_hz: 130.0, max_reduction_db: 15.0, sensitivity: 0.6, release_ms: 80.0 }
+}
+
+/// Gentle pop-taming preset that preserves deep chest warmth.
+pub fn LiveDePlosiveSpec.gentle() -> LiveDePlosiveSpec {
+    LiveDePlosiveSpec { cutoff_hz: 105.0, max_reduction_db: 9.0, sensitivity: 0.4, release_ms: 100.0 }
+}
+
+/// Firm plosive-removal preset for heavy unshielded bursts.
+pub fn LiveDePlosiveSpec.hard() -> LiveDePlosiveSpec {
+    LiveDePlosiveSpec { cutoff_hz: 165.0, max_reduction_db: 22.0, sensitivity: 0.85, release_ms: 65.0 }
+}
+
+/// Zero-latency dynamic plosive suppressor (`Module` + `Effect`).
+pub struct LiveDePlosive {
+    priv spec: LiveDePlosiveSpec
+    priv rate: SampleRate
+    priv lp1_l: RateBiquad64
+    priv lp2_l: RateBiquad64
+    priv hp1_l: RateBiquad64
+    priv hp2_l: RateBiquad64
+    priv lp1_r: RateBiquad64
+    priv lp2_r: RateBiquad64
+    priv hp1_r: RateBiquad64
+    priv hp2_r: RateBiquad64
+    priv lo_fast: f64
+    priv lo_slow: f64
+    priv hi_env: f64
+    priv gain: f64
+    priv a_lo_att: f64
+    priv a_lo_rel: f64
+    priv a_slow_att: f64
+    priv a_slow_rel: f64
+    priv a_hi_att: f64
+    priv a_hi_rel: f64
+    priv a_g_att: f64
+    priv a_g_rel: f64
+    priv min_gain: f64
+    priv base_mult: f64
+    priv hi_mult: f64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rdp_san_in(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdp_recalc(mut e: LiveDePlosive) {
+    let nyq = (e.rate.hz() * 0.42).to_f32()
+    let hi = std.f32.max(RDP_MIN_HZ, std.f32.min(RDP_MAX_HZ, nyq))
+    let fc = peq_san_f32(e.spec.cutoff_hz, 130.0, RDP_MIN_HZ, hi)
+    let lp = RateBiquad64.lowpass(e.rate, fc, RDP_BW_Q)
+    let hp = RateBiquad64.highpass(e.rate, fc, RDP_BW_Q)
+    e.lp1_l.set_coeffs(lp); e.lp2_l.set_coeffs(lp)
+    e.hp1_l.set_coeffs(hp); e.hp2_l.set_coeffs(hp)
+    e.lp1_r.set_coeffs(lp); e.lp2_r.set_coeffs(lp)
+    e.hp1_r.set_coeffs(hp); e.hp2_r.set_coeffs(hp)
+
+    let max_red = peq_san_f32(e.spec.max_reduction_db, 15.0, 0.0, 24.0)
+    e.min_gain = db_to_lin(-max_red).to_f64()
+    let sens = peq_san_f32(e.spec.sensitivity, 0.6, 0.0, 1.0).to_f64()
+    e.base_mult = 2.2 - 1.0 * sens
+    e.hi_mult = 1.4 - 0.9 * sens
+    let rel_ms = peq_san_f32(e.spec.release_ms, 80.0, 15.0, 400.0)
+
+    e.a_lo_att = e.rate.smooth_alpha(1.5, 1).to_f64()
+    e.a_lo_rel = e.rate.smooth_alpha(35.0, 1).to_f64()
+    e.a_slow_att = e.rate.smooth_alpha(300.0, 1).to_f64()
+    e.a_slow_rel = e.rate.smooth_alpha(450.0, 1).to_f64()
+    e.a_hi_att = e.rate.smooth_alpha(3.0, 1).to_f64()
+    e.a_hi_rel = e.rate.smooth_alpha(60.0, 1).to_f64()
+    e.a_g_att = e.rate.smooth_alpha(1.0, 1).to_f64()
+    e.a_g_rel = e.rate.smooth_alpha(rel_ms, 1).to_f64()
+}
+
+/// Creates a [[LiveDePlosive]] from `spec` (call `prepare` before `process`).
+pub fn LiveDePlosive.new(spec: LiveDePlosiveSpec) -> LiveDePlosive {
+    let id = RateBiquad64.identity()
+    let e = LiveDePlosive {
+        spec,
+        rate: SampleRate.studio(),
+        lp1_l: id, lp2_l: id, hp1_l: id, hp2_l: id,
+        lp1_r: id, lp2_r: id, hp1_r: id, hp2_r: id,
+        lo_fast: 0.0, lo_slow: 0.0, hi_env: 0.0, gain: 1.0,
+        a_lo_att: 0.01, a_lo_rel: 0.001,
+        a_slow_att: 0.0001, a_slow_rel: 0.0001,
+        a_hi_att: 0.005, a_hi_rel: 0.0005,
+        a_g_att: 0.02, a_g_rel: 0.0003,
+        min_gain: 0.178, base_mult: 1.6, hi_mult: 0.86,
+    }
+    rdp_recalc(mut e)
+    e
+}
+
+/// Updates de-plosive parameters live without reallocating or resetting crossover state.
+@budget(max_heap_allocs: 0)
+pub fn LiveDePlosive.set_spec(mut e: LiveDePlosive, spec: LiveDePlosiveSpec) {
+    e.spec = spec
+    rdp_recalc(mut e)
+}
+
+/// Returns the current [[LiveDePlosiveSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn LiveDePlosive.spec(e: LiveDePlosive) -> LiveDePlosiveSpec {
+    e.spec
+}
+
+impl Module for LiveDePlosive {
+    fn prepare(mut e: LiveDePlosive, spec: StreamSpec) {
+        e.rate = spec.rate
+        rdp_recalc(mut e)
+        e.reset(spec.seed)
+    }
+
+    fn reset(mut e: LiveDePlosive, _seed: u64) {
+        e.lp1_l.reset(); e.lp2_l.reset(); e.hp1_l.reset(); e.hp2_l.reset()
+        e.lp1_r.reset(); e.lp2_r.reset(); e.hp1_r.reset(); e.hp2_r.reset()
+        e.lo_fast = 0.0
+        e.lo_slow = 0.0
+        e.hi_env = 0.0
+        e.gain = 1.0
+    }
+
+    fn describe(e: LiveDePlosive, mut rows: Vec<ParamDesc>) {
+        rows.push(ParamDesc { key: "cutoff_hz", label: "Cutoff", lo: RDP_MIN_HZ, hi: RDP_MAX_HZ, nominal: e.spec.cutoff_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "max_reduction_db", label: "Max Cut", lo: 0.0, hi: 24.0, nominal: e.spec.max_reduction_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: e.spec.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 15.0, hi: 400.0, nominal: e.spec.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if e.spec.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if e.spec.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+
+    fn configure(mut e: LiveDePlosive, v: [f32]) {
+        if v.len() < 6 { return }
+        let s = e.spec
+        s.cutoff_hz = v[0]
+        s.max_reduction_db = v[1]
+        s.sensitivity = v[2]
+        s.release_ms = v[3]
+        s.delta = v[4] >= 0.5
+        s.bypass = v[5] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for LiveDePlosive {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: LiveDePlosive, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi { return }
+        if lo == 0 {
+            e.lp1_l.flush(); e.lp2_l.flush(); e.hp1_l.flush(); e.hp2_l.flush()
+            e.lp1_r.flush(); e.lp2_r.flush(); e.hp1_r.flush(); e.hp2_r.flush()
+            if e.lo_fast < 1.0e-18 { e.lo_fast = 0.0 }
+            if e.lo_slow < 1.0e-18 { e.lo_slow = 0.0 }
+            if e.hi_env < 1.0e-18 { e.hi_env = 0.0 }
+        }
+        let bypass = e.spec.bypass
+        let delta = e.spec.delta
+        let min_g = e.min_gain
+        let bm = e.base_mult
+        let hm = e.hi_mult
+        for i in lo..hi {
+            let xl = rdp_san_in(io.l[i])
+            let xr = rdp_san_in(io.r[i])
+            let xld = xl.to_f64()
+            let xrd = xr.to_f64()
+            let ll = e.lp2_l.step_f64(e.lp1_l.step_f64(xld))
+            let hl = e.hp2_l.step_f64(e.hp1_l.step_f64(xld))
+            let lr = e.lp2_r.step_f64(e.lp1_r.step_f64(xrd))
+            let hr = e.hp2_r.step_f64(e.hp1_r.step_f64(xrd))
+
+            let lo_mag = 0.5 * (ll.abs() + lr.abs())
+            let hi_mag = 0.5 * (hl.abs() + hr.abs())
+            let al = if lo_mag > e.lo_fast { e.a_lo_att } else { e.a_lo_rel }
+            e.lo_fast = e.lo_fast + al * (lo_mag - e.lo_fast)
+            let aslow = if lo_mag > e.lo_slow { e.a_slow_att } else { e.a_slow_rel }
+            e.lo_slow = e.lo_slow + aslow * (lo_mag - e.lo_slow)
+            let ah = if hi_mag > e.hi_env { e.a_hi_att } else { e.a_hi_rel }
+            e.hi_env = e.hi_env + ah * (hi_mag - e.hi_env)
+
+            let ref_lvl = std.f64.max(e.lo_slow * bm, e.hi_env * hm) + 0.002
+            let target = if e.lo_fast > ref_lvl && min_g < 1.0 {
+                std.f64.max(min_g, ref_lvl / e.lo_fast)
+            } else {
+                1.0
+            }
+            let ag = if target < e.gain { e.a_g_att } else { e.a_g_rel }
+            e.gain = e.gain + ag * (target - e.gain)
+            let g = e.gain
+
+            if bypass {
+                io.l[i] = xl
+                io.r[i] = xr
+            } else {
+                if g < 0.999 {
+                    m.record(i, -lin_to_db(g))
+                }
+                if delta {
+                    let cut = 1.0 - g
+                    io.l[i] = arr_flush_out((ll * cut).to_f32())
+                    io.r[i] = arr_flush_out((lr * cut).to_f32())
+                } else {
+                    io.l[i] = arr_flush_out((ll * g + hl).to_f32())
+                    io.r[i] = arr_flush_out((lr * g + hr).to_f32())
+                }
+            }
+        }
+    }
+
+    fn latency(_e: LiveDePlosive) -> u32 { 0u32 }
+    fn tail_s(_e: LiveDePlosive) -> f32 { 0.03 }
+}
