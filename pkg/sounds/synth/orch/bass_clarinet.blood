@@ -1,0 +1,538 @@
+/// Physically modeled low cylindrical-bore single-reed bass clarinet (`BassClarinet`,
+/// `bass_clarinet`, sounding range Bb1-E5 / MIDI 34-76):
+/// - Register-aware 32-harmonic SIMD cylindrical stopped-pipe reed model: strongly dominant odd
+///   harmonics in the dark, velvety chalumeau register (MIDI 34-55), smoothly filling in even
+///   harmonics at higher breath pressure and across the clarion register break (MIDI 56+).
+/// - Tone-hole lattice cutoff + 5-mode woody bore and upturned-bell formant bank.
+/// - Smooth breathy sub-tone at low `TouchAxis.Pressure`/velocity, soft reed-tongue articulation,
+///   and subtle mechanical leather key-pad click.
+/// - 4-voice polyphonic with automatic solo legato slur when a new note overlaps a single held
+///   note after 20 ms (`mono_legato: true`).
+/// - Touch lanes: `Pressure` loudness/breath (defaults to velocity when omitted), `Place` delayed
+///   vibrato depth, `Speed > 0.5` subtle throat/flutter growl, `Bright` spectral tilt.
+namespace sounds
+
+priv const ORW_VOICES: u64 = 4
+priv const ORW_GROUPS: u64 = 8       // 32 band-limited harmonics
+priv const ORW_MAX_H: u64 = 32
+priv const ORW_BC_FORMANTS: u64 = 5
+priv const ORW_BC_PARAMS: u64 = 6
+priv const ORW_DENORM: f32 = 1.0e-18
+
+/// Evaluates 32 band-limited harmonics via 4-wide SIMD `fast_sin01_x4` with gentle acoustic
+/// phase dispersion (eliminating zero-phase impulse-train spikes) and optional upper-harmonic
+/// bandwidth-enhancement modulation `hi_mod` (zero aliasing at any rate).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn orw_eval_harmonics(ph: f32, hz: f32, nyq: f32, amps: [simd<f32, 4>; 8], hi_mod: f32) -> f32 {
+    let acc = std.simd.f32x4.splat(0.0)
+    // Deterministic Schroeder-like acoustic dispersion phases per harmonic (in [0, 1) turns).
+    let dph: [f32; 8] = [0.0, 0.13, 0.37, 0.71, 0.23, 0.61, 0.89, 0.43]
+    for g in 0..ORW_GROUPS {
+        let base = (g * 4 + 1).to_f32()
+        if hz * base >= nyq { break }
+        let o = dph[g]
+        let p0 = wrap01(ph * base + o)
+        let p1 = wrap01(ph * (base + 1.0) + o + 0.19)
+        let p2 = wrap01(ph * (base + 2.0) + o + 0.47)
+        let p3 = wrap01(ph * (base + 3.0) + o + 0.83)
+        let sv = fast_sin01_x4(std.simd.f32x4.from_array([p0, p1, p2, p3]))
+        let gm = if g >= 2 { 1.0 + hi_mod * (if (g & 1u64) == 0u64 { 1.0 } else { -0.85 }) } else { 1.0 }
+        acc = acc + sv * amps[g] * std.simd.f32x4.splat(gm)
+    }
+    std.simd.f32x4.reduce_add(acc)
+}
+
+/// Declarative configuration for [[BassClarinet]] (`Copy`, <= 64 bytes).
+@derive(Copy, Eq, Show)
+pub struct BassClarinetSpec {
+    pub dry: bool = false
+    /// Slur overlapping single-line notes (starting > 20 ms after the held note) on one voice.
+    pub mono_legato: bool = true
+    /// Breathy sub-tone level at low pressure/velocity in `[0, 1]`.
+    pub subtone: f32 = 0.42
+    /// Subtle mechanical leather key-pad click level in `[0, 1]`.
+    pub key_click: f32 = 0.34
+    /// Spectral brightness / reed edge in `[0, 1]`. Modulated by `TouchAxis.Bright`.
+    pub brightness: f32 = 0.50
+    /// Nominal delayed vibrato depth in `[0, 1]` (restrained default; scaled by `TouchAxis.Place`).
+    pub vibrato_depth: f32 = 0.24
+    /// Chamber/hall send in `[0, 0.5]`.
+    pub room_mix: f32 = 0.32
+    /// Output gain trim in dB (`-24..12`).
+    pub gain_db: f32 = -1.8
+}
+
+/// Returns the default calibrated [[BassClarinetSpec]].
+pub fn BassClarinetSpec.standard(dry: bool) -> BassClarinetSpec {
+    BassClarinetSpec { dry }
+}
+
+priv fn orw_bc_param_descs(s: BassClarinetSpec) -> Vec<ParamDesc> {
+    [
+        ParamDesc { key: "bclar.subtone", label: "Sub-Tone Breath", lo: 0.0, hi: 1.0, nominal: s.subtone, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "bclar.key_click", label: "Key-Pad Click", lo: 0.0, hi: 1.0, nominal: s.key_click, role: .Physics, smooth_ms: 20.0 },
+        ParamDesc { key: "bclar.brightness", label: "Brightness", lo: 0.0, hi: 1.0, nominal: s.brightness, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "bclar.vibrato", label: "Vibrato Depth", lo: 0.0, hi: 1.0, nominal: s.vibrato_depth, role: .Macro, smooth_ms: 20.0 },
+        ParamDesc { key: "bclar.room_mix", label: "Room Mix", lo: 0.0, hi: 0.5, nominal: s.room_mix, role: .Mix, smooth_ms: 25.0 },
+        ParamDesc { key: "bclar.gain_db", label: "Output Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db, unit: .Db, scale: .Db, role: .Mix, smooth_ms: 15.0 },
+    ]
+}
+
+priv struct OrwBcVoice {
+    active: bool = false
+    held: bool = false
+    sustained: bool = false
+    note: NoteRef = NoteRef { key: 48u8 }
+    started: u64 = 0
+    cur_midi: f32 = 48.0
+    tgt_midi: f32 = 48.0
+    age_s: f32 = 0.0
+    env: f32 = 0.0
+    bloom: f32 = 0.0
+    scoop_st: f32 = 0.0
+    ph: f32 = 0.0
+    vib_ph: f32 = 0.0
+    d1_ph: f32 = 0.0
+    d2_ph: f32 = 0.0
+    growl_ph: f32 = 0.0
+    // Key-pad click and soft reed-tongue onset transient.
+    pad_env: f32 = 0.0
+    pad_dec: f32 = 0.96
+    tng_env: f32 = 0.0
+    tng_dec: f32 = 0.95
+    pad_svf: RateSvf = RateSvf.new()
+    br_bp: RateSvf = RateSvf.new()
+    br_lp: RatePole = RatePole.new()
+    lat_lp: RateSvf = RateSvf.new()
+    rng: u64 = 1
+    last_y: f32 = 0.0
+    press: RdRamp = RdRamp { val: 0.75, from: 0.75, to: 0.75 }
+    press_explicit: bool = false
+    bright: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    place: RdRamp = RdRamp { val: 0.35, from: 0.35, to: 0.35 }
+    speed: RdRamp = RdRamp { val: 0.0, from: 0.0, to: 0.0 }
+    bend: RdRamp = RdRamp {}
+    amps: [simd<f32, 4>; 8] = [std.simd.f32x4.splat(0.0); 8]
+}
+
+/// 4-voice physically modeled bass clarinet with solo legato slur (`Playable`).
+pub struct BassClarinet {
+    priv spec: BassClarinetSpec
+    priv init_spec: BassClarinetSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv sr: f32 = 48000.0
+    priv inv_sr: f32 = 0.000020833333
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1
+    priv sustain: bool = false
+    priv steal_y: f32 = 0.0
+    priv steal_dec: f32 = 0.96
+    priv g_bright: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    priv g_place: RdRamp = RdRamp { val: 0.35, from: 0.35, to: 0.35 }
+    priv g_speed: RdRamp = RdRamp {}
+    // Shared 5-mode cylindrical-bore & upturned-bell formant bank.
+    priv form: [RateBiquad; 5] = [RateBiquad.identity(); 5]
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv room: Chain
+    priv voices: Vec<OrwBcVoice> = []
+    priv table: ParamTable
+    priv last_phys: [f32; 6] = [0.0; 6]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+}
+
+/// Creates a new [[BassClarinet]] from `spec`.
+pub fn BassClarinet.new(spec: BassClarinetSpec) -> BassClarinet {
+    let rs = ChainSpec.new()
+    if !spec.dry {
+        rs.then(.Hall(HallSpec { t60_s: 1.48, predelay_ms: 11.0, damp: 0.48, size: 0.92, width: 0.84, mod_depth: 0.22, hp_hz: 65.0 }))
+    }
+    let table = ParamTable.new()
+    let rows = orw_bc_param_descs(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => ParamGroup {} }
+    let last_phys: [f32; 6] = [0.0; 6]
+    for i in 0..std.num.min(ORW_BC_PARAMS, table.len()) { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    BassClarinet { spec, init_spec: spec, room: Chain.from_spec(rs), table, last_phys }
+}
+
+/// Sets the global tuning ratio (`1.0` = A440).
+pub fn BassClarinet.set_pitch(mut b: BassClarinet, ratio: f64) {
+    b.pitch = if std.f64.is_finite(ratio) && ratio > 0.25 && ratio < 4.0 { ratio } else { 1.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn orw_bc_sync_params(mut b: BassClarinet) {
+    b.pending_sync = false
+    for i in 0..std.num.min(ORW_BC_PARAMS, b.table.len()) {
+        let v = b.table.physical_at(i)
+        if v == b.last_phys[i] { continue }
+        b.last_phys[i] = v
+        match i {
+            0 => { b.spec.subtone = clamp_f32(v, 0.0, 1.0) }
+            1 => { b.spec.key_click = clamp_f32(v, 0.0, 1.0) }
+            2 => { b.spec.brightness = clamp_f32(v, 0.0, 1.0) }
+            3 => { b.spec.vibrato_depth = clamp_f32(v, 0.0, 1.0) }
+            4 => { b.spec.room_mix = clamp_f32(v, 0.0, 0.5) }
+            5 => { b.spec.gain_db = clamp_f32(v, -24.0, 12.0) }
+            _ => {}
+        }
+    }
+    b.table.clear_dirty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn orw_bc_update_voice(mut v: OrwBcVoice, rate: SampleRate, pitch: f64, spec: BassClarinetSpec, snap: bool) {
+    let sr = rate.hz_f32()
+    let nyq = 0.45 * sr
+    let hz = clamp_f32((midi_to_hz(v.cur_midi).to_f64() * pitch).to_f32(), 30.0, nyq * 0.8)
+    let pr = clamp_f32(v.press.val, 0.0, 1.0)
+    let br = clamp_f32(spec.brightness + (v.bright.val - 0.5) * 0.80, 0.0, 1.0)
+    let eff = clamp_f32(pr * (0.45 + 0.55 * v.bloom), 0.02, 1.0)
+    // Register factors: deep chalumeau (<= 48) has H3 >= H1; clarion starts near MIDI 56.
+    let low_ch = clamp_f32((50.0 - v.cur_midi) / 12.0, 0.0, 1.0)
+    let clarion = clamp_f32((v.cur_midi - 55.0) / 10.0, 0.0, 1.0)
+    // Tone-hole lattice cutoff: velvety ~980 Hz at pp -> warm woody ~3.1 kHz at ff.
+    let lat_hz = clamp_f32((1040.0 + 2600.0 * eff * eff + 440.0 * clarion) * (0.68 + 0.64 * br), 450.0, nyq * 0.92)
+    v.lat_lp.set(rate, lat_hz, 0.76)
+    // Calibrated cylindrical-bore parity: H2/H4/H6 sit -32..-40 dB in chalumeau, filling in for n >= 8.
+    let even_base = 0.010 + 0.014 * eff * eff + 0.060 * clarion
+    let tilt = 0.94 - 0.48 * eff - 0.22 * br
+    let raw: [f32; 32] = [0.0; 32]
+    let sum_sq: f32 = 0.0
+    for i in 0..ORW_MAX_H {
+        let n = i + 1
+        let nf = n.to_f32()
+        let f = hz * nf
+        if f >= nyq { continue }
+        let is_even = (n & 1u64) == 0u64
+        let parity = if !is_even {
+            if n == 1 { 1.0 - 0.26 * low_ch }
+            else if n == 3 { 1.05 + 0.35 * low_ch }
+            else if n == 5 { 0.92 + 0.18 * low_ch }
+            else { 0.82 }
+        } else {
+            let hi_fill = clamp_f32((nf - 6.0) / 6.0, 0.0, 1.0) * (0.14 + 0.34 * eff)
+            clamp_f32(even_base + hi_fill, 0.012, 0.62)
+        }
+        // Measured bass-clarinet bore + bell spectral contour (strong 250-380 Hz and 1.4-2.3 kHz).
+        let z1 = (f - 310.0) / 140.0
+        let z2 = (f - 1720.0) / 480.0
+        let z3 = (f - 820.0) / 260.0
+        let f_env = 0.58 + 0.50 * fast_exp(-0.5 * z1 * z1) + (0.50 + 0.58 * eff) * fast_exp(-0.5 * z2 * z2) - 0.12 * fast_exp(-0.5 * z3 * z3)
+        let r = f / (lat_hz * 1.10)
+        let cut = 1.0 / (1.0 + r * r)
+        let guard = if f > nyq * 0.85 { clamp_f32((nyq - f) / (nyq * 0.15), 0.0, 1.0) } else { 1.0 }
+        // Keep square-wave (in-phase) odd harmonics so soft saturation never cancels H3/H5/H7.
+        let a = (parity * f_env / std.f32.pow(nf, tilt)) * cut * guard
+        raw[i] = a; sum_sq += a * a
+    }
+    let sc = if sum_sq > 1.0e-8 { 1.0 / std.f32.sqrt(sum_sq) } else { 0.0 }
+    let sm = std.simd.f32x4.splat(if snap { 1.0 } else { 0.35 })
+    for g in 0..ORW_GROUPS {
+        let b = g * 4
+        let tgt = std.simd.f32x4.from_array([raw[b] * sc, raw[b + 1] * sc, raw[b + 2] * sc, raw[b + 3] * sc])
+        v.amps[g] = v.amps[g] + (tgt - v.amps[g]) * sm
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn orw_bc_pick(b: BassClarinet, note: NoteRef) -> u64 {
+    for i in 0..b.voices.len() { if b.voices[i].active && b.voices[i].note == note { return i } }
+    for i in 0..b.voices.len() { if !b.voices[i].active { return i } }
+    let best: u64 = 0; let old: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    for i in 0..b.voices.len() {
+        if !b.voices[i].held && !b.voices[i].sustained { return i }
+        if b.voices[i].started < old { old = b.voices[i].started; best = i }
+    }
+    best
+}
+
+@budget(max_heap_allocs: 0)
+priv fn orw_bc_start(mut b: BassClarinet, note: NoteRef, vel: f32, frame: u64) {
+    if b.voices.is_empty() { return }
+    let slur_gap = (0.020 * b.sr).to_u64()
+    // Check for single-line legato slur on the same channel.
+    if b.spec.mono_legato {
+        let held_n: u64 = 0; let held_i: u64 = 0
+        for i in 0..b.voices.len() {
+            if b.voices[i].active && b.voices[i].held && b.voices[i].note.channel == note.channel {
+                held_n += 1; held_i = i
+            }
+        }
+        if held_n == 1 && frame > b.voices[held_i].started + slur_gap && b.voices[held_i].note != note {
+            b.voices[held_i].note = note
+            b.voices[held_i].tgt_midi = note.key.to_f32()
+            b.voices[held_i].started = frame
+            b.voices[held_i].age_s = 0.06
+            // Gentle breath-dip and harmonic re-bloom across a legato slur.
+            b.voices[held_i].env *= 0.72
+            b.voices[held_i].bloom *= 0.55
+            // Soft key-pad thump on slur, no hard tongue restart.
+            b.voices[held_i].pad_env = 0.09 * clamp_f32(b.spec.key_click, 0.0, 1.0) * (0.5 + 0.5 * vel)
+            b.voices[held_i].pad_dec = fast_exp(-b.inv_sr / 0.0055)
+            if !b.voices[held_i].press_explicit {
+                rd_ramp_aim(mut b.voices[held_i].press, 0.22 + 0.78 * vel, 28.0, b.sr)
+            }
+            return
+        }
+    }
+    let vi = orw_bc_pick(b, note)
+    if b.voices[vi].active { b.steal_y += b.voices[vi].last_y }
+    let vrng = hash_event_seed(b.seed ^ 0xBC1A_0001u64, vi.to_u32(), note.key.to_u32() ^ (frame & 0xFFFFu64).to_u32())
+    let mk = note.key.to_f32()
+    let ceil_hz = 0.43 * b.sr
+    b.voices[vi].active = true; b.voices[vi].held = true; b.voices[vi].sustained = false
+    b.voices[vi].note = note; b.voices[vi].started = frame
+    b.voices[vi].cur_midi = mk; b.voices[vi].tgt_midi = mk
+    b.voices[vi].age_s = 0.0; b.voices[vi].env = 0.0; b.voices[vi].bloom = 0.0
+    b.voices[vi].scoop_st = -0.075 * (0.6 + 0.4 * vel)
+    b.voices[vi].ph = 0.0
+    b.voices[vi].vib_ph = rng_u01(mut vrng); b.voices[vi].d1_ph = rng_u01(mut vrng); b.voices[vi].d2_ph = rng_u01(mut vrng)
+    b.voices[vi].growl_ph = 0.0
+    b.voices[vi].pad_svf.set(b.rate, clamp_f32(230.0 + 140.0 * rng_u01(mut vrng), 90.0, ceil_hz), 2.1)
+    b.voices[vi].pad_svf.reset()
+    b.voices[vi].pad_env = 0.14 * clamp_f32(b.spec.key_click, 0.0, 1.0) * (0.45 + 0.55 * vel)
+    b.voices[vi].pad_dec = fast_exp(-b.inv_sr / 0.006)
+    b.voices[vi].tng_env = 0.11 * (0.4 + 0.6 * vel)
+    b.voices[vi].tng_dec = fast_exp(-b.inv_sr / 0.009)
+    b.voices[vi].br_bp.set(b.rate, clamp_f32(1850.0 + 900.0 * vel, 400.0, ceil_hz), 1.15)
+    b.voices[vi].br_bp.reset()
+    b.voices[vi].br_lp.set_lp(b.rate, 38.0); b.voices[vi].br_lp.reset()
+    b.voices[vi].lat_lp.reset()
+    b.voices[vi].rng = vrng; b.voices[vi].last_y = 0.0
+    let p0 = 0.20 + 0.80 * vel
+    b.voices[vi].press = RdRamp { val: p0, from: p0, to: p0 }
+    b.voices[vi].press_explicit = false
+    b.voices[vi].bright = b.g_bright; b.voices[vi].place = b.g_place; b.voices[vi].speed = b.g_speed
+    b.voices[vi].bend = RdRamp {}
+    orw_bc_update_voice(mut b.voices[vi], b.rate, b.pitch, b.spec, true)
+}
+
+impl Playable for BassClarinet {
+    fn prepare(mut b: Self, spec: StreamSpec) {
+        b.rate = spec.rate; b.sr = spec.rate.hz_f32(); b.inv_sr = 1.0 / b.sr
+        b.steal_dec = spec.rate.radius(0.006)
+        b.voices.clear()
+        for _ in 0..ORW_VOICES { b.voices.push(OrwBcVoice {}) }
+        let ceil_hz = (0.44 * spec.rate.hz()).to_f32()
+        // Woody chalumeau bore + throat + upturned metal bell formant EQ.
+        b.form[0] = RateBiquad.peak(spec.rate, clamp_f32(280.0, 60.0, ceil_hz), 1.3, 2.0)
+        b.form[1] = RateBiquad.peak(spec.rate, clamp_f32(580.0, 100.0, ceil_hz), 1.6, 0.8)
+        b.form[2] = RateBiquad.peak(spec.rate, clamp_f32(1020.0, 200.0, ceil_hz), 1.8, -1.2)
+        b.form[3] = RateBiquad.peak(spec.rate, clamp_f32(1700.0, 300.0, ceil_hz), 1.55, 3.2)
+        b.form[4] = RateBiquad.lowpass(spec.rate, clamp_f32(5600.0, 1000.0, ceil_hz), 0.72)
+        b.dc_l.prepare(spec.rate, 20.0); b.dc_r.prepare(spec.rate, 20.0)
+        b.room.prepare(spec); b.table.prepare(spec.rate)
+        b.reset(spec.seed)
+    }
+
+    fn reset(mut b: Self, seed: u64) {
+        if b.touched {
+            b.spec = b.init_spec
+            for i in 0..std.num.min(ORW_BC_PARAMS, b.table.len()) {
+                let d = b.table.descs_view()[i]
+                b.table.snap_idx(i, d.to_norm(d.nominal))
+                b.last_phys[i] = b.table.physical_at(i)
+            }
+            b.table.clear_dirty(); b.touched = false; b.pending_sync = false
+        }
+        b.seed = if seed == 0 { 1 } else { seed }
+        b.sustain = false; b.steal_y = 0.0
+        b.g_bright = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+        b.g_place = RdRamp { val: 0.35, from: 0.35, to: 0.35 }
+        b.g_speed = RdRamp {}
+        for i in 0..b.voices.len() {
+            b.voices[i].active = false; b.voices[i].held = false; b.voices[i].sustained = false; b.voices[i].last_y = 0.0
+        }
+        for i in 0..ORW_BC_FORMANTS { b.form[i].reset() }
+        b.dc_l.reset(); b.dc_r.reset(); b.room.reset(b.seed ^ 0x71u64)
+    }
+
+    fn send(mut b: Self, ev: Gesture, frame: u64) {
+        match ev {
+            .NoteOn { note, vel } => {
+                if b.touched && b.pending_sync { orw_bc_sync_params(mut b) }
+                let vr = vel.raw()
+                if !std.f32.is_finite(vr) || vr <= 0.0 {
+                    b.send(.NoteOff { note, vel: Norm.of(0.4) }, frame)
+                    return
+                }
+                orw_bc_start(mut b, note, clamp_f32(vr, 0.03, 1.0), frame)
+            }
+            .NoteOff { note, .. } => {
+                for i in 0..b.voices.len() {
+                    if b.voices[i].active && b.voices[i].held && b.voices[i].note == note {
+                        b.voices[i].held = false
+                        if b.sustain { b.voices[i].sustained = true }
+                    }
+                }
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    if b.sustain && !down { for i in 0..b.voices.len() { b.voices[i].sustained = false } }
+                    b.sustain = down
+                }
+            }
+            .Touch { note, axis, to, over_ms } => {
+                let u = clamp_f32(to.raw(), 0.0, 1.0)
+                let ms = if !std.f32.is_finite(over_ms) || over_ms <= 0.05 { 0.0 } else { over_ms }
+                if note is .None {
+                    match axis {
+                        .Bright => rd_ramp_aim(mut b.g_bright, u, ms, b.sr)
+                        .Place => rd_ramp_aim(mut b.g_place, u, ms, b.sr)
+                        .Speed => rd_ramp_aim(mut b.g_speed, u, ms, b.sr)
+                        _ => {}
+                    }
+                }
+                for i in 0..b.voices.len() {
+                    let hit = match note { .Some(nr) => b.voices[i].note == nr, .None => true }
+                    if !b.voices[i].active || !hit { continue }
+                    match axis {
+                        .Pressure => { b.voices[i].press_explicit = true; rd_ramp_aim(mut b.voices[i].press, u, ms, b.sr) }
+                        .Bright => rd_ramp_aim(mut b.voices[i].bright, u, ms, b.sr)
+                        .Place => rd_ramp_aim(mut b.voices[i].place, u, ms, b.sr)
+                        .Speed => rd_ramp_aim(mut b.voices[i].speed, u, ms, b.sr)
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                if !std.f32.is_finite(semitones) { return }
+                let st = clamp_f32(semitones, -12.0, 12.0)
+                let ms = if !std.f32.is_finite(over_ms) || over_ms <= 0.05 { 0.0 } else { over_ms }
+                for i in 0..b.voices.len() {
+                    let hit = match note { .Some(nr) => b.voices[i].note == nr, .None => true }
+                    if !b.voices[i].active || !hit { continue }
+                    rd_ramp_aim(mut b.voices[i].bend, st, ms, b.sr)
+                }
+            }
+            .SetParam { id, to } => { if b.table.aim(id, to) { b.touched = true; b.pending_sync = true } }
+            .RampParam { id, to, over_ms } => { if b.table.aim_over(id, to, over_ms) { b.touched = true; b.pending_sync = true } }
+            .AllNotesOff => {
+                b.sustain = false
+                for i in 0..b.voices.len() { b.voices[i].held = false; b.voices[i].sustained = false }
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut b: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        let nv = b.voices.len()
+        if ctx.lo == 0 {
+            if b.touched {
+                let ch = b.table.step_quantum()
+                if ch || b.pending_sync { orw_bc_sync_params(mut b) }
+            }
+            for vi in 0..nv {
+                if b.voices[vi].active { orw_bc_update_voice(mut b.voices[vi], b.rate, b.pitch, b.spec, false) }
+            }
+        }
+        let nyq = 0.45 * b.sr
+        let atk_k = 1.0 - fast_exp(-b.inv_sr / 0.042)
+        let rel_k = 1.0 - fast_exp(-b.inv_sr / 0.078)
+        let bloom_k = 1.0 - fast_exp(-b.inv_sr / 0.068)
+        let slur_k = 1.0 - fast_exp(-b.inv_sr / 0.014)
+        let scoop_dec = fast_exp(-b.inv_sr / 0.026)
+        let sub_amt = clamp_f32(b.spec.subtone, 0.0, 1.0)
+        let vib_d = clamp_f32(b.spec.vibrato_depth, 0.0, 1.0)
+
+        for i in ctx.lo..hi {
+            let _ = rd_ramp_step(mut b.g_bright)
+            let _ = rd_ramp_step(mut b.g_place)
+            let _ = rd_ramp_step(mut b.g_speed)
+            let sum = b.steal_y
+            b.steal_y *= b.steal_dec
+            for vi in 0..nv {
+                if !b.voices[vi].active { continue }
+                let pr = rd_ramp_step(mut b.voices[vi].press)
+                let _ = rd_ramp_step(mut b.voices[vi].bright)
+                let pl = rd_ramp_step(mut b.voices[vi].place)
+                let sp = rd_ramp_step(mut b.voices[vi].speed)
+                let bd = rd_ramp_step(mut b.voices[vi].bend)
+                let on = b.voices[vi].held || b.voices[vi].sustained
+                let tgt = if on { 1.0 } else { 0.0 }
+                b.voices[vi].env += (if on { atk_k } else { rel_k }) * (tgt - b.voices[vi].env)
+                if !on && b.voices[vi].env < 1.0e-4 { b.voices[vi].active = false; continue }
+                b.voices[vi].bloom += bloom_k * (1.0 - b.voices[vi].bloom)
+                b.voices[vi].cur_midi += slur_k * (b.voices[vi].tgt_midi - b.voices[vi].cur_midi)
+                b.voices[vi].scoop_st *= scoop_dec
+                b.voices[vi].age_s += b.inv_sr
+
+                b.voices[vi].d1_ph = wrap01(b.voices[vi].d1_ph + 0.47 * b.inv_sr)
+                b.voices[vi].d2_ph = wrap01(b.voices[vi].d2_ph + 1.31 * b.inv_sr)
+                let d1 = fast_sin01(b.voices[vi].d1_ph); let d2 = fast_sin01(b.voices[vi].d2_ph)
+                b.voices[vi].vib_ph = wrap01(b.voices[vi].vib_ph + (4.75 + 0.28 * d2) * b.inv_sr)
+                let vib_on = clamp_f32((b.voices[vi].age_s - 0.26) / 0.30, 0.0, 1.0)
+                let vib_st = (0.04 + 0.20 * vib_d) * pl * vib_on * fast_sin01(b.voices[vi].vib_ph)
+                let drift_st = 0.018 * d1 + 0.010 * d2
+
+                let wn = rng_bipolar(mut b.voices[vi].rng)
+                let turb = b.voices[vi].br_lp.step_lp(wn)
+                let growl_u = if sp > 0.5 { clamp_f32((sp - 0.5) * 2.0, 0.0, 1.0) } else { 0.0 }
+                let growl_mod: f32 = if growl_u > 1.0e-3 {
+                    b.voices[vi].growl_ph = wrap01(b.voices[vi].growl_ph + (36.0 + 10.0 * d2 + 12.0 * growl_u) * b.inv_sr)
+                    1.0 + growl_u * (0.30 * fast_sin01(b.voices[vi].growl_ph) + 0.14 * turb)
+                } else { 1.0 }
+
+                let m = clamp_f32(b.voices[vi].cur_midi + bd + b.voices[vi].scoop_st + vib_st + drift_st, 28.0, 92.0)
+                let hz = clamp_f32((midi_to_hz(m).to_f64() * b.pitch).to_f32(), 30.0, nyq * 0.85)
+                b.voices[vi].ph = wrap01(b.voices[vi].ph + hz * (1.0 + 0.0008 * turb) * b.inv_sr)
+
+                let hi_mod = clamp_f32(turb * 0.38 + 0.06 * d1, -0.35, 0.35)
+                let reed = orw_eval_harmonics(b.voices[vi].ph, hz, nyq, b.voices[vi].amps, hi_mod)
+                // Very gentle single-reed compression (preserves odd-harmonic purity and avoids buzz).
+                let shaped = tanh7(reed * (0.42 + 0.16 * pr * growl_mod)) * 1.85
+                // Breathy sub-tone: strongest at low pressure, gently modulated by the reed cycle.
+                let sub_w = sub_amt * (0.22 * (1.0 - 0.55 * pr) + 0.048)
+                let air = b.voices[vi].br_bp.step_bp(wn) * (sub_w + b.voices[vi].tng_env) * (0.60 + 0.40 * reed.abs())
+                b.voices[vi].tng_env *= b.voices[vi].tng_dec
+                let bore = b.voices[vi].lat_lp.step_lp(shaped + air * 0.9 + ORW_DENORM) + air * 0.28
+                let pad: f32 = if b.voices[vi].pad_env > 1.0e-4 {
+                    let s = b.voices[vi].pad_svf.step_bp(wn) * b.voices[vi].pad_env
+                    b.voices[vi].pad_env *= b.voices[vi].pad_dec
+                    s
+                } else { 0.0 }
+                // Natural gentle player breath-swell (avoids laser-flat static sustain).
+                let swell = 1.0 + 0.09 * d1 + 0.045 * d2 + 0.08 * turb
+                let loud = std.f32.pow(clamp_f32(pr, 0.0, 1.0), 1.15) * b.voices[vi].env * swell * growl_mod
+                let y = bore * loud * 0.56 + pad
+                b.voices[vi].last_y = y
+                sum += y
+            }
+            let fx = sum + ORW_DENORM
+            for fi in 0..ORW_BC_FORMANTS { fx = b.form[fi].step(fx) }
+            out.l[i] = fx; out.r[i] = fx
+        }
+        if !b.spec.dry && b.spec.room_mix > 1.0e-4 {
+            let quiet = StereoBlock {}; let wet = StereoBlock {}
+            for i in ctx.lo..hi { wet.l[i] = out.l[i]; wet.r[i] = out.r[i] }
+            b.room.process(ctx, quiet, mut wet)
+            let rm = b.spec.room_mix
+            for i in ctx.lo..hi { out.l[i] += rm * wet.l[i]; out.r[i] += rm * wet.r[i] }
+        }
+        let gl = db_to_lin(b.spec.gain_db)
+        for i in ctx.lo..hi {
+            out.l[i] = clamp_f32(b.dc_l.step(tanh7(out.l[i] * gl * 0.90) * 0.96), -0.99, 0.99)
+            out.r[i] = clamp_f32(b.dc_r.step(tanh7(out.r[i] * gl * 0.90) * 0.96), -0.99, 0.99)
+        }
+        if hi == QUANTUM {
+            if !(b.steal_y.abs() > ORW_DENORM) { b.steal_y = 0.0 }
+            for fi in 0..ORW_BC_FORMANTS { b.form[fi].flush() }
+            b.dc_l.flush(); b.dc_r.flush()
+            for vi in 0..nv {
+                if !b.voices[vi].active { continue }
+                b.voices[vi].pad_svf.flush(); b.voices[vi].br_bp.flush()
+                b.voices[vi].br_lp.flush(); b.voices[vi].lat_lp.flush()
+            }
+        }
+    }
+
+    fn latency(_b: Self) -> u32 { 0u32 }
+    fn tail_s(b: Self) -> f32 { 0.30 + (if b.spec.dry { 0.0 } else { b.room.tail_s() }) }
+}

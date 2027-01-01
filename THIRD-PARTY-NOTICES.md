@@ -184,6 +184,7 @@ raw audio, PCM, samples, or residual fragments are retained or redistributed in 
 | Guitar, specialty acoustic, and world plucked strings | `pkg/sounds/synth/guitar/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Polyphonic, FM, wavetable, west-coast, and analog drum synths | `pkg/sounds/synth/poly/*.blood` | Freesound CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | World winds, mallets, and percussion | `pkg/sounds/synth/world/*.blood` | Freesound CC0 1.0 and VCSL CC0 1.0 reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| World and orchestral pack B (keys, strings, percussion, winds) | `pkg/sounds/synth/orch/*.blood` | Freesound CC0 1.0, VCSL CC0 1.0 (cajon), and University of Iowa MIS 2012 (unrestricted, Bb bass clarinet) reference recordings used strictly for offline parametric tuning and evaluation (zero raw PCM retained; CC BY references listed in 1.5) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) / Unrestricted |
 
 ### 1.5 Offline Parametric Tuning References (Freesound CC BY 3.0 / 4.0)
 
@@ -204,6 +205,24 @@ synthesized output).
 | [Freesound 125997](https://freesound.org/people/xserra/sounds/125997/) | xserra | `tabla` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 475189](https://freesound.org/people/kevp888/sounds/475189/) | kevp888 | `taiko` (`pkg/sounds/synth/world/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 112248](https://freesound.org/people/jobro/sounds/112248/) | jobro | `taiko` (`pkg/sounds/synth/world/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 136314](https://freesound.org/people/Zagorius_mpc/sounds/136314/) | Zagorius_mpc | `tangent_clav` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342918](https://freesound.org/people/iternetcone/sounds/342918/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342920](https://freesound.org/people/iternetcone/sounds/342920/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342914](https://freesound.org/people/iternetcone/sounds/342914/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342923](https://freesound.org/people/iternetcone/sounds/342923/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 342922](https://freesound.org/people/iternetcone/sounds/342922/) | iternetcone | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 125654](https://freesound.org/people/xserra/sounds/125654/) | xserra | `hammered_dulcimer` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 365190](https://freesound.org/people/fallbackcrush/sounds/365190/) | fallbackcrush | `hurdy_gurdy` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 352575](https://freesound.org/people/dobroide/sounds/352575/) | dobroide | `hurdy_gurdy` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 151312](https://freesound.org/people/rap2h/sounds/151312/) | rap2h | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 198860](https://freesound.org/people/bone666138/sounds/198860/) | bone666138 | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 426853](https://freesound.org/people/Maria_Mannone/sounds/426853/) | Maria_Mannone | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 40816](https://freesound.org/people/kirkoid/sounds/40816/) | kirkoid | `theremin` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 120967](https://freesound.org/people/Thirsk/sounds/120967/) | Thirsk | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 121022](https://freesound.org/people/Thirsk/sounds/121022/) | Thirsk | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 4668](https://freesound.org/people/tomcat9uk/sounds/4668/) | tomcat9uk | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |
+| [Freesound 677959](https://freesound.org/people/Qleq/sounds/677959/) | Qleq | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 789189](https://freesound.org/people/LiyahMackenzie/sounds/789189/) | LiyahMackenzie | `english_horn` (`pkg/sounds/synth/orch/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
