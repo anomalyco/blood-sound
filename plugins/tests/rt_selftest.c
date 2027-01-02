@@ -73,7 +73,7 @@ static const clap_host_t g_host = {
     "bs-rt-selftest",
     "Anomaly",
     "https://github.com/anomalyco/blood-sound",
-    "0.3.0",
+    "0.4.0",
     host_get_ext,
     host_noop,
     host_noop,
