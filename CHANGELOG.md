@@ -32,8 +32,8 @@ All notable changes to `blood-sound` are documented in this file.
   the same pluck again. The groups of a chord start a little apart, violas and violins let single fingers go just before
   the others, and the hands come down one by one. Real double basses play from E1 up to the cellos, and violas have a
   range of their own between cellos and violins. By default the pitch decides who plays; `note.channel` 1 to 4 asks for
-  double basses, cellos, violas or violins. The beat falls 28 ms after the note (`PizzicatoSpec.beat_ms`). The
-  solo phrase is new, for all four groups. `upright_bass` is unchanged.
+  double basses, cellos, violas or violins. The beat falls 28 ms after the note (`PizzicatoSpec.beat_ms`), 16 ms in the
+  `Blood Strings` plugin. The solo phrase is new, for all four groups. `upright_bass` is unchanged.
 - **Concert snare drum and closed rolls:** `Snare`, `SnareGhost` and `Rimshot` of the `orchestral` kit
   now play a concert snare with its wires on, fitted from CC0 recordings, instead of the field drum
   `RopeSnare`, which keeps its own piece. `DrumPartBuilder.roll` and `push_closed_roll` play a closed
