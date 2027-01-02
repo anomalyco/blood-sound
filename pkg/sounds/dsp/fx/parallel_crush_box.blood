@@ -1,0 +1,630 @@
+/// Two real-time, zero-allocation, zero-latency dynamics and tonal sculptors:
+/// [[ParallelCrush]] (auto-gain-compensated parallel vocal/drum punch processor)
+/// and [[BoxinessTamer]] (3-band dynamic vocal/room-mud and boxiness sculptor
+/// with clarity-referenced detection, presence lift, and delta audition).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// ParallelCrush: auto-gain-compensated parallel punch processor (0 latency)
+// ---------------------------------------------------------------------------
+
+priv const PRK_IN_CLAMP: f32 = 32.0
+priv const PRK_KNEE_DB: f32 = 4.0
+priv const PRK_DC_HZ: f32 = 12.0
+priv const PRK_BW_Q: f32 = 0.70710678
+priv const PRK_LOG2_TO_DB: f32 = 6.02059991
+priv const PRK_DB_TO_LOG2: f32 = 0.16609640
+
+/// Configuration for [[ParallelCrush]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ParallelCrushSpec {
+    /// Wet-branch compression threshold in dBFS (`-48..=-4`).
+    pub threshold_db: f32 = -26.0
+    /// Wet-branch compression ratio (`2..=20`).
+    pub ratio: f32 = 8.0
+    /// Attack time in ms (`0.1..=20`).
+    pub attack_ms: f32 = 0.8
+    /// Release time in ms (`25..=600`).
+    pub release_ms: f32 = 90.0
+    /// Sidechain highpass cutoff in Hz (`0..=300`; `<= 10` disables).
+    pub sc_hp_hz: f32 = 90.0
+    /// Low-shelf body boost/cut at 120 Hz on the wet branch in dB (`-6..=9`).
+    pub body_db: f32 = 2.5
+    /// Dual-shelf tonal tilt on the wet branch in dB (`-6..=6`).
+    pub tilt_db: f32 = 0.0
+    /// High-shelf air boost/cut at 8 kHz on the wet branch in dB (`-6..=9`).
+    pub air_db: f32 = 3.0
+    /// Soft asymmetric transformer-style saturation in `0..=1`.
+    pub drive: f32 = 0.4
+    /// Parallel dry/wet blend in `0..=1`.
+    pub mix: f32 = 0.38
+    /// Enables slow RMS auto-gain matching of the wet branch to the dry input.
+    pub auto_gain: bool = true
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Forward, dense parallel vocal support preset.
+pub fn ParallelCrushSpec.vocal_density() -> ParallelCrushSpec {
+    ParallelCrushSpec { threshold_db: -26.0, ratio: 8.0, attack_ms: 0.8, release_ms: 90.0, sc_hp_hz: 120.0,
+        body_db: 2.0, tilt_db: 0.5, air_db: 3.5, drive: 0.38, mix: 0.35, auto_gain: true }
+}
+
+/// Aggressive parallel drum-bus weight and excitement preset.
+pub fn ParallelCrushSpec.drum_smash_blend() -> ParallelCrushSpec {
+    ParallelCrushSpec { threshold_db: -32.0, ratio: 16.0, attack_ms: 0.35, release_ms: 65.0, sc_hp_hz: 60.0,
+        body_db: 4.0, tilt_db: -0.5, air_db: 3.0, drive: 0.65, mix: 0.42, auto_gain: true }
+}
+
+/// Crisp, airy parallel sheen preset for modern lead vocals and mixes.
+pub fn ParallelCrushSpec.bright_pop_lift() -> ParallelCrushSpec {
+    ParallelCrushSpec { threshold_db: -24.0, ratio: 10.0, attack_ms: 1.2, release_ms: 110.0, sc_hp_hz: 150.0,
+        body_db: 0.5, tilt_db: 2.0, air_db: 5.5, drive: 0.3, mix: 0.32, auto_gain: true }
+}
+
+/// Thick, rounded parallel low-end sustain preset for bass and kick.
+pub fn ParallelCrushSpec.warm_bass_weight() -> ParallelCrushSpec {
+    ParallelCrushSpec { threshold_db: -22.0, ratio: 6.0, attack_ms: 3.5, release_ms: 150.0, sc_hp_hz: 0.0,
+        body_db: 4.5, tilt_db: -2.0, air_db: -1.5, drive: 0.5, mix: 0.45, auto_gain: true }
+}
+
+/// Zero-latency auto-gain-compensated parallel punch processor (`Module` + `Effect`).
+pub struct ParallelCrush {
+    priv spec: ParallelCrushSpec
+    priv rate: SampleRate
+    priv hp_l: RateBiquad
+    priv hp_r: RateBiquad
+    priv dc_l: RateDc
+    priv dc_r: RateDc
+    priv eq_lo_l: RateBiquad
+    priv eq_lo_r: RateBiquad
+    priv eq_hi_l: RateBiquad
+    priv eq_hi_r: RateBiquad
+    priv eq_air_l: RateBiquad
+    priv eq_air_r: RateBiquad
+    priv thr_db: f32
+    priv slope: f32
+    priv drive: f32
+    priv rms_a: f32
+    priv att_a: f32
+    priv att_fast_a: f32
+    priv rel_a: f32
+    priv ag_rms_a: f32
+    priv ag_sm_a: f32
+    priv ag_init: f32
+    priv ag_tgt: f32
+    priv ag_cur: f32
+    priv rms_sq: f32
+    priv gr_db: f32
+    priv in_sq: f32
+    priv wet_sq: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv use_hp: bool
+    priv use_eq: bool
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn prk_curve_gr(over_db: f32, slope: f32) -> f32 {
+    let hk = 0.5 * PRK_KNEE_DB
+    if over_db <= -hk { return 0.0 }
+    let eff = if over_db < hk { let t = over_db + hk; (t * t) / (2.0 * PRK_KNEE_DB) } else { over_db }
+    clamp_f32(eff * slope, 0.0, 42.0)
+}
+
+/// Soft asymmetric transformer-style saturation, exact zero at zero.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn prk_sat(x: f32, drive: f32) -> f32 {
+    if x == 0.0 || drive <= 1.0e-5 { return x }
+    let g = 1.0 + drive * 2.2; let bias = 0.18 * drive
+    let d = (tanh7(x * g + bias) - tanh7(bias)) / g
+    d + 0.12 * drive * tanh7(d * d * 2.0)
+}
+
+/// Static initial auto-gain estimate so the opening transient starts balanced.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn prk_static_ag(thr_db: f32, slope: f32) -> f32 {
+    let est_db = clamp_f32(std.f32.max(-14.0 - thr_db, 0.0) * slope * 0.55, 0.0, 12.0)
+    clamp_f32(db_to_lin(est_db), 1.0, 4.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prk_recalc(mut e: ParallelCrush) {
+    let s = e.spec; let rate = e.rate
+    let nyq_cap = std.f32.max(rate.hz_f32() * 0.42, 200.0)
+    e.thr_db = peq_san_f32(s.threshold_db, -26.0, -48.0, -4.0)
+    e.slope = 1.0 - 1.0 / peq_san_f32(s.ratio, 8.0, 2.0, 20.0)
+    let att = peq_san_f32(s.attack_ms, 0.8, 0.1, 20.0)
+    let rel = peq_san_f32(s.release_ms, 90.0, 25.0, 600.0)
+    let hp_hz = peq_san_f32(s.sc_hp_hz, 90.0, 0.0, 300.0)
+    let body = peq_san_f32(s.body_db, 2.5, -6.0, 9.0)
+    let tilt = peq_san_f32(s.tilt_db, 0.0, -6.0, 6.0)
+    let air = peq_san_f32(s.air_db, 3.0, -6.0, 9.0)
+    e.drive = peq_san_f32(s.drive, 0.4, 0.0, 1.0)
+    e.mix_tgt = peq_san_f32(s.mix, 0.38, 0.0, 1.0)
+    e.mix_a = rate.smooth_alpha(5.0, 1); e.rms_a = rate.smooth_alpha(1.5, 1)
+    e.att_a = rate.smooth_alpha(att, 1)
+    e.att_fast_a = rate.smooth_alpha(std.f32.max(att * 0.35, 0.05), 1)
+    e.rel_a = rate.smooth_alpha(rel, 1)
+    e.ag_rms_a = rate.smooth_alpha(220.0, 1); e.ag_sm_a = rate.smooth_alpha(80.0, 1)
+    e.ag_init = if s.auto_gain { prk_static_ag(e.thr_db, e.slope) } else { 1.0 }
+    e.use_hp = hp_hz > 10.0
+    if e.use_hp {
+        let hp = RateBiquad.highpass(rate, std.f32.min(hp_hz, nyq_cap), PRK_BW_Q)
+        e.hp_l.set_coeffs(hp); e.hp_r.set_coeffs(hp)
+    }
+    let lo_db = body - 0.5 * tilt; let hi_db = 0.5 * tilt
+    let has_lo = lo_db.abs() > 1.0e-5; let has_hi = hi_db.abs() > 1.0e-5; let has_air = air.abs() > 1.0e-5
+    e.use_eq = has_lo || has_hi || has_air
+    let id = RateBiquad.identity()
+    let lo_c = if has_lo { RateBiquad.low_shelf(rate, std.f32.min(120.0, nyq_cap), PRK_BW_Q, lo_db) } else { id }
+    let hi_c = if has_hi { RateBiquad.high_shelf(rate, std.f32.min(2200.0, nyq_cap), PRK_BW_Q, hi_db) } else { id }
+    let air_c = if has_air { RateBiquad.high_shelf(rate, std.f32.min(8000.0, nyq_cap), PRK_BW_Q, air) } else { id }
+    e.eq_lo_l.set_coeffs(lo_c); e.eq_lo_r.set_coeffs(lo_c)
+    e.eq_hi_l.set_coeffs(hi_c); e.eq_hi_r.set_coeffs(hi_c)
+    e.eq_air_l.set_coeffs(air_c); e.eq_air_r.set_coeffs(air_c)
+}
+
+/// Creates a new [[ParallelCrush]]; call `prepare` before `process`.
+pub fn ParallelCrush.new(spec: ParallelCrushSpec) -> ParallelCrush {
+    let id = RateBiquad.identity()
+    let e = ParallelCrush {
+        spec, rate: SampleRate.studio(),
+        hp_l: id, hp_r: id, dc_l: RateDc.new(), dc_r: RateDc.new(),
+        eq_lo_l: id, eq_lo_r: id, eq_hi_l: id, eq_hi_r: id, eq_air_l: id, eq_air_r: id,
+        thr_db: -26.0, slope: 0.875, drive: 0.4, rms_a: 0.01, att_a: 0.02, att_fast_a: 0.06, rel_a: 0.0002,
+        ag_rms_a: 0.0001, ag_sm_a: 0.00025, ag_init: 1.0, ag_tgt: 1.0, ag_cur: 1.0,
+        rms_sq: 0.0, gr_db: 0.0, in_sq: 0.0, wet_sq: 0.0,
+        mix_tgt: 0.38, mix_cur: 0.38, mix_a: 0.004, use_hp: true, use_eq: true, ready: false,
+    }
+    prk_recalc(mut e); e.mix_cur = e.mix_tgt; e.ag_tgt = e.ag_init; e.ag_cur = e.ag_init; e
+}
+
+/// Updates parallel-crush parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn ParallelCrush.set_spec(mut e: ParallelCrush, spec: ParallelCrushSpec) {
+    e.spec = spec; prk_recalc(mut e)
+}
+
+/// Returns the current [[ParallelCrushSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn ParallelCrush.spec(e: ParallelCrush) -> ParallelCrushSpec { e.spec }
+
+impl Module for ParallelCrush {
+    fn prepare(mut e: ParallelCrush, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dc_l.prepare(spec.rate, PRK_DC_HZ); e.dc_r.prepare(spec.rate, PRK_DC_HZ)
+        e.ready = true; prk_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: ParallelCrush, _seed: u64) {
+        e.hp_l.reset(); e.hp_r.reset(); e.dc_l.reset(); e.dc_r.reset()
+        e.eq_lo_l.reset(); e.eq_lo_r.reset(); e.eq_hi_l.reset(); e.eq_hi_r.reset()
+        e.eq_air_l.reset(); e.eq_air_r.reset()
+        e.rms_sq = 0.0; e.gr_db = 0.0; e.in_sq = 0.0; e.wet_sq = 0.0
+        e.ag_tgt = e.ag_init; e.ag_cur = e.ag_init; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: ParallelCrush, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -48.0, hi: -4.0, nominal: s.threshold_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 2.0, hi: 20.0, nominal: s.ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.1, hi: 20.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 25.0, hi: 600.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "sc_hp_hz", label: "SC HP", lo: 0.0, hi: 300.0, nominal: s.sc_hp_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "body_db", label: "Body", lo: -6.0, hi: 9.0, nominal: s.body_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -6.0, hi: 6.0, nominal: s.tilt_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "air_db", label: "Air", lo: -6.0, hi: 9.0, nominal: s.air_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "drive", label: "Drive", lo: 0.0, hi: 1.0, nominal: s.drive, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "auto_gain", label: "Auto Gain", lo: 0.0, hi: 1.0, nominal: if s.auto_gain { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: ParallelCrush, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.threshold_db = v[0]; s.ratio = v[1]; s.attack_ms = v[2]; s.release_ms = v[3]
+        s.sc_hp_hz = v[4]; s.body_db = v[5]; s.tilt_db = v[6]; s.air_db = v[7]
+        s.drive = v[8]; s.mix = v[9]; s.auto_gain = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for ParallelCrush {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: ParallelCrush, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_l.flush(); e.hp_r.flush(); e.dc_l.flush(); e.dc_r.flush()
+            e.eq_lo_l.flush(); e.eq_lo_r.flush(); e.eq_hi_l.flush(); e.eq_hi_r.flush()
+            e.eq_air_l.flush(); e.eq_air_r.flush()
+            e.rms_sq = denorm_guard(e.rms_sq); e.gr_db = denorm_guard(e.gr_db)
+            e.in_sq = denorm_guard(e.in_sq); e.wet_sq = denorm_guard(e.wet_sq)
+        }
+        let thr = e.thr_db; let slope = e.slope; let drv = e.drive
+        let rms_a = e.rms_a; let att_a = e.att_a; let att_fa = e.att_fast_a; let rel_a = e.rel_a
+        let ag_ra = e.ag_rms_a; let ag_sa = e.ag_sm_a; let mtgt = e.mix_tgt; let ma = e.mix_a
+        let use_hp = e.use_hp; let use_eq = e.use_eq; let use_sat = drv > 1.0e-5
+        let auto_g = e.spec.auto_gain; let bypass = e.spec.bypass
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -PRK_IN_CLAMP, PRK_IN_CLAMP)
+            let ir = clamp_f32(xr, -PRK_IN_CLAMP, PRK_IN_CLAMP)
+            let sl = if use_hp { e.hp_l.step(il) } else { il }
+            let sr = if use_hp { e.hp_r.step(ir) } else { ir }
+            let pk = std.f32.max(sl * sl, sr * sr)
+            e.rms_sq = e.rms_sq + rms_a * (pk - e.rms_sq)
+            // Stereo-linked 0.7 peak + 0.3 fast 1.5 ms RMS hybrid detector.
+            let det = 0.7 * pk + 0.3 * e.rms_sq
+            let tgt_gr = if det > 1.0e-12 { prk_curve_gr(0.5 * fast_log2(det) * PRK_LOG2_TO_DB - thr, slope) } else { 0.0 }
+            let diff = tgt_gr - e.gr_db
+            // Slightly faster attack on large transient overshoots (> 8 dB).
+            let env_a = if diff > 0.0 { att_a + clamp_f32((diff - 8.0) * 0.08, 0.0, 1.0) * (att_fa - att_a) } else { rel_a }
+            e.gr_db = e.gr_db + env_a * diff
+            let g = if e.gr_db <= 1.0e-5 { 1.0 } else { fast_exp2(-e.gr_db * PRK_DB_TO_LOG2) }
+            let wl = il * g; let wr = ir * g
+            if use_sat { wl = e.dc_l.step(prk_sat(wl, drv)); wr = e.dc_r.step(prk_sat(wr, drv)) }
+            if use_eq {
+                wl = e.eq_lo_l.step(wl); wl = e.eq_hi_l.step(wl); wl = e.eq_air_l.step(wl)
+                wr = e.eq_lo_r.step(wr); wr = e.eq_hi_r.step(wr); wr = e.eq_air_r.step(wr)
+            }
+            e.in_sq = e.in_sq + ag_ra * (0.5 * (il * il + ir * ir) - e.in_sq)
+            e.wet_sq = e.wet_sq + ag_ra * (0.5 * (wl * wl + wr * wr) - e.wet_sq)
+            let ag = if auto_g {
+                if e.in_sq > 1.0e-7 && e.wet_sq > 1.0e-9 { e.ag_tgt = clamp_f32(std.f32.sqrt(e.in_sq / e.wet_sq), 0.25, 8.0) }
+                e.ag_cur = e.ag_cur + ag_sa * (e.ag_tgt - e.ag_cur); e.ag_cur
+            } else { 1.0 }
+            let yl = wl * ag; let yr = wr * ag
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + yl * mx)
+                io.r[i] = arr_flush_out(xr * dg + yr * mx)
+                if e.gr_db > 0.01 { m.record(i, e.gr_db * mx) }
+            }
+        }
+    }
+    fn latency(_e: ParallelCrush) -> u32 { 0u32 }
+    fn tail_s(_e: ParallelCrush) -> f32 { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// BoxinessTamer: 3-band dynamic vocal/room-mud & boxiness sculptor (0 latency)
+// ---------------------------------------------------------------------------
+
+priv const BXT_IN_CLAMP: f32 = 32.0
+priv const BXT_KNEE_DB: f32 = 4.0
+priv const BXT_SLOPE: f32 = 0.66666667
+priv const BXT_PRES_Q: f32 = 0.85
+priv const BXT_LOG2_TO_DB: f32 = 6.02059991
+
+/// Configuration for [[BoxinessTamer]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BoxinessTamerSpec {
+    /// Center frequency of the middle boxiness band in Hz (`180..=750`).
+    pub center_hz: f32 = 380.0
+    /// Bell width across all three dynamic bands in `0.2..=1.0` (narrow to wide).
+    pub width: f32 = 0.65
+    /// Detection sensitivity relative to the 2.4 kHz clarity band in `0..=1`.
+    pub sensitivity: f32 = 0.6
+    /// Maximum per-band dynamic cut depth in dB (`0..=18`).
+    pub max_cut_db: f32 = 9.0
+    /// Complementary presence peak lift at 3 kHz in dB (`0..=6`).
+    pub presence_db: f32 = 1.5
+    /// Detector envelope attack time in ms (`1..=60`).
+    pub attack_ms: f32 = 8.0
+    /// Detector envelope release time in ms (`30..=500`).
+    pub release_ms: f32 = 140.0
+    /// Stereo detector linking in `0..=1` (`0` = dual-mono, `1` = linked).
+    pub stereo_link: f32 = 1.0
+    /// Noise-floor gate threshold in dBFS (`-72..=-24`).
+    pub floor_db: f32 = -52.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true (and not bypassed), outputs `(dry - wet) * mix` to inspect cuts.
+    pub audition_delta: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced cleanup for close-miked vocals in untreated small rooms.
+pub fn BoxinessTamerSpec.bedroom_vocal_clear() -> BoxinessTamerSpec {
+    BoxinessTamerSpec { center_hz: 380.0, width: 0.65, sensitivity: 0.62, max_cut_db: 9.0, presence_db: 1.5,
+        attack_ms: 8.0, release_ms: 140.0, stereo_link: 1.0, floor_db: -52.0, mix: 1.0 }
+}
+
+/// Deeper low-mid control for boomy proximity-heavy microphones.
+pub fn BoxinessTamerSpec.boomy_mic_tame() -> BoxinessTamerSpec {
+    BoxinessTamerSpec { center_hz: 260.0, width: 0.78, sensitivity: 0.75, max_cut_db: 12.0, presence_db: 1.0,
+        attack_ms: 6.0, release_ms: 160.0, stereo_link: 1.0, floor_db: -54.0, mix: 1.0 }
+}
+
+/// Focused body-resonance cleanup for strummed or fingerpicked acoustic guitar.
+pub fn BoxinessTamerSpec.acoustic_guitar_unmud() -> BoxinessTamerSpec {
+    BoxinessTamerSpec { center_hz: 310.0, width: 0.55, sensitivity: 0.52, max_cut_db: 7.5, presence_db: 1.8,
+        attack_ms: 10.0, release_ms: 180.0, stereo_link: 0.85, floor_db: -56.0, mix: 0.9 }
+}
+
+/// Broad mid-pocket carving with extra clarity lift for crowded arrangements.
+pub fn BoxinessTamerSpec.dense_mix_pocket() -> BoxinessTamerSpec {
+    BoxinessTamerSpec { center_hz: 460.0, width: 0.85, sensitivity: 0.7, max_cut_db: 10.5, presence_db: 2.5,
+        attack_ms: 5.0, release_ms: 110.0, stereo_link: 0.9, floor_db: -48.0, mix: 1.0 }
+}
+
+/// Zero-latency 3-band dynamic mud and boxiness sculptor (`Module` + `Effect`).
+pub struct BoxinessTamer {
+    priv spec: BoxinessTamerSpec
+    priv rate: SampleRate
+    priv d0_l: RateBiquad
+    priv d0_r: RateBiquad
+    priv d1_l: RateBiquad
+    priv d1_r: RateBiquad
+    priv d2_l: RateBiquad
+    priv d2_r: RateBiquad
+    priv dr_l: RateBiquad
+    priv dr_r: RateBiquad
+    priv eq0_l: RateBiquad
+    priv eq0_r: RateBiquad
+    priv eq1_l: RateBiquad
+    priv eq1_r: RateBiquad
+    priv eq2_l: RateBiquad
+    priv eq2_r: RateBiquad
+    priv pr_l: RateBiquad
+    priv pr_r: RateBiquad
+    priv hz0: f32
+    priv hz1: f32
+    priv hz2: f32
+    priv pres_hz: f32
+    priv q: f32
+    priv offset_db: f32
+    priv max_cut_db: f32
+    priv pres_db: f32
+    priv floor_db: f32
+    priv link: f32
+    priv att_a: f32
+    priv rel_a: f32
+    priv e0_l: f32
+    priv e0_r: f32
+    priv e1_l: f32
+    priv e1_r: f32
+    priv e2_l: f32
+    priv e2_r: f32
+    priv er_l: f32
+    priv er_r: f32
+    priv cur_gr: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bxt_env_step(env: f32, x: f32, att_a: f32, rel_a: f32) -> f32 {
+    let sq = x * x
+    env + (if sq > env { att_a } else { rel_a }) * (sq - env)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bxt_pow_db(p: f32) -> f32 {
+    if p > 1.0e-12 { 0.5 * fast_log2(p) * BXT_LOG2_TO_DB } else { -120.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bxt_band_cut(band_p: f32, ref_db: f32, offset_db: f32, floor_db: f32, max_cut_db: f32) -> f32 {
+    if max_cut_db <= 1.0e-5 { return 0.0 }
+    let band_db = bxt_pow_db(band_p)
+    if band_db <= floor_db { return 0.0 }
+    let over_db = band_db - (std.f32.max(ref_db, floor_db) + offset_db)
+    let hk = 0.5 * BXT_KNEE_DB
+    if over_db <= -hk { return 0.0 }
+    let eff = if over_db < hk { let t = over_db + hk; (t * t) / (2.0 * BXT_KNEE_DB) } else { over_db }
+    // Smooth 6 dB fade-in right above floor_db avoids hard gate chatter.
+    let gate = clamp_f32((band_db - floor_db) * 0.16666667, 0.0, 1.0)
+    clamp_f32(eff * BXT_SLOPE * gate, 0.0, max_cut_db)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bxt_cut_coeff(rate: SampleRate, hz: f32, q: f32, cut_db: f32) -> RateBiquad {
+    if cut_db <= 1.0e-4 { RateBiquad.identity() } else { RateBiquad.peak(rate, hz, q, -cut_db) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bxt_pres_coeff(rate: SampleRate, hz: f32, pres_db: f32, avg_cut: f32, max_cut_db: f32) -> RateBiquad {
+    if pres_db <= 1.0e-4 { return RateBiquad.identity() }
+    let frac = clamp_f32(avg_cut / std.f32.max(max_cut_db, 1.0), 0.0, 1.0)
+    RateBiquad.peak(rate, hz, BXT_PRES_Q, pres_db * (0.35 + 0.65 * frac))
+}
+
+/// Refreshes dynamic peaking-cut and presence coefficients once per quantum.
+@budget(max_heap_allocs: 0)
+priv fn bxt_update_eq(mut e: BoxinessTamer) {
+    let rate = e.rate; let q = e.q; let hz0 = e.hz0; let hz1 = e.hz1; let hz2 = e.hz2
+    let phz = e.pres_hz; let pdb = e.pres_db; let lnk = e.link
+    let off = e.offset_db; let flr = e.floor_db; let mc = e.max_cut_db
+    let m0 = std.f32.max(e.e0_l, e.e0_r); let m1 = std.f32.max(e.e1_l, e.e1_r)
+    let m2 = std.f32.max(e.e2_l, e.e2_r); let mr = std.f32.max(e.er_l, e.er_r)
+    let rdb_l = bxt_pow_db(e.er_l + lnk * (mr - e.er_l))
+    let c0l = bxt_band_cut(e.e0_l + lnk * (m0 - e.e0_l), rdb_l, off, flr, mc)
+    let c1l = bxt_band_cut(e.e1_l + lnk * (m1 - e.e1_l), rdb_l, off, flr, mc)
+    let c2l = bxt_band_cut(e.e2_l + lnk * (m2 - e.e2_l), rdb_l, off, flr, mc)
+    let b0l = bxt_cut_coeff(rate, hz0, q, c0l); let b1l = bxt_cut_coeff(rate, hz1, q, c1l)
+    let b2l = bxt_cut_coeff(rate, hz2, q, c2l)
+    let pl = bxt_pres_coeff(rate, phz, pdb, (c0l + c1l + c2l) * 0.33333333, mc)
+    e.eq0_l.set_coeffs(b0l); e.eq1_l.set_coeffs(b1l); e.eq2_l.set_coeffs(b2l); e.pr_l.set_coeffs(pl)
+    let ml = std.f32.max(c0l, std.f32.max(c1l, c2l))
+    if lnk >= 0.9999 {
+        e.eq0_r.set_coeffs(b0l); e.eq1_r.set_coeffs(b1l); e.eq2_r.set_coeffs(b2l); e.pr_r.set_coeffs(pl)
+        e.cur_gr = ml
+    } else {
+        let rdb_r = bxt_pow_db(e.er_r + lnk * (mr - e.er_r))
+        let c0r = bxt_band_cut(e.e0_r + lnk * (m0 - e.e0_r), rdb_r, off, flr, mc)
+        let c1r = bxt_band_cut(e.e1_r + lnk * (m1 - e.e1_r), rdb_r, off, flr, mc)
+        let c2r = bxt_band_cut(e.e2_r + lnk * (m2 - e.e2_r), rdb_r, off, flr, mc)
+        let b0r = bxt_cut_coeff(rate, hz0, q, c0r); let b1r = bxt_cut_coeff(rate, hz1, q, c1r)
+        let b2r = bxt_cut_coeff(rate, hz2, q, c2r)
+        let pr = bxt_pres_coeff(rate, phz, pdb, (c0r + c1r + c2r) * 0.33333333, mc)
+        e.eq0_r.set_coeffs(b0r); e.eq1_r.set_coeffs(b1r); e.eq2_r.set_coeffs(b2r); e.pr_r.set_coeffs(pr)
+        e.cur_gr = std.f32.max(ml, std.f32.max(c0r, std.f32.max(c1r, c2r)))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bxt_recalc(mut e: BoxinessTamer) {
+    let s = e.spec; let rate = e.rate
+    let nyq_cap = std.f32.max(rate.hz_f32() * 0.42, 200.0)
+    let center = peq_san_f32(s.center_hz, 380.0, 180.0, 750.0)
+    let width = peq_san_f32(s.width, 0.65, 0.2, 1.0)
+    let sens = peq_san_f32(s.sensitivity, 0.6, 0.0, 1.0)
+    e.max_cut_db = peq_san_f32(s.max_cut_db, 9.0, 0.0, 18.0)
+    e.pres_db = peq_san_f32(s.presence_db, 1.5, 0.0, 6.0)
+    e.link = peq_san_f32(s.stereo_link, 1.0, 0.0, 1.0)
+    e.floor_db = peq_san_f32(s.floor_db, -52.0, -72.0, -24.0)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = rate.smooth_alpha(5.0, 1)
+    e.att_a = rate.smooth_alpha(peq_san_f32(s.attack_ms, 8.0, 1.0, 60.0), 1)
+    e.rel_a = rate.smooth_alpha(peq_san_f32(s.release_ms, 140.0, 30.0, 500.0), 1)
+    e.offset_db = 12.0 - 18.0 * sens
+    e.q = 2.8 - (width - 0.2) * 1.25 * 1.7
+    e.hz0 = std.f32.min(std.f32.max(center * 0.62, 110.0), nyq_cap)
+    e.hz1 = std.f32.min(center, nyq_cap)
+    e.hz2 = std.f32.min(std.f32.min(center * 1.65, 1500.0), nyq_cap)
+    e.pres_hz = std.f32.min(3000.0, nyq_cap)
+    let bp0 = RateBiquad.bandpass(rate, e.hz0, e.q); let bp1 = RateBiquad.bandpass(rate, e.hz1, e.q)
+    let bp2 = RateBiquad.bandpass(rate, e.hz2, e.q); let bpr = RateBiquad.bandpass(rate, std.f32.min(2400.0, nyq_cap), 0.65)
+    e.d0_l.set_coeffs(bp0); e.d0_r.set_coeffs(bp0); e.d1_l.set_coeffs(bp1); e.d1_r.set_coeffs(bp1)
+    e.d2_l.set_coeffs(bp2); e.d2_r.set_coeffs(bp2); e.dr_l.set_coeffs(bpr); e.dr_r.set_coeffs(bpr)
+}
+
+/// Creates a new [[BoxinessTamer]]; call `prepare` before `process`.
+pub fn BoxinessTamer.new(spec: BoxinessTamerSpec) -> BoxinessTamer {
+    let id = RateBiquad.identity()
+    let e = BoxinessTamer {
+        spec, rate: SampleRate.studio(),
+        d0_l: id, d0_r: id, d1_l: id, d1_r: id, d2_l: id, d2_r: id, dr_l: id, dr_r: id,
+        eq0_l: id, eq0_r: id, eq1_l: id, eq1_r: id, eq2_l: id, eq2_r: id, pr_l: id, pr_r: id,
+        hz0: 235.6, hz1: 380.0, hz2: 627.0, pres_hz: 3000.0, q: 1.84,
+        offset_db: 1.2, max_cut_db: 9.0, pres_db: 1.5, floor_db: -52.0, link: 1.0,
+        att_a: 0.0026, rel_a: 0.00015,
+        e0_l: 0.0, e0_r: 0.0, e1_l: 0.0, e1_r: 0.0, e2_l: 0.0, e2_r: 0.0, er_l: 0.0, er_r: 0.0,
+        cur_gr: 0.0, mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    bxt_recalc(mut e); bxt_update_eq(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates boxiness-tamer parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn BoxinessTamer.set_spec(mut e: BoxinessTamer, spec: BoxinessTamerSpec) {
+    e.spec = spec; bxt_recalc(mut e)
+}
+
+/// Returns the current [[BoxinessTamerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn BoxinessTamer.spec(e: BoxinessTamer) -> BoxinessTamerSpec { e.spec }
+
+impl Module for BoxinessTamer {
+    fn prepare(mut e: BoxinessTamer, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; bxt_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: BoxinessTamer, _seed: u64) {
+        e.d0_l.reset(); e.d0_r.reset(); e.d1_l.reset(); e.d1_r.reset()
+        e.d2_l.reset(); e.d2_r.reset(); e.dr_l.reset(); e.dr_r.reset()
+        e.eq0_l.reset(); e.eq0_r.reset(); e.eq1_l.reset(); e.eq1_r.reset()
+        e.eq2_l.reset(); e.eq2_r.reset(); e.pr_l.reset(); e.pr_r.reset()
+        e.e0_l = 0.0; e.e0_r = 0.0; e.e1_l = 0.0; e.e1_r = 0.0
+        e.e2_l = 0.0; e.e2_r = 0.0; e.er_l = 0.0; e.er_r = 0.0
+        e.cur_gr = 0.0; e.mix_cur = e.mix_tgt; bxt_update_eq(mut e)
+    }
+    fn describe(e: BoxinessTamer, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "center_hz", label: "Center", lo: 180.0, hi: 750.0, nominal: s.center_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.2, hi: 1.0, nominal: s.width, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "max_cut_db", label: "Max Cut", lo: 0.0, hi: 18.0, nominal: s.max_cut_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "presence_db", label: "Presence", lo: 0.0, hi: 6.0, nominal: s.presence_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 1.0, hi: 60.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 30.0, hi: 500.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "stereo_link", label: "Link", lo: 0.0, hi: 1.0, nominal: s.stereo_link, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "floor_db", label: "Floor", lo: -72.0, hi: -24.0, nominal: s.floor_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "audition_delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.audition_delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: BoxinessTamer, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.center_hz = v[0]; s.width = v[1]; s.sensitivity = v[2]; s.max_cut_db = v[3]
+        s.presence_db = v[4]; s.attack_ms = v[5]; s.release_ms = v[6]; s.stereo_link = v[7]
+        s.floor_db = v[8]; s.mix = v[9]; s.audition_delta = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for BoxinessTamer {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: BoxinessTamer, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.d0_l.flush(); e.d0_r.flush(); e.d1_l.flush(); e.d1_r.flush()
+            e.d2_l.flush(); e.d2_r.flush(); e.dr_l.flush(); e.dr_r.flush()
+            e.eq0_l.flush(); e.eq0_r.flush(); e.eq1_l.flush(); e.eq1_r.flush()
+            e.eq2_l.flush(); e.eq2_r.flush(); e.pr_l.flush(); e.pr_r.flush()
+            e.e0_l = denorm_guard(e.e0_l); e.e0_r = denorm_guard(e.e0_r)
+            e.e1_l = denorm_guard(e.e1_l); e.e1_r = denorm_guard(e.e1_r)
+            e.e2_l = denorm_guard(e.e2_l); e.e2_r = denorm_guard(e.e2_r)
+            e.er_l = denorm_guard(e.er_l); e.er_r = denorm_guard(e.er_r)
+            bxt_update_eq(mut e)
+        }
+        let att_a = e.att_a; let rel_a = e.rel_a; let mg = e.cur_gr
+        let delta = e.spec.audition_delta; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -BXT_IN_CLAMP, BXT_IN_CLAMP)
+            let ir = clamp_f32(xr, -BXT_IN_CLAMP, BXT_IN_CLAMP)
+            let s0l = e.d0_l.step(il); let s0r = e.d0_r.step(ir)
+            let s1l = e.d1_l.step(il); let s1r = e.d1_r.step(ir)
+            let s2l = e.d2_l.step(il); let s2r = e.d2_r.step(ir)
+            let srl = e.dr_l.step(il); let srr = e.dr_r.step(ir)
+            e.e0_l = bxt_env_step(e.e0_l, s0l, att_a, rel_a); e.e0_r = bxt_env_step(e.e0_r, s0r, att_a, rel_a)
+            e.e1_l = bxt_env_step(e.e1_l, s1l, att_a, rel_a); e.e1_r = bxt_env_step(e.e1_r, s1r, att_a, rel_a)
+            e.e2_l = bxt_env_step(e.e2_l, s2l, att_a, rel_a); e.e2_r = bxt_env_step(e.e2_r, s2r, att_a, rel_a)
+            e.er_l = bxt_env_step(e.er_l, srl, att_a, rel_a); e.er_r = bxt_env_step(e.er_r, srr, att_a, rel_a)
+            let yl = e.eq0_l.step(il); yl = e.eq1_l.step(yl); yl = e.eq2_l.step(yl); yl = e.pr_l.step(yl)
+            let yr = e.eq0_r.step(ir); yr = e.eq1_r.step(yr); yr = e.eq2_r.step(yr); yr = e.pr_r.step(yr)
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if delta {
+                    io.l[i] = arr_flush_out((il - yl) * mx); io.r[i] = arr_flush_out((ir - yr) * mx)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + yl * mx); io.r[i] = arr_flush_out(xr * dg + yr * mx)
+                }
+                if mg > 0.01 { m.record(i, mg * mx) }
+            }
+        }
+    }
+    fn latency(_e: BoxinessTamer) -> u32 { 0u32 }
+    fn tail_s(_e: BoxinessTamer) -> f32 { 0.0 }
+}
