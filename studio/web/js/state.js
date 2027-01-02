@@ -98,10 +98,12 @@ function changed(key, value) {
 
 /* ------------------------------------------------------------ what the page knows */
 
-const EMPTY_CATALOG = { moods: [], drum_kits: [], clean_presets: [], mod_presets: [], drum_pieces: [], instruments: [] };
+const EMPTY_CATALOG = { moods: [], drum_kits: [], clean_presets: [], mod_presets: [], drum_pieces: [], instruments: [], fx_racks: [], measured_irs: [], voice_personas: [], voice_packs: [] };
 const catalogNote = () => (S.catalogState === "offline" ? "Catalog unavailable while offline." : "Loading catalog...");
 
-// Natural settings per effect. "by" says what the Amount slider moves.
+// Natural settings per effect (all 20 ModPreset IDs). "by" says what the Amount slider moves.
+// The 10 layering presets (including formant_dark and formant_bright, which bake fixed -4.5/+4.0 st
+// formant shifts inside VoiceMod unit variants) blend dry/wet by strength in od_mod_take.
 const NATURAL = {
   tune_natural: { by: "strength", amount: 0.65, strength: 0.65, semitones: 0, formant: 0 },
   tune_firm: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
@@ -112,7 +114,17 @@ const NATURAL = {
   double: { by: "strength", amount: 0.5, strength: 0.5, semitones: 0, formant: 0 },
   vocoder: { by: "strength", amount: 0.8, strength: 0.8, semitones: 0, formant: 0 },
   whisper: { by: "strength", amount: 0.7, strength: 0.7, semitones: 0, formant: 0 },
-  phone: { by: "strength", amount: 0.8, strength: 0.8, semitones: 0, formant: 0 }
+  phone: { by: "strength", amount: 0.8, strength: 0.8, semitones: 0, formant: 0 },
+  choir_stack: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  formant_dark: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  formant_bright: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  cassette_demo: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  octave_shimmer: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  intimate_air: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  velvet_double: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  cathedral_vox: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  tape_crooner: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 },
+  ghost_harmony: { by: "strength", amount: 1, strength: 1, semitones: 0, formant: 0 }
 };
 
 const KINDS = [["vocal", "Vocal"], ["hum", "Hum"], ["beatbox", "Beatbox"], ["object", "Object"]];

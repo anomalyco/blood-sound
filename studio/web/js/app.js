@@ -361,7 +361,92 @@ function renderRecPop() {
   pick.disabled = !S.mics.length;
 }
 
-const FILL = { popSongs: () => { $("renameText").value = S.project ? S.project.title || "" : ""; $("renameForm").hidden = !S.project; renderSongs(); loadSongs().catch(() => {}); }, popKey: renderKeyPop, popBpm: renderBpmPop, popSketch: fillSketchPop, popWords: fillWordsPop, popRec: () => { renderRecPop(); refreshMics(); } };
+function parseVoiceNotes(raw) {
+  const out = [];
+  for (const part of String(raw || "").split(",")) {
+    const tok = part.trim();
+    if (!tok) continue;
+    const [mRaw, dRaw] = tok.split(":");
+    const midi = Number(mRaw), dur = dRaw === undefined || dRaw.trim() === "" ? 0.45 : Number(dRaw);
+    if (!Number.isFinite(midi) || midi < 24 || midi > 108 || !Number.isFinite(dur) || dur < 0.05 || dur > 16) return null;
+    out.push({ midi, dur_s: dur, vel: 0.82 });
+  }
+  return out;
+}
+
+function syncVoicePop() {
+  const mode = $("voiceMode").value, isSpeak = mode === "speak", isChoir = mode === "choir";
+  const packs = list(S.catalog.voice_packs), hasPacks = isSpeak && packs.length > 0;
+  $("voicePackField").hidden = !hasPacks;
+  $("voicePack").disabled = !hasPacks;
+  const picked = hasPacks ? packs.find((p) => p.file === $("voicePack").value) : null;
+  const pvoices = picked ? list(picked.voices) : [];
+  $("voicePackVoiceField").hidden = !picked || !pvoices.length;
+  $("voicePackVoice").disabled = !picked || !pvoices.length;
+  if (picked) {
+    const prev = $("voicePackVoice").value;
+    mount($("voicePackVoice"), pvoices.map((v) => h("option", { value: v.name }, v.name)));
+    if (pvoices.some((v) => v.name === prev)) $("voicePackVoice").value = prev;
+  }
+  $("voicePersonaField").hidden = isChoir || !!picked;
+  $("voiceSingFields").hidden = isSpeak;
+  $("voiceNotesField").hidden = isSpeak || !!$("voiceMelody").value;
+  $("voiceChairsField").hidden = !isChoir;
+  $("voiceSpaceField").hidden = !isChoir && $("voiceLang").value !== "latin";
+  $("voiceText").maxLength = isSpeak ? 2000 : 1000;
+  $("voiceGo").disabled = !S.project;
+}
+
+function fillVoicePop() {
+  const packs = list(S.catalog.voice_packs), prevPack = $("voicePack").value;
+  mount($("voicePack"), h("option", { value: "" }, "Built-in parametric"), packs.map((p) => h("option", { value: p.file }, p.name || p.file)));
+  $("voicePack").value = packs.some((p) => p.file === prevPack) ? prevPack : "";
+  const personas = list(S.catalog.voice_personas), prevPer = $("voicePersona").value || "neutral";
+  mount($("voicePersona"), personas.length ? personas.map((p) => h("option", { value: p.id, title: p.blurb || "" }, p.label || cap(words(p.id)))) : h("option", { value: "neutral" }, "Neutral"));
+  $("voicePersona").value = personas.some((p) => p.id === prevPer) ? prevPer : "neutral";
+  const mel = takes().filter((t) => t.status === "ready" && t.analysis && (t.kind === "vocal" || t.kind === "hum"));
+  const prevMel = $("voiceMelody").value;
+  mount($("voiceMelody"), h("option", { value: "" }, "Typed notes below"), mel.map((t) => h("option", { value: t.id }, t.name + ", " + mmss(t.dur_s))));
+  $("voiceMelody").value = mel.some((t) => t.id === prevMel) ? prevMel : "";
+  const irs = list(S.catalog.measured_irs), prevSp = $("voiceSpace").value || "heslington";
+  mount($("voiceSpace"), h("option", { value: "dry" }, "Dry"), irs.map((r) => h("option", { value: r.id, title: r.blurb || "" }, r.label || cap(words(r.id)))));
+  $("voiceSpace").value = prevSp === "dry" || irs.some((r) => r.id === prevSp) ? prevSp : (irs.length ? irs[0].id : "dry");
+  syncVoicePop();
+}
+
+async function submitVoicePop() {
+  if (!S.project) return;
+  const mode = $("voiceMode").value, text = $("voiceText").value.trim(), name = $("voiceName").value.trim();
+  if (!text) { $("voiceText").focus(); return; }
+  let path = "/speak", body = { text, name };
+  if (mode === "speak") {
+    const pack = !$("voicePack").disabled ? $("voicePack").value : "";
+    if (pack) { body.pack = pack; if (!$("voicePackVoice").disabled) body.voice = $("voicePackVoice").value; }
+    else body.persona = $("voicePersona").value || "neutral";
+  } else {
+    path = "/sing";
+    const melody = $("voiceMelody").value;
+    if (melody) body.melody_take = melody;
+    else {
+      const notes = parseVoiceNotes($("voiceNotes").value);
+      if (!notes || !notes.length) { toast("Enter notes like 60:0.4, 62:0.4, 64:0.6."); $("voiceNotes").focus(); return; }
+      body.notes = notes;
+    }
+    body.lang = $("voiceLang").value || "en";
+    body.persona = $("voicePersona").value || "neutral";
+    body.choir = mode === "choir";
+    body.chairs = clamp(Math.round(Number($("voiceChairs").value)) || 4, 1, 24);
+    body.space = $("voiceSpace").value || "heslington";
+  }
+  closePops();
+  try {
+    const got = await api("POST", base() + path, body);
+    if (got && got.take && got.take.id) S.take = got.take.id;
+    await reload();
+  } catch (err) { fail(err, "The voice take didn't start."); }
+}
+
+const FILL = { popSongs: () => { $("renameText").value = S.project ? S.project.title || "" : ""; $("renameForm").hidden = !S.project; renderSongs(); loadSongs().catch(() => {}); }, popKey: renderKeyPop, popBpm: renderBpmPop, popSketch: fillSketchPop, popWords: fillWordsPop, popVoice: fillVoicePop, popRec: () => { renderRecPop(); refreshMics(); } };
 
 /* ------------------------------------------------------------ keys and taps */
 
@@ -489,6 +574,8 @@ function bind() {
     closePops();
   });
   on("wordsForm", "submit", (e) => { e.preventDefault(); alignWords(); });
+  for (const id of ["voiceMode", "voicePack", "voiceMelody", "voiceLang"]) on(id, "change", syncVoicePop);
+  on("voiceForm", "submit", (e) => { e.preventDefault(); submitVoicePop(); });
 
   on("micSel", "change", () => { S.mic = $("micSel").value; mem.set("mic", S.mic); renderRecPop(); });
   on("takeName", "input", () => { S.takeName = $("takeName").value; });
@@ -582,6 +669,7 @@ function loadCatalog() {
     S.catalogState = "ready";
     render();
     try { if ($("popSketch") && $("popSketch").matches(":popover-open")) fillSketchPop(); } catch {}
+    try { if ($("popVoice") && $("popVoice").matches(":popover-open")) fillVoicePop(); } catch {}
   }).catch(() => {
     if (S.catalogState !== "ready") {
       S.catalogState = "offline";
