@@ -1,0 +1,367 @@
+/// Standalone catalog-ready adapter and shared zero-allocation helpers for the 8 physically modeled
+/// and pure-DSP instruments under `pkg/sounds/synth/cadence/` (`semi_hollow_electric`,
+/// `muted_funk_electric`, `shoegaze_glide_guitar`, `short_scale_flatwound_bass`,
+/// `honky_tonk_piano`, `flexatone`, `bongo_set`, `pandeiro`).
+/// Kept strictly additive for conflict-free wiring into `pkg/sounds/synth/catalog.blood`.
+namespace sounds
+
+priv const CDN_DENORM: f32 = 1.0e-18
+priv const CDN_DC_HZ: f32 = 18.0
+priv const CDN_CEIL_KNEE: f32 = 0.52
+priv const CDN_CEIL_CAP: f32 = 0.74
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdn_fin(x: f32, def: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_finite(x) { clamp_f32(x, lo, hi) } else { def }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdn_safe(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+/// Converts a frequency ratio to cents, clamped to `[-2400, 2400]`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdn_ratio_to_cents(ratio: f64) -> f32 {
+    if !std.f64.is_finite(ratio) || !(ratio > 0.0) { return 0.0 }
+    let r = clamp_f64(ratio, 0.25, 4.0)
+    clamp_f32((1200.0 * std.f64.log2(r)).to_f32(), -2400.0, 2400.0)
+}
+
+/// Smooth soft-knee output ceiling keeping true peak cleanly below -1.5 dBTP without harsh clipping.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdn_soft_ceil(x: f32, knee: f32, cap: f32) -> f32 {
+    let s = cdn_safe(x)
+    clamp_f32(gam_soft_ceil(s, knee, cap), -cap, cap)
+}
+
+/// One-pole exponential decay multiplier for time constant `tau_s` (via `fast_exp`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdn_tau_dec(rate: SampleRate, tau_s: f32) -> f32 {
+    let t = std.num.max(tau_s, 0.0001)
+    fast_exp(-rate.dt_f32() / t)
+}
+
+/// Blends a stereo [[FdnReverb]] send over `ctx.lo..hi` without allocating.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdn_room_blend(mut rev: FdnReverb, ctx: ProcessContext, hi: u64, mix: f32, mut out: StereoBlock) {
+    let wet = StereoBlock {}
+    let quiet = StereoBlock {}
+    let meter = Meter {}
+    wet.copy_range(out, ctx.lo, hi)
+    rev.process(ctx, quiet, mut wet, mut meter)
+    for i in ctx.lo..hi {
+        out.l[i] = out.l[i] + wet.l[i] * mix
+        out.r[i] = out.r[i] + wet.r[i] * mix
+    }
+}
+
+/// Conditioning parameters for [[CdnIrRoom]].
+@derive(Copy)
+priv struct CdnIrConfig {
+    dry: bool = false
+    hp_hz: f32 = 90.0
+    lp_hz: f32 = 12000.0
+    width: f32 = 0.76
+    predelay_ms: f32 = 5.0
+}
+
+/// Lightweight mono-to-stereo embedded [[MeasuredIr]] room wrapper (zero-alloc, sub-block bit-identical).
+priv struct CdnIrRoom {
+    conv: StereoConvolver = StereoConvolver.new()
+    wet_gain: f32 = 0.0
+    tail_s: f32 = 0.0
+    active: bool = false
+}
+
+priv fn cdn_ir_prepare(mut r: CdnIrRoom, id: MeasuredIr, cfg: CdnIrConfig, rate: SampleRate) {
+    if cfg.dry {
+        r.active = false; r.wet_gain = 0.0; r.tail_s = 0.0
+        r.conv = StereoConvolver.new()
+        return
+    }
+    let ir = load_measured_ir(id, rate)
+    rir_condition_room_ir(mut ir, rate)
+    let n = ir.frames()
+    if n == 0 {
+        r.active = false; r.wet_gain = 0.0; r.tail_s = 0.0
+        return
+    }
+    let hp_hz = clamp_f32(cfg.hp_hz, 40.0, 260.0)
+    let lp_hz = clamp_f32(cfg.lp_hz, 2500.0, 0.45 * rate.hz_f32())
+    let hp_l = RateBiquad.highpass(rate, hp_hz, 0.707)
+    let hp_r = RateBiquad.highpass(rate, hp_hz, 0.707)
+    let lp_l = RateBiquad.lowpass(rate, lp_hz, 0.707)
+    let lp_r = RateBiquad.lowpass(rate, lp_hz, 0.707)
+    let width = clamp_f32(cfg.width, 0.0, 1.0)
+    let pre_f = rate.frames_ms(clamp_f32(cfg.predelay_ms, 0.0, 18.0))
+    let ir_l: Vec<f32> = Vec.with_capacity(pre_f + n)
+    let ir_r: Vec<f32> = Vec.with_capacity(pre_f + n)
+    for _ in 0..pre_f { ir_l.push(0.0); ir_r.push(0.0) }
+    for i in 0..n {
+        let l0 = lp_l.step(hp_l.step(ir.samples[i * 2]))
+        let r0 = lp_r.step(hp_r.step(ir.samples[i * 2 + 1]))
+        let m = 0.5 * (l0 + r0)
+        let s = 0.5 * (l0 - r0) * width
+        ir_l.push(m + s)
+        ir_r.push(m - s)
+    }
+    let guard = std.num.min(rate.frames_ms(10.0), n)
+    let tot = ir_l.len()
+    for i in 0..guard {
+        let k = tot - guard + i
+        let c = std.f64.cos(0.5 * std.f64.PI * (i + 1).to_f64() / guard.to_f64())
+        let g = (c * c).to_f32()
+        ir_l[k] *= g; ir_r[k] *= g
+    }
+    r.conv.prepare_mono_to_stereo(ir_l.view_of(), ir_r.view_of(), ConvolveSpec {
+        block_size: 1024, normalize: true, trim_db: -100.0,
+    })
+    r.wet_gain = db_to_lin(id.room_gain_db() + 3.0)
+    r.tail_s = id.nominal_rt60_s() + 0.12
+    r.active = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdn_ir_reset(mut r: CdnIrRoom) {
+    if r.active { r.conv.clear() }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdn_ir_tail(r: CdnIrRoom) -> f32 {
+    if r.active { r.tail_s } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdn_ir_blend(mut r: CdnIrRoom, ctx: ProcessContext, hi: u64, mix: f32, mut out: StereoBlock) {
+    if !r.active || mix <= 0.0005 { return }
+    let g = r.wet_gain * clamp_f32(mix, 0.0, 1.5)
+    for i in ctx.lo..hi {
+        let dl = out.l[i]
+        let dr = out.r[i]
+        let (wl, wr) = r.conv.step(dl, dr)
+        out.l[i] = dl + wl * g
+        out.r[i] = dr + wr * g
+    }
+}
+
+/// Eight-mode alternating-polarity dipole body resonator bank (2x `f32x4`, `ft_mul_add4`, zero-alloc).
+priv struct CdnModalBody {
+    a1: [simd<f32, 4>; 2] = [std.simd.f32x4.splat(1.0); 2]
+    a2: [simd<f32, 4>; 2] = [std.simd.f32x4.splat(0.0); 2]
+    a3: [simd<f32, 4>; 2] = [std.simd.f32x4.splat(0.0); 2]
+    ic1: [simd<f32, 4>; 2] = [std.simd.f32x4.splat(0.0); 2]
+    ic2: [simd<f32, 4>; 2] = [std.simd.f32x4.splat(0.0); 2]
+    gain: [simd<f32, 4>; 2] = [std.simd.f32x4.splat(0.0); 2]
+    wl: [simd<f32, 4>; 2] = cdn_body_weights(false)
+    wr: [simd<f32, 4>; 2] = cdn_body_weights(true)
+}
+
+priv fn cdn_body_weights(right: bool) -> [simd<f32, 4>; 2] {
+    let pan: [f32; 8] = [-0.16, 0.14, -0.18, 0.16, -0.14, 0.18, -0.20, 0.20]
+    let w0: [f32; 4] = [0.0; 4]
+    let w1: [f32; 4] = [0.0; 4]
+    for j in 0..4 {
+        w0[j] = if right { 0.72 + 0.24 * pan[j] } else { 0.72 - 0.24 * pan[j] }
+        w1[j] = if right { 0.72 + 0.24 * pan[j + 4] } else { 0.72 - 0.24 * pan[j + 4] }
+    }
+    [std.simd.f32x4.from_array(w0), std.simd.f32x4.from_array(w1)]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdn_body_set(mut b: CdnModalBody, rate: SampleRate, fs: [f32; 8], qs: [f32; 8], gs: [f32; 8]) {
+    let signs: [f32; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0]
+    let ceil_hz = (0.44 * rate.hz()).to_f32()
+    let tmp = RateSvf.new()
+    for q in 0..2 {
+        let ca1: [f32; 4] = [0.0; 4]
+        let ca2: [f32; 4] = [0.0; 4]
+        let ca3: [f32; 4] = [0.0; 4]
+        let cg: [f32; 4] = [0.0; 4]
+        for j in 0..4 {
+            let i = q * 4 + j
+            let qv = std.num.max(qs[i], 0.5)
+            tmp.set(rate, clamp_f32(fs[i], 40.0, ceil_hz), qv)
+            ca1[j] = tmp.a1; ca2[j] = tmp.a2; ca3[j] = tmp.a3
+            cg[j] = signs[i] * gs[i] / qv
+        }
+        b.a1[q] = std.simd.f32x4.from_array(ca1)
+        b.a2[q] = std.simd.f32x4.from_array(ca2)
+        b.a3[q] = std.simd.f32x4.from_array(ca3)
+        b.gain[q] = std.simd.f32x4.from_array(cg)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdn_body_reset(mut b: CdnModalBody) {
+    let z = std.simd.f32x4.splat(0.0)
+    b.ic1[0] = z; b.ic1[1] = z
+    b.ic2[0] = z; b.ic2[1] = z
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn cdn_flush4(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x4.from_array([cl_flush_f32(a[0]), cl_flush_f32(a[1]), cl_flush_f32(a[2]), cl_flush_f32(a[3])])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdn_body_flush(mut b: CdnModalBody) {
+    b.ic1[0] = cdn_flush4(b.ic1[0]); b.ic1[1] = cdn_flush4(b.ic1[1])
+    b.ic2[0] = cdn_flush4(b.ic2[0]); b.ic2[1] = cdn_flush4(b.ic2[1])
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn cdn_body_step(mut b: CdnModalBody, x: f32, mono: bool) -> (f32, f32) {
+    let drv = std.simd.f32x4.splat(x + CDN_DENORM)
+    let two = std.simd.f32x4.splat(2.0)
+    let i10 = b.ic1[0]; let i20 = b.ic2[0]
+    let v30 = drv - i20
+    let v10 = ft_mul_add4(b.a1[0], i10, b.a2[0] * v30)
+    let v20 = ft_mul_add4(b.a2[0], i10, ft_mul_add4(b.a3[0], v30, i20))
+    b.ic1[0] = two * v10 - i10; b.ic2[0] = two * v20 - i20
+    let m0 = v10 * b.gain[0]
+
+    let i11 = b.ic1[1]; let i21 = b.ic2[1]
+    let v31 = drv - i21
+    let v11 = ft_mul_add4(b.a1[1], i11, b.a2[1] * v31)
+    let v21 = ft_mul_add4(b.a2[1], i11, ft_mul_add4(b.a3[1], v31, i21))
+    b.ic1[1] = two * v11 - i11; b.ic2[1] = two * v21 - i21
+    let m1 = v11 * b.gain[1]
+
+    if mono {
+        let s = std.simd.f32x4.reduce_add(m0 + m1) * 0.72
+        (s, s)
+    } else {
+        let sl = std.simd.f32x4.reduce_add(ft_mul_add4(m0, b.wl[0], m1 * b.wl[1]))
+        let sr = std.simd.f32x4.reduce_add(ft_mul_add4(m0, b.wr[0], m1 * b.wr[1]))
+        (sl, sr)
+    }
+}
+
+priv fn cdn_electric_for_id(id: str) -> Option<CadenceElectricKind> {
+    match id {
+        "semi_hollow_electric" => .Some(.SemiHollow)
+        "muted_funk_electric" => .Some(.MutedFunk)
+        "shoegaze_glide_guitar" => .Some(.ShoegazeGlide)
+        _ => .None
+    }
+}
+
+/// Returns `true` when `id` is one of the 8 `synth/cadence` catalog instrument IDs.
+pub fn catalog_is_cadence(id: str) -> bool {
+    match id {
+        "semi_hollow_electric" | "muted_funk_electric" | "shoegaze_glide_guitar"
+        | "short_scale_flatwound_bass" | "honky_tonk_piano" | "flexatone"
+        | "bongo_set" | "pandeiro" => true
+        _ => false
+    }
+}
+
+/// Returns the 8 curated `synth/cadence` [[CatalogEntry]] items.
+pub fn cadence_catalog_entries() -> Vec<CatalogEntry> {
+    [
+        CatalogEntry { id: "semi_hollow_electric", label: "Semi-Hollow Electric", family: "Strings", cell: "2-Pol + F-Hole Wings + Amp", flip_shift: 0, blurb: "Center-block semi-hollow dual-coil electric guitar pairing roundwound sustain and an 8-mode woody f-hole wing cavity with touch-sensitive edge-of-breakup warmth and controlled feedback bloom.", is_core: false, is_legacy: false },
+        CatalogEntry { id: "muted_funk_electric", label: "Muted Funk Electric", family: "Strings", cell: "2-Pol + Scratch + Comp", flip_shift: 0, blurb: "Tight, percussive funk rhythm electric guitar with glassy parallel-coil quack, crisp dead-note muted-string scratches, snappy VCA compression, and touch-driven envelope-filter wah.", is_core: false, is_legacy: false },
+        CatalogEntry { id: "shoegaze_glide_guitar", label: "Shoegaze Glide Guitar", family: "Strings", cell: "2-Pol + Glide + Wash + Amp", flip_shift: 0, blurb: "Shimmering dream-pop electric guitar with floating-vibrato pitch-dip attack glides, slow arm sway, lush pre-drive reverb wash into a warm overdriven combo, and wide stereo chorus.", is_core: false, is_legacy: false },
+        CatalogEntry { id: "short_scale_flatwound_bass", label: "Short-Scale Flatwound Bass", family: "Strings", cell: "2-Plane + Foam Mute + 1x15", flip_shift: -12, blurb: "Thumpy 1960s-style 30-inch short-scale flatwound electric bass with thick fundamental, low-tension attack pitch bloom, adjustable foam bridge mute, and warm tube-DI into a sealed 1x15.", is_core: false, is_legacy: false },
+        CatalogEntry { id: "honky_tonk_piano", label: "Honky-Tonk Piano", family: "Pianos", cell: "Detuned Trichord + Upright", flip_shift: 0, blurb: "Weathered, characterful saloon and ragtime upright piano with wide asymmetric trichord unison beating, per-key aged tuning drift, worn compacted-felt hammers, and a boxy wooden cabinet.", is_core: false, is_legacy: false },
+        CatalogEntry { id: "flexatone", label: "Flexatone", family: "Mallets", cell: "Flexed Steel + Twin Beaters", flip_shift: 12, blurb: "Eerie, singing orchestral pitched-metal percussion combining a 12-mode curved spring-steel blade, alternating twin wooden-ball beaters, smooth thumb-flex pitch glides, and expressive wobble.", is_core: false, is_legacy: false },
+        CatalogEntry { id: "bongo_set", label: "Bongo Set", family: "Percussion", cell: "Paired Skin + Wood Shells", flip_shift: 0, blurb: "Expressive stereo-paired Latin macho and hembra bongos with 12-mode taut-rawhide membranes, open tapered-wood shells, and open, muted, slap, martillo tip, rim, and ghost strokes.", is_core: false, is_legacy: false },
+        CatalogEntry { id: "pandeiro", label: "Pandeiro", family: "Percussion", cell: "Goatskin + Cupped Jingles", flip_shift: -12, blurb: "Tunable Brazilian leather-head frame drum pairing a resonant, pitch-bending 12-mode goatskin membrane with crisp, dry cupped-brass platinela jingles across thumb, slap, tip, heel, and shake strokes.", is_core: false, is_legacy: false },
+    ]
+}
+
+/// Returns the automatable [[ParamDesc]] list for a `synth/cadence` catalog `id` (empty if unknown).
+pub fn cadence_param_descs(id: str) -> Vec<ParamDesc> {
+    if cdn_electric_for_id(id) is .Some(k) {
+        return cdg_param_descs(CadenceElectricSpec.for_kind(k, false))
+    }
+    match id {
+        "short_scale_flatwound_bass" => cdb_param_descs(FlatwoundBassSpec.standard(false))
+        "honky_tonk_piano" => cdk_param_descs(HonkyTonkPianoSpec.standard(false))
+        "flexatone" => cdm_param_descs(FlexatoneSpec.standard(false))
+        "bongo_set" => cdp_bg_param_descs(BongoSetSpec.standard(false))
+        "pandeiro" => cdp_pd_param_descs(PandeiroSpec.standard(false))
+        _ => []
+    }
+}
+
+priv fn cdn_bounce<P: Playable>(move inst: P, tl: Timeline, dur_s: f64, spec: CatalogRenderSpec) -> AudioBuffer fails { SoundError } {
+    let st = Stream.open(move inst, StreamSpec { rate: spec.rate, taps: .Off, seed: spec.seed, trace_s: 0.0 }) catch {
+        RateError { hz } => fail sound_err("unsupported sample rate: $hz")
+    }
+    st.set_bpm(spec.bpm)
+    let buf = st.bounce(tl, dur_s).audio
+    if spec.dry && spec.mono_seat {
+        let nf = buf.frames()
+        for i in 0..nf {
+            let m = 0.5 * (buf.samples[i * 2] + buf.samples[i * 2 + 1])
+            buf.samples[i * 2] = m
+            buf.samples[i * 2 + 1] = m
+        }
+    }
+    buf
+}
+
+/// Renders one of the 8 `synth/cadence` catalog entries offline across `dur_s` seconds at `spec.rate`.
+pub fn render_cadence(
+    id: str,
+    tl: Timeline,
+    dur_s: f64,
+    spec: CatalogRenderSpec,
+    cents: f64,
+) -> AudioBuffer fails { SoundError } {
+    if !catalog_is_cadence(id) {
+        fail sound_err("unknown cadence instrument: ${id}")
+    }
+    let clean_dur = if std.f64.is_finite(dur_s) && dur_s > 0.0 { dur_s } else { 0.0 }
+    let total = spec.rate.frames(clean_dur)
+    if total == 0 || total > 0x1FFF_FFFFu64 {
+        return AudioBuffer.silent(spec.rate.hz_u32(), 0)
+    }
+    let tc = if std.f64.is_finite(cents) { cents } else { 0.0 }
+    let ratio = std.f64.pow(2.0, tc / 1200.0)
+    if cdn_electric_for_id(id) is .Some(k) {
+        let inst = CadenceElectric.new(CadenceElectricSpec.for_kind(k, spec.dry))
+        inst.set_pitch(ratio)
+        return cdn_bounce(move inst, tl, clean_dur, spec)?
+    }
+    match id {
+        "short_scale_flatwound_bass" => {
+            let inst = FlatwoundBass.new(FlatwoundBassSpec.standard(spec.dry))
+            inst.set_pitch(ratio)
+            cdn_bounce(move inst, tl, clean_dur, spec)?
+        }
+        "honky_tonk_piano" => {
+            let inst = HonkyTonkPiano.new(HonkyTonkPianoSpec.standard(spec.dry))
+            inst.set_pitch(ratio)
+            cdn_bounce(move inst, tl, clean_dur, spec)?
+        }
+        "flexatone" => {
+            let inst = Flexatone.new(FlexatoneSpec.standard(spec.dry))
+            inst.set_pitch(ratio)
+            cdn_bounce(move inst, tl, clean_dur, spec)?
+        }
+        "bongo_set" => {
+            let inst = BongoSet.new(BongoSetSpec.standard(spec.dry))
+            inst.set_pitch(ratio)
+            cdn_bounce(move inst, tl, clean_dur, spec)?
+        }
+        "pandeiro" => {
+            let inst = Pandeiro.new(PandeiroSpec.standard(spec.dry))
+            inst.set_pitch(ratio)
+            cdn_bounce(move inst, tl, clean_dur, spec)?
+        }
+        _ => fail sound_err("unknown cadence instrument: ${id}")
+    }
+}
