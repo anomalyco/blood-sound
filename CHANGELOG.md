@@ -60,6 +60,11 @@ All notable changes to `blood-sound` are documented in this file.
   to the partials. All other kits render bit for bit as before.
 - **Livelier `piccolo` held notes:** a breath vibrato whose depth wanders within a note, a fuller
   swell, and a softer release (52 to 85 ms).
+- **`solo_violin` from close up:** it slurs under one bow (`BowStrokeSpec.carry`). The vibrato opens, quickens,
+  wanders, and relaxes with the bow (`vib_hand`). At the end of a note the bow takes its weight off
+  before it leaves the string (`ease_off_s`), and a note that fades to nothing frays (`fade_at`). A
+  single strong partial no longer lifts a whole note out of the line (`level_hold`), the hair grips
+  unevenly (`friction_db`), and slow strokes open differently (`open_var`).
 - **Concert harp rings like an open harp:** `concert_harp` adds the 64 tones that the recorded harp adds
   to every note (its free strings and string ends, `plk_harp_halo.blood`, parameters only) in place of 32
   invented C major strings, lets the played pitch pulse at a speed of its own per string, and varies
