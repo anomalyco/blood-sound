@@ -1,0 +1,720 @@
+/// Two real-time, zero-latency, zero-allocation audio-repair processors:
+/// [[RtDeComb]] (adaptive `0.5..20 ms` autocorrelation and damped inverse-comb
+/// attenuator for desk/wall-bounce hollowness with harmonic guard and manual
+/// lag override) and [[RtRoomToneFill]] (streaming 6-band quiet-floor tracker
+/// and deterministic gap filler for hard-gated silence).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// RtDeComb: adaptive autocorrelation + damped inverse-comb attenuator (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const RCM_IN_CLAMP: f32 = 32.0
+priv const RCM_ANA_MAX_S: f64 = 0.048
+priv const RCM_OUT_MAX_S: f64 = 0.024
+priv const RCM_ANA_HP_HZ: f32 = 180.0
+priv const RCM_ANA_LP_HZ: f32 = 6000.0
+priv const RCM_SCAN_PER_Q: u64 = 24
+priv const RCM_EPS: f32 = 1.0e-18
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rcm_soft_bound(x: f32) -> f32 {
+    if x.abs() <= 4.0 { x } else { 8.0 * tanh7(x * 0.125) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rcm_norm_corr(dl: RateDelay, lag: u64, taps: u64, step: u64, e0: f32) -> f32 {
+    let num: f32 = 0.0; let el: f32 = 0.0; let idx: u64 = 0
+    for _k in 0..taps { let a = dl.read_int(idx); let b = dl.read_int(idx + lag); num += a * b; el += b * b; idx += step }
+    let den = std.f32.sqrt(e0 * el + 1.0e-18)
+    if den < 1.0e-9 { 0.0 } else { clamp_f32(num / den, -1.0, 1.0) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rcm_energy(dl: RateDelay, taps: u64, step: u64) -> f32 {
+    let s: f32 = 0.0; let idx: u64 = 0
+    for _k in 0..taps { let a = dl.read_int(idx); s += a * a; idx += step }
+    s
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rcm_corr_to_gain(r_in: f32) -> f32 {
+    let r = clamp_f32(r_in, -0.49, 0.49)
+    let ar = r.abs()
+    if ar < 1.0e-4 { return r }
+    let disc = std.f32.max(1.0 - 4.0 * r * r, 0.0)
+    let g = (1.0 - std.f32.sqrt(disc)) / (2.0 * r)
+    clamp_f32(g, -0.82, 0.82)
+}
+
+/// Configuration for [[RtDeComb]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtDeCombSpec {
+    /// Inverse-comb cancellation strength in `0..=1`.
+    pub strength: f32 = 0.80
+    /// Manual reflection lag in ms (`0.5..=20.0`), also used as the initial auto prior.
+    pub manual_lag_ms: f32 = 3.5
+    /// Protection against cancelling periodic pitched fundamentals in `0..=1`.
+    pub harmonic_guard: f32 = 0.80
+    /// Inverse-comb feedback damping lowpass cutoff in Hz (`1500..=18000`).
+    pub damp_hz: f32 = 8000.0
+    /// Inverse-comb feedback highpass cutoff in Hz (`40..=600`).
+    pub low_cut_hz: f32 = 120.0
+    /// Reflection-gain adaptation smoothing time in ms (`20..=600`).
+    pub adapt_ms: f32 = 120.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, tracks the dominant `0.5..20 ms` reflection automatically.
+    pub auto_track: bool = true
+    /// When true, outputs only the removed reflection signal for audition.
+    pub delta: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Automatic suppression for close tabletop and desk-bounce hollowness.
+pub fn RtDeCombSpec.desk_bounce_auto() -> RtDeCombSpec {
+    RtDeCombSpec {
+        strength: 0.85, manual_lag_ms: 2.8, harmonic_guard: 0.80,
+        damp_hz: 9000.0, low_cut_hz: 120.0, adapt_ms: 100.0,
+        output_db: 0.0, mix: 1.0, auto_track: true,
+    }
+}
+
+/// Wider-lag wall-reflection cleanup tuned for spoken dialogue.
+pub fn RtDeCombSpec.close_wall_dialogue() -> RtDeCombSpec {
+    RtDeCombSpec {
+        strength: 0.78, manual_lag_ms: 6.5, harmonic_guard: 0.88,
+        damp_hz: 7200.0, low_cut_hz: 140.0, adapt_ms: 140.0,
+        output_db: 0.0, mix: 0.95, auto_track: true,
+    }
+}
+
+/// Conservative comb taming with strong harmonic protection for singing.
+pub fn RtDeCombSpec.gentle_vocal_booth() -> RtDeCombSpec {
+    RtDeCombSpec {
+        strength: 0.52, manual_lag_ms: 4.0, harmonic_guard: 0.95,
+        damp_hz: 6200.0, low_cut_hz: 180.0, adapt_ms: 180.0,
+        output_db: 0.0, mix: 0.80, auto_track: true,
+    }
+}
+
+/// Locked manual-lag reflection trim for a fixed boundary distance.
+pub fn RtDeCombSpec.manual_reflection_trim() -> RtDeCombSpec {
+    RtDeCombSpec {
+        strength: 0.90, manual_lag_ms: 4.5, harmonic_guard: 0.65,
+        damp_hz: 10500.0, low_cut_hz: 90.0, adapt_ms: 80.0,
+        output_db: 0.0, mix: 1.0, auto_track: false,
+    }
+}
+
+/// Zero-latency adaptive autocorrelation inverse-comb repair processor (`Module` + `Effect`).
+pub struct RtDeComb {
+    priv spec: RtDeCombSpec
+    priv rate: SampleRate
+    priv ana_dl: RateDelay
+    priv out_l: RateDelay, priv out_r: RateDelay
+    priv ana_hp: RatePole, priv ana_lp: RatePole
+    priv damp_l: RatePole, priv damp_r: RatePole
+    priv lc_l: RatePole, priv lc_r: RatePole
+    priv acf: Vec<f32>
+    priv prev_ana: f32
+    priv min_lag: u64, priv max_lag: u64, priv stride: u64
+    priv n_coarse: u64, priv scan_idx: u64
+    priv best_lag: u64, priv man_lag: u64
+    priv r_d_sm: f32, priv r_2d_sm: f32
+    priv lag_tgt: f32, priv lag_cur: f32, priv lag_a: f32
+    priv g_tgt: f32, priv g_cur: f32, priv g_a: f32
+    priv acf_a: f32, priv adapt_q: f32, priv max_d: f32
+    priv strength: f32, priv hguard: f32, priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rcm_recalc(mut e: RtDeComb) {
+    let s = e.spec
+    let sr = e.rate.hz_f32()
+    let max_f = std.f32.max(sr * 0.45, 2000.0)
+    e.ana_hp.set_lp(e.rate, RCM_ANA_HP_HZ)
+    e.ana_lp.set_lp(e.rate, std.f32.min(RCM_ANA_LP_HZ, max_f))
+    let dhz = std.f32.min(peq_san_f32(s.damp_hz, 8000.0, 1500.0, 18000.0), max_f)
+    let lhz = std.f32.min(peq_san_f32(s.low_cut_hz, 120.0, 40.0, 600.0), max_f)
+    e.damp_l.set_lp(e.rate, dhz); e.damp_r.set_lp(e.rate, dhz)
+    e.lc_l.set_lp(e.rate, lhz); e.lc_r.set_lp(e.rate, lhz)
+
+    let ocap = e.out_l.cap()
+    e.max_d = if ocap > 8 { (ocap - 4).to_f32() } else { sr * 0.022 }
+    let ml_ms = peq_san_f32(s.manual_lag_ms, 3.5, 0.5, 20.0)
+    let ml = std.num.max(e.rate.frames_ms(ml_ms), 2u64)
+    e.man_lag = std.num.min(std.num.max(ml, e.min_lag), std.num.max(e.max_lag, 2u64))
+    if !s.auto_track {
+        e.best_lag = e.man_lag
+        e.lag_tgt = clamp_f32(e.man_lag.to_f32() - 1.0, 1.0, e.max_d)
+    }
+
+    let ad_ms = peq_san_f32(s.adapt_ms, 120.0, 20.0, 600.0)
+    e.adapt_q = e.rate.smooth_alpha(ad_ms, QUANTUM)
+    e.acf_a = clamp_f32(0.18 + 0.35 * (60.0 / (ad_ms + 60.0)), 0.12, 0.50)
+    e.g_a = e.rate.smooth_alpha(std.f32.max(ad_ms * 0.25, 6.0), 1)
+    e.lag_a = e.rate.smooth_alpha(10.0, 1)
+    e.strength = peq_san_f32(s.strength, 0.80, 0.0, 1.0)
+    e.hguard = peq_san_f32(s.harmonic_guard, 0.80, 0.0, 1.0)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rcm_update_tracker(mut e: RtDeComb) {
+    if e.ana_dl.cap() < 256 || e.n_coarse == 0 { return }
+    let c_step = e.stride * 2
+    let e0_c = rcm_energy(e.ana_dl, 32, c_step)
+    if e0_c < 1.0e-10 {
+        e.g_tgt = e.g_tgt * (1.0 - e.adapt_q)
+        return
+    }
+    let aq = e.adapt_q
+    if e.spec.auto_track {
+        let nc = e.n_coarse; let aa = e.acf_a; let mn = e.min_lag; let st = e.stride
+        let count = std.num.min(RCM_SCAN_PER_Q, nc)
+        let idx = e.scan_idx
+        for _k in 0..count {
+            if idx >= nc { idx = 0 }
+            let lag = mn + idx * st
+            let r = rcm_norm_corr(e.ana_dl, lag, 32, c_step, e0_c)
+            e.acf[idx] = e.acf[idx] + aa * (r - e.acf[idx])
+            idx += 1
+        }
+        e.scan_idx = if idx >= nc { 0 } else { idx }
+
+        let pk_idx: u64 = 0; let pk_val: f32 = 0.0
+        for j in 0..nc { let av = e.acf[j].abs(); if av > pk_val { pk_val = av; pk_idx = j } }
+        let cand_c = mn + pk_idx * st
+        let cur_idx = if e.best_lag >= mn { std.num.min((e.best_lag - mn) / st, nc - 1) } else { 0 }
+        let cur_val = e.acf[cur_idx].abs()
+        let center = if pk_val > cur_val * 1.18 && pk_val > 0.14 { cand_c } else { e.best_lag }
+
+        // Fine 1-sample search around the winning coarse lag.
+        let e0_f = rcm_energy(e.ana_dl, 48, e.stride)
+        let span = st * 2
+        let f_lo = if center > mn + span { center - span } else { mn }
+        let f_hi = std.num.min(center + span, e.max_lag)
+        let f_best = center; let f_val: f32 = -1.0
+        for lag in f_lo..=f_hi { let rv = rcm_norm_corr(e.ana_dl, lag, 48, e.stride, e0_f).abs(); if rv > f_val { f_val = rv; f_best = lag } }
+        let diff = if f_best > e.best_lag { f_best - e.best_lag } else { e.best_lag - f_best }
+        if diff > 0 && (center != e.best_lag || diff <= span) {
+            let r_new = rcm_norm_corr(e.ana_dl, f_best, 48, e.stride, e0_f)
+            let r_old = rcm_norm_corr(e.ana_dl, e.best_lag, 48, e.stride, e0_f)
+            if center != e.best_lag || r_new.abs() > r_old.abs() + 0.04 {
+                e.best_lag = f_best
+                if diff > 4 { e.r_d_sm = r_new * 0.5; e.r_2d_sm = 0.0 }
+            }
+        }
+    } else {
+        e.best_lag = e.man_lag
+    }
+
+    let d = e.best_lag
+    let e0_m = rcm_energy(e.ana_dl, 64, e.stride)
+    let rd = rcm_norm_corr(e.ana_dl, d, 64, e.stride, e0_m)
+    let r2d = rcm_norm_corr(e.ana_dl, d * 2, 64, e.stride, e0_m)
+    e.r_d_sm = e.r_d_sm + aq * (rd - e.r_d_sm)
+    e.r_2d_sm = e.r_2d_sm + aq * (r2d - e.r_2d_sm)
+
+    let ard = e.r_d_sm.abs(); let ar2 = e.r_2d_sm.abs()
+    let harm_r = clamp_f32(ar2 / (ard + 0.05) * 1.15, 0.0, 1.0)
+    let over_r = clamp_f32((ard - 0.54) * 4.5, 0.0, 1.0)
+    let guard_k = 1.0 - e.hguard * std.f32.max(harm_r, over_r)
+    let conf = clamp_f32((ard - 0.07) * 8.0, 0.0, 1.0)
+    let g_est = rcm_corr_to_gain(e.r_d_sm)
+    e.g_tgt = clamp_f32(g_est * e.strength * guard_k * conf, -0.82, 0.82)
+    e.lag_tgt = clamp_f32(d.to_f32() - 1.0, 1.0, e.max_d)
+}
+
+/// Creates a new [[RtDeComb]]; call `prepare` before `process`.
+pub fn RtDeComb.new(spec: RtDeCombSpec) -> RtDeComb {
+    let e = RtDeComb {
+        spec, rate: SampleRate.studio(),
+        ana_dl: RateDelay.new(), out_l: RateDelay.new(), out_r: RateDelay.new(),
+        ana_hp: RatePole.new(), ana_lp: RatePole.new(),
+        damp_l: RatePole.new(), damp_r: RatePole.new(),
+        lc_l: RatePole.new(), lc_r: RatePole.new(),
+        acf: [], prev_ana: 0.0,
+        min_lag: 24, max_lag: 960, stride: 2, n_coarse: 0, scan_idx: 0,
+        best_lag: 168, man_lag: 168,
+        r_d_sm: 0.0, r_2d_sm: 0.0,
+        lag_tgt: 167.0, lag_cur: 167.0, lag_a: 0.002,
+        g_tgt: 0.0, g_cur: 0.0, g_a: 0.001,
+        acf_a: 0.25, adapt_q: 0.01, max_d: 1000.0,
+        strength: 0.80, hguard: 0.80, out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    rcm_recalc(mut e); e.lag_cur = e.lag_tgt; e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[RtDeComb]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn RtDeComb.set_spec(mut e: RtDeComb, spec: RtDeCombSpec) {
+    e.spec = spec; rcm_recalc(mut e)
+}
+
+/// Returns the current [[RtDeCombSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtDeComb.spec(e: RtDeComb) -> RtDeCombSpec { e.spec }
+
+impl Module for RtDeComb {
+    fn prepare(mut e: RtDeComb, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true
+        e.ana_dl.prepare(e.rate, RCM_ANA_MAX_S)
+        e.out_l.prepare(e.rate, RCM_OUT_MAX_S); e.out_r.prepare(e.rate, RCM_OUT_MAX_S)
+        let sr = e.rate.hz_f32()
+        e.stride = if sr >= 80000.0 { 4u64 } else if sr >= 36000.0 { 2u64 } else { 1u64 }
+        e.min_lag = std.num.max(e.rate.frames_ms(0.5), 2u64)
+        e.max_lag = std.num.max(e.rate.frames_ms(20.0), e.min_lag + e.stride)
+        e.n_coarse = (e.max_lag - e.min_lag) / e.stride + 1
+        e.acf = Vec.filled(e.n_coarse, 0.0)
+        rcm_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: RtDeComb, _seed: u64) {
+        e.ana_dl.reset(); e.out_l.reset(); e.out_r.reset()
+        e.ana_hp.reset(); e.ana_lp.reset()
+        e.damp_l.reset(); e.damp_r.reset(); e.lc_l.reset(); e.lc_r.reset()
+        for j in 0..e.acf.len() { e.acf[j] = 0.0 }
+        e.prev_ana = 0.0; e.scan_idx = 0
+        e.best_lag = e.man_lag
+        e.r_d_sm = 0.0; e.r_2d_sm = 0.0
+        e.lag_tgt = clamp_f32(e.man_lag.to_f32() - 1.0, 1.0, e.max_d)
+        e.lag_cur = e.lag_tgt
+        e.g_tgt = 0.0; e.g_cur = 0.0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: RtDeComb, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "strength", label: "Strength", lo: 0.0, hi: 1.0, nominal: s.strength, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "manual_lag_ms", label: "Manual Lag", lo: 0.5, hi: 20.0, nominal: s.manual_lag_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "harmonic_guard", label: "Harmonic Guard", lo: 0.0, hi: 1.0, nominal: s.harmonic_guard, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "Damping", lo: 1500.0, hi: 18000.0, nominal: s.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "low_cut_hz", label: "Low Cut", lo: 40.0, hi: 600.0, nominal: s.low_cut_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "adapt_ms", label: "Adapt", lo: 20.0, hi: 600.0, nominal: s.adapt_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "auto_track", label: "Auto Track", lo: 0.0, hi: 1.0, nominal: if s.auto_track { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: RtDeComb, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.strength = v[0]; s.manual_lag_ms = v[1]; s.harmonic_guard = v[2]; s.damp_hz = v[3]
+        s.low_cut_hz = v[4]; s.adapt_ms = v[5]; s.output_db = v[6]; s.mix = v[7]
+        s.auto_track = v[8] >= 0.5; s.delta = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtDeComb {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtDeComb, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.ana_hp.flush(); e.ana_lp.flush()
+            e.damp_l.flush(); e.damp_r.flush(); e.lc_l.flush(); e.lc_r.flush()
+            if e.g_cur.abs() < RCM_EPS { e.g_cur = 0.0 }
+            if e.prev_ana.abs() < RCM_EPS { e.prev_ana = 0.0 }
+            rcm_update_tracker(mut e)
+        }
+        let bypass = e.spec.bypass; let delta = e.spec.delta
+        let ltgt = e.lag_tgt; let la = e.lag_a
+        let gtgt = e.g_tgt; let ga = e.g_a
+        let out_g = e.out_lin; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -RCM_IN_CLAMP, RCM_IN_CLAMP)
+            let ir = clamp_f32(xr, -RCM_IN_CLAMP, RCM_IN_CLAMP)
+
+            let mono = 0.5 * (il + ir)
+            let af = e.ana_lp.step_lp(e.ana_hp.step_hp(mono))
+            let aw = af - 0.82 * e.prev_ana
+            e.prev_ana = af
+            e.ana_dl.write(aw)
+
+            e.lag_cur = e.lag_cur + la * (ltgt - e.lag_cur)
+            e.g_cur = e.g_cur + ga * (gtgt - e.g_cur)
+            let dc = e.lag_cur; let gc = e.g_cur
+
+            let fbl = e.damp_l.step_lp(e.lc_l.step_hp(e.out_l.read_lin(dc)))
+            let fbr = e.damp_r.step_lp(e.lc_r.step_hp(e.out_r.read_lin(dc)))
+            let yl = rcm_soft_bound(il - gc * fbl)
+            let yr = rcm_soft_bound(ir - gc * fbr)
+            e.out_l.write(yl); e.out_r.write(yr)
+
+            let wl = (if delta { il - yl } else { yl }) * out_g
+            let wr = (if delta { ir - yr } else { yr }) * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: RtDeComb) -> u32 { 0u32 }
+    fn tail_s(_e: RtDeComb) -> f32 { 0.10 }
+}
+
+// ---------------------------------------------------------------------------
+// RtRoomToneFill: streaming 6-band quiet-floor tracker & gap filler (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const RRF_IN_CLAMP: f32 = 32.0
+priv const RRF_BAND_HZ: [f32; 6] = [100.0, 260.0, 650.0, 1600.0, 4000.0, 9500.0]
+priv const RRF_DEF_SHAPE: [f32; 6] = [0.58, 0.50, 0.40, 0.30, 0.22, 0.14]
+priv const RRF_TILT_POS: [f32; 6] = [-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]
+priv const RRF_Q: f32 = 1.5
+priv const RRF_SPLIT_HZ: f32 = 1000.0
+priv const RRF_EPS: f32 = 1.0e-18
+
+/// Configuration for [[RtRoomToneFill]] (36 bytes, `Copy`).
+///
+/// When `manual_floor` is `false` (default) and no quiet-floor audio between
+/// `gap_db` and `learn_max_db` has been observed since `reset`, the processor
+/// remains strictly silent on pure-zero input.
+@derive(Copy, Eq, Show)
+pub struct RtRoomToneFillSpec {
+    /// Hard-gated silence threshold in dBFS (`-84..=-36`); fill opens below this level.
+    pub gap_db: f32 = -62.0
+    /// Upper ceiling for quiet-floor spectral learning in dBFS (`-54..=-12`).
+    pub learn_max_db: f32 = -30.0
+    /// Target room-tone level in dBFS when `manual_floor` is true (`-80..=-24`).
+    pub floor_db: f32 = -52.0
+    /// Synthesized room-tone trim gain in dB (`-18..=12`).
+    pub level_db: f32 = 0.0
+    /// Gap-fill crossfade time in ms (`3..=150`).
+    pub fade_ms: f32 = 25.0
+    /// Spectral tilt across the 6 fill bands in dB (`-12..=12`).
+    pub tilt_db: f32 = 0.0
+    /// Stereo decorrelation width of the synthesized room tone in `0..=1`.
+    pub width: f32 = 0.65
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, freezes the currently learned 6-band spectral profile.
+    pub freeze: bool = false
+    /// When true, scales the learned (or default warm-room) spectrum to `floor_db`.
+    pub manual_floor: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Seamless automatic room-tone bridge for edited or gated dialogue.
+pub fn RtRoomToneFillSpec.dialogue_gap_seam() -> RtRoomToneFillSpec {
+    RtRoomToneFillSpec {
+        gap_db: -62.0, learn_max_db: -32.0, floor_db: -52.0, level_db: 0.0,
+        fade_ms: 28.0, tilt_db: -1.0, width: 0.55, mix: 1.0,
+    }
+}
+
+/// Soft, slightly darkened booth ambience for intimate narration.
+pub fn RtRoomToneFillSpec.warm_booth_bed() -> RtRoomToneFillSpec {
+    RtRoomToneFillSpec {
+        gap_db: -66.0, learn_max_db: -36.0, floor_db: -56.0, level_db: -1.5,
+        fade_ms: 42.0, tilt_db: -4.5, width: 0.40, mix: 1.0,
+    }
+}
+
+/// Fast-fading gap fill for aggressively gated spoken-word stems.
+pub fn RtRoomToneFillSpec.podcast_gate_smooth() -> RtRoomToneFillSpec {
+    RtRoomToneFillSpec {
+        gap_db: -54.0, learn_max_db: -26.0, floor_db: -48.0, level_db: 0.0,
+        fade_ms: 14.0, tilt_db: -2.0, width: 0.30, mix: 0.95,
+    }
+}
+
+/// Fixed-level quiet-room fill that operates even before learning a floor.
+pub fn RtRoomToneFillSpec.manual_quiet_room() -> RtRoomToneFillSpec {
+    RtRoomToneFillSpec {
+        gap_db: -60.0, learn_max_db: -30.0, floor_db: -54.0, level_db: 0.0,
+        fade_ms: 35.0, tilt_db: -3.0, width: 0.70, mix: 1.0, manual_floor: true,
+    }
+}
+
+/// Zero-latency streaming 6-band room-tone tracker and gap filler (`Module` + `Effect`).
+pub struct RtRoomToneFill {
+    priv spec: RtRoomToneFillSpec
+    priv rate: SampleRate
+    priv a0: RateSvf, priv a1: RateSvf, priv a2: RateSvf
+    priv a3: RateSvf, priv a4: RateSvf, priv a5: RateSvf
+    priv sl0: RateSvf, priv sl1: RateSvf, priv sl2: RateSvf
+    priv sl3: RateSvf, priv sl4: RateSvf, priv sl5: RateSvf
+    priv sr0: RateSvf, priv sr1: RateSvf, priv sr2: RateSvf
+    priv sr3: RateSvf, priv sr4: RateSvf, priv sr5: RateSvf
+    priv nx_l: RatePole, priv nx_r: RatePole, priv ax_m: RatePole
+    priv b_env: [f32; 6], priv b_floor: [f32; 6], priv b_gain: [f32; 6]
+    priv inv_nbw: [f32; 6], priv tilt_g: [f32; 6]
+    priv in_env: f32, priv prev_env: f32, priv fill_g: f32
+    priv env_a: f32, priv env_r: f32, priv be_a: f32
+    priv fade_a: f32, priv fade_r: f32
+    priv learn_dn: f32, priv learn_up: f32
+    priv gap_lin: f32, priv learn_hi: f32, priv floor_lin: f32, priv lvl_lin: f32
+    priv mono_w: f32, priv side_w: f32
+    priv rng_c: u64, priv rng_l: u64, priv rng_r: u64
+    priv primed: bool, priv prime_q: u64
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rrf_recalc(mut e: RtRoomToneFill) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 1000.0)
+    let max_f = sr * 0.42
+    let f0 = std.f32.min(RRF_BAND_HZ[0], max_f); let f1 = std.f32.min(RRF_BAND_HZ[1], max_f)
+    let f2 = std.f32.min(RRF_BAND_HZ[2], max_f); let f3 = std.f32.min(RRF_BAND_HZ[3], max_f)
+    let f4 = std.f32.min(RRF_BAND_HZ[4], max_f); let f5 = std.f32.min(RRF_BAND_HZ[5], max_f)
+    e.a0.set(e.rate, f0, RRF_Q); e.a1.set(e.rate, f1, RRF_Q); e.a2.set(e.rate, f2, RRF_Q)
+    e.a3.set(e.rate, f3, RRF_Q); e.a4.set(e.rate, f4, RRF_Q); e.a5.set(e.rate, f5, RRF_Q)
+    e.sl0.set(e.rate, f0, RRF_Q); e.sl1.set(e.rate, f1, RRF_Q); e.sl2.set(e.rate, f2, RRF_Q)
+    e.sl3.set(e.rate, f3, RRF_Q); e.sl4.set(e.rate, f4, RRF_Q); e.sl5.set(e.rate, f5, RRF_Q)
+    e.sr0.set(e.rate, f0, RRF_Q); e.sr1.set(e.rate, f1, RRF_Q); e.sr2.set(e.rate, f2, RRF_Q)
+    e.sr3.set(e.rate, f3, RRF_Q); e.sr4.set(e.rate, f4, RRF_Q); e.sr5.set(e.rate, f5, RRF_Q)
+
+    let shz = std.f32.min(RRF_SPLIT_HZ, max_f * 0.5)
+    e.nx_l.set_lp(e.rate, shz); e.nx_r.set_lp(e.rate, shz); e.ax_m.set_lp(e.rate, shz)
+    let tilt = peq_san_f32(s.tilt_db, 0.0, -12.0, 12.0)
+    for b in 0..6 {
+        let fc = std.f32.min(RRF_BAND_HZ[b], max_f)
+        // Uniform [-1,1] noise mean-abs through 2nd-order SVF BP (peak gain Q) and 1-pole split.
+        let nbw = 0.46 * std.f32.sqrt(std.f32.min(3.1415927 * fc * RRF_Q / sr, 1.0))
+        let r = fc / std.f32.max(shz, 1.0)
+        let sp_g = if b < 3 { 1.0 / std.f32.sqrt(1.0 + r * r) } else { r / std.f32.sqrt(1.0 + r * r) }
+        e.inv_nbw[b] = 0.82 / std.f32.max(nbw * sp_g, 1.0e-3)
+        e.tilt_g[b] = db_to_lin(tilt * 0.5 * RRF_TILT_POS[b])
+    }
+
+    e.env_a = e.rate.smooth_alpha(4.0, 1)
+    e.env_r = e.rate.smooth_alpha(14.0, 1)
+    e.be_a = e.rate.smooth_alpha(18.0, 1)
+    let fms = peq_san_f32(s.fade_ms, 25.0, 3.0, 150.0)
+    e.fade_a = e.rate.smooth_alpha(fms, 1)
+    e.fade_r = e.rate.smooth_alpha(std.f32.max(fms * 0.45, 2.0), 1)
+    e.learn_dn = e.rate.smooth_alpha(180.0, QUANTUM)
+    e.learn_up = e.rate.smooth_alpha(180.0, QUANTUM)
+
+    e.gap_lin = db_to_lin(peq_san_f32(s.gap_db, -62.0, -84.0, -36.0))
+    let lhi = db_to_lin(peq_san_f32(s.learn_max_db, -30.0, -54.0, -12.0))
+    e.learn_hi = std.f32.max(lhi, e.gap_lin * 1.25)
+    e.floor_lin = db_to_lin(peq_san_f32(s.floor_db, -52.0, -80.0, -24.0))
+    e.lvl_lin = db_to_lin(peq_san_f32(s.level_db, 0.0, -18.0, 12.0))
+
+    let w = peq_san_f32(s.width, 0.65, 0.0, 1.0)
+    e.mono_w = std.f32.sqrt(1.0 - w)
+    e.side_w = std.f32.sqrt(w)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rrf_update_profile(mut e: RtRoomToneFill) {
+    let steady = e.in_env >= e.prev_env * 0.94
+    e.prev_env = e.in_env
+    let in_win = e.in_env > e.gap_lin * 1.25 && e.in_env < e.learn_hi && steady
+    if in_win && !e.spec.freeze {
+        if !e.primed {
+            e.prime_q += 1
+            if e.prime_q >= 4 {
+                for b in 0..6 { e.b_floor[b] = e.b_env[b] }
+                e.primed = true
+            }
+        } else {
+            let ldn = e.learn_dn; let lup = e.learn_up
+            for b in 0..6 {
+                let tgt = e.b_env[b]
+                let c = if tgt < e.b_floor[b] { ldn } else { lup }
+                e.b_floor[b] = e.b_floor[b] + c * (tgt - e.b_floor[b])
+            }
+        }
+    }
+    if e.spec.manual_floor {
+        let sum_sq: f32 = 0.0
+        for b in 0..6 { let v = if e.primed { e.b_floor[b] } else { RRF_DEF_SHAPE[b] }; sum_sq += v * v }
+        let norm = std.f32.sqrt(sum_sq + 1.0e-18)
+        let sc = e.floor_lin / std.f32.max(norm, 1.0e-9)
+        for b in 0..6 { let v = if e.primed { e.b_floor[b] } else { RRF_DEF_SHAPE[b] }; e.b_gain[b] = v * sc * e.inv_nbw[b] * e.tilt_g[b] }
+    } else if e.primed {
+        let inv_q = 1.0 / RRF_Q
+        for b in 0..6 { e.b_gain[b] = e.b_floor[b] * inv_q * e.inv_nbw[b] * e.tilt_g[b] }
+    } else {
+        for b in 0..6 { e.b_gain[b] = 0.0 }
+    }
+}
+
+/// Creates a new [[RtRoomToneFill]]; call `prepare` before `process`.
+pub fn RtRoomToneFill.new(spec: RtRoomToneFillSpec) -> RtRoomToneFill {
+    let e = RtRoomToneFill {
+        spec, rate: SampleRate.studio(),
+        a0: RateSvf.new(), a1: RateSvf.new(), a2: RateSvf.new(),
+        a3: RateSvf.new(), a4: RateSvf.new(), a5: RateSvf.new(),
+        sl0: RateSvf.new(), sl1: RateSvf.new(), sl2: RateSvf.new(),
+        sl3: RateSvf.new(), sl4: RateSvf.new(), sl5: RateSvf.new(),
+        sr0: RateSvf.new(), sr1: RateSvf.new(), sr2: RateSvf.new(),
+        sr3: RateSvf.new(), sr4: RateSvf.new(), sr5: RateSvf.new(),
+        nx_l: RatePole.new(), nx_r: RatePole.new(), ax_m: RatePole.new(),
+        b_env: [0.0; 6], b_floor: [0.0; 6], b_gain: [0.0; 6],
+        inv_nbw: [1.0; 6], tilt_g: [1.0; 6],
+        in_env: 0.0, prev_env: 0.0, fill_g: 0.0,
+        env_a: 0.005, env_r: 0.001, be_a: 0.001,
+        fade_a: 0.0008, fade_r: 0.0018, learn_dn: 0.02, learn_up: 0.007,
+        gap_lin: 0.0008, learn_hi: 0.03, floor_lin: 0.0025, lvl_lin: 1.0,
+        mono_w: 0.59, side_w: 0.81,
+        rng_c: 1u64, rng_l: 2u64, rng_r: 3u64,
+        primed: false, prime_q: 0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    rrf_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[RtRoomToneFill]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn RtRoomToneFill.set_spec(mut e: RtRoomToneFill, spec: RtRoomToneFillSpec) {
+    e.spec = spec; rrf_recalc(mut e)
+}
+
+/// Returns the current [[RtRoomToneFillSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtRoomToneFill.spec(e: RtRoomToneFill) -> RtRoomToneFillSpec { e.spec }
+
+impl Module for RtRoomToneFill {
+    fn prepare(mut e: RtRoomToneFill, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; rrf_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: RtRoomToneFill, seed: u64) {
+        e.a0.reset(); e.a1.reset(); e.a2.reset(); e.a3.reset(); e.a4.reset(); e.a5.reset()
+        e.sl0.reset(); e.sl1.reset(); e.sl2.reset(); e.sl3.reset(); e.sl4.reset(); e.sl5.reset()
+        e.sr0.reset(); e.sr1.reset(); e.sr2.reset(); e.sr3.reset(); e.sr4.reset(); e.sr5.reset()
+        e.nx_l.reset(); e.nx_r.reset(); e.ax_m.reset()
+        for b in 0..6 { e.b_env[b] = 0.0; e.b_floor[b] = 0.0; e.b_gain[b] = 0.0 }
+        e.in_env = 0.0; e.prev_env = 0.0; e.fill_g = 0.0; e.primed = false; e.prime_q = 0
+        let st = seed ^ 0xA5A5F00DC0FFEE11u64
+        e.rng_c = splitmix64_next(mut st)
+        e.rng_l = splitmix64_next(mut st)
+        e.rng_r = splitmix64_next(mut st)
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: RtRoomToneFill, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "gap_db", label: "Gap Thresh", lo: -84.0, hi: -36.0, nominal: s.gap_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "learn_max_db", label: "Learn Max", lo: -54.0, hi: -12.0, nominal: s.learn_max_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "floor_db", label: "Manual Floor", lo: -80.0, hi: -24.0, nominal: s.floor_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "level_db", label: "Fill Trim", lo: -18.0, hi: 12.0, nominal: s.level_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "fade_ms", label: "Fade", lo: 3.0, hi: 150.0, nominal: s.fade_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -12.0, hi: 12.0, nominal: s.tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 1.0, nominal: s.width, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "freeze", label: "Freeze", lo: 0.0, hi: 1.0, nominal: if s.freeze { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "manual_floor", label: "Manual Mode", lo: 0.0, hi: 1.0, nominal: if s.manual_floor { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: RtRoomToneFill, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.gap_db = v[0]; s.learn_max_db = v[1]; s.floor_db = v[2]; s.level_db = v[3]
+        s.fade_ms = v[4]; s.tilt_db = v[5]; s.width = v[6]; s.mix = v[7]
+        s.freeze = v[8] >= 0.5; s.manual_floor = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtRoomToneFill {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtRoomToneFill, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.a0.flush(); e.a1.flush(); e.a2.flush(); e.a3.flush(); e.a4.flush(); e.a5.flush()
+            e.sl0.flush(); e.sl1.flush(); e.sl2.flush(); e.sl3.flush(); e.sl4.flush(); e.sl5.flush()
+            e.sr0.flush(); e.sr1.flush(); e.sr2.flush(); e.sr3.flush(); e.sr4.flush(); e.sr5.flush()
+            e.nx_l.flush(); e.nx_r.flush(); e.ax_m.flush()
+            if e.in_env < RRF_EPS { e.in_env = 0.0 }
+            if e.fill_g < RRF_EPS { e.fill_g = 0.0 }
+            for b in 0..6 { if e.b_env[b] < RRF_EPS { e.b_env[b] = 0.0 } }
+            rrf_update_profile(mut e)
+        }
+        let bypass = e.spec.bypass
+        let can_fill = e.primed || e.spec.manual_floor
+        let ea = e.env_a; let er = e.env_r; let bea = e.be_a
+        let fa = e.fade_a; let fr = e.fade_r
+        let glin = e.gap_lin; let inv_span = 1.0 / std.f32.max(glin * 3.0, 1.0e-6)
+        let lvl = e.lvl_lin; let mw = e.mono_w; let sw = e.side_w
+        let g0 = e.b_gain[0]; let g1 = e.b_gain[1]; let g2 = e.b_gain[2]
+        let g3 = e.b_gain[3]; let g4 = e.b_gain[4]; let g5 = e.b_gain[5]
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -RRF_IN_CLAMP, RRF_IN_CLAMP)
+            let ir = clamp_f32(xr, -RRF_IN_CLAMP, RRF_IN_CLAMP)
+            let mono = 0.5 * (il + ir)
+            let det = 0.5 * (il.abs() + ir.abs())
+            e.in_env = e.in_env + (if det > e.in_env { ea } else { er }) * (det - e.in_env)
+
+            let m_lo = e.ax_m.step_lp(mono); let m_hi = mono - m_lo
+            let v0 = e.a0.step_bp(m_lo).abs(); let v1 = e.a1.step_bp(m_lo).abs()
+            let v2 = e.a2.step_bp(m_lo).abs(); let v3 = e.a3.step_bp(m_hi).abs()
+            let v4 = e.a4.step_bp(m_hi).abs(); let v5 = e.a5.step_bp(m_hi).abs()
+            e.b_env[0] = e.b_env[0] + bea * (v0 - e.b_env[0])
+            e.b_env[1] = e.b_env[1] + bea * (v1 - e.b_env[1])
+            e.b_env[2] = e.b_env[2] + bea * (v2 - e.b_env[2])
+            e.b_env[3] = e.b_env[3] + bea * (v3 - e.b_env[3])
+            e.b_env[4] = e.b_env[4] + bea * (v4 - e.b_env[4])
+            e.b_env[5] = e.b_env[5] + bea * (v5 - e.b_env[5])
+
+            let ftgt = if !can_fill { 0.0 } else if e.in_env <= glin { 1.0 } else { clamp_f32(1.0 - (e.in_env - glin) * inv_span, 0.0, 1.0) }
+            e.fill_g = e.fill_g + (if ftgt > e.fill_g { fa } else { fr }) * (ftgt - e.fill_g)
+
+            let (tl, tr) = if can_fill && e.fill_g > 1.0e-7 {
+                let nc = rng_bipolar(mut e.rng_c)
+                let nl = mw * nc + sw * rng_bipolar(mut e.rng_l)
+                let nr = mw * nc + sw * rng_bipolar(mut e.rng_r)
+                let nll = e.nx_l.step_lp(nl); let nlh = nl - nll
+                let nrl = e.nx_r.step_lp(nr); let nrh = nr - nrl
+                let s_l = g0 * e.sl0.step_bp(nll) - g1 * e.sl1.step_bp(nll) + g2 * e.sl2.step_bp(nll) +
+                    g3 * e.sl3.step_bp(nlh) - g4 * e.sl4.step_bp(nlh) + g5 * e.sl5.step_bp(nlh)
+                let s_r = g0 * e.sr0.step_bp(nrl) - g1 * e.sr1.step_bp(nrl) + g2 * e.sr2.step_bp(nrl) +
+                    g3 * e.sr3.step_bp(nrh) - g4 * e.sr4.step_bp(nrh) + g5 * e.sr5.step_bp(nrh)
+                let fg = e.fill_g * lvl
+                (s_l * fg, s_r * fg)
+            } else {
+                (0.0f32, 0.0f32)
+            }
+
+            let wl = il + tl; let wr = ir + tr
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: RtRoomToneFill) -> u32 { 0u32 }
+    fn tail_s(_e: RtRoomToneFill) -> f32 { 0.05 }
+}
