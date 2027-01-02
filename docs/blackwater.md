@@ -48,7 +48,14 @@ A fourfold increase in area and a 12-semitone pitch lift keep the reference
 frequency fixed while the upper partials move. The dimensions here and in
 FAULT describe perceived scale.
 
+Use `BlackwaterSpec.clone_spec()` to edit a copy of the controls. `tail_s()`
+reserves at least 46 seconds and extends the estimate for long plate or horn
+decays and their reflections.
+
 ### FAULT and SHEAR
+
+Use `sounds.Fault` for the instrument and `sounds.verify.Fault` for a
+Pareto comparison failure when both packages are in scope.
 
 Each FAULT strike starts two sets of modes in opposition. One dies away
 faster, so the lower resonances can swell after the mallet has gone. Use
