@@ -55,6 +55,12 @@ All notable changes to `blood-sound` are documented in this file.
   release velocity above 0.75 stops the drum with the hand. Loud strokes on the lowest drum, 16 to 26 dB too
   dull above 300 Hz because its table ends at half strength, borrow from the next drum up. The world charts
   roll this way too. All other instruments and kits render as before.
+- **Timpani, tidied up after their review (#240):** after `reset()` a `timpani` plays the same bytes again, also
+  after a hand-stop, and its high partials stop at the recipe's own speed from the first roll on
+  (`ArmSkin.rel_hf`). Opening it at 44.1, 48, 88.2 or 96 kHz no longer measures its takes, which was most of
+  the load time of `Blood Mallets`. `MalletEngineSpec.spot_db` is held to 0 to 18 dB, `push_timpani_roll` drops
+  a roll that starts before 0, an eleventh ringing drum no longer cuts one off, and a roll takes voices from
+  its own drum before it takes them from others. A plain roll on one drum is unchanged.
 - **Concert cymbals in the `orchestral` kit:** `Crash` is now a pair of clash cymbals, `Ride` a
   large suspended cymbal struck with a stick, and `Splash` the same cymbal with soft mallets, fitted
   from CC0 recordings. They ring on two persistent `CyPlate`s instead of one voice per hit, so a
