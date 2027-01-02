@@ -3,8 +3,8 @@
 ## Foley
 
 The three 48 kHz keyboard, tactile and whoosh `FoleyModel` engines below render an `SfxTimeline`,
-alongside 25 rate-aware procedural SFX and foley engines (212 wired presets, plus 18 tactile and
-10 whoosh). See [sfx-pack.md](sfx-pack.md) for the 240-preset `sfx_catalog` across 27 categories and
+alongside 34 rate-aware procedural SFX and foley engines (264 wired presets, plus 18 tactile and
+10 whoosh). See [sfx-pack.md](sfx-pack.md) for the 292-preset `sfx_catalog` across 36 categories and
 `./scripts/sounds sfx`.
 
 | Engine | Makes | How to schedule it |
@@ -94,8 +94,10 @@ clicks, plosives, sibilance, wind rumble and stereo skew and print a recommended
 without writing audio, or `--auto` to apply the diagnosis directly. Optional repair flags (all off
 by default so existing runs stay bit-identical) are `--declip`, `--decrackle`, `--dewind`,
 `--derustle`, `--debuzz`, `--dewhine`, `--mouth-declick`, `--spectral-deess`, `--azimuth`,
-`--phase-rotate`, `--deharsh` and `--rider`. Combining `--removed <dir>` with `--mouth-declick`
-also writes `mouth_clicks.wav`.
+`--phase-rotate`, `--deharsh`, `--rider`, `--debleed`, `--bleed-key <wav>`, `--desqueak`,
+`--dewow`, `--match-eq <profile|ref.wav>`, `--tonal-db <n>`, `--noise-db <n>` and `--air-db <n>`.
+Combining `--removed <dir>` with `--mouth-declick` or `--desqueak` also writes `mouth_clicks.wav`
+or `squeaks.wav`.
 
 | Preset | Use for |
 | --- | --- |
@@ -110,6 +112,8 @@ also writes `mouth_clicks.wav`.
 | `close_mic_dry` | Intimate dry narration with phase and rumble trim, mouth de-click, plosive control and tail-safe de-ess |
 | `podcast_broadcast` | Even spoken voice with mouth de-click, gentle denoise, tail-safe de-ess, compression and level riding |
 | `field_rescue` | Outdoor and lavalier rescue with wind, rustle, buzz, whine, noise and gentle reverb cleanup |
+| `archival_tape` | Old tape and transfer cleanup with azimuth, de-wow, de-crackle and gentle noise control |
+| `live_stage_mic` | Noisy live stage vocal cleanup with de-bleed, rumble trim, de-ess and level control |
 | `deep_natural` | Heavy mouth-click and trailing-sibilance repair (`VoiceRepairPreset.DeepNatural`; `--removed` writes `clicks.wav`, `ess.wav` and a silent `breaths.wav`) |
 
 Input must be between 0.25 and 900 seconds, at 16 to 192 kHz, and louder than about -60 LUFS. Shorter,
@@ -124,8 +128,10 @@ Mono loudness is measured as two equal channels, which reads 3.01 LU higher than
 ./scripts/sounds voice-mod in.wav target/tuned.wav --preset tune_natural --key 2 --scale minor
 ```
 
-Presets are `tune_natural`, `tune_firm`, `deeper`, `brighter`, `octave_down`, `harmony_third`,
-`double`, `vocoder`, `whisper` and `phone`, plus the studio vocal FX presets `megaphone`,
+The 16 `ModPreset`s (list them with `voice-mod --list [--json]`) are `tune_natural`, `tune_firm`,
+`deeper`, `brighter`, `octave_down`, `harmony_third`, `double`, `vocoder`, `whisper`, `phone`,
+`choir_stack`, `formant_dark`, `formant_bright`, `cassette_demo`, `octave_shimmer` and
+`intimate_air`, plus the studio vocal FX presets `megaphone`,
 `walkie_talkie`, `am_radio`, `intercom`, `air_exciter`, `talkbox`, `vocoder32`, `doubler`,
 `harmony_dark_trio`, `harmony_octave`, `harmony_gospel`, `harmony_fifth` and `pitch_correct`. For
 `deeper`, `brighter` and `octave_down`, `--strength` scales both pitch and formant shifts (`0`
