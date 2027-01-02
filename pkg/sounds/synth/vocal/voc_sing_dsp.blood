@@ -1,0 +1,691 @@
+/// Singing-specific DSP helpers and internal per-chair synthesis seam (`LypPartTrack`,
+/// `LypChairSpec`, `lyp_render_chair`) for [[sing_text]] and downstream polyphonic lyric choir
+/// rendering: 63-tap Kaiser `24k -> 48k` upsampler (`< -69 dB` above `12.6 kHz`), `air_lp` and
+/// `10.0..11.8 kHz` cosine anti-imaging taper, subtle `12..18 kHz` parametric HF air/sibilance
+/// extension, speaker-unified low-order (`m = 1..8`) CV and
+/// sonorant transfer with formant-warped per-frame vowel blending, singing C/V ratio with `s+stop`
+/// burst trim, and interpolated `VocSingerMeta.inhale_env` / `VocBank.Throat` breaths
+/// (`priv` prefix `lyp_` / `LYP_` / `Lyp*`).
+namespace sounds
+
+priv const LYP_DB_TO_LN: f32 = 0.11512925465
+priv const LYP_TAPER_LO_HZ: f32 = 10000.0
+priv const LYP_TAPER_HI_HZ: f32 = 11800.0
+priv const LYP_TAPER_FLOOR_DB: f32 = -36.0
+priv const LYP_SPK_ORD: u64 = 9u64 // m = 1..8 low-order speaker-transfer curve
+priv const LYP_DENORM: f32 = 1.0e-18
+
+/// Symmetric 63-tap Kaiser-windowed (`beta = 6.8`, `fc = 10.8 kHz` at `48 kHz`) 2x upsampler
+/// even-index positive-side taps `[h[0], h[2], ..., h[30]]` (scaled by 2 for zero-stuffing).
+/// Passband `-0.1 dB @ 9.5 kHz`, `-32.5 dB @ 12.0 kHz`, worst-case `-69.9 dB` across `12.6..24 kHz`.
+priv const LYP_K63_EVEN: [f32; 16] = [
+    0.900063908, 0.097092051, -0.088773993, 0.076243857,
+    -0.061209014, 0.045552605, -0.030984545, 0.018765770,
+    -0.009561566, 0.003440999, 0.000000000, -0.001442707,
+    0.001637861, -0.001238645, 0.000705145, -0.000284688,
+]
+
+/// Symmetric 63-tap Kaiser-windowed 2x upsampler odd-index positive-side taps `[h[1], h[3], ..., h[31]]`.
+priv const LYP_K63_ODD: [f32; 16] = [
+    0.626775464, -0.183601456, 0.082937094, -0.035117351,
+    0.008448830, 0.006025065, -0.012496240, 0.013769497,
+    -0.012034888, 0.008991788, -0.005831304, 0.003241469,
+    -0.001478691, 0.000493460, -0.000074893, -0.000022926,
+]
+
+/// Once-per-part aligned parametric track (post-MLPG and singing-safe GV, pre-`VocBank` blending)
+/// shared across one or more [[lyp_render_chair]] calls.
+priv struct LypPartTrack {
+    plan: LyrPlan = LyrPlan {}, f_start: Vec<u64> = [], f_end: Vec<u64> = [], f_sil: Vec<bool> = [],
+    vuv: Vec<bool> = [], is_son: Vec<bool> = [], mgc: Vec<f32> = [], bap: Vec<f32> = [],
+    ctxs: Vec<Sp7Context> = [], vsegs: Vec<VtlSeg> = [],
+    base_alpha: f32 = 0.455, gv_mean_c0: f32 = 0.0, nf: u64 = 0u64, ord: u64 = 40u64,
+    female: bool = false, is_whisper: bool = false,
+}
+
+/// Per-chair vocal identity and expressive variation passed to [[lyp_render_chair]].
+priv struct LypChairSpec {
+    pick: LyrSingerPick = LyrSingerPick {}, singer_b: u8 = 0u8, singer_mix: f32 = 0.0,
+    tscale: f32 = 1.0, tense: f32 = 0.70, vmix: f32 = 1.0, nas: f32 = 0.0,
+    spec_vib: f32 = 0.0, wob: f32 = 0.02, sub: f32 = 0.0, f0_cents: f32 = 0.0,
+    vib_mul: f32 = 1.0, cons_db: f32 = 0.0, sf_db_off: f32 = 0.0, breath_gain: f32 = 1.0,
+    cache_mp: bool = false, normalize: bool = true, seed: u64 = 42u64,
+}
+
+priv struct LypVocScratch {
+    sc: VchMorphScratch = VchMorphScratch {}, vf: VchFrame = VchFrame {},
+    sp_ln: Vec<f32> = [], voc_ln: Vec<f32> = [], bld_ln: Vec<f32> = [],
+}
+
+@derive(Copy)
+priv struct LypVocReq {
+    pick: LyrSingerPick = LyrSingerPick {}, singer_b: u8 = 0u8, singer_mix: f32 = 0.0,
+    midi: f32 = 60.0, midi_hi: f32 = 80.0, vel: f32 = 0.82, tense: f32 = 0.70,
+    vtl_ratio: f32 = 1.0, alpha_eff: f32 = 0.455, w_lo: f32 = 0.50, w_hi: f32 = 0.68,
+    sf_db: f32 = 0.8, air_lp_hz: f32 = 7600.0, f1_cap_hz: f32 = 1040.0,
+}
+
+@derive(Copy)
+priv struct LypBlendStats { rd_mean: f32 = 1.05, air_vow_db: f32 = -52.0, has_bank: bool = false }
+
+/// Smooth 1-pole-like `air_lp` rolloff plus `10.0..11.8 kHz` cosine anti-imaging taper in dB.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lyp_hf_taper_db(hz: f32, air_lp_hz: f32) -> f32 {
+    let lp_db: f32 = if air_lp_hz > 2000.0 && hz > air_lp_hz {
+        let r = hz / air_lp_hz
+        // Gentle 12 dB/oct Butterworth-style rolloff above air_lp_hz.
+        -10.0 * std.f32.log10(1.0 + (r * r - 1.0) * (r * r - 1.0) * 0.85)
+    } else { 0.0 }
+    let t_lo = if air_lp_hz > 2000.0 { LYP_TAPER_LO_HZ } else { 10200.0 }
+    let tap_db: f32 = if hz <= t_lo {
+        0.0
+    } else if hz >= LYP_TAPER_HI_HZ {
+        LYP_TAPER_FLOOR_DB
+    } else {
+        let u = (hz - t_lo) / (LYP_TAPER_HI_HZ - t_lo)
+        LYP_TAPER_FLOOR_DB * 0.5 * (1.0 - std.f32.cos(std.f32.PI * u))
+    }
+    lp_db + tap_db
+}
+
+/// Applies the `10.0..11.8 kHz` cosine anti-imaging taper (plus gentle `air_lp_hz` on voiced
+/// frames) directly in MGC space so no `10..12 kHz` energy can alias across the 12 kHz Nyquist.
+priv fn lyp_apply_mgc_taper(
+    mut mgc: Vec<f32>, vuv: [bool], nf: u64, ord: u64, alpha_eff: f32, air_lp_hz: f32,
+) {
+    let df = WORLD_SR.to_f32() / WORLD_FFT_N.to_f32()
+    let ln_v: Vec<f32> = Vec.filled(WORLD_BINS, 0.0)
+    let ln_u: Vec<f32> = Vec.filled(WORLD_BINS, 0.0)
+    for k in 0..WORLD_BINS {
+        let hz = k.to_f32() * df
+        ln_v[k] = lyp_hf_taper_db(hz, air_lp_hz) * LYP_DB_TO_LN
+        ln_u[k] = lyp_hf_taper_db(hz, 0.0) * LYP_DB_TO_LN
+    }
+    let dv: [f32; 40] = [0.0; 40]; let du: [f32; 40] = [0.0; 40]
+    world_log_amp_to_mgc(ln_v.view_of(), alpha_eff, ord, mut dv)
+    world_log_amp_to_mgc(ln_u.view_of(), alpha_eff, ord, mut du)
+    for fi in 0..nf {
+        let o = fi * ord
+        if mgc[o] <= LYR_SIL_C0 + 0.5 { continue }
+        if vuv[fi] {
+            for m in 0..ord { mgc[o + m] += dv[m] }
+        } else {
+            for m in 0..ord { mgc[o + m] += du[m] }
+        }
+    }
+}
+
+/// Resamples 24 kHz mono `src` to `out_sr` into `dst`. Uses the 63-tap Kaiser FIR (`-69.9 dB`
+/// above `12.6 kHz`) at 48 kHz and a 32-tap Blackman-windowed sinc (`cutoff = 0.88`) at other rates.
+@budget(max_heap_allocs: 0)
+priv fn lyp_resample_24k(src: [f32], out_sr: u32, mut dst: Vec<f32>) {
+    let sn = src.len(); let dn = dst.len()
+    if dn == 0u64 { return }
+    if sn == 0u64 { for i in 0..dn { dst[i] = 0.0 }; return }
+    if out_sr == WORLD_SR {
+        let m = std.num.min(sn, dn)
+        for i in 0..m { dst[i] = src[i] }
+        for i in m..dn { dst[i] = 0.0 }
+        return
+    }
+    let sn_i = sn.to_i64()
+    if out_sr == 48000u32 {
+        for i in 0..dn {
+            let c = (i >> 1).to_i64()
+            if (i & 1u64) == 0u64 {
+                let s0: f32 = if c < sn_i { src[c.to_u64()] } else { 0.0 }
+                let acc = LYP_K63_EVEN[0] * s0
+                for t in 1..16u64 {
+                    let ti = t.to_i64()
+                    let il = c - ti; let ir = c + ti
+                    let sl: f32 = if il >= 0 && il < sn_i { src[il.to_u64()] } else { 0.0 }
+                    let sr_v: f32 = if ir >= 0 && ir < sn_i { src[ir.to_u64()] } else { 0.0 }
+                    acc += LYP_K63_EVEN[t] * (sl + sr_v)
+                }
+                dst[i] = acc
+            } else {
+                let acc: f32 = 0.0
+                for t in 0..16u64 {
+                    let ti = t.to_i64()
+                    let il = c - ti; let ir = c + 1 + ti
+                    let sl: f32 = if il >= 0 && il < sn_i { src[il.to_u64()] } else { 0.0 }
+                    let sr_v: f32 = if ir >= 0 && ir < sn_i { src[ir.to_u64()] } else { 0.0 }
+                    acc += LYP_K63_ODD[t] * (sl + sr_v)
+                }
+                dst[i] = acc
+            }
+        }
+        return
+    }
+    let ratio = WORLD_SR.to_f64() / out_sr.to_f64()
+    let cutoff = if ratio > 1.0 { 0.88 / ratio } else { 0.88 }
+    let half_taps: i64 = 16
+    for i in 0..dn {
+        let pos = i.to_f64() * ratio
+        let base = std.f64.floor(pos).to_i64()
+        let acc: f64 = 0.0; let wsum: f64 = 0.0
+        for k in 0..32u64 {
+            let idx = base - half_taps + 1 + k.to_i64()
+            let dx = pos - idx.to_f64()
+            if dx.abs() < 16.0 {
+                let u = dx * cutoff
+                let sinc = if u.abs() < 1.0e-7 { 1.0 } else { let pu = std.f64.PI * u; std.f64.sin(pu) / pu }
+                let wp = std.f64.PI * (dx + 16.0) / 32.0
+                let win = 0.42 - 0.5 * std.f64.cos(2.0 * wp) + 0.08 * std.f64.cos(4.0 * wp)
+                let w = sinc * win * cutoff
+                wsum += w
+                if idx >= 0 && idx < sn_i { acc += src[idx.to_u64()].to_f64() * w }
+            }
+        }
+        dst[i] = if wsum.abs() > 1.0e-9 { (acc / wsum).to_f32() } else { 0.0 }
+    }
+}
+
+/// Finds the strongest local peak frequency (Hz) of `ln_spec` in `[lo_hz, hi_hz]`.
+@budget(max_heap_allocs: 0)
+priv fn lyp_find_peak_hz(ln_spec: [f32], lo_hz: f64, hi_hz: f64, df: f64, fallback: f64) -> f64 {
+    let k0 = std.num.max(2u64, (lo_hz / df).to_u64())
+    let k1 = std.num.min(WORLD_BINS - 2u64, (hi_hz / df).to_u64())
+    if k1 <= k0 + 1u64 { return fallback }
+    let best_k = 0u64; let best_v: f32 = -1.0e9
+    for k in k0..=k1 {
+        let v = ln_spec[k]
+        if v >= ln_spec[k - 1u64] && v >= ln_spec[k + 1u64] && v > best_v { best_v = v; best_k = k }
+    }
+    if best_k == 0u64 { fallback } else { best_k.to_f64() * df }
+}
+
+/// Piecewise-linear 2-anchor frequency warp mapping `(t1, t2)` to `(s1, s2)` within `[0, piv]`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lyp_warp2(hz: f64, t1: f64, t2: f64, s1: f64, s2: f64, piv: f64) -> f64 {
+    if hz >= piv || t1 <= 40.0 || t2 <= t1 + 60.0 || piv <= t2 + 60.0 { return hz }
+    if hz <= t1 { return hz * (s1 / t1) }
+    if hz <= t2 { return s1 + (hz - t1) * (s2 - s1) / (t2 - t1) }
+    s2 + (hz - t2) * (piv - s2) / (piv - t2)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn lyp_sample_ln(arr: [f32], hz: f64, inv_df: f64) -> f32 {
+    let pos = clamp_f64(hz * inv_df, 0.0, (WORLD_BINS - 1u64).to_f64())
+    let i0 = std.num.min(WORLD_BINS - 2u64, pos.to_u64())
+    let t = (pos - i0.to_f64()).to_f32()
+    arr[i0] + (arr[i0 + 1u64] - arr[i0]) * t
+}
+
+/// Evaluates a formant-warped blended `VocBank` target MGC `t_mgc`, raw `VocBank` delta `d_raw`
+/// (for low-order speaker transfer), `v_bap`, and `12..18 kHz` relative air level in dB.
+@budget(max_heap_allocs: 0)
+priv fn lyp_eval_voc_target(
+    bank: VchBank, rq: LypVocReq, vm: LyrVowelMap, ref_mgc: [f32],
+    mut ws: LypVocScratch, mut t_mgc: [f32; 40], mut d_raw: [f32; 40], mut v_bap: [f32; 5],
+) -> f32 {
+    let eff = clamp_f32(0.30 + 0.58 * rq.vel + 0.22 * (rq.tense - 0.68), 0.14, 0.94)
+    let br = clamp_f32((0.66 - rq.tense) * 0.80 + (0.80 - rq.vel) * 0.12, 0.0, 0.55)
+    let q = VchMorphQuery {
+        singer_a: rq.pick.singer_idx, singer_b: rq.singer_b, singer_mix: rq.singer_mix,
+        midi: rq.midi, effort: eff, breathy: br,
+    }
+    vch_eval_vowel_id(bank, vm.v0, q, mut ws.sc.fc, mut ws.sc.env_tmp, mut ws.vf)
+    if vm.u > 0.005 && vm.v0 != vm.v1 {
+        vch_eval_vowel_id(bank, vm.v1, q, mut ws.sc.fc, mut ws.sc.env_tmp, mut ws.sc.fa)
+        vch_frame_warp_into(mut ws.vf, ws.sc.fa, vm.u, mut ws.sc.env_tmp)
+    }
+    world_mgc_to_log_amp(ref_mgc, 40u64, rq.alpha_eff, mut ws.sp_ln)
+    let vr = clamp_f32(rq.vtl_ratio, 0.72, 1.38).to_f64()
+    let f0_hz = midi_to_hz(rq.midi).to_f64()
+    let f1_nom = clamp_f32(ws.vf.anchors[0].hz / rq.vtl_ratio, 220.0, 1050.0).to_f64()
+    let f2_nom = clamp_f32(ws.vf.anchors[1].hz / rq.vtl_ratio, 650.0, 2850.0).to_f64()
+    // Guard R1:f0 against double-tracking fitted VocBank high-note rows: only nudge gently when
+    // singing above the singer's fitted range (or slightly above f1_nom), and respect f1_cap_hz
+    // so rounded back vowels like OW stay clearly below /a/.
+    let above_hi = clamp_f32((rq.midi - rq.midi_hi + 2.0) / 6.0, 0.0, 1.0).to_f64()
+    let f1_cap = rq.f1_cap_hz.to_f64()
+    let f1_raw = if f0_hz > 1.04 * f1_nom && above_hi > 0.01 {
+        std.num.min(f1_cap, std.num.max(f1_nom, 1.02 * f0_hz))
+    } else { f1_nom }
+    let f1_vc = f1_nom + 0.35 * above_hi * (f1_raw - f1_nom)
+    let f1_vc_cl = if f1_vc > f1_cap && f1_nom <= f1_cap + 120.0 { f1_cap } else { f1_vc }
+    let r1_on = (f1_vc_cl - f1_nom).abs() > 8.0
+    let f_piv: f64 = 2400.0
+    let df = WORLD_SR.to_f64() / WORLD_FFT_N.to_f64(); let inv_df = 1.0 / df
+    let tilt_db = (rq.vel - 0.78) * 1.8; let sf_hz = rq.pick.sf_hz.to_f64()
+    let e_sp: f64 = 0.0; let e_vc: f64 = 0.0
+    for k in 0..WORLD_BINS {
+        let hz = k.to_f64() * df
+        let hz_u = if r1_on && hz < f_piv {
+            if hz <= f1_vc_cl { hz * (f1_nom / f1_vc_cl) }
+            else { f1_nom + (hz - f1_vc_cl) * (f_piv - f1_nom) / (f_piv - f1_vc_cl) }
+        } else { hz }
+        let db = voc_env_sample_db(ws.vf.env_db, hz_u * vr)
+        let d_sf = (hz - sf_hz) / 440.0
+        let sf_add = rq.sf_db * std.f64.exp(-0.5 * d_sf * d_sf).to_f32()
+        let oct = if hz > 120.0 { std.f64.log2(hz / 1000.0).to_f32() } else { -3.0 }
+        let hf_db = if hz.to_f32() > rq.air_lp_hz && rq.air_lp_hz > 2000.0 { let rr = hz.to_f32() / rq.air_lp_hz; -10.0 * std.f32.log10(1.0 + (rr * rr - 1.0) * (rr * rr - 1.0) * 0.85) } else { 0.0 }
+        let ln_v = (db + sf_add + clamp_f32(tilt_db * oct * 0.40, -2.0, 2.0) + hf_db) * LYP_DB_TO_LN
+        ws.voc_ln[k] = ln_v
+        if hz >= 60.0 && hz <= 5500.0 {
+            e_sp += std.f64.exp(clamp_f32(2.0 * ws.sp_ln[k], -24.0, 12.0).to_f64())
+            e_vc += std.f64.exp(clamp_f32(2.0 * ln_v, -24.0, 12.0).to_f64())
+        }
+    }
+    let shift: f32 = if e_sp > 1.0e-18 && e_vc > 1.0e-18 { (0.5 * std.f64.ln(e_sp / e_vc)).to_f32() } else { 0.0 }
+    // Formant-warped F1/F2 alignment prevents split/double-peaked formants between SP7C and VocBank.
+    let sp_f1 = lyp_find_peak_hz(ws.sp_ln.view_of(), 220.0, 1020.0, df, f1_vc_cl)
+    let sp_f2 = lyp_find_peak_hz(ws.sp_ln.view_of(), std.num.max(sp_f1 + 260.0, 680.0), 2750.0, df, f2_nom)
+    let ok1 = std.f64.ln(f1_vc_cl / sp_f1).abs() < 0.34
+    let ok2 = std.f64.ln(f2_nom / sp_f2).abs() < 0.30 && f2_nom > f1_vc_cl + 220.0 && sp_f2 > sp_f1 + 220.0
+    let wf = rq.w_lo.to_f64()
+    let t1 = if ok1 { sp_f1 + (f1_vc_cl - sp_f1) * wf } else { f1_vc_cl }
+    let t2 = if ok2 { sp_f2 + (f2_nom - sp_f2) * wf } else { f2_nom }
+    let s1_sp = if ok1 { sp_f1 } else { t1 }; let s2_sp = if ok2 { sp_f2 } else { t2 }
+    let s1_vc = if ok1 { f1_vc_cl } else { t1 }; let s2_vc = if ok2 { f2_nom } else { t2 }
+    let wpiv: f64 = 3200.0
+    let do_warp = ok1 || ok2
+    for k in 0..WORLD_BINS {
+        let hz = k.to_f64() * df; let hzf = hz.to_f32()
+        let wk = rq.w_lo + (rq.w_hi - rq.w_lo) * lyr_smoothstep((hzf - 1850.0) / 1050.0)
+        let sp_v = if do_warp && hz < wpiv { lyp_sample_ln(ws.sp_ln.view_of(), lyp_warp2(hz, t1, t2, s1_sp, s2_sp, wpiv), inv_df) } else { ws.sp_ln[k] }
+        let vc_v = (if do_warp && hz < wpiv { lyp_sample_ln(ws.voc_ln.view_of(), lyp_warp2(hz, t1, t2, s1_vc, s2_vc, wpiv), inv_df) } else { ws.voc_ln[k] }) + shift
+        // Prevent VocBank from boosting > 7.5 kHz above the speech envelope; allow full attenuation.
+        let hi_cap: f32 = if hzf > 7500.0 { 0.35 } else { 2.4 }
+        let diff = clamp_f32(vc_v - sp_v, -2.8, hi_cap)
+        ws.bld_ln[k] = sp_v + wk * diff
+    }
+    world_log_amp_to_mgc(ws.bld_ln.view_of(), rq.alpha_eff, 40u64, mut t_mgc)
+    for k in 0..WORLD_BINS {
+        ws.bld_ln[k] = clamp_f32((ws.voc_ln[k] + shift) - ws.sp_ln[k], -2.0, 1.8)
+    }
+    world_log_amp_to_mgc(ws.bld_ln.view_of(), rq.alpha_eff, 40u64, mut d_raw)
+    for b in 0..5u64 { v_bap[b] = clamp_f32(voc_bap_sample(ws.vf.bap_sus, WORLD_BAP_HZ[b].to_f64()), 0.001, 0.90) }
+    // Estimate subtle 13..17 kHz relative air level (dB) from the fitted VocBank envelope.
+    let e_ref_db = if e_vc > 1.0e-18 { (10.0 * std.f64.log10(e_vc / 230.0)).to_f32() } else { -20.0 }
+    let a13 = voc_env_sample_db(ws.vf.env_db, 13500.0)
+    let a16 = voc_env_sample_db(ws.vf.env_db, 16000.0)
+    clamp_f32(0.5 * (a13 + a16) - e_ref_db, -62.0, -40.0)
+}
+
+/// Estimates mean `VocRow.rd_est` for `singer_id` near `med_midi` (used for LF max-phase).
+priv fn lyp_singer_rd(bank: VchBank, singer_id: u8, med_midi: f32) -> f32 {
+    let sum: f64 = 0.0; let ws: f64 = 0.0
+    for i in 0..bank.table.rows.len() {
+        let r = bank.table.rows[i]
+        if r.singer_id != singer_id || !(r.mode is .Mf) { continue }
+        let dm = (r.midi.to_f32() - med_midi).abs()
+        let w = (1.0 / (1.0 + 0.15 * dm)).to_f64()
+        sum += w * clamp_f32(r.rd_est, 0.35, 2.50).to_f64()
+        ws += w
+    }
+    if ws > 1.0e-4 { (sum / ws).to_f32() } else { 1.05 }
+}
+
+/// Speaker-unified vowel blending: (1) blends each vowel frame toward a formant-warped `VocBank`
+/// target (preserving CV/VC locus motion instead of adding a static `nuc_mid` delta), and
+/// (2) applies the phrase-mean low-order (`m = 1..8`) `VocBank - SP7C` transfer to voiced
+/// sonorants, voiced obstruents, and vowel CV/VC edges so consonants and vowels share one throat.
+priv fn lyp_blend_voc_unified(
+    bank: VchBank, lsegs: [LyrSeg], f_start: [u64], f_end: [u64],
+    chair: LypChairSpec, alpha_eff: f32, med_midi: f32, tune: LyrTune,
+    mut mgc: Vec<f32>, mut bap: Vec<f32>,
+) -> LypBlendStats {
+    if bank.n_singers == 0u64 { return LypBlendStats {} }
+    let si = std.num.min(chair.pick.singer_idx.to_u64(), bank.n_singers - 1u64)
+    let sb = std.num.min(chair.singer_b.to_u64(), bank.n_singers - 1u64)
+    let meta = bank.table.singers[si]
+    let rd_mean = lyp_singer_rd(bank, meta.singer_id, med_midi)
+    if tune.voc_lo_mix <= 0.005 && tune.voc_hi_mix <= 0.005 {
+        return LypBlendStats { rd_mean, air_vow_db: -54.0, has_bank: true }
+    }
+    let vtl_ratio = clamp_f32(chair.tscale / std.num.max(0.65f32, meta.vtl_scale), 0.75, 1.35)
+    let (cos_g, jac_g) = mlp_build_egrid(alpha_eff)
+    let ws = LypVocScratch {
+        sp_ln: Vec.filled(WORLD_BINS, 0.0), voc_ln: Vec.filled(WORLD_BINS, 0.0), bld_ln: Vec.filled(WORLD_BINS, 0.0),
+    }
+    let ref_m: [f32; 40] = [0.0; 40]; let t_nuc: [f32; 40] = [0.0; 40]; let t_off: [f32; 40] = [0.0; 40]
+    let d_raw: [f32; 40] = [0.0; 40]; let d_tmp: [f32; 40] = [0.0; 40]
+    let b_nuc: [f32; 5] = [0.05; 5]; let b_off: [f32; 5] = [0.05; 5]
+    let spk_acc: [f64; 9] = [0.0; 9]; let spk_w: f64 = 0.0
+    let air_acc: f64 = 0.0; let air_w: f64 = 0.0
+    let op_add: f32 = if chair.spec_vib >= 0.22 { 0.6 } else { 0.0 }
+    let nf = bap.len() / 5u64
+    let vow_env: Vec<f32> = Vec.filled(nf, 0.0)
+    let pick_cl = LyrSingerPick { bank: chair.pick.bank, singer_idx: si.to_u8(), sf_hz: chair.pick.sf_hz, vib_hz: chair.pick.vib_hz }
+
+    for i in 0..lsegs.len() {
+        let seg = lsegs[i]
+        if !seg.is_vowel { continue }
+        let a = f_start[i]; let e = f_end[i]
+        if e <= a + 3u64 { continue }
+        let ln = e - a; let ph = seg.ev.phoneme
+        let vm = lyr_vowel_map(ph, seg.ev.stress, false)
+        if vm.w <= 0.01 { continue }
+        let hi_b = lyr_smoothstep((seg.midi - 66.0) / 10.0) * tune.voc_hi_note_boost
+        // Keep rounded back OW slightly conservative on high notes so it never opens toward /a/.
+        let ow_sc: f32 = if ph is .OW && seg.midi >= 70.0 { 0.90 } else { 1.0 }
+        let lo_sc = 1.0 - tune.lo_taper * lyr_smoothstep((meta.midi_lo.to_f32() - seg.midi) / 6.0)
+        let w_lo = clamp_f32((tune.voc_lo_mix * vm.w + hi_b) * ow_sc * lo_sc, 0.0, 0.88)
+        let w_hi = clamp_f32((tune.voc_hi_mix * (0.55 + 0.45 * vm.w) + hi_b * 0.45) * (0.5 + 0.5 * lo_sc), 0.0, 0.92)
+        let sf_db = tune.sf_gain_db * clamp_f32((seg.vel - 0.50) * 2.0, 0.0, 1.1) + op_add + chair.sf_db_off
+        let f1_cap: f32 = if ph is .OW || ph is .UH || ph is .UW { 550.0 } else { 1040.0 }
+        let has_off = seg.is_diph && !seg.mel_next && ln >= 12u64
+        let off_f = if has_off { std.num.min(17u64, std.num.max(6u64, (ln * 36u64) / 100u64)) } else { 0u64 }
+        let g_start = e - off_f; let nuc_mid = a + (g_start - a) / 2u64
+        for m in 0..40u64 { ref_m[m] = mgc[nuc_mid * 40u64 + m] }
+        let rq = LypVocReq {
+            pick: pick_cl, singer_b: sb.to_u8(), singer_mix: chair.singer_mix,
+            midi: seg.midi, midi_hi: meta.midi_hi.to_f32(), vel: seg.vel, tense: chair.tense,
+            vtl_ratio, alpha_eff, w_lo, w_hi, sf_db, air_lp_hz: tune.air_lp_hz, f1_cap_hz: f1_cap,
+        }
+        let adb = lyp_eval_voc_target(bank, rq, vm, ref_m, mut ws, mut t_nuc, mut d_raw, mut b_nuc)
+        let vw = (ln.to_f32() * vm.w).to_f64()
+        for m in 1..LYP_SPK_ORD { spk_acc[m] += vw * d_raw[m].to_f64() }
+        spk_w += vw; air_acc += vw * adb.to_f64(); air_w += vw
+        if has_off {
+            let vmo = lyr_vowel_map(ph, seg.ev.stress, true)
+            let off_mid = std.num.min(e - 1u64, g_start + (off_f * 2u64) / 3u64)
+            let ref_o: [f32; 40] = [0.0; 40]
+            for m in 0..40u64 { ref_o[m] = mgc[off_mid * 40u64 + m] }
+            let rqo = LypVocReq {
+                pick: pick_cl, singer_b: sb.to_u8(), singer_mix: chair.singer_mix,
+                midi: seg.midi, midi_hi: meta.midi_hi.to_f32(), vel: seg.vel, tense: chair.tense,
+                vtl_ratio, alpha_eff,
+                w_lo: clamp_f32(tune.voc_lo_mix * vmo.w + hi_b * 0.55, 0.0, 0.84),
+                w_hi: clamp_f32(tune.voc_hi_mix * (0.55 + 0.45 * vmo.w) + hi_b * 0.35, 0.0, 0.90),
+                sf_db, air_lp_hz: tune.air_lp_hz, f1_cap_hz: if ph is .OW { 490.0 } else { 1040.0 },
+            }
+            let _ = lyp_eval_voc_target(bank, rqo, vmo, ref_o, mut ws, mut t_off, mut d_tmp, mut b_off)
+        }
+        let r_in = if seg.mel_cont { 0u64 } else { std.num.min(tune.voc_ramp_f, ln / 3u64) }
+        let r_out = if seg.mel_next { 0u64 } else { std.num.min(tune.voc_ramp_f, ln / 3u64) }
+        for fi in a..e {
+            let o = fi * 40u64
+            if mgc[o] <= LYR_SIL_C0 + 1.0 { continue }
+            let wi = if r_in > 0u64 && fi - a < r_in { lyr_smoothstep((fi - a).to_f32() / r_in.to_f32()) } else { 1.0 }
+            let wo = if r_out > 0u64 && e - 1u64 - fi < r_out { lyr_smoothstep((e - 1u64 - fi).to_f32() / r_out.to_f32()) } else { 1.0 }
+            let env = wi * wo
+            vow_env[fi] = env
+            if env <= 0.002 { continue }
+            let gu = if has_off && fi >= g_start { lyr_smoothstep((fi - g_start).to_f32() / std.num.max(1u64, off_f).to_f32()) } else { 0.0 }
+            let e_pre = mlp_frame_log_rms(mgc.view_of(), o, 40u64, cos_g, jac_g)
+            // Per-frame blend toward formant-warped target keeps CV/VC locus motion intact at edges
+            // without stamping a single static nuc_mid delta over changing consonant transitions.
+            let loc_keep = (1.0 - env * 0.72) * (1.0 - gu)
+            for m in 1..40u64 {
+                let tm = if gu > 0.0 { t_nuc[m] + (t_off[m] - t_nuc[m]) * gu } else { t_nuc[m] }
+                let locus = (mgc[o + m] - ref_m[m]) * loc_keep
+                mgc[o + m] = mgc[o + m] + env * ((tm + locus) - mgc[o + m])
+            }
+            let e_post = mlp_frame_log_rms(mgc.view_of(), o, 40u64, cos_g, jac_g)
+            mgc[o] = clamp_f32(mgc[o] + clamp_f32(e_pre - e_post, -1.4, 1.4), LYR_SIL_C0, 4.0)
+            if tune.voc_bap_mix > 0.005 {
+                let bw = env * tune.voc_bap_mix
+                for k in 0..5u64 {
+                    let tb = if gu > 0.0 { b_nuc[k] + (b_off[k] - b_nuc[k]) * gu } else { b_nuc[k] }
+                    let la = std.f32.ln(clamp_f32(bap[fi * 5u64 + k], 0.0005, 0.999))
+                    bap[fi * 5u64 + k] = clamp_f32(std.f32.exp(la + (std.f32.ln(tb) - la) * bw), 0.0005, 0.95)
+                }
+            }
+        }
+    }
+    // Apply phrase-constant low-order (m = 1..8) speaker-transfer to voiced sonorants & CV edges.
+    if spk_w > 1.0 && tune.son_xfer > 0.005 {
+        let spk_dx: [f32; 9] = [0.0; 9]
+        for m in 1..LYP_SPK_ORD { spk_dx[m] = clamp_f32((spk_acc[m] / spk_w).to_f32(), -0.45, 0.45) }
+        for i in 0..lsegs.len() {
+            let seg = lsegs[i]; let ph = seg.ev.phoneme
+            if !ph.is_voiced() { continue }
+            let base_w: f32 = if seg.is_vowel || dph_is_sonorant(ph) || seg.ev.is_flap() { tune.son_xfer } else { tune.son_xfer * 0.45 }
+            for fi in f_start[i]..f_end[i] {
+                let o = fi * 40u64
+                if mgc[o] <= LYR_SIL_C0 + 1.0 { continue }
+                let w = if seg.is_vowel { base_w * (1.0 - vow_env[fi]) } else { base_w }
+                if w <= 0.01 { continue }
+                let e_pre = mlp_frame_log_rms(mgc.view_of(), o, 40u64, cos_g, jac_g)
+                for m in 1..LYP_SPK_ORD { mgc[o + m] += w * spk_dx[m] }
+                let e_post = mlp_frame_log_rms(mgc.view_of(), o, 40u64, cos_g, jac_g)
+                mgc[o] = clamp_f32(mgc[o] + clamp_f32(e_pre - e_post, -1.0, 1.0), LYR_SIL_C0, 4.0)
+            }
+        }
+    }
+    let air_vow_db = if air_w > 1.0 { (air_acc / air_w).to_f32() } else { -52.0 }
+    LypBlendStats { rd_mean, air_vow_db, has_bank: true }
+}
+
+/// Adds subtle, deterministic `12.8..17.8 kHz` parametric HF air and sibilance extension at
+/// `rate >= 44.1 kHz`, driven by `VocBank`'s `12..18 kHz` vowel envelope and fricative class.
+@budget(max_heap_allocs: 0)
+priv fn lyp_add_hf_air(
+    mut mono: Vec<f32>, air_gain: [f32], rate: SampleRate, seed: u64,
+) {
+    let sr = rate.hz_f32()
+    let n = mono.len(); let nf = air_gain.len()
+    if sr < 44000.0 || n == 0u64 || nf == 0u64 { return }
+    let det_hp = RateBiquad.highpass(rate, 5200.0, 0.707)
+    let air_hp1 = RateBiquad.highpass(rate, 13000.0, 0.707)
+    let air_hp2 = RateBiquad.highpass(rate, 13000.0, 0.707)
+    let air_lp = RateBiquad.lowpass(rate, std.num.min(17800.0, 0.43 * sr), 0.707)
+    let atk = 1.0 - fast_exp(-1.0 / (0.004 * sr))
+    let rel = 1.0 - fast_exp(-1.0 / (0.018 * sr))
+    let f_per_s = 1000.0 / (LYR_HOP_MS * sr)
+    let env_all: f32 = 0.0; let env_hi: f32 = 0.0; let g_sm: f32 = 0.0
+    let rng = seed ^ 0xA1E3_5709_1357_2468u64
+    for i in 0..n {
+        let x = mono[i]
+        let ax = x.abs()
+        let ah = det_hp.step(x).abs()
+        env_all += (if ax > env_all { atk } else { rel }) * (ax - env_all) + LYP_DENORM
+        env_hi += (if ah > env_hi { atk } else { rel }) * (ah - env_hi) + LYP_DENORM
+        let fi = std.num.min(nf - 1u64, (i.to_f32() * f_per_s).to_u64())
+        let tg = air_gain[fi]
+        // Positive tg = fricative/sibilant driven by 5.2..11 kHz env; negative = vowel air driven by full env.
+        let want = if tg >= 0.0 { tg * env_hi } else { (-tg) * env_all }
+        g_sm += (if want > g_sm { atk } else { rel }) * (want - g_sm) + LYP_DENORM
+        let nz = air_lp.step(air_hp2.step(air_hp1.step(rng_bipolar(mut rng))))
+        mono[i] = x + nz * g_sm
+        if (i & 63u64) == 0u64 { det_hp.flush(); air_hp1.flush(); air_hp2.flush(); air_lp.flush() }
+    }
+}
+
+/// Renders one dry mono singing chair at `rate` from a shared [[LypPartTrack]]. Called directly by
+/// [[lyr_sing_text]] (1 chair) and designed for direct reuse by polyphonic lyric choir rendering.
+priv fn lyp_render_chair(
+    part: LypPartTrack, tbl: Sp7Table, chair: LypChairSpec, tune: LyrTune,
+    rate: SampleRate, total_frames: u64,
+) -> Vec<f32> {
+    let nf = part.nf; let ord = part.ord; let ns = part.plan.segs.len()
+    let lsegs = part.plan.segs.view_of(); let f_start = part.f_start.view_of(); let f_end = part.f_end.view_of()
+    let f_sil = part.f_sil.view_of(); let is_son = part.is_son.view_of()
+    let mgc = part.mgc.clone(); let bap = part.bap.clone(); let vuv = part.vuv.clone()
+    let is_w = part.is_whisper
+
+    let ref_ts: f32 = if part.female { 0.87 } else { 1.00 }
+    let rel = clamp_f32(chair.tscale / ref_ts, 0.65, 1.50)
+    let alpha_eff = clamp_f32(part.base_alpha + 0.36 * std.f32.ln(rel) + (if is_w { -0.025 } else { 0.0 }), 0.20, 0.68)
+
+    let bank = if is_w { VchBank {} } else { vch_bank_load(chair.pick.bank) }
+    let st = if is_w { LypBlendStats {} } else {
+        lyp_blend_voc_unified(bank, lsegs, f_start, f_end, chair, alpha_eff, part.plan.med_midi, tune, mut mgc, mut bap)
+    }
+    for fi in 0..nf {
+        if vuv[fi] && is_son[fi] {
+            bap[fi * 5u64] = std.num.min(bap[fi * 5u64], 0.022)
+            bap[fi * 5u64 + 1u64] = std.num.min(bap[fi * 5u64 + 1u64], 0.22)
+            bap[fi * 5u64 + 2u64] = std.num.min(bap[fi * 5u64 + 2u64], 0.52)
+            bap[fi * 5u64 + 3u64] = std.num.min(bap[fi * 5u64 + 3u64], 0.78)
+            bap[fi * 5u64 + 4u64] = std.num.min(bap[fi * 5u64 + 4u64], tune.bap4_cap)
+        }
+    }
+
+    // Lexical-stress + musical-phrase dynamics and real VocSingerMeta.inhale_env breaths.
+    let has_br = for i in 0..ns { if lsegs[i].ev.phoneme is .Breath || lsegs[i].ev.phoneme is .Gasp { break true } } else { false }
+    let breaths = if has_br && !is_w { vch_breath_bank_load() } else { VchBreathBank {} }
+    let c0_off: Vec<f32> = Vec.filled(nf, 0.0); let c0_tmp: Vec<f32> = Vec.filled(nf, 0.0)
+    let air_gain: Vec<f32> = Vec.filled(nf, 0.0)
+    let vow_air_lin = if tune.hf_air_mix > 0.001 && !is_w {
+        -db_to_lin(clamp_f32(st.air_vow_db, -60.0, -42.0)) * tune.hf_air_mix * 1.8
+    } else { 0.0 }
+    let tot_f = std.num.max(1u64, nf).to_f32()
+    for i in 0..ns {
+        let sg = lsegs[i]; let ph = sg.ev.phoneme; let a = f_start[i]; let e = f_end[i]
+        if e <= a { continue }
+        if ph is .Breath || ph is .Gasp {
+            let brq = LyrBreathReq { singer_idx: chair.pick.singer_idx, alpha_eff, gv_mean_c0: part.gv_mean_c0, boost: tune.breath_boost, gain: chair.breath_gain, seed: chair.seed }
+            lyr_fill_breath(bank, breaths, brq, a, e, mut mgc, mut bap, mut vuv)
+            continue
+        }
+        if part.ctxs[i].p0 == DPH_SIL { continue }
+        let ag: f32 = if tune.hf_air_mix <= 0.001 { 0.0 }
+            else if ph is .S { 0.42 * tune.hf_air_mix }
+            else if ph is .SH || ph is .CH || ph is .T { 0.28 * tune.hf_air_mix }
+            else if ph is .F || ph is .TH || ph is .K { 0.22 * tune.hf_air_mix }
+            else if sg.is_vowel { vow_air_lin } else { 0.0 }
+        let g_ln = std.f32.ln(clamp_f32(sg.vel, 0.15, 1.20)) * (if is_w { 1.0 } else { tune.vel_exp })
+        let st_ln: f32 = if is_w || !sg.is_vowel { 0.0 }
+            else if sg.ev.stress == 1u8 { tune.stress_ln }
+            else if sg.ev.stress == 0u8 { -tune.stress_ln * 1.25 } else { 0.0 }
+        let fl_ln: f32 = if sg.ev.is_flap() { -0.14 } else { 0.0 }
+        let ln_f = (e - a).to_f32(); let dur_ms = ln_f * LYR_HOP_MS
+        for fi in a..e {
+            air_gain[fi] = ag
+            let u = (fi - a).to_f32() / ln_f
+            let pu = fi.to_f32() / tot_f
+            let arch = if is_w { 0.0 } else { tune.arch_ln * (std.f32.sin(std.f32.PI * clamp_f32(pu, 0.0, 1.0)) - 0.55) }
+            let t_ms = (fi - a).to_f32() * LYR_HOP_MS
+            let rem_ms = (e - 1u64 - fi).to_f32() * LYR_HOP_MS
+            let bloom = if sg.phrase_start && sg.is_vowel && t_ms < 45.0 { -0.22 * (1.0 - lyr_smoothstep(t_ms / 45.0)) } else { 0.0 }
+            let swell = if sg.is_vowel && dur_ms > 320.0 { 0.14 * std.f32.sin(std.f32.PI * u) } else { 0.0 }
+            let mdip = if sg.mel_cont && t_ms < 40.0 { -0.09 * std.f32.sin(std.f32.PI * t_ms / 40.0) } else { 0.0 }
+            let taper = if sg.phrase_end && rem_ms < 130.0 { -0.46 * (1.0 - lyr_smoothstep(rem_ms / 130.0)) } else { 0.0 }
+            c0_off[fi] = g_ln + st_ln + arch + fl_ln + bloom + swell + mdip + taper
+            if sg.phrase_end && sg.is_vowel && rem_ms < 55.0 && !is_w {
+                let br_u = (1.0 - rem_ms / 55.0) * 0.08
+                for k in 1..5u64 { bap[fi * 5u64 + k] = clamp_f32(bap[fi * 5u64 + k] + br_u, 0.0005, 0.96) }
+            }
+        }
+    }
+    for _ in 0..4u64 {
+        for i in 0..nf {
+            if f_sil[i] { c0_tmp[i] = 0.0; continue }
+            let l = if i > 0u64 && !f_sil[i - 1u64] { c0_off[i - 1u64] } else { c0_off[i] }
+            let r = if i + 1u64 < nf && !f_sil[i + 1u64] { c0_off[i + 1u64] } else { c0_off[i] }
+            c0_tmp[i] = 0.25 * l + 0.50 * c0_off[i] + 0.25 * r
+        }
+        for i in 0..nf { c0_off[i] = c0_tmp[i] }
+    }
+    for i in 0..nf { if !f_sil[i] { mgc[i * ord] = clamp_f32(mgc[i * ord] + c0_off[i], LYR_SIL_C0, 4.0) } }
+
+    let bm = if is_w { 0.82 } else { tune.burst_mix }
+    sp7_splice_bursts(tbl, part.vsegs.view_of(), part.ctxs.view_of(), f_start, f_end, bm, is_w, mut mgc, mut bap, mut vuv)
+    lyr_apply_cv_ratio(lsegs, f_start, f_end, part.gv_mean_c0, tune.uv_trim_db, tune.s_stop_db, chair.cons_db, is_w, mut mgc)
+    for i in 1..(if nf > 1u64 { nf - 1u64 } else { 1u64 }) {
+        if f_sil[i] && mgc[i * ord] <= LYR_SIL_C0 + 0.1 {
+            if !f_sil[i + 1u64] && mgc[(i + 1u64) * ord] > LYR_SIL_C0 + 3.0 {
+                for m in 1..ord { mgc[i * ord + m] = mgc[(i + 1u64) * ord + m] }
+                mgc[i * ord] = mgc[(i + 1u64) * ord] - 2.4
+            } else if !f_sil[i - 1u64] && mgc[(i - 1u64) * ord] > LYR_SIL_C0 + 3.0 {
+                for m in 1..ord { mgc[i * ord + m] = mgc[(i - 1u64) * ord + m] }
+                mgc[i * ord] = mgc[(i - 1u64) * ord] - 2.4
+            }
+        }
+    }
+
+    let dt = chair.tense - 0.70
+    let ap_boost = clamp_f32((1.0 - chair.vmix) * 0.60 + std.num.max(0.0f32, 0.66 - chair.tense) * 0.36, 0.0, 1.0)
+    let band_w: [f32; 5] = [0.22, 0.50, 0.82, 1.0, 1.0]
+    for i in 0..nf {
+        let o = i * ord
+        if mgc[o] <= LYR_SIL_C0 + 0.5 { continue }
+        if is_w {
+            if vuv[i] { mgc[o + 1u64] -= 0.36; mgc[o + 2u64] += 0.04; for m in 3..20u64 { mgc[o + m] *= 0.92 } }
+            else { mgc[o] -= 0.18 }
+            for k in 0..5u64 { bap[i * 5u64 + k] = 0.999 }
+            vuv[i] = false
+        } else {
+            mgc[o + 1u64] += -0.36 * dt + 0.15 * chair.nas; mgc[o + 2u64] += 0.08 * dt
+            if chair.nas > 0.01 { mgc[o + 3u64] -= 0.13 * chair.nas }
+            if ap_boost > 0.005 {
+                for k in 0..5u64 {
+                    let cur = bap[i * 5u64 + k]
+                    bap[i * 5u64 + k] = clamp_f32(cur + (1.0 - cur) * ap_boost * band_w[k], 0.0005, 0.9999)
+                }
+            }
+        }
+    }
+    lyp_apply_mgc_taper(mut mgc, vuv.view_of(), nf, ord, alpha_eff, if is_w { 0.0 } else { 7800.0 })
+
+    let vib_am: Vec<f32> = Vec.filled(nf, 0.0)
+    let f0 = lyr_build_f0(part.plan.spans.view_of(), vuv.view_of(), nf, chair.pick.vib_hz, tune.vib_mul * chair.vib_mul, tune.vib_delay_ms, chair.spec_vib, chair.wob, is_w, chair.seed, mut vib_am)
+    if !is_w {
+        let f_mul = if chair.f0_cents.abs() > 0.01 { std.f64.pow(2.0, chair.f0_cents.to_f64() / 1200.0).to_f32() } else { 1.0 }
+        for i in 0..nf {
+            if f_mul != 1.0 && f0[i] > 0.0 { f0[i] = clamp_f32(f0[i] * f_mul, 32.0, 1800.0) }
+            if vuv[i] && vib_am[i].abs() > 1.0e-5 { mgc[i * ord] = clamp_f32(mgc[i * ord] + vib_am[i], LYR_SIL_C0, 4.0) }
+        }
+    }
+
+    let voc = WorldVocoder.new()
+    let wcfg = WorldSynthConfig {
+        hop_ms: LYR_HOP_MS, alpha: alpha_eff,
+        phase_disp: if is_w { 0.0 } else { tune.phase_disp },
+        subharmonic: chair.sub, jitter: 0.0004 + 0.003 * chair.wob, shimmer: 0.0035 + 0.010 * chair.wob,
+        f0_floor: 30.0, pml_mix: if is_w { 0.0 } else { tune.pml_mix },
+        seed: chair.seed ^ 0x4C59_5203u64,
+    }
+    let lf_rd = if is_w || !tune.use_lf_rd || part.plan.med_midi < 48.0 { 0.0 } else { clamp_f32(st.rd_mean + (0.70 - chair.tense) * 0.9, 0.45, 2.30) }
+    let wex = if is_w {
+        WphExtra { vuv_safe_ns: tune.vuv_safe_ns, cache_mp: chair.cache_mp }
+    } else if part.female {
+        WphExtra {
+            noise_mod: tune.noise_mod, pml_lo_hz: std.num.max(tune.pml_lo_f, 2.35 * midi_to_hz(part.plan.med_midi)), pml_span_hz: tune.pml_span_f,
+            pml_floor: tune.pml_fl_f, pml_cap: tune.pml_cap_f, lf_rd, pml_pre: 96u64,
+            pml_sqrt: tune.pml_sqrt_f, pml_exact: tune.pml_exact, vuv_safe_ns: tune.vuv_safe_ns, cache_mp: chair.cache_mp,
+        }
+    } else {
+        WphExtra {
+            noise_mod: tune.noise_mod, pml_lo_hz: std.num.max(tune.pml_lo_m, 2.35 * midi_to_hz(part.plan.med_midi)), pml_span_hz: tune.pml_span_m,
+            pml_floor: tune.pml_fl_m, pml_cap: tune.pml_cap_m, lf_rd, pml_pre: 112u64,
+            pml_sqrt: false, pml_exact: tune.pml_exact, vuv_safe_ns: tune.vuv_safe_ns, cache_mp: chair.cache_mp,
+        }
+    }
+    let sr_u32 = rate.hz_u32()
+    let n24 = if sr_u32 == WORLD_SR { total_frames } else { std.num.max(1u64, (total_frames.to_f64() * WORLD_SR.to_f64() / sr_u32.to_f64() + 0.5).to_u64()) }
+    let buf24: Vec<f32> = Vec.filled(n24, 0.0)
+    wvc_synth_core(mut voc, f0.view_of(), true, mgc.view_of(), ord, bap.view_of(), wcfg, wex, mut buf24)
+    let mono: Vec<f32> = if sr_u32 == WORLD_SR { buf24 } else {
+        let up: Vec<f32> = Vec.filled(total_frames, 0.0)
+        lyp_resample_24k(buf24.view_of(), sr_u32, mut up)
+        up
+    }
+    let hp_hz: f32 = if is_w { 185.0 } else { clamp_f32(midi_to_hz(part.plan.min_midi) * 0.62, 32.0, 96.0) }
+    let hp = RateBiquad.highpass(rate, hp_hz, 0.707)
+    for i in 0..total_frames {
+        let y = hp.step(mono[i])
+        mono[i] = if std.f32.is_finite(y) { y } else { 0.0 }
+        if (i & 63u64) == 0u64 { hp.flush() }
+    }
+    if tune.hf_air_mix > 0.001 { lyp_add_hf_air(mut mono, air_gain.view_of(), rate, chair.seed) }
+    let fade = std.num.min(total_frames / 2u64, std.num.max(1u64, (0.010 * rate.hz()).to_u64()))
+    let inv_f = 1.0 / fade.to_f32()
+    for i in 0..fade {
+        let g = 0.5 * (1.0 - std.f32.cos(std.f32.PI * i.to_f32() * inv_f))
+        mono[i] *= g; mono[total_frames - 1u64 - i] *= g
+    }
+    if chair.normalize {
+        let want_rms = if is_w { 0.082 } else { tune.want_rms }
+        let pk: f32 = 0.0; let e_sum: f64 = 0.0
+        for i in 0..total_frames {
+            let s = mono[i]; let a = s.abs()
+            if a > pk { pk = a }
+            e_sum += s.to_f64() * s.to_f64()
+        }
+        if pk > 1.0e-5 {
+            let rms = std.f64.sqrt(e_sum / total_frames.to_f64()).to_f32()
+            let g_rms = if rms > 1.0e-5 { clamp_f32(want_rms / rms, 0.08, 12.0) } else { 1.0 }
+            let g = std.num.min(g_rms, 0.70 / pk)
+            for i in 0..total_frames { mono[i] *= g }
+        }
+    }
+    mono
+}
