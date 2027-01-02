@@ -84,7 +84,8 @@ mixing, sidechain ducking, and `speak` cues, with no sampled notes.
   with independent timing and touch. Double basses play from E1 up to the cellos, and violas have
   their own range between cellos and violins; pitch picks the group by default, or `note.channel` 1
   to 4 selects double basses, cellos, violas, or violins. The beat falls 28 ms after the note
-  (`PizzicatoSpec.beat_ms`), with a new solo phrase for all four groups. `upright_bass` is
+  (`PizzicatoSpec.beat_ms`), or 16 ms in the `Blood Strings` plugin, with a new solo phrase for all
+  four groups. `upright_bass` is
   unchanged.
 - **Concert snare drum and closed rolls (#180, #221, thanks `@santissimoo`):** `Snare`,
   `SnareGhost`, and `Rimshot` in the `orchestral` kit now play a concert snare with wires on,
@@ -192,6 +193,15 @@ mixing, sidechain ducking, and `speak` cues, with no sampled notes.
 
 ### Fixed
 
+- **Pizzicato and bowed-string follow-ups (#243, #254, thanks `@santissimoo`):** gave pizzicato
+  double bass its own fingerboard-buzz scale and cello body curve, canceled delayed pizzicato
+  players on `AllNotesOff`, replaced non-finite `PizzicatoSpec` fields with defaults and clamped
+  timing/tuning bounds, and tightened live `Blood Strings` pizzicato timing (`beat_ms = 16`,
+  `group_ms = 10`) without changing offline renders or plugin state; fixed mid-block cross-string
+  slurs and same-frame `Pressure` touches on `bowed_bass` and `solo_violin` so every slur carries
+  the preceding note's weight regardless of block offset, isolated `hardanger_fiddle` via
+  `ars_plain_violin_spec()`, clamped `ease_off_s`, `trem_hz`, `aim_c`, and fray bounds, and reset
+  vibrato hand state cleanly.
 - **MIDI rendering accuracy (#207, #208, #214, #221, #230, thanks `@mohak34` and `@santissimoo`):**
   applied MIDI automation through the render tail, kept same-tick program changes in note order,
   honored the soft pedal before the first note, stopped MIDI snare rolls on All Notes Off / All
