@@ -279,6 +279,15 @@ synthesized output).
 | [Freesound 232410](https://freesound.org/s/232410/) ("Mongolian Welcoming Song") | RTB45 | `morin_khuur` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 
+### 1.6 Parametric Singing-Voice and Throat-Singing Tables
+
+Only compact parametric rows (576 bytes/row, base64-encoded) are stored; no sampled audio or raw PCM is retained.
+
+| Table / Instrument | Generated File | Source & Modifications | License |
+| --- | --- | --- | --- |
+| Singing-voice parametric banks (`VocBank.{Soprano,Alto,Tenor,Bass,SoloF,SoloM}`) | `pkg/sounds/synth/data/voc_{soprano,alto,tenor,bass,solo_f,solo_m}.blood` | [VocalSet: A Singing Voice Dataset](https://zenodo.org/records/1442513) v1.2 (`VocalSet11.zip`, DOI: `10.5281/zenodo.1442513`), Julia Wilkins, Prem Seetharaman, Alison Wahl, and Bryan Pardo (2018), 15 `train`-split singers (`f1-f6, f8, m1-m3, m5, m8-m11`), resampled from 44.1 kHz to 48 kHz, high-pass filtered (50-75 Hz), and reduced to 576-byte parametric spectral-envelope, source-residual, aperiodicity, noise-band, phase, trajectory, and formant-anchor rows (2,688 rows total; no audio retained). The `/m/` humming vowel applies a smooth 128-bin nasal-transfer delta fitted from 6 CC0 1.0 humming recordings (Freesound IDs `439504` by drotzruhn, `816688` by Pennywind, `368817` by mahakush, `727700` by owstu, `251706` by henriquedesa, `183565` by PSsoundproject; band-limited to 8 kHz) onto each singer's own `/u/` envelope | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (VocalSet); [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (`/m/` delta) |
+| Throat-singing, unvoiced, breath, and CV bank (`VocBank.Throat`) | `pkg/sounds/synth/data/voc_throat.blood` | [Overtone focusing in biphonic Tuvan throat singing](https://zenodo.org/records/4966580) (`SoundboothRecordings.zip`, DOI: `10.5061/dryad.cvdncjt14`), Christopher Bergevin et al. (2020, *eLife* 9:e50476), `train`-split singers `T1`, `T2` (Sygyt/Khoomei, 96 rows), and `T4` (Kargyraa, 32 rows), channel 0 resampled to 48 kHz and reduced to parametric rows; 26 breath rows from [VocalSet v1.2](https://zenodo.org/records/1442513) `train`-split `inhaled` takes (Wilkins et al. 2018); 26 unvoiced and 12 CV parametric rows derived from 4 CC0 1.0 unvoiced-voice recordings (Freesound IDs `790475` by GreasyPlastic, `254014` by annB, `369913` by germanio, `850703` by IENBA; band-limited to 11 kHz). No audio retained | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (Bergevin 2020, unvoiced); [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (VocalSet breath) |
+
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
 All four IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
@@ -425,3 +434,53 @@ plugin bundle):
 | [steinbergmedia/vst3sdk](https://github.com/steinbergmedia/vst3sdk) | `v3.8.0_build_66` | `9fad9770f2ae8542ab1a548a68c1ad1ac690abe0` | `base`, `cmake`, `pluginterfaces`, `public.sdk` submodules only | MIT |
 | [apple/AudioUnitSDK](https://github.com/apple/AudioUnitSDK) | `AudioUnitSDK-1.1.0` | `53a9a2008aae7fb1b0a9f093dd523b9b12f6c0d9` | macOS AUv2 builds only | Apache-2.0 |
 | [lv2/lv2](https://github.com/lv2/lv2) | `v1.18.10` | `0bcde338db1c63bbc503b4d1f6d7b55ed43154af` | LV2 headers only | ISC |
+
+## 6. Speech Pronunciation Lexicon and Text Data
+
+`pkg/sounds/synth/data/g2p_cmudict.blood` embeds a packed 36,000-word subset of the CMU Pronouncing
+Dictionary (`cmudict`) and clean-room 26-letter CART letter-to-sound trees derived from it (no
+sampled audio or raw PCM). Word-frequency ranking used the OpenSLR 11 LibriSpeech language-model
+unigram counts plus audio and computing vocabulary.
+
+| Dataset | Source | Version / Commit | Scope | License |
+| --- | --- | --- | --- | --- |
+| CMU Pronouncing Dictionary (`cmudict`) | [cmusphinx/cmudict](https://github.com/cmusphinx/cmudict) | `74790861f652b15e4ac49015a90074ad62a27690` | 36,000-word packed lexicon and CART LTS trees in `pkg/sounds/synth/data/g2p_cmudict.blood` | BSD 2-Clause (CMU) |
+| LibriSpeech LM unigrams (OpenSLR 11) | [openslr.org/11](https://www.openslr.org/11/) | OpenSLR 11 | Offline word-frequency ranking only (no LM text embedded) | Public Domain |
+
+### CMU Pronouncing Dictionary License (`cmusphinx/cmudict` `LICENSE`)
+
+```text
+Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+   The contents of this file are deemed to be source code.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+This work was supported in part by funding from the Defense Advanced
+Research Projects Agency, the Office of Naval Research and the National
+Science Foundation of the United States of America, and by member
+companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge
+the contributions of many volunteers to the expansion and improvement of
+this dictionary.
+
+THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

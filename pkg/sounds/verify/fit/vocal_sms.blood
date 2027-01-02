@@ -1,0 +1,743 @@
+/// Pure-Blood offline singing-voice SMS + CheapTrick + BAP analyzer, row interpolator,
+/// nasal-delta transfer, parametric round-trip resynthesizer, and `.blood` table emitter.
+/// Reuses [[horn_ls_subtract]], [[horn_measure_rise_v4]], and sibling `hf4_`/`hr_` helpers.
+/// No sampled notes, zero raw PCM emitted.
+namespace sounds.verify
+
+/// Options controlling [[vocal_analyze_slice]].
+@derive(Eq, Show)
+pub struct VocalFitOptions {
+    pub fmax_hz: f64 = 18000.0
+    pub hpf_hz: f32 = 60.0
+    pub vtl_scale: f64 = 1.0
+    pub hop_ms: f64 = 6.0
+    pub ls_iters: u64 = 2
+    pub min_snr_db: f64 = 14.0
+    pub min_sub_snr_db: f64 = 3.5
+    pub max_clip_frac: f64 = 0.0005
+    pub max_res_tone_db: f64 = 24.0
+    pub bandlim: bool = false
+    pub passaggio_lo: u8 = 64u8
+    pub passaggio_hi: u8 = 69u8
+    pub pool_vib_peaks: bool = true
+}
+
+/// Output of [[vocal_analyze_slice]] including QA diagnostics and soprano pooling peaks.
+pub struct VocalNoteFit {
+    pub valid: bool = false
+    pub reject: str = ""
+    pub row: sounds.VocRow = sounds.VocRow {}
+    pub f0_hz: f64 = 0.0
+    pub snr_db: f64 = 0.0
+    pub sub_snr_db: f64 = 0.0
+    pub worst_res_tone_db: f64 = 0.0
+    pub vib_hz: f64 = 5.5
+    pub vib_cents: f64 = 0.0
+    pub vib_delay_ms: f64 = 240.0
+    pub flutter_rms_c: f64 = 5.0
+    pub sf_ratio_db: f64 = -12.0
+    pub psync_ph: [f32; 8] = [0.0; 8]
+    pub rel_mult: [f32; 14] = [1.0; 14]
+    pub peak_hz: Vec<f64> = []
+    pub peak_db: Vec<f64> = []
+}
+
+/// Tag tuple identifying the target `(singer_id, vowel_id, mode)` for [[vocal_analyze_slice]].
+@derive(Copy, Eq, Show)
+pub struct VocalNoteTag {
+    pub singer_id: u8 = 0u8
+    pub vowel_id: u8 = 0u8
+    pub mode: sounds.VocMode = .Mf
+}
+
+priv fn vft_measure_vib(f0s: [f64], hop_s: f64, f0_med: f64, fa: u64, fb: u64) -> (f64, f64, f64, f64) {
+    if fb <= fa + 8 || f0_med < 40.0 { return (5.5, 0.0, 240.0, 5.0) }
+    let n = fb - fa
+    let cs: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let f = std.num.max(30.0, f0s[fa + i])
+        cs[i] = sounds.clamp_f64(1200.0 * std.f64.log2(f / f0_med), -180.0, 180.0)
+    }
+    // Remove slow drift via ~220 ms moving average to isolate 4-8 Hz vibrato + flutter.
+    let hw = std.num.max(2u64, std.f64.round(0.11 / std.num.max(0.002, hop_s)).to_u64())
+    let dt: Vec<f64> = Vec.filled(n, 0.0)
+    let sq: f64 = 0.0
+    for i in 0..n {
+        let a = if i > hw { i - hw } else { 0 }
+        let b = std.num.min(n, i + hw + 1)
+        let s: f64 = 0.0
+        for k in a..b { s += cs[k] }
+        let d = cs[i] - s / (b - a).to_f64()
+        dt[i] = d; sq += d * d
+    }
+    let rms_c = std.f64.sqrt(sq / n.to_f64())
+    // Zero-crossing rate for vibrato frequency (smoothed lightly by 3-tap to reject jitter).
+    let zc: u64 = 0
+    let prev = dt[0]
+    for i in 1..(n - 1) {
+        let cur = 0.25 * dt[i - 1] + 0.5 * dt[i] + 0.25 * dt[i + 1]
+        if (prev < 0.0 && cur >= 0.0) || (prev > 0.0 && cur <= 0.0) { zc += 1 }
+        prev = cur
+    }
+    let dur = (n - 1).to_f64() * hop_s
+    let vhz = if dur > 0.15 { sounds.clamp_f64(0.5 * zc.to_f64() / dur, 3.8, 8.2) } else { 5.5 }
+    let extent = if rms_c >= 10.0 { sounds.clamp_f64(rms_c * 1.4142, 0.0, 140.0) } else { 0.0 }
+    let flutter = sounds.clamp_f64(if rms_c < 14.0 { rms_c } else { rms_c * 0.22 }, 1.5, 30.0)
+    // Estimate vibrato onset delay where |dt| first crosses 45% of peak extent.
+    let delay_ms: f64 = 240.0
+    if extent >= 16.0 {
+        let th = extent * 0.45
+        for i in 0..n {
+            if dt[i].abs() >= th {
+                delay_ms = sounds.clamp_f64((fa + i).to_f64() * hop_s * 1000.0, 60.0, 700.0)
+                break
+            }
+        }
+    }
+    (vhz, extent, delay_ms, flutter)
+}
+
+priv fn vft_worst_res_tone_db(
+    resid: [f32], a: u64, b: u64, sr: f64, plan: sounds.FftPlan,
+    mut re: Vec<f32>, mut im: Vec<f32>,
+) -> f64 {
+    if b <= a + 512 || b > resid.len() { return 0.0 }
+    let ul = std.num.min(plan.n, std.num.min(b - a, 2048u64))
+    let pos = a + (b - a - ul) / 2
+    let (_, wp) = hr_fft_bh4(resid, pos, ul, plan, mut re, mut im)
+    if wp <= 1.0e-12 { return 0.0 }
+    let df = sr / plan.n.to_f64()
+    let k0 = std.num.max(2u64, std.f64.ceil(200.0 / df).to_u64())
+    let k1 = std.num.min(plan.n / 2 - 1, std.f64.floor(5500.0 / df).to_u64())
+    if k1 <= k0 + 16 { return 0.0 }
+    let worst: f64 = 0.0
+    let step: u64 = 32
+    let k = k0
+    while k + step <= k1 {
+        let vs: Vec<f64> = []
+        let pk: f64 = 0.0
+        for j in k..(k + step) {
+            let p = hr_pow(re.view_of(), im.view_of(), j)
+            vs.push(p)
+            if p > pk { pk = p }
+        }
+        let med = std.num.max(1.0e-20, hr_median_f64(mut vs) / VFT_LN2)
+        let r = 10.0 * std.f64.log10(std.num.max(pk, 1.0e-20) / med)
+        if r > worst { worst = r }
+        k += step
+    }
+    worst
+}
+
+priv fn vft_measure_traj(ls: HornLsResult, sr: f64, f0_med: f64, fa: u64, fb: u64, mut out: [f32]) {
+    let nf = ls.f0_track.len()
+    let km = ls.k_max
+    if nf == 0 || km == 0 { return }
+    let st: [f64; 14] = [0.0; 14]
+    let inv_s = 1.0 / std.num.max(1u64, fb - fa).to_f64()
+    for b in 0..sounds.VOC_TRAJ_B {
+        let (lo, hi) = sounds.voc_traj_edges(b)
+        let sp: f64 = 0.0
+        for k in 0..km {
+            let fk = (k + 1).to_f64() * f0_med
+            if fk < lo || fk >= hi { continue }
+            for fi in fa..fb { let a = ls.frame_amp[fi * km + k].to_f64(); sp += a * a }
+        }
+        st[b] = sp * inv_s
+    }
+    let hop_ms = ls.hop.to_f64() * 1000.0 / sr
+    for ti in 0..sounds.VOC_TRAJ_T {
+        let tm = sounds.VOC_TRAJ_MS[ti].to_f64()
+        let fc = std.num.min(nf - 1, std.f64.round(tm / std.num.max(0.5, hop_ms)).to_u64())
+        let f0i = if fc > 0 { fc - 1 } else { 0 }
+        let f1i = std.num.min(nf, fc + 2)
+        let inv_w = 1.0 / (f1i - f0i).to_f64()
+        for b in 0..sounds.VOC_TRAJ_B {
+            if st[b] <= 1.0e-12 { out[ti * sounds.VOC_TRAJ_B + b] = 0.0; continue }
+            let (lo, hi) = sounds.voc_traj_edges(b)
+            let sp: f64 = 0.0
+            for k in 0..km {
+                let fk = (k + 1).to_f64() * f0_med
+                if fk < lo || fk >= hi { continue }
+                for fi in f0i..f1i { let a = ls.frame_amp[fi * km + k].to_f64(); sp += a * a }
+            }
+            let db = 10.0 * std.f64.log10(std.num.max(sp * inv_w, 1.0e-14) / st[b])
+            out[ti * sounds.VOC_TRAJ_B + b] = sounds.clamp_f64(db, -48.0, 15.75).to_f32()
+        }
+    }
+}
+
+priv fn vft_classify_reg(midi: u8, mode: sounds.VocMode, p_lo: u8, p_hi: u8) -> sounds.VocReg {
+    match mode {
+        .Kargyraa => .Subharm
+        .Unvoiced => .Unvoiced
+        .Breath => .Unvoiced
+        .Cv => .Unvoiced
+        _ => if midi < p_lo { .M1 } else if midi <= p_hi { .Mix } else { .M2 }
+    }
+}
+
+/// Analyzes one steady-pitch voiced slice `mono[seg_start..seg_end]` into a [[VocalNoteFit]].
+/// `mono` should already be high-pass filtered at `options.hpf_hz` and resampled to 48 kHz.
+pub fn vocal_analyze_slice(
+    mono: [f32], rate: sounds.SampleRate, seg_start: u64, seg_end: u64,
+    f_nom: f64, tag: VocalNoteTag, options: VocalFitOptions,
+) -> VocalNoteFit {
+    let sr = rate.hz()
+    let n = mono.len()
+    let st = std.num.min(seg_start, n)
+    let en = std.num.min(seg_end, n)
+    if en <= st + rate.frames(0.12) || f_nom < 45.0 {
+        return VocalNoteFit { reject: "short" }
+    }
+    let cap_en = std.num.min(en, st + rate.frames(2.2))
+    let sl = mono[st..cap_en]
+    let sl_n = sl.len()
+    let clip_n: u64 = 0; let sq: f64 = 0.0
+    for i in 0..sl_n {
+        let v = sl[i].abs().to_f64()
+        if v >= 0.998 { clip_n += 1 }
+        sq += v * v
+    }
+    if clip_n.to_f64() / sl_n.to_f64() > options.max_clip_frac {
+        return VocalNoteFit { reject: "clipped" }
+    }
+    let rms = std.f64.sqrt(sq / sl_n.to_f64())
+    if rms < 2.0e-4 { return VocalNoteFit { reject: "quiet" } }
+    let plan = sounds.FftPlan.new(4096)
+    let re: Vec<f32> = Vec.filled(4096, 0.0)
+    let im: Vec<f32> = Vec.filled(4096, 0.0)
+    let fl_psd: [f64; 24] = [0.0; 24]
+    vocal_estimate_floor_24(mono, st, en, rms, rate, plan, mut re, mut im, mut fl_psd)
+    // Estimate broadband SNR from floor PSD vs slice RMS.
+    let fl_sum: f64 = 0.0; let df = sr / 4096.0
+    for b in 0..sounds.VOC_NOISE_N {
+        let (lo, hi) = sounds.voc_noise_edges(b)
+        fl_sum += fl_psd[b] * ((hi - lo) / df) * (2.0 / 4096.0)
+    }
+    let snr_db = if fl_sum > 1.0e-14 { 10.0 * std.f64.log10((rms * rms) / fl_sum) } else { 48.0 }
+    if snr_db < options.min_snr_db { return VocalNoteFit { reject: "low_snr", snr_db } }
+
+    let fmax = std.num.min(options.fmax_hz, std.num.min(18000.0, 0.45 * sr))
+    let ls = horn_ls_subtract(sl, sr, f_nom, fmax, options.hop_ms, options.ls_iters)
+    let nf = ls.f0_track.len()
+    if ls.k_max == 0 || nf < 6 { return VocalNoteFit { reject: "ls_fail", snr_db } }
+    let sub_min = if tag.mode == .Breathy || tag.mode == .Kargyraa || tag.mode == .Pp {
+        options.min_sub_snr_db - 2.5
+    } else { options.min_sub_snr_db }
+    if ls.sub_snr_db < sub_min {
+        return VocalNoteFit { reject: "low_sub_snr", snr_db, sub_snr_db: ls.sub_snr_db }
+    }
+    let s_a = std.num.min(rate.frames(0.08), sl_n / 6)
+    let s_b = if sl_n > s_a + rate.frames(0.08) { sl_n - std.num.min(rate.frames(0.06), sl_n / 7) } else { sl_n }
+    let fa = std.num.min(nf - 1, s_a / ls.hop)
+    let fb = std.num.clamp(s_b / ls.hop, fa + 1, nf)
+    let f0_vs: Vec<f64> = []
+    for fi in fa..fb { f0_vs.push(ls.f0_track[fi]) }
+    let f0_med = hr_median_f64(mut f0_vs)
+    let midi_f = sounds.clamp_f64(std.f64.round(69.0 + 12.0 * std.f64.log2(f0_med / 440.0)), 24.0, 108.0)
+    let midi = midi_f.to_u8()
+    let f0_et = sounds.midi_to_hz(midi.to_f32()).to_f64()
+    let f0_off_c = sounds.clamp_f64(1200.0 * std.f64.log2(f0_med / f0_et), -50.0, 50.0).to_f32()
+    let hop_s = ls.hop.to_f64() / sr
+    let (vib_hz, vib_cents, vib_delay_ms, flutter_rms_c) = vft_measure_vib(ls.f0_track.view_of(), hop_s, f0_med, fa, fb)
+    let (_, life_shim_db, _, _, _) = hf4_measure_life(ls, sr, f0_med, fa, fb)
+    let worst_rt = vft_worst_res_tone_db(ls.resid.view_of(), s_a, s_b, sr, plan, mut re, mut im)
+    let is_throat = tag.mode == .Sygyt || tag.mode == .Khoomei || tag.mode == .Kargyraa
+    if !is_throat && vib_cents < 25.0 && worst_rt > options.max_res_tone_db {
+        return VocalNoteFit { reject: "res_tone", snr_db, sub_snr_db: ls.sub_snr_db, worst_res_tone_db: worst_rt }
+    }
+    let rise_ms = sounds.clamp_f64(horn_measure_rise_v4(mono, sr, st, en, rms), 6.0, 260.0).to_f32()
+    let sc_c = if nf > 3 {
+        sounds.clamp_f64(1200.0 * std.f64.log2(ls.f0_track[1] / f0_med), -80.0, 40.0).to_f32()
+    } else { 0.0 }
+    let sag_c = if nf > 3 {
+        sounds.clamp_f64(1200.0 * std.f64.log2(ls.f0_track[nf - 2] / f0_med), -80.0, 40.0).to_f32()
+    } else { -4.0 }
+    vft_finish_note_fit(
+        sl, ls, rate, plan, mut re, mut im, fl_psd,
+        VftFitContext {
+            tag, opts: options.clone(), f0_med, fmax, rms, snr_db, worst_rt,
+            midi, f0_off_c, rise_ms, sc_c, sag_c,
+            life_shim: sounds.clamp_f64(life_shim_db, 0.0, 6.0).to_f32(),
+            vib_hz, vib_cents, vib_delay_ms, flutter_rms_c,
+            s_a, s_b, fa, fb,
+        },
+    )
+}
+
+priv struct VftFitContext {
+    tag: VocalNoteTag, opts: VocalFitOptions,
+    f0_med: f64, fmax: f64, rms: f64, snr_db: f64, worst_rt: f64,
+    midi: u8, f0_off_c: f32, rise_ms: f32, sc_c: f32, sag_c: f32, life_shim: f32,
+    vib_hz: f64, vib_cents: f64, vib_delay_ms: f64, flutter_rms_c: f64,
+    s_a: u64, s_b: u64, fa: u64, fb: u64,
+}
+
+priv fn vft_finish_note_fit(
+    sl: [f32], ls: HornLsResult, rate: sounds.SampleRate,
+    plan: sounds.FftPlan, mut re: Vec<f32>, mut im: Vec<f32>,
+    fl_psd: [f64; 24], c: VftFitContext,
+) -> VocalNoteFit {
+    let sr = rate.hz(); let sl_n = sl.len(); let km = ls.k_max
+    // 1. CheapTrick envelope averaged (in dB) across up to 14 evenly spaced sustain frames.
+    let env_acc: [f64; 128] = [0.0; 128]
+    let env_one: [f32; 128] = [-80.0; 128]
+    let span_f = std.num.max(1u64, c.fb - c.fa)
+    let n_ct = std.num.min(14u64, span_f)
+    let ct_cnt: f64 = 0.0
+    for i in 0..n_ct {
+        let fi = c.fa + (span_f * i) / n_ct
+        let ctr = std.num.min(sl_n - 1, fi * ls.hop + ls.win / 2)
+        let f_i = sounds.clamp_f64(ls.f0_track[fi], c.f0_med * 0.85, c.f0_med * 1.15)
+        if vocal_cheaptrick_frame(sl, ctr, sr, f_i, plan, mut re, mut im, mut env_one) {
+            for b in 0..sounds.VOC_ENV_BINS { env_acc[b] += env_one[b].to_f64() }
+            ct_cnt += 1.0
+        }
+    }
+    if ct_cnt <= 0.0 { return VocalNoteFit { reject: "ct_fail" } }
+    let env_db: [f32; 128] = [-80.0; 128]
+    for b in 0..sounds.VOC_ENV_BINS {
+        let f = sounds.voc_env_hz(b)
+        env_db[b] = if f > c.fmax { -95.0 } else { (env_acc[b] / ct_cnt).to_f32() }
+    }
+    vocal_norm_env_to_f0(mut env_db, c.f0_med, c.fmax)
+
+    // 2. Steady harmonic power (normalized to steady RMS^2) + vibrato-swept peak observations.
+    let h_pow: Vec<f64> = Vec.filled(km, 1.0e-12)
+    let h_tot: f64 = 0.0
+    let inv_sf = 1.0 / span_f.to_f64()
+    for k in 0..km {
+        let sp: f64 = 0.0
+        for fi in c.fa..c.fb { let a = ls.frame_amp[fi * km + k].to_f64(); sp += 0.5 * a * a }
+        let p = sp * inv_sf; h_pow[k] = p; h_tot += p
+    }
+    let ref_p = std.num.max(h_tot, c.rms * c.rms * 0.5)
+    let peak_hz: Vec<f64> = []; let peak_db: Vec<f64> = []
+    let n_pk = std.num.min(10u64, span_f)
+    for i in 0..n_pk {
+        let fi = c.fa + (span_f * i) / n_pk
+        let f_i = ls.f0_track[fi]
+        let fp = std.num.max(1.0e-12, ls.frame_rms[fi] * ls.frame_rms[fi])
+        let k_lim = std.num.min(km, 36u64)
+        for k in 0..k_lim {
+            let fk = (k + 1).to_f64() * f_i
+            if fk > c.fmax || fk > 12000.0 { break }
+            let a = ls.frame_amp[fi * km + k].to_f64()
+            let p = 0.5 * a * a / fp
+            if p > 1.0e-8 {
+                peak_hz.push(fk)
+                peak_db.push(sounds.clamp_f64(10.0 * std.f64.log10(p), -90.0, 10.0))
+            }
+        }
+    }
+    let flags: u8 = 0u8
+    if c.vib_cents >= 16.0 { flags = flags | sounds.VOC_FLAG_VIB }
+    if c.opts.bandlim { flags = flags | sounds.VOC_FLAG_BANDLIM }
+    if c.tag.mode == .Kargyraa { flags = flags | sounds.VOC_FLAG_SUBHARM }
+    if c.f0_med > 450.0 && c.opts.pool_vib_peaks && !peak_hz.is_empty() {
+        let pooled: [f32; 128] = [-80.0; 128]
+        vocal_pool_env_peaks(peak_hz.view_of(), peak_db.view_of(), env_db, c.fmax, mut pooled)
+        vocal_norm_env_to_f0(mut pooled, c.f0_med, c.fmax)
+        for b in 0..sounds.VOC_ENV_BINS { env_db[b] = pooled[b] }
+        flags = flags | sounds.VOC_FLAG_POOLED
+    }
+
+    // 3. Deconvolved H1..H32 glottal-source residual & Fant Rd estimate.
+    let src_resid: [f32; 32] = [0.0; 32]
+    for k in 0..sounds.VOC_SRC_N {
+        let fk = (k + 1).to_f64() * c.f0_med
+        if k >= km || fk > c.fmax { continue }
+        let h_db = 10.0 * std.f64.log10(std.num.max(h_pow[k] / ref_p, 1.0e-10))
+        let e_db = sounds.voc_env_sample_db(env_db, fk).to_f64()
+        src_resid[k] = sounds.clamp_f64(h_db - e_db, -32.0, 31.75).to_f32()
+    }
+    let h12 = if km >= 2 {
+        let raw12 = 10.0 * std.f64.log10(std.num.max(h_pow[0], 1.0e-12) / std.num.max(h_pow[1], 1.0e-12))
+        0.6 * (src_resid[0] - src_resid[1]).to_f64() + 0.4 * raw12
+    } else { 0.0 }
+    let rd_est = sounds.clamp_f64(1.05 + h12 * 0.065, 0.35, 2.60).to_f32()
+
+    // 4. 16-band BAP (atk, sus) and 24-band residual noise (atk, sus, rel <= sus + 3 dB).
+    let a_end = std.num.min(sl_n, std.num.max(c.s_a, rate.frames(0.065)))
+    let r_st = if sl_n > rate.frames(0.07) { sl_n - rate.frames(0.07) } else { c.s_b }
+    let bap_atk: [f32; 16] = [0.15; 16]; let bap_sus: [f32; 16] = [0.10; 16]
+    vocal_measure_bap_16(ls.harm.view_of(), ls.resid.view_of(), 0, a_end, sr, c.fmax, fl_psd, plan, mut re, mut im, mut bap_atk)
+    vocal_measure_bap_16(ls.harm.view_of(), ls.resid.view_of(), c.s_a, c.s_b, sr, c.fmax, fl_psd, plan, mut re, mut im, mut bap_sus)
+    let n_atk: [f32; 24] = [-90.0; 24]; let n_sus: [f32; 24] = [-90.0; 24]; let n_rel: [f32; 24] = [-90.0; 24]
+    let ref_rms = std.f64.sqrt(ref_p)
+    vocal_measure_noise_24(ls.resid.view_of(), 0, a_end, sr, c.fmax, ref_rms, fl_psd, plan, mut re, mut im, mut n_atk)
+    vocal_measure_noise_24(ls.resid.view_of(), c.s_a, c.s_b, sr, c.fmax, ref_rms, fl_psd, plan, mut re, mut im, mut n_sus)
+    vocal_measure_noise_24(ls.resid.view_of(), r_st, sl_n, sr, c.fmax, ref_rms, fl_psd, plan, mut re, mut im, mut n_rel)
+    for b in 0..sounds.VOC_NOISE_N {
+        if n_rel[b] > n_sus[b] + 3.0 { n_rel[b] = n_sus[b] + 3.0 }
+    }
+
+    // 5. 16 relative harmonic phases psi_k = wrap(phi_k - k * phi_1) + circular coherence R_k.
+    let rel_ph: [f32; 16] = [0.0; 16]; let ph_coh: [f32; 16] = [0.0; 16]
+    let pn = std.num.min(sounds.VOC_PH_N, std.num.min(km, sounds.H4_PH_N))
+    for k in 0..pn {
+        let cs: f64 = 0.0; let sn: f64 = 0.0; let cnt: f64 = 0.0
+        let kf = (k + 1).to_f64()
+        for fi in c.fa..c.fb {
+            let p1 = ls.frame_ph[fi * sounds.H4_PH_N].to_f64()
+            let pk = ls.frame_ph[fi * sounds.H4_PH_N + k].to_f64()
+            let psi = hf4_wrap_pi(pk - kf * p1)
+            cs += std.f64.cos(psi); sn += std.f64.sin(psi); cnt += 1.0
+        }
+        if cnt > 0.0 {
+            rel_ph[k] = std.f64.atan2(sn, cs).to_f32()
+            ph_coh[k] = sounds.clamp_f64(std.f64.hypot(cs, sn) / cnt, 0.0, 1.0).to_f32()
+        }
+    }
+
+    // 6. Pitch-synchronous noise modulation, 8x14 trajectory, release multipliers, anchors.
+    let (ps1, ps2, psync_ph) = hf4_measure_psync(ls.resid.view_of(), ls.phi.view_of(), c.s_a, c.s_b, rate)
+    let traj_db: [f32; 112] = [0.0; 112]
+    vft_measure_traj(ls, sr, c.f0_med, c.fa, c.fb, mut traj_db)
+    let rel_mult: [f32; 14] = [1.0; 14]
+    for b in 0..sounds.VOC_TRAJ_B {
+        rel_mult[b] = sounds.clamp_f32(1.0 - b.to_f32() * 0.035, 0.45, 1.25)
+    }
+    let anchors = vocal_track_anchors(env_db, c.tag.vowel_id, c.opts.vtl_scale, c.f0_med)
+    let sf_ratio_db = vocal_sf_ratio_db(env_db)
+    let rms_db = sounds.clamp_f64(20.0 * std.f64.log10(std.num.max(c.rms, 1.0e-5)), -60.0, 0.0).to_f32()
+    let row = sounds.VocRow {
+        singer_id: c.tag.singer_id, vowel_id: c.tag.vowel_id, midi: c.midi,
+        mode: c.tag.mode, reg: vft_classify_reg(c.midi, c.tag.mode, c.opts.passaggio_lo, c.opts.passaggio_hi),
+        f0_off_c: c.f0_off_c, rms_db, rise_ms: c.rise_ms, scoop_c: c.sc_c, rel_sag_c: c.sag_c,
+        rd_est, psync1: ps1.to_f32(), psync2: ps2.to_f32(), life_shim: c.life_shim, flags,
+        env_db, src_resid_db: src_resid, bap_atk, bap_sus,
+        noise_atk_db: n_atk, noise_sus_db: n_sus, noise_rel_db: n_rel,
+        rel_ph, ph_coh, traj_db, anchors,
+    }
+    VocalNoteFit {
+        valid: true, row, f0_hz: c.f0_med, snr_db: c.snr_db, sub_snr_db: ls.sub_snr_db,
+        worst_res_tone_db: c.worst_rt, vib_hz: c.vib_hz, vib_cents: c.vib_cents,
+        vib_delay_ms: c.vib_delay_ms, flutter_rms_c: c.flutter_rms_c,
+        sf_ratio_db, psync_ph, rel_mult, peak_hz, peak_db,
+    }
+}
+
+/// Analyzes an unvoiced vocal slice (aspirate vowel, breath intake/exhale, or CV fricative).
+pub fn vocal_analyze_unvoiced(
+    x: [f32], rate: sounds.SampleRate, tag: VocalNoteTag, midi: u8,
+    fmax_hz: f64, vtl_scale: f64, bandlim: bool,
+) -> Option<sounds.VocRow> {
+    if x.len() < 1024 { return .None }
+    let sq: f64 = 0.0
+    for i in 0..x.len() { let v = x[i].to_f64(); sq += v * v }
+    let rms = std.f64.sqrt(sq / x.len().to_f64())
+    if rms < 1.0e-4 { return .None }
+    let sr = rate.hz()
+    let fmax = std.num.min(fmax_hz, std.num.min(18000.0, 0.45 * sr))
+    let plan = sounds.FftPlan.new(4096)
+    let re: Vec<f32> = Vec.filled(4096, 0.0)
+    let im: Vec<f32> = Vec.filled(4096, 0.0)
+    let env_db: [f32; 128] = [-80.0; 128]
+    if !vocal_unvoiced_env_128(x, sr, fmax, plan, mut re, mut im, mut env_db) { return .None }
+    let fl: [f64; 24] = [0.0; 24]
+    let n_sus: [f32; 24] = [-90.0; 24]
+    vocal_measure_noise_24(x, 0, x.len(), sr, fmax, rms, fl, plan, mut re, mut im, mut n_sus)
+    let anchors = vocal_track_anchors(env_db, tag.vowel_id, vtl_scale * 0.90, 0.0)
+    let flags = sounds.VOC_FLAG_UNVOICED | (if bandlim { sounds.VOC_FLAG_BANDLIM } else { 0u8 })
+    let rms_db = sounds.clamp_f64(20.0 * std.f64.log10(rms), -60.0, 0.0).to_f32()
+    .Some(sounds.VocRow {
+        singer_id: tag.singer_id, vowel_id: tag.vowel_id, midi,
+        mode: tag.mode, reg: .Unvoiced, rms_db, rise_ms: 35.0, rd_est: 2.5,
+        psync1: 0.0, psync2: 0.0, life_shim: 1.2, flags,
+        env_db, bap_atk: [0.99; 16], bap_sus: [0.99; 16],
+        noise_atk_db: n_sus, noise_sus_db: n_sus, noise_rel_db: n_sus,
+        anchors,
+    })
+}
+
+/// Formant-warped blend of two [[sounds.VocRow]]s (sets `VOC_FLAG_INTERP`).
+pub fn vocal_blend_rows(
+    a: sounds.VocRow, b: sounds.VocRow, u: f32,
+    target_midi: u8, target_mode: sounds.VocMode,
+) -> sounds.VocRow {
+    let w = sounds.clamp_f32(u, 0.0, 1.0)
+    let iw = 1.0 - w
+    let env_db: [f32; 128] = [-80.0; 128]
+    sounds.voc_warp_env_db(a.env_db, a.anchors, b.env_db, b.anchors, w, mut env_db)
+    let out = sounds.VocRow {
+        singer_id: a.singer_id, vowel_id: a.vowel_id, midi: target_midi,
+        mode: target_mode, reg: if w < 0.5 { a.reg } else { b.reg },
+        f0_off_c: 0.0,
+        rms_db: a.rms_db * iw + b.rms_db * w,
+        rise_ms: a.rise_ms * iw + b.rise_ms * w,
+        scoop_c: a.scoop_c * iw + b.scoop_c * w,
+        rel_sag_c: a.rel_sag_c * iw + b.rel_sag_c * w,
+        rd_est: a.rd_est * iw + b.rd_est * w,
+        psync1: a.psync1 * iw + b.psync1 * w,
+        psync2: a.psync2 * iw + b.psync2 * w,
+        life_shim: a.life_shim * iw + b.life_shim * w,
+        flags: (a.flags | b.flags) | sounds.VOC_FLAG_INTERP,
+        env_db,
+    }
+    for i in 0..sounds.VOC_SRC_N { out.src_resid_db[i] = a.src_resid_db[i] * iw + b.src_resid_db[i] * w }
+    for i in 0..sounds.VOC_BAP_N {
+        out.bap_atk[i] = a.bap_atk[i] * iw + b.bap_atk[i] * w
+        out.bap_sus[i] = a.bap_sus[i] * iw + b.bap_sus[i] * w
+    }
+    for i in 0..sounds.VOC_NOISE_N {
+        out.noise_atk_db[i] = a.noise_atk_db[i] * iw + b.noise_atk_db[i] * w
+        out.noise_sus_db[i] = a.noise_sus_db[i] * iw + b.noise_sus_db[i] * w
+        out.noise_rel_db[i] = std.num.min(out.noise_sus_db[i] + 3.0, a.noise_rel_db[i] * iw + b.noise_rel_db[i] * w)
+    }
+    for i in 0..sounds.VOC_PH_N {
+        let cs = std.f32.cos(a.rel_ph[i]) * iw + std.f32.cos(b.rel_ph[i]) * w
+        let sn = std.f32.sin(a.rel_ph[i]) * iw + std.f32.sin(b.rel_ph[i]) * w
+        out.rel_ph[i] = std.f32.atan2(sn, cs)
+        out.ph_coh[i] = a.ph_coh[i] * iw + b.ph_coh[i] * w
+    }
+    for i in 0..sounds.VOC_TRAJ_N { out.traj_db[i] = a.traj_db[i] * iw + b.traj_db[i] * w }
+    for i in 0..sounds.VOC_ANCHOR_N {
+        out.anchors[i] = sounds.VocAnchor {
+            hz: a.anchors[i].hz * iw + b.anchors[i].hz * w,
+            bw: a.anchors[i].bw * iw + b.anchors[i].bw * w,
+        }
+    }
+    out
+}
+
+/// Transfers a fitted 128-bin `/m/` nasal-murmur delta (dB, relative to `/u/`) onto a singer's
+/// own closed-vowel row, preserving singer identity while setting `vowel_id = 5` and `VOC_FLAG_NASAL_XFER`.
+pub fn vocal_apply_nasal_delta(base: sounds.VocRow, delta_db: [f32], vtl_scale: f64) -> sounds.VocRow {
+    let out = vocal_blend_rows(base, base, 0.0, base.midi, base.mode)
+    out.vowel_id = 5u8
+    out.flags = (base.flags & (255u8 ^ sounds.VOC_FLAG_INTERP)) | sounds.VOC_FLAG_NASAL_XFER
+    for i in 0..sounds.VOC_ENV_BINS {
+        let d = if i < delta_db.len() { delta_db[i] } else { 0.0 }
+        out.env_db[i] = sounds.clamp_f32(base.env_db[i] + d, -100.0, 30.0)
+    }
+    let f0 = sounds.midi_to_hz(base.midi.to_f32()).to_f64()
+    vocal_norm_env_to_f0(mut out.env_db, f0, 16000.0)
+    // Closed lips slightly attenuate overall level, soften upper harmonics, and trim aspiration.
+    out.rms_db = sounds.clamp_f32(base.rms_db - 2.5, -60.0, 0.0)
+    for k in 4..sounds.VOC_SRC_N { out.src_resid_db[k] = out.src_resid_db[k] * 0.5 }
+    for b in 0..sounds.VOC_NOISE_N {
+        let fc = sounds.voc_noise_hz(b)
+        let cut: f32 = if fc > 1500.0 { -5.0 } else { -1.5 }
+        out.noise_atk_db[b] = sounds.clamp_f32(out.noise_atk_db[b] + cut, -95.625, 0.0)
+        out.noise_sus_db[b] = sounds.clamp_f32(out.noise_sus_db[b] + cut, -95.625, 0.0)
+        out.noise_rel_db[b] = sounds.clamp_f32(out.noise_rel_db[b] + cut, -95.625, 0.0)
+    }
+    out.anchors = vocal_track_anchors(out.env_db, 5u8, vtl_scale, f0)
+    out
+}
+
+/// Parameters for offline parametric round-trip resynthesis ([[vocal_resynth_morph]]).
+@derive(Eq, Show)
+pub struct VocalResynthSpec {
+    pub sr: u32 = 48000u32
+    pub dur_s: f64 = 1.4
+    pub f0_hz: f64 = 0.0
+    pub f0_end_hz: f64 = 0.0
+    pub vib_hz: f64 = 5.6
+    pub vib_cents: f64 = 0.0
+    pub vib_delay_s: f64 = 0.22
+    pub morph_start: f64 = 0.35
+    pub morph_end: f64 = 0.70
+    pub target_rms_db: f64 = -18.0
+    pub seed: u64 = 0x51A7_0001u64
+}
+
+/// Computes a smooth minimum-phase (Bode) estimate on the 128-bin `env_db` sampled at `hz`.
+priv fn vft_bode_128(env_db: [f32]) -> [f32; 128] {
+    let out: [f32; 128] = [0.0; 128]
+    let lf: [f64; 128] = [0.0; 128]
+    for i in 0..128 { lf[i] = std.f64.ln(sounds.voc_env_hz(i)) }
+    for i in 0..128 {
+        let s: f64 = 0.0
+        for j in 0..127 {
+            let mid = 0.5 * (lf[j] + lf[j + 1])
+            let du = std.num.max(0.01, lf[j + 1] - lf[j])
+            let d = (mid - lf[i]).abs()
+            let w = if d < du { 1.0 + std.f64.ln(2.0 / du) } else { -std.f64.ln(std.f64.tanh(0.5 * d)) }
+            s += (env_db[j + 1] - env_db[j]).to_f64() * 0.115129255 * w
+        }
+        out[i] = (s / std.f64.PI).to_f32()
+    }
+    out
+}
+
+/// Pure parametric energy-preserving H+N+T resynthesis from decoded `row_a` (optionally morphing
+/// via formant-warped [[sounds.voc_warp_env_db]] to `row_b`). Re-evaluates `E_u(k * f0_inst)` every
+/// 64 frames for authentic coupled formant-AM vibrato shimmer. Zero raw PCM.
+pub fn vocal_resynth_morph(
+    row_a: sounds.VocRow, row_b: sounds.VocRow, meta: sounds.VocSingerMeta, spec: VocalResynthSpec,
+) -> sounds.AudioBuffer {
+    let rate = sounds.SampleRate.from_hz(spec.sr) catch { sounds.RateError { .. } => sounds.SampleRate.studio() }
+    let sr = rate.hz()
+    let n = std.num.max(256u64, rate.frames(spec.dur_s))
+    let out = sounds.AudioBuffer.silent(rate.hz_u32(), n)
+    let f_start = if spec.f0_hz > 30.0 { spec.f0_hz } else { sounds.midi_to_hz(row_a.midi.to_f32()).to_f64() }
+    let f_end = if spec.f0_end_hz > 30.0 { spec.f0_end_hz } else { f_start }
+    let unv = (row_a.flags & sounds.VOC_FLAG_UNVOICED) != 0u8
+    let bps: Vec<sounds.RateBiquad> = Vec.with_capacity(sounds.VOC_NOISE_N)
+    let bp_norm: [f64; 24] = [1.0; 24]
+    for b in 0..sounds.VOC_NOISE_N {
+        let (lo, hi) = sounds.voc_noise_edges(b)
+        let fc = std.num.min(std.f64.sqrt(lo * hi), 0.44 * sr)
+        let bw = std.num.max(20.0, hi - lo)
+        let q = sounds.clamp_f64(fc / bw, 0.8, 12.0)
+        bps.push(sounds.RateBiquad.bandpass(rate, fc.to_f32(), q.to_f32()))
+        // Unit-variance white noise (bipolar * sqrt(3)) through 0 dB-peak BP has var ~= pi * (fc/q) / sr.
+        bp_norm[b] = std.f64.sqrt(3.0 / std.num.max(1.0e-5, std.f64.PI * (fc / q) / sr))
+    }
+    let bode_a = vft_bode_128(row_a.env_db)
+    let bode_b = vft_bode_128(row_b.env_db)
+    let env_u: [f32; 128] = [-80.0; 128]
+    let max_h: u64 = 160
+    let rc_cur: Vec<f64> = Vec.filled(max_h, 0.0); let rc_tgt: Vec<f64> = Vec.filled(max_h, 0.0)
+    let rs_cur: Vec<f64> = Vec.filled(max_h, 0.0); let rs_tgt: Vec<f64> = Vec.filled(max_h, 0.0)
+    let ph_ou: Vec<f64> = Vec.filled(max_h, 0.0)
+    let n_cur: [f64; 24] = [0.0; 24]; let n_tgt: [f64; 24] = [0.0; 24]
+    let seed = spec.seed; let dphi_cur: f64 = std.f64.TAU * f_start / sr
+    let phi: f64 = 0.0; let vib_ph: f64 = 0.0; let ou_r: f64 = 0.0; let ou_e: f64 = 0.0; let ou_f: f64 = 0.0
+    let atk_s = sounds.clamp_f64(row_a.rise_ms.to_f64() * 0.001, 0.015, 0.14)
+    let rel_s = std.num.min(0.18, spec.dur_s * 0.22)
+    let qn: u64 = 64
+    let pos: u64 = 0
+    while pos < n {
+        let bl = std.num.min(qn, n - pos)
+        let t = pos.to_f64() / sr
+        let tf = t / std.num.max(0.01, spec.dur_s)
+        let u = if spec.morph_end > spec.morph_start {
+            let x = sounds.clamp_f64((tf - spec.morph_start) / (spec.morph_end - spec.morph_start), 0.0, 1.0)
+            (x * x * (3.0 - 2.0 * x)).to_f32()
+        } else { 0.0 }
+        let iw = 1.0 - u
+        sounds.voc_warp_env_db(row_a.env_db, row_a.anchors, row_b.env_db, row_b.anchors, u, mut env_u)
+        // Slow OU jitter on vibrato rate/extent and subtle pitch flutter.
+        ou_r = ou_r * 0.985 + 0.015 * sounds.rng_bipolar(mut seed).to_f64() * 0.10
+        ou_e = ou_e * 0.985 + 0.015 * sounds.rng_bipolar(mut seed).to_f64() * 0.22
+        ou_f = ou_f * 0.96 + 0.04 * sounds.rng_bipolar(mut seed).to_f64() * std.num.min(8.0, meta.flutter_rms_c.to_f64())
+        let vramp = if spec.vib_cents <= 0.1 { 0.0 } else {
+            sounds.clamp_f64((t - spec.vib_delay_s) / 0.26, 0.0, 1.0)
+        }
+        let v_c = spec.vib_cents * vramp * (1.0 + ou_e) * std.f64.sin(vib_ph)
+        let sc_c = if t < 0.055 { row_a.scoop_c.to_f64() * (1.0 - t / 0.055) * 0.5 } else { 0.0 }
+        let f_base = f_start * std.f64.pow(f_end / f_start, u.to_f64())
+        let f0_i = f_base * std.f64.pow(2.0, (v_c + sc_c + ou_f * (if spec.vib_cents > 0.1 { 1.0 } else { 0.2 })) / 1200.0)
+        vib_ph += std.f64.TAU * spec.vib_hz * (1.0 + ou_r) * (bl.to_f64() / sr)
+        let amp_env = if t < atk_s {
+            0.5 - 0.5 * std.f64.cos(std.f64.PI * t / atk_s)
+        } else if t > spec.dur_s - rel_s {
+            let r = sounds.clamp_f64((spec.dur_s - t) / std.num.max(0.005, rel_s), 0.0, 1.0)
+            0.5 - 0.5 * std.f64.cos(std.f64.PI * r)
+        } else { 1.0 }
+        let atk_w = if t < 0.06 { (1.0 - t / 0.06).to_f32() } else { 0.0 }
+        let ap_band_p: [f64; 24] = [0.0; 24]
+        let f_nyq = std.num.min(18000.0, 0.45 * sr)
+        let kh = if unv { 0u64 } else { std.num.min(max_h, std.f64.floor(f_nyq / f0_i).to_u64()) }
+        for k in 0..max_h { rc_tgt[k] = 0.0; rs_tgt[k] = 0.0 }
+        for k in 0..kh {
+            let fk = (k + 1).to_f64() * f0_i
+            let edb = sounds.voc_env_sample_db(env_u, fk)
+            let sdb = if k < sounds.VOC_SRC_N { row_a.src_resid_db[k] * iw + row_b.src_resid_db[k] * u } else { 0.0 }
+            let tdb = if t < 0.14 {
+                (sounds.voc_traj_sample_db(row_a.traj_db, t * 1000.0, fk) * iw
+                    + sounds.voc_traj_sample_db(row_b.traj_db, t * 1000.0, fk) * u) * 0.4
+            } else { 0.0 }
+            let p_tot = std.f64.pow(10.0, sounds.clamp_f32(edb + sdb + tdb, -100.0, 24.0).to_f64() * 0.1)
+            let ap_s = sounds.voc_bap_sample(row_a.bap_sus, fk) * iw + sounds.voc_bap_sample(row_b.bap_sus, fk) * u
+            let ap_a = sounds.voc_bap_sample(row_a.bap_atk, fk) * iw + sounds.voc_bap_sample(row_b.bap_atk, fk) * u
+            let ap = sounds.clamp_f64((ap_s * (1.0 - atk_w) + ap_a * atk_w).to_f64(), 0.0, 0.995)
+            let ap2 = ap * ap
+            let ak = std.f64.sqrt(2.0 * p_tot * (1.0 - ap2)) * amp_env
+            let p_ap = p_tot * ap2
+            for b in 0..sounds.VOC_NOISE_N {
+                let (lo, hi) = sounds.voc_noise_edges(b)
+                if fk >= lo && fk < hi { ap_band_p[b] += p_ap; break }
+            }
+            let coh = if k < sounds.VOC_PH_N { (row_a.ph_coh[k] * iw + row_b.ph_coh[k] * u).to_f64() } else { 0.25 }
+            ph_ou[k] = ph_ou[k] * 0.995 + sounds.rng_bipolar(mut seed).to_f64() * 0.015 * (1.0 - coh)
+            let bp = (sounds.voc_env_sample_db(bode_a, fk) * iw + sounds.voc_env_sample_db(bode_b, fk) * u).to_f64()
+            let mp = if k < sounds.VOC_PH_N {
+                std.f64.atan2(
+                    std.f64.sin(row_a.rel_ph[k].to_f64()) * iw.to_f64() + std.f64.sin(row_b.rel_ph[k].to_f64()) * u.to_f64(),
+                    std.f64.cos(row_a.rel_ph[k].to_f64()) * iw.to_f64() + std.f64.cos(row_b.rel_ph[k].to_f64()) * u.to_f64(),
+                )
+            } else { bp }
+            let ph = std.f64.atan2(coh * std.f64.sin(mp) + (1.0 - coh) * std.f64.sin(bp), coh * std.f64.cos(mp) + (1.0 - coh) * std.f64.cos(bp)) + ph_ou[k]
+            rc_tgt[k] = ak * std.f64.cos(ph); rs_tgt[k] = ak * std.f64.sin(ph)
+        }
+        for b in 0..sounds.VOC_NOISE_N {
+            let ns = row_a.noise_sus_db[b] * iw + row_b.noise_sus_db[b] * u
+            let na = row_a.noise_atk_db[b] * iw + row_b.noise_atk_db[b] * u
+            let pn = std.f64.pow(10.0, (ns * (1.0 - atk_w) + na * atk_w).to_f64() * 0.1)
+            let pt = if unv { pn } else { std.num.max(ap_band_p[b], pn * 0.35) }
+            n_tgt[b] = std.f64.sqrt(pt) * amp_env
+        }
+        let ps1 = (row_a.psync1 * iw + row_b.psync1 * u).to_f64()
+        let ps2 = (row_a.psync2 * iw + row_b.psync2 * u).to_f64()
+        let ps_norm = 1.0 / std.f64.sqrt(1.0 + 0.5 * ps1 * ps1 + 0.5 * ps2 * ps2)
+        let dphi_tgt = std.f64.TAU * f0_i / sr
+        let inv_bl = 1.0 / bl.to_f64()
+        for m in 0..bl {
+            let g = (m + 1).to_f64() * inv_bl
+            let c1 = std.f64.cos(phi); let s1 = std.f64.sin(phi)
+            let ck = c1; let sk = s1; let y: f64 = 0.0
+            for k in 0..kh {
+                let rc = rc_cur[k] + (rc_tgt[k] - rc_cur[k]) * g
+                let rs = rs_cur[k] + (rs_tgt[k] - rs_cur[k]) * g
+                y += rc * ck - rs * sk
+                let nc = ck * c1 - sk * s1; sk = sk * c1 + ck * s1; ck = nc
+            }
+            let yn: f64 = 0.0
+            for b in 0..sounds.VOC_NOISE_N {
+                let nb = n_cur[b] + (n_tgt[b] - n_cur[b]) * g
+                let flt = bps[b].step(sounds.rng_bipolar(mut seed)).to_f64() * bp_norm[b]
+                if nb > 1.0e-5 {
+                    let th = meta.psync_ph[b / 3].to_f64()
+                    let gate = if unv { 1.0 } else {
+                        std.num.max(0.05, 1.0 + ps1 * std.f64.cos(phi - th) + ps2 * std.f64.cos(2.0 * (phi - th))) * ps_norm
+                    }
+                    yn += flt * nb * gate
+                }
+            }
+            let s = (y + yn).to_f32()
+            let idx = (pos + m) * 2
+            out.samples[idx] = s; out.samples[idx + 1] = s
+            phi += dphi_cur + (dphi_tgt - dphi_cur) * g
+            if phi > std.f64.TAU * 1024.0 { phi -= std.f64.TAU * 1024.0 }
+        }
+        dphi_cur = dphi_tgt
+        for k in 0..max_h { rc_cur[k] = rc_tgt[k]; rs_cur[k] = rs_tgt[k] }
+        for b in 0..sounds.VOC_NOISE_N { n_cur[b] = n_tgt[b] }
+        pos += bl
+    }
+    // Normalize to target_rms_db with -1 dBFS peak guard.
+    let sq: f64 = 0.0; let pk: f64 = 0.0
+    for i in 0..n {
+        let v = out.samples[i * 2].to_f64()
+        sq += v * v; if v.abs() > pk { pk = v.abs() }
+    }
+    let rms = std.f64.sqrt(sq / n.to_f64())
+    if rms > 1.0e-8 && pk > 1.0e-8 {
+        let want = std.f64.pow(10.0, spec.target_rms_db / 20.0)
+        let gain = std.num.min(want / rms, 0.89 / pk).to_f32()
+        for i in 0..(n * 2) { out.samples[i] = out.samples[i] * gain }
+    }
+    out
+}
+
+/// Formats a complete `pkg/sounds/synth/data/voc_*.blood` file from singer metadata and rows.
+pub fn vocal_emit_bank_blood(
+    prefix: str, header: str, metas: [sounds.VocSingerMeta], rows: [sounds.VocRow],
+) -> str {
+    let s = "/// Generated parametric singing-voice table (do not edit by hand; written by `labs/vocal_lab.blood`).\n"
+    s.push("/// ${header}\n")
+    s.push("/// Strictly fitted on `train` split only (${metas.len()} singers, ${rows.len()} rows, 576 B/row). No sampled notes, zero raw PCM.\n")
+    s.push("namespace sounds\n\n")
+    s.push("priv const ${prefix}_META: [str; ${metas.len()}] = [\n")
+    for m in metas { s.push("    \"${sounds.voc_encode_meta(m)}\",\n") }
+    s.push("]\n\n")
+    s.push("priv const ${prefix}_ROWS: [str; ${rows.len()}] = [\n")
+    for r in rows { s.push("    \"${sounds.voc_encode_row(r)}\",\n") }
+    s.push("]\n")
+    s
+}
