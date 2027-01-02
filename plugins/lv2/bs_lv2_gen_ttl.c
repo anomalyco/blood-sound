@@ -185,7 +185,7 @@ int main(int argc, char **argv) {
                     fprintf(pf, "        lv2:portProperty lv2:toggled ;\n");
                 }
             }
-            if ((mu[1] & 16u) != 0u && (mf64[1] - mf64[0]) <= 32.0) {
+            if ((mu[1] & 16u) != 0u && (mf64[1] - mf64[0]) <= 64.0) {
                 int lo = (int)floor(mf64[0] + 0.5);
                 int hi = (int)floor(mf64[1] + 0.5);
                 fprintf(pf, "        lv2:portProperty lv2:enumeration ;\n");

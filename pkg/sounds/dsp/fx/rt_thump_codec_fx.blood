@@ -1,0 +1,543 @@
+/// Two real-time, zero-latency, zero-allocation audio repair processors:
+/// [[RtDeThump]] (adaptive mic-stand, desk-bump, and stage-footstep impulsive
+/// sub-transient suppressor with voiced/pitched harmonic-presence guard) and
+/// [[RtCodecSmooth]] (lossy-codec high-frequency chirp/swirl, low-level
+/// pre-echo hash, and joint-stereo side-artifact smoother).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// RtDeThump: adaptive sub-transient bump & footstep suppressor (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const RTH_IN_CLAMP: f32 = 32.0
+priv const RTH_BW_Q: f32 = 0.70710678
+priv const RTH_HARM_HZ: f32 = 340.0
+priv const RTH_HARM_Q: f32 = 0.55
+priv const RTH_LN10_20: f32 = 0.11512925
+priv const RTH_EPS: f32 = 1.0e-18
+
+/// Configuration for [[RtDeThump]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtDeThumpSpec {
+    /// Phase-coherent `f64` LR4 sub-band crossover frequency in Hz (`45..=140`).
+    pub cutoff_hz: f32 = 95.0
+    /// Impulsive sub-bump detection sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.70
+    /// Maximum sub-band attenuation in dB (`0..=30`).
+    pub max_reduction_db: f32 = 20.0
+    /// Harmonic-presence guard protecting pitched bass and voiced fundamentals (`0..=1`).
+    pub harmonic_guard: f32 = 0.75
+    /// Attenuation hold time after a detected bump in ms (`0..=200`).
+    pub hold_ms: f32 = 35.0
+    /// Smooth sub-band recovery time in ms (`20..=500`).
+    pub release_ms: f32 = 120.0
+    /// Optional ultra-low sub-band highpass cutoff in Hz (`10..=45`; `<= 10.5` off).
+    pub sub_hp_hz: f32 = 18.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the removed sub-band thump energy.
+    pub delta: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced desk-bump and mic-stand knock suppressor for dialogue and vocals.
+pub fn RtDeThumpSpec.desk_and_stand() -> RtDeThumpSpec {
+    RtDeThumpSpec {
+        cutoff_hz: 95.0, sensitivity: 0.72, max_reduction_db: 22.0, harmonic_guard: 0.75,
+        hold_ms: 40.0, release_ms: 130.0, sub_hp_hz: 22.0, mix: 1.0,
+    }
+}
+
+/// Deep stage-footstep cleanup that protects pitched acoustic bass and cello.
+pub fn RtDeThumpSpec.stage_footsteps() -> RtDeThumpSpec {
+    RtDeThumpSpec {
+        cutoff_hz: 80.0, sensitivity: 0.65, max_reduction_db: 18.0, harmonic_guard: 0.90,
+        hold_ms: 55.0, release_ms: 170.0, sub_hp_hz: 18.0, mix: 1.0,
+    }
+}
+
+/// Firm handling-noise and boom-bump rescue for handheld or live mics.
+pub fn RtDeThumpSpec.heavy_handling() -> RtDeThumpSpec {
+    RtDeThumpSpec {
+        cutoff_hz: 120.0, sensitivity: 0.88, max_reduction_db: 28.0, harmonic_guard: 0.50,
+        hold_ms: 60.0, release_ms: 150.0, sub_hp_hz: 32.0, mix: 1.0,
+    }
+}
+
+/// Gentle, transparent sub-thump guard leaving full low-end extension intact.
+pub fn RtDeThumpSpec.gentle_piano_pedal() -> RtDeThumpSpec {
+    RtDeThumpSpec {
+        cutoff_hz: 68.0, sensitivity: 0.52, max_reduction_db: 12.0, harmonic_guard: 0.95,
+        hold_ms: 25.0, release_ms: 110.0, sub_hp_hz: 10.0, mix: 1.0,
+    }
+}
+
+/// Zero-latency adaptive sub-transient thump suppressor (`Module` + `Effect`).
+pub struct RtDeThump {
+    priv spec: RtDeThumpSpec
+    priv rate: SampleRate
+    priv xo_l: MbcLr4, priv xo_r: MbcLr4
+    priv shp_l: RateBiquad64, priv shp_r: RateBiquad64
+    priv harm_bp: RateSvf
+    priv sub_fast: f32, priv sub_slow: f32, priv harm_env: f32
+    priv gr_db: f32, priv hold_left: u64, priv hold_n: u64
+    priv sf_a: f32, priv sf_r: f32, priv ss_a: f32, priv ss_r: f32
+    priv h_a: f32, priv h_r: f32, priv g_att: f32, priv g_rel: f32
+    priv sens: f32, priv max_red: f32, priv guard_k: f32
+    priv use_shp: bool
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rth_recalc(mut e: RtDeThump) {
+    let s = e.spec
+    let cut = peq_san_f32(s.cutoff_hz, 95.0, 45.0, 140.0)
+    mbc_lr4_set(mut e.xo_l, e.rate, cut)
+    mbc_lr4_set(mut e.xo_r, e.rate, cut)
+    let shp = peq_san_f32(s.sub_hp_hz, 18.0, 10.0, 45.0)
+    if shp > 10.5 {
+        e.use_shp = true
+        let c = RateBiquad64.highpass(e.rate, shp, RTH_BW_Q)
+        e.shp_l.set_coeffs(c); e.shp_r.set_coeffs(c)
+    } else {
+        e.use_shp = false
+    }
+    e.harm_bp.set(e.rate, RTH_HARM_HZ, RTH_HARM_Q)
+    e.sf_a = e.rate.smooth_alpha(1.2, 1)
+    e.sf_r = e.rate.smooth_alpha(30.0, 1)
+    e.ss_a = e.rate.smooth_alpha(220.0, 1)
+    e.ss_r = e.rate.smooth_alpha(380.0, 1)
+    e.h_a = e.rate.smooth_alpha(0.8, 1)
+    e.h_r = e.rate.smooth_alpha(65.0, 1)
+    e.g_att = e.rate.smooth_alpha(1.5, 1)
+    e.g_rel = e.rate.smooth_alpha(peq_san_f32(s.release_ms, 120.0, 20.0, 500.0), 1)
+    e.hold_n = e.rate.frames_ms(peq_san_f32(s.hold_ms, 35.0, 0.0, 200.0))
+    e.sens = peq_san_f32(s.sensitivity, 0.70, 0.0, 1.0)
+    e.max_red = peq_san_f32(s.max_reduction_db, 20.0, 0.0, 30.0)
+    e.guard_k = peq_san_f32(s.harmonic_guard, 0.75, 0.0, 1.0) * 6.0
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[RtDeThump]]; call `prepare` before `process`.
+pub fn RtDeThump.new(spec: RtDeThumpSpec) -> RtDeThump {
+    let id = RateBiquad64.identity()
+    let e = RtDeThump {
+        spec, rate: SampleRate.studio(),
+        xo_l: mbc_lr4_new(), xo_r: mbc_lr4_new(),
+        shp_l: id, shp_r: id, harm_bp: RateSvf.new(),
+        sub_fast: 0.0, sub_slow: 0.0, harm_env: 0.0,
+        gr_db: 0.0, hold_left: 0, hold_n: 0,
+        sf_a: 0.017, sf_r: 0.0007, ss_a: 0.0001, ss_r: 0.00005,
+        h_a: 0.01, h_r: 0.0003, g_att: 0.014, g_rel: 0.00017,
+        sens: 0.70, max_red: 20.0, guard_k: 4.5, use_shp: true,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    rth_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[RtDeThump]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn RtDeThump.set_spec(mut e: RtDeThump, spec: RtDeThumpSpec) {
+    e.spec = spec; rth_recalc(mut e)
+}
+
+/// Returns the current [[RtDeThumpSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtDeThump.spec(e: RtDeThump) -> RtDeThumpSpec { e.spec }
+
+impl Module for RtDeThump {
+    fn prepare(mut e: RtDeThump, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; rth_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: RtDeThump, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_l); mbc_lr4_reset(mut e.xo_r)
+        e.shp_l.reset(); e.shp_r.reset(); e.harm_bp.reset()
+        e.sub_fast = 0.0; e.sub_slow = 0.0; e.harm_env = 0.0
+        e.gr_db = 0.0; e.hold_left = 0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: RtDeThump, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "cutoff_hz", label: "Cutoff", lo: 45.0, hi: 140.0, nominal: s.cutoff_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "max_reduction_db", label: "Max Cut", lo: 0.0, hi: 30.0, nominal: s.max_reduction_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "harmonic_guard", label: "Harm Guard", lo: 0.0, hi: 1.0, nominal: s.harmonic_guard, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "hold_ms", label: "Hold", lo: 0.0, hi: 200.0, nominal: s.hold_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 20.0, hi: 500.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "sub_hp_hz", label: "Sub HP", lo: 10.0, hi: 45.0, nominal: s.sub_hp_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: RtDeThump, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.cutoff_hz = v[0]; s.sensitivity = v[1]; s.max_reduction_db = v[2]; s.harmonic_guard = v[3]
+        s.hold_ms = v[4]; s.release_ms = v[5]; s.sub_hp_hz = v[6]; s.mix = v[7]
+        s.delta = v[8] >= 0.5; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtDeThump {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtDeThump, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            mbc_lr4_flush(mut e.xo_l); mbc_lr4_flush(mut e.xo_r)
+            e.shp_l.flush(); e.shp_r.flush(); e.harm_bp.flush()
+            if e.sub_fast < RTH_EPS { e.sub_fast = 0.0 }
+            if e.sub_slow < RTH_EPS { e.sub_slow = 0.0 }
+            if e.harm_env < RTH_EPS { e.harm_env = 0.0 }
+            if e.gr_db.abs() < RTH_EPS { e.gr_db = 0.0 }
+        }
+        let delta = e.spec.delta; let bypass = e.spec.bypass; let use_shp = e.use_shp
+        let sfa = e.sf_a; let sfr = e.sf_r; let ssa = e.ss_a; let ssr = e.ss_r
+        let ha = e.h_a; let hr = e.h_r; let ga = e.g_att; let gr_a = e.g_rel
+        let hn = e.hold_n; let sens = e.sens; let max_red = e.max_red; let gk = e.guard_k
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        let floor_thr = 0.025 - 0.020 * sens
+        let gain_k = 0.25 + 1.35 * sens
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -RTH_IN_CLAMP, RTH_IN_CLAMP).to_f64()
+            let ir = clamp_f32(xr, -RTH_IN_CLAMP, RTH_IN_CLAMP).to_f64()
+            let (ll64, hl64) = mbc_lr4_step(mut e.xo_l, il)
+            let (lr64, hr64) = mbc_lr4_step(mut e.xo_r, ir)
+            let ll = ll64.to_f32(); let lr = lr64.to_f32()
+            let hl = hl64.to_f32(); let hr_s = hr64.to_f32()
+
+            let sub_d = 0.5 * (ll.abs() + lr.abs())
+            let h_d = e.harm_bp.step_bp(0.5 * (hl + hr_s)).abs()
+            e.sub_fast = e.sub_fast + (if sub_d > e.sub_fast { sfa } else { sfr }) * (sub_d - e.sub_fast)
+            e.sub_slow = e.sub_slow + (if e.sub_fast > e.sub_slow { ssa } else { ssr }) * (e.sub_fast - e.sub_slow)
+            e.harm_env = e.harm_env + (if h_d > e.harm_env { ha } else { hr }) * (h_d - e.harm_env)
+
+            let excess = std.f32.max(0.0, e.sub_fast - 1.15 * e.sub_slow - floor_thr * 0.25)
+            let rise = excess / (e.sub_slow + floor_thr)
+            let guard = 1.0 / (1.0 + gk * e.harm_env / (e.sub_fast + 1.0e-4))
+            let score = clamp_f32(rise * gain_k, 0.0, 1.0) * guard
+            let tgt_db = if sens <= 1.0e-5 { 0.0 } else { -max_red * score }
+
+            if tgt_db < e.gr_db {
+                e.gr_db = e.gr_db + ga * (tgt_db - e.gr_db)
+                e.hold_left = hn
+            } else if e.hold_left > 0 {
+                e.hold_left -= 1
+            } else {
+                e.gr_db = e.gr_db + gr_a * (tgt_db - e.gr_db)
+            }
+            let g = if e.gr_db > -1.0e-5 { 1.0 } else { fast_exp(e.gr_db * RTH_LN10_20) }
+            let cl = if use_shp { e.shp_l.step(ll) } else { ll }
+            let cr = if use_shp { e.shp_r.step(lr) } else { lr }
+            let pl = cl * g; let pr = cr * g
+            let wl = if delta { ll - pl } else { pl + hl }
+            let wr = if delta { lr - pr } else { pr + hr_s }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: RtDeThump) -> u32 { 0u32 }
+    fn tail_s(_e: RtDeThump) -> f32 { 0.05 }
+}
+
+// ---------------------------------------------------------------------------
+// RtCodecSmooth: lossy-codec HF chirp/swirl & pre-echo smoother (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const RCS_IN_CLAMP: f32 = 32.0
+priv const RCS_BANDS: u64 = 4
+priv const RCS_RATIOS: [f32; 4] = [1.25, 1.85, 2.65, 3.60]
+priv const RCS_BP_Q: f32 = 2.6
+priv const RCS_BP_K: f32 = 1.0 / 2.6
+priv const RCS_LN10_20: f32 = 0.11512925
+priv const RCS_LOG2_TO_DB: f32 = 6.02059991
+priv const RCS_EPS: f32 = 1.0e-18
+
+/// Configuration for [[RtCodecSmooth]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtCodecSmoothSpec {
+    /// Phase-coherent `f64` LR4 upper-band crossover frequency in Hz (`1800..=7000`).
+    pub focus_hz: f32 = 3200.0
+    /// Narrowband HF chirp and metallic-swirl reduction amount in `0..=1`.
+    pub swirl_amount: f32 = 0.65
+    /// Flicker/chirp detector sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.60
+    /// Low-level HF pre-echo and smear-hash downward tuck in `0..=1`.
+    pub preecho: f32 = 0.35
+    /// Joint-stereo HF Side-channel swirl stabilization in `0..=1`.
+    pub side_calm: f32 = 0.40
+    /// Gentle top-end softening for brittle lossy highs in `0..=1`.
+    pub air_soft: f32 = 0.25
+    /// Swirl-suppression release time in ms (`20..=300`).
+    pub release_ms: f32 = 90.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the removed HF artifact signal.
+    pub delta: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced cleanup for low-bitrate streamed vocals and dialogue.
+pub fn RtCodecSmoothSpec.stream_voice_clean() -> RtCodecSmoothSpec {
+    RtCodecSmoothSpec {
+        focus_hz: 2800.0, swirl_amount: 0.70, sensitivity: 0.65, preecho: 0.45,
+        side_calm: 0.50, air_soft: 0.30, release_ms: 95.0, mix: 1.0,
+    }
+}
+
+/// Subtle polish for compressed music stems and watery stereo cymbals.
+pub fn RtCodecSmoothSpec.music_swirl_polish() -> RtCodecSmoothSpec {
+    RtCodecSmoothSpec {
+        focus_hz: 3800.0, swirl_amount: 0.50, sensitivity: 0.52, preecho: 0.20,
+        side_calm: 0.45, air_soft: 0.15, release_ms: 110.0, mix: 0.85,
+    }
+}
+
+/// Strong rescue for heavily degraded, chirpy archival or call recordings.
+pub fn RtCodecSmoothSpec.heavy_chirp_rescue() -> RtCodecSmoothSpec {
+    RtCodecSmoothSpec {
+        focus_hz: 2200.0, swirl_amount: 0.92, sensitivity: 0.85, preecho: 0.70,
+        side_calm: 0.75, air_soft: 0.55, release_ms: 130.0, mix: 1.0,
+    }
+}
+
+/// Light pre-echo and HF side-image calm leaving steady air open.
+pub fn RtCodecSmoothSpec.gentle_side_calm() -> RtCodecSmoothSpec {
+    RtCodecSmoothSpec {
+        focus_hz: 4500.0, swirl_amount: 0.35, sensitivity: 0.45, preecho: 0.30,
+        side_calm: 0.60, air_soft: 0.0, release_ms: 80.0, mix: 1.0,
+    }
+}
+
+/// Zero-latency lossy-codec HF swirl and pre-echo smoother (`Module` + `Effect`).
+pub struct RtCodecSmooth {
+    priv spec: RtCodecSmoothSpec
+    priv rate: SampleRate
+    priv xo_l: MbcLr4, priv xo_r: MbcLr4
+    priv bp_l: [RateSvf; 4], priv bp_r: [RateSvf; 4]
+    priv air_l: RatePole, priv air_r: RatePole
+    priv ef: [f32; 4], priv em: [f32; 4], priv flk: [f32; 4], priv cut: [f32; 4]
+    priv hi_env: f32, priv pe_gr: f32
+    priv ef_a: f32, priv ef_r: f32, priv em_a: f32, priv em_r: f32
+    priv flk_a: f32, priv flk_r: f32, priv cut_r: f32, priv pe_a: f32, priv pe_r: f32
+    priv swirl_k: f32, priv thr: f32, priv pe_k: f32, priv side_k: f32, priv air_k: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rcs_recalc(mut e: RtCodecSmooth) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.42, 4000.0)
+    let foc = std.f32.min(peq_san_f32(s.focus_hz, 3200.0, 1800.0, 7000.0), max_f * 0.75)
+    mbc_lr4_set(mut e.xo_l, e.rate, foc)
+    mbc_lr4_set(mut e.xo_r, e.rate, foc)
+    for b in 0..RCS_BANDS {
+        let hz = std.f32.min(foc * RCS_RATIOS[b], max_f)
+        e.bp_l[b].set(e.rate, hz, RCS_BP_Q)
+        e.bp_r[b].set(e.rate, hz, RCS_BP_Q)
+    }
+    let ak = peq_san_f32(s.air_soft, 0.25, 0.0, 1.0)
+    let air_hz = std.f32.min(18000.0 - ak * 11500.0, e.rate.hz_f32() * 0.45)
+    e.air_l.set_lp(e.rate, air_hz); e.air_r.set_lp(e.rate, air_hz)
+    e.ef_a = e.rate.smooth_alpha(2.0, 1)
+    e.ef_r = e.rate.smooth_alpha(5.5, 1)
+    e.em_a = e.rate.smooth_alpha(28.0, 1)
+    e.em_r = e.rate.smooth_alpha(70.0, 1)
+    e.flk_a = e.rate.smooth_alpha(6.0, 1)
+    e.flk_r = e.rate.smooth_alpha(24.0, 1)
+    e.cut_r = e.rate.smooth_alpha(peq_san_f32(s.release_ms, 90.0, 20.0, 300.0), 1)
+    e.pe_a = e.rate.smooth_alpha(1.5, 1)
+    e.pe_r = e.rate.smooth_alpha(28.0, 1)
+    e.swirl_k = peq_san_f32(s.swirl_amount, 0.65, 0.0, 1.0)
+    let sens = peq_san_f32(s.sensitivity, 0.60, 0.0, 1.0)
+    e.thr = 0.34 - 0.24 * sens
+    e.pe_k = peq_san_f32(s.preecho, 0.35, 0.0, 1.0)
+    e.side_k = peq_san_f32(s.side_calm, 0.40, 0.0, 1.0)
+    e.air_k = ak
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[RtCodecSmooth]]; call `prepare` before `process`.
+pub fn RtCodecSmooth.new(spec: RtCodecSmoothSpec) -> RtCodecSmooth {
+    let e = RtCodecSmooth {
+        spec, rate: SampleRate.studio(),
+        xo_l: mbc_lr4_new(), xo_r: mbc_lr4_new(),
+        bp_l: [RateSvf.new(), RateSvf.new(), RateSvf.new(), RateSvf.new()],
+        bp_r: [RateSvf.new(), RateSvf.new(), RateSvf.new(), RateSvf.new()],
+        air_l: RatePole.new(), air_r: RatePole.new(),
+        ef: [0.0; 4], em: [0.0; 4], flk: [0.0; 4], cut: [0.0; 4],
+        hi_env: 0.0, pe_gr: 0.0,
+        ef_a: 0.01, ef_r: 0.004, em_a: 0.0004, em_r: 0.0002,
+        flk_a: 0.003, flk_r: 0.0008, cut_r: 0.0002, pe_a: 0.014, pe_r: 0.0007,
+        swirl_k: 0.65, thr: 0.20, pe_k: 0.35, side_k: 0.40, air_k: 0.25,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    rcs_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[RtCodecSmooth]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn RtCodecSmooth.set_spec(mut e: RtCodecSmooth, spec: RtCodecSmoothSpec) {
+    e.spec = spec; rcs_recalc(mut e)
+}
+
+/// Returns the current [[RtCodecSmoothSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtCodecSmooth.spec(e: RtCodecSmooth) -> RtCodecSmoothSpec { e.spec }
+
+impl Module for RtCodecSmooth {
+    fn prepare(mut e: RtCodecSmooth, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; rcs_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: RtCodecSmooth, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_l); mbc_lr4_reset(mut e.xo_r)
+        for b in 0..RCS_BANDS {
+            e.bp_l[b].reset(); e.bp_r[b].reset()
+            e.ef[b] = 0.0; e.em[b] = 0.0; e.flk[b] = 0.0; e.cut[b] = 0.0
+        }
+        e.air_l.reset(); e.air_r.reset()
+        e.hi_env = 0.0; e.pe_gr = 0.0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: RtCodecSmooth, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "focus_hz", label: "Focus Hz", lo: 1800.0, hi: 7000.0, nominal: s.focus_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "swirl_amount", label: "Swirl Cut", lo: 0.0, hi: 1.0, nominal: s.swirl_amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "preecho", label: "Pre-Echo", lo: 0.0, hi: 1.0, nominal: s.preecho, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "side_calm", label: "Side Calm", lo: 0.0, hi: 1.0, nominal: s.side_calm, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "air_soft", label: "Air Soft", lo: 0.0, hi: 1.0, nominal: s.air_soft, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 20.0, hi: 300.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: RtCodecSmooth, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.focus_hz = v[0]; s.swirl_amount = v[1]; s.sensitivity = v[2]; s.preecho = v[3]
+        s.side_calm = v[4]; s.air_soft = v[5]; s.release_ms = v[6]; s.mix = v[7]
+        s.delta = v[8] >= 0.5; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtCodecSmooth {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtCodecSmooth, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            mbc_lr4_flush(mut e.xo_l); mbc_lr4_flush(mut e.xo_r)
+            e.air_l.flush(); e.air_r.flush()
+            for b in 0..RCS_BANDS {
+                e.bp_l[b].flush(); e.bp_r[b].flush()
+                if e.ef[b] < RCS_EPS { e.ef[b] = 0.0 }
+                if e.em[b] < RCS_EPS { e.em[b] = 0.0 }
+                if e.flk[b] < RCS_EPS { e.flk[b] = 0.0 }
+                if e.cut[b] < RCS_EPS { e.cut[b] = 0.0 }
+            }
+            if e.hi_env < RCS_EPS { e.hi_env = 0.0 }
+            if e.pe_gr.abs() < RCS_EPS { e.pe_gr = 0.0 }
+        }
+        let delta = e.spec.delta; let bypass = e.spec.bypass
+        let efa = e.ef_a; let efr = e.ef_r; let ema = e.em_a; let emr = e.em_r
+        let fa = e.flk_a; let fr_a = e.flk_r; let cr_a = e.cut_r; let pea = e.pe_a; let per = e.pe_r
+        let swk = e.swirl_k; let thr = e.thr; let pek = e.pe_k; let sdk = e.side_k; let ak = e.air_k
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -RCS_IN_CLAMP, RCS_IN_CLAMP).to_f64()
+            let ir = clamp_f32(xr, -RCS_IN_CLAMP, RCS_IN_CLAMP).to_f64()
+            let (ll64, hl64) = mbc_lr4_step(mut e.xo_l, il)
+            let (lr64, hr64) = mbc_lr4_step(mut e.xo_r, ir)
+            let ll = ll64.to_f32(); let lr = lr64.to_f32()
+            let hl0 = hl64.to_f32(); let hr0 = hr64.to_f32()
+
+            let bl_v: [f32; 4] = [0.0; 4]; let br_v: [f32; 4] = [0.0; 4]
+            let sw_v: [f32; 4] = [0.0; 4]; let sw_sum: f32 = 0.0
+            for b in 0..RCS_BANDS {
+                // Multiply TPT-SVF v1 by k = 1/Q for exact unity-gain bandpass (x - k*v1 = notch).
+                let yl = e.bp_l[b].step_bp(hl0) * RCS_BP_K; let yr = e.bp_r[b].step_bp(hr0) * RCS_BP_K
+                bl_v[b] = yl; br_v[b] = yr
+                let d = 0.5 * (yl.abs() + yr.abs())
+                let ef = e.ef[b] + (if d > e.ef[b] { efa } else { efr }) * (d - e.ef[b])
+                let em = e.em[b] + (if ef > e.em[b] { ema } else { emr }) * (ef - e.em[b])
+                let diff = (ef - em).abs()
+                let fl = e.flk[b] + (if diff > e.flk[b] { fa } else { fr_a }) * (diff - e.flk[b])
+                e.ef[b] = ef; e.em[b] = em; e.flk[b] = fl
+                let sw = fl / (em + 0.0008)
+                sw_v[b] = sw; sw_sum += sw
+            }
+            let sw_avg = 0.25 * sw_sum
+            let sub_l: f32 = 0.0; let sub_r: f32 = 0.0; let cut_sum: f32 = 0.0
+            for b in 0..RCS_BANDS {
+                let ex = std.f32.max(0.0, sw_v[b] - thr)
+                let iso = 1.0 + 0.8 * std.f32.max(0.0, sw_v[b] - sw_avg)
+                let tgt = clamp_f32(swk * ex * iso * 2.4, 0.0, 0.90)
+                let cc = if tgt > e.cut[b] { fa } else { cr_a }
+                let cb = e.cut[b] + cc * (tgt - e.cut[b])
+                e.cut[b] = cb; cut_sum += cb
+                sub_l += cb * bl_v[b]; sub_r += cb * br_v[b]
+            }
+            let hl = hl0 - 0.82 * sub_l
+            let hr_s = hr0 - 0.82 * sub_r
+
+            // Low-level HF pre-echo / smear-hash downward tuck.
+            let hd = 0.5 * (hl0.abs() + hr0.abs())
+            e.hi_env = e.hi_env + (if hd > e.hi_env { pea } else { per }) * (hd - e.hi_env)
+            let hdb = RCS_LOG2_TO_DB * fast_log2(e.hi_env)
+            let pe_tgt = if pek > 1.0e-5 && hdb < -34.0 {
+                -std.f32.min((-34.0 - hdb) * 0.65 * pek, 14.0 * pek)
+            } else { 0.0 }
+            e.pe_gr = e.pe_gr + (if pe_tgt > e.pe_gr { pea } else { per }) * (pe_tgt - e.pe_gr)
+            let pg = if e.pe_gr > -1.0e-5 { 1.0 } else { fast_exp(e.pe_gr * RCS_LN10_20) }
+
+            // Joint-stereo HF Side-channel swirl calm.
+            let hm = 0.5 * (hl + hr_s) * pg
+            let hs = 0.5 * (hl - hr_s) * pg
+            let sg = clamp_f32(1.0 - sdk * (0.35 + 0.65 * clamp_f32(0.25 * cut_sum, 0.0, 1.0)), 0.0, 1.0)
+            let cl = hm + hs * sg; let cr = hm - hs * sg
+
+            // Gentle optional top-end softening (transparent at air_soft == 0).
+            let al = e.air_l.step_lp(cl); let ar = e.air_r.step_lp(cr)
+            let pl = cl + ak * (al - cl); let pr = cr + ak * (ar - cr)
+
+            let wl = if delta { hl0 - pl } else { ll + pl }
+            let wr = if delta { hr0 - pr } else { lr + pr }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: RtCodecSmooth) -> u32 { 0u32 }
+    fn tail_s(_e: RtCodecSmooth) -> f32 { 0.03 }
+}

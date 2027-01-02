@@ -804,7 +804,7 @@ static bool CLAP_ABI ext_state_save(const clap_plugin_t *plugin, const clap_ostr
     if (!stream || !stream->write) return false;
     uint8_t buf[BS_STATE_MAX_BYTES];
     size_t total = 0;
-    if (p->handle != 0u && bs_ai32_load(&p->processing) == 0 &&
+    if (p->handle != 0u && bs_ai32_load(&p->active) != 0 && bs_ai32_load(&p->processing) == 0 &&
         bs_au64_load(&p->param_dirty_mask) == 0u && bs_ensure_rt_thread()) {
         uint32_t sz = bs_plugin_state_size(p->handle);
         if (sz > 0u && sz <= sizeof(buf) && bs_plugin_state_save(p->handle, buf, sz) == BS_STATUS_OK) {
@@ -858,7 +858,7 @@ static bool CLAP_ABI ext_state_load(const clap_plugin_t *plugin, const clap_istr
         has_staged[idx] = true;
     }
 
-    if (p->handle != 0u && bs_ai32_load(&p->processing) == 0 && bs_ensure_rt_thread()) {
+    if (p->handle != 0u && bs_ai32_load(&p->active) != 0 && bs_ai32_load(&p->processing) == 0 && bs_ensure_rt_thread()) {
         if (bs_plugin_state_load(p->handle, buf, got) != BS_STATUS_OK) {
             return false;
         }
@@ -977,7 +977,8 @@ static bool CLAP_ABI plg_activate(const clap_plugin_t *plugin, double sample_rat
     uint32_t cap = max_frames_count > BS_DEFAULT_SCRATCH ? max_frames_count : BS_DEFAULT_SCRATCH;
     if (cap > 65536u) cap = 65536u;
 
-    if (p->handle != 0u) {
+    bool reuse = (p->handle != 0u && p->sample_rate == sr);
+    if (p->handle != 0u && !reuse) {
         (void)bs_plugin_destroy(p->handle);
         p->handle = 0u;
     }
@@ -994,15 +995,33 @@ static bool CLAP_ABI plg_activate(const clap_plugin_t *plugin, double sample_rat
     }
     p->scratch_cap = cap;
 
-    uint64_t h = bs_plugin_create(p->meta->index, sr, cap, p->seed);
-    if (h == 0u) {
-        bs_free_scratch(p);
-        return false;
+    uint64_t h = reuse ? p->handle : 0u;
+    if (reuse) {
+        for (uint32_t i = 0; i < p->meta->param_count; ++i) {
+            double v = bs_load_param(p, i);
+            double cur = 0.0;
+            if (bs_plugin_get_param(h, p->meta->params[i].id, &cur) != BS_STATUS_OK || cur != v) {
+                (void)bs_plugin_set_param(h, p->meta->params[i].id, v);
+            }
+        }
+        if (bs_plugin_reset(h) != BS_STATUS_OK) {
+            (void)bs_plugin_destroy(h);
+            p->handle = 0u;
+            h = 0u;
+            reuse = false;
+        }
     }
-    for (uint32_t i = 0; i < p->meta->param_count; ++i) {
-        double v = bs_load_param(p, i);
-        if (v != p->meta->params[i].def_val) {
-            (void)bs_plugin_set_param(h, p->meta->params[i].id, v);
+    if (!reuse) {
+        h = bs_plugin_create(p->meta->index, sr, cap, p->seed);
+        if (h == 0u) {
+            bs_free_scratch(p);
+            return false;
+        }
+        for (uint32_t i = 0; i < p->meta->param_count; ++i) {
+            double v = bs_load_param(p, i);
+            if (v != p->meta->params[i].def_val) {
+                (void)bs_plugin_set_param(h, p->meta->params[i].id, v);
+            }
         }
     }
     bs_au64_store(&p->param_dirty_mask, 0u);
@@ -1025,16 +1044,15 @@ static void CLAP_ABI plg_deactivate(const clap_plugin_t *plugin) {
     BsClapPlugin *p = (BsClapPlugin *)plugin->plugin_data;
     bs_ai32_store(&p->processing, 0);
     bs_ai32_store(&p->active, 0);
-    if (p->handle != 0u && bs_ensure_rt_thread()) {
-        (void)bs_plugin_destroy(p->handle);
-        p->handle = 0u;
-    }
+    /* Retain p->handle across same-rate deactivate/activate cycles so prepared
+     * DSP tables (such as FFT-partitioned IRs) are reset instead of rebuilt;
+     * plg_activate destroys it on sample-rate change and plg_destroy frees it. */
     bs_free_scratch(p);
 }
 
 static bool CLAP_ABI plg_start_processing(const clap_plugin_t *plugin) {
     BsClapPlugin *p = (BsClapPlugin *)plugin->plugin_data;
-    if (p->handle == 0u) return false;
+    if (p->handle == 0u || bs_ai32_load(&p->active) == 0) return false;
     if (!bs_ensure_rt_thread()) return false;
     bs_ai32_store(&p->processing, 1);
     return true;
@@ -1047,7 +1065,7 @@ static void CLAP_ABI plg_stop_processing(const clap_plugin_t *plugin) {
 
 static void CLAP_ABI plg_reset(const clap_plugin_t *plugin) {
     BsClapPlugin *p = (BsClapPlugin *)plugin->plugin_data;
-    if (p->handle == 0u) return;
+    if (p->handle == 0u || bs_ai32_load(&p->active) == 0) return;
     if (!bs_ensure_rt_thread()) return;
     (void)bs_plugin_reset(p->handle);
 }
@@ -1055,7 +1073,7 @@ static void CLAP_ABI plg_reset(const clap_plugin_t *plugin) {
 static clap_process_status CLAP_ABI plg_process(const clap_plugin_t *plugin,
                                                 const clap_process_t *process) {
     BsClapPlugin *p = (BsClapPlugin *)plugin->plugin_data;
-    if (!process || p->handle == 0u || !p->ev_buf) return CLAP_PROCESS_ERROR;
+    if (!process || p->handle == 0u || bs_ai32_load(&p->active) == 0 || !p->ev_buf) return CLAP_PROCESS_ERROR;
     if (!bs_ensure_rt_thread()) return CLAP_PROCESS_ERROR;
 
     const uint32_t frames = process->frames_count;

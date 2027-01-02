@@ -1,0 +1,257 @@
+/// Synthetic `BSVP` v1 tests for chunked `q15` GEMV (`k > 1024`), `warmup_latents` streaming,
+/// mono-first resampling (`24 / 44.1 / 48 / 96 kHz`), and `CueSheet` / `Score` integration
+/// (zero external weights, `priv` prefix `vpkt2_`).
+namespace sounds
+
+priv fn vpkt2_buf_eq(a: AudioBuffer, b: AudioBuffer) -> bool {
+    if a.sample_rate != b.sample_rate || a.samples.len() != b.samples.len() { return false }
+    for i in 0..a.samples.len() {
+        if std.f32.to_bits(a.samples[i]) != std.f32.to_bits(b.samples[i]) { return false }
+    }
+    true
+}
+
+priv fn vpkt2_all_finite_dual_mono(buf: AudioBuffer) -> bool {
+    let n = buf.frames()
+    for i in 0..n {
+        let l = buf.samples[i * 2]; let r = buf.samples[i * 2 + 1]
+        if !std.f32.is_finite(l) || std.f32.to_bits(l) != std.f32.to_bits(r) { return false }
+    }
+    true
+}
+
+test "voice_pack_stream: chunked i8 q15 matvec handles k > 1024, overflow bounds, zero blocks, and Inf" {
+    let shapes: [(u64, u64); 4] = [(5, 1024), (5, 1029), (8, 2048), (7, 2053)]
+    let sd: u64 = 0xCAFE_BABEu64
+    for si in 0..4u64 {
+        let (rows, cols) = shapes[si]
+        let dir: Vec<VpktEntry> = []; let pay: Vec<u8> = []
+        vpkt_add_tensor(mut dir, mut pay, "w", [rows.to_u32(), cols.to_u32()], VPK_DT_I8, mut sd, 0.25, 0.0)
+        let e = dir[0]
+        let wt = VpkTensor {
+            dtype: VPK_DT_I8, ndim: 2u8, d0: rows.to_u32(), d1: cols.to_u32(),
+            d2: 1u32, d3: 1u32, rows, cols, off: e.off, len: e.len,
+        }
+        let x: Vec<f32> = Vec.filled(cols, 0.0)
+        for c in 0..cols {
+            let u = ((splitmix64_next(mut sd) >> 40).to_f32() / 16777216.0) * 2.0 - 1.0
+            // Keep the first 1024-col block zero on si == 3 to exercise the zero-block branch.
+            x[c] = if si == 3 && c < 1024 { 0.0 } else { u * 1.5 }
+        }
+        let bias: Vec<f32> = Vec.filled(rows, 0.0)
+        for r in 0..rows { bias[r] = (r.to_f32() - 2.0) * 0.1 }
+        let y_q: Vec<f32> = Vec.filled(rows, 0.0)
+        let y_r: Vec<f32> = Vec.filled(rows, 0.0)
+        vpk_matvec(pay.view_of(), wt, bias.view_of(), x.view_of(), 0, mut y_q, 0)
+        vpk_matvec_i8_f32(pay.view_of(), wt, bias.view_of(), x.view_of(), mut y_r, 0)
+        for r in 0..rows {
+            assert std.f32.is_finite(y_q[r])
+            assert (y_q[r] - y_r[r]).abs() < 2.0e-3
+        }
+    }
+
+    // Worst-case saturated weights (-128) and uniform activations across 2048 cols (no i32 overflow).
+    let rows: u64 = 4; let cols: u64 = 2048
+    let pay: Vec<u8> = Vec.with_capacity(rows * 4 + rows * cols)
+    for _ in 0..rows { vpkt_f32(mut pay, 1.0 / 128.0) }
+    for _ in 0..(rows * cols) { pay.push(0x80u8) } // -128
+    let wt = VpkTensor {
+        dtype: VPK_DT_I8, ndim: 2u8, d0: rows.to_u32(), d1: cols.to_u32(),
+        d2: 1u32, d3: 1u32, rows, cols, off: 0, len: pay.len(),
+    }
+    let x_sat: Vec<f32> = Vec.filled(cols, 1.0)
+    let no_b: Vec<f32> = []
+    let y_sat: Vec<f32> = Vec.filled(rows, 0.0)
+    vpk_matvec(pay.view_of(), wt, no_b.view_of(), x_sat.view_of(), 0, mut y_sat, 0)
+    for r in 0..rows {
+        assert (y_sat[r] - (-2048.0)).abs() < 0.1
+    }
+
+    // Non-finite input block does not produce NaN in output.
+    let x_inf: Vec<f32> = Vec.filled(cols, 0.0)
+    x_inf[0] = std.f32.INFINITY
+    let y_inf: Vec<f32> = Vec.filled(rows, 0.0)
+    vpk_matvec(pay.view_of(), wt, no_b.view_of(), x_inf.view_of(), 0, mut y_inf, 0)
+    for r in 0..rows { assert std.f32.is_finite(y_inf[r]) }
+}
+
+test "voice_pack_stream: warmup_latents causal continuity, scratch reuse, and stream parity" {
+    let raw = vpkt_build_pack(VPK_DT_I8, VPK_DT_I8, 3u32, -5.0)
+    let pack = VoicePack.from_bytes(raw.view_of())?
+    let r24 = SampleRate.from_hz(24000u32)?
+
+    // Direct Mimi warmup check: decoding [a, b] together matches decoding [a, b] and skipping a's hop.
+    let ldim = pack.cfg.latent_dim.to_u64()
+    let hop = vpk_mimi_hop(pack.cfg, pack.dec)
+    let t_a: u64 = 10; let t_b: u64 = 6; let t_all = t_a + t_b
+    let lats: Vec<f32> = Vec.filled(t_all * ldim, 0.0)
+    let sd: u64 = 99u64
+    for i in 0..lats.len() {
+        lats[i] = ((splitmix64_next(mut sd) >> 40).to_f32() / 16777216.0) * 0.6 - 0.3
+    }
+    let sc = vpk_dec_scratch_new()
+    let (in_a1, n1) = vpk_mimi_decode_into(pack.cfg, pack.payload.view_of(), pack.dec, lats.view_of(), t_all, mut sc)
+    assert n1 == t_all * hop
+    let full: Vec<f32> = Vec.with_capacity(n1)
+    let p1 = if in_a1 { sc.a.view_of() } else { sc.b.view_of() }
+    for i in 0..n1 { full.push(p1[i]) }
+
+    // Reusing the same scratch on a shorter prefix (t_a) matches the causal prefix bit-for-bit.
+    let (in_a2, n2) = vpk_mimi_decode_into(pack.cfg, pack.payload.view_of(), pack.dec, lats.view_of()[0..t_a * ldim], t_a, mut sc)
+    assert n2 == t_a * hop
+    let p2 = if in_a2 { sc.a.view_of() } else { sc.b.view_of() }
+    for i in 0..n2 { assert (p2[i] - full[i]).abs() < 1.0e-5 }
+
+    // Multi-chunk streaming: small max_tokens_per_chunk forces >= 3 chunks.
+    let text = "hi hi hi. hi hi hi. hi hi hi."
+    let opts = VoicePackOptions {
+        seed: 123u64, temperature: 0.4, max_frames: 8u32,
+        max_tokens_per_chunk: 4u32, sample_rate: r24, target_lufs: .None, normalize_text: false,
+    }
+    let st = pack.stream(text, "demo", opts)?
+    let total_chunks = st.remaining()
+    assert total_chunks >= 3
+    let streamed: Vec<f32> = []
+    let seen: u64 = 0
+    while st.next_chunk(pack)? is .Some(ch) {
+        assert vpkt2_all_finite_dual_mono(ch)
+        assert ch.sample_rate == 24000u32 && ch.frames() > 0
+        for i in 0..ch.frames() { streamed.push(ch.samples[i * 2]) }
+        seen += 1
+        assert st.remaining() == total_chunks - seen
+    }
+    assert seen == total_chunks && st.remaining() == 0
+    assert st.next_chunk(pack)? is .None
+
+    // Compare streamed concatenation with VoicePack.speak (accounting for optional DC removal).
+    let whole = pack.speak(text, "demo", opts)?
+    assert whole.frames() == streamed.len()
+    let dc_sum: f64 = 0.0
+    for i in 0..streamed.len() { dc_sum += streamed[i].to_f64() }
+    let dc = (dc_sum / streamed.len().to_f64()).to_f32()
+    if dc.abs() <= 0.001 {
+        for i in 0..streamed.len() {
+            assert std.f32.to_bits(whole.samples[i * 2]) == std.f32.to_bits(streamed[i])
+        }
+    }
+
+    // Mismatched VoicePack (different dtype -> different byte_len) is rejected cleanly.
+    let other_raw = vpkt_build_pack(VPK_DT_F32, VPK_DT_F32, 3u32, -5.0)
+    let other = VoicePack.from_bytes(other_raw.view_of())?
+    let st2 = pack.stream("hi", "demo", opts)?
+    let rejected = try { let _ = st2.next_chunk(other)?; false } catch { SoundError { .. } => true }
+    assert rejected
+}
+
+test "voice_pack_stream: mono-first resampling at 24, 44.1, 48, 96, 16, and 29.999 kHz" {
+    let n: u64 = 1200
+    let mono: Vec<f32> = Vec.filled(n, 0.0)
+    let src_st = AudioBuffer.silent(24000u32, n)
+    for i in 0..n {
+        let s = (std.f64.sin(std.f64.TAU * 440.0 * i.to_f64() / 24000.0) * 0.5).to_f32()
+        mono[i] = s; src_st.samples[i * 2] = s; src_st.samples[i * 2 + 1] = s
+    }
+
+    // 44.1 kHz exact rational polyphase (80/147) matches rir_resample_sinc32 closely.
+    let r44 = SampleRate.from_hz(44100u32)?
+    let b44 = vpk_resample_mono_to_stereo(mono.view_of(), 24000u32, r44)
+    let ref44 = rir_resample_sinc32(move src_st, r44)
+    assert b44.frames() == ref44.frames() && vpkt2_all_finite_dual_mono(b44)
+    for i in 0..b44.frames() {
+        assert (b44.samples[i * 2] - ref44.samples[i * 2]).abs() < 1.0e-5
+    }
+
+    // 96 kHz cascaded half-band 4x preserves exact 4*n length, DC, and dual-mono symmetry.
+    let r96 = SampleRate.from_hz(96000u32)?
+    let dc: Vec<f32> = Vec.filled(64, 0.25)
+    let b96 = vpk_resample_mono_to_stereo(dc.view_of(), 24000u32, r96)
+    assert b96.sample_rate == 96000u32 && b96.frames() == 256 && vpkt2_all_finite_dual_mono(b96)
+    for i in 64..192 { assert (b96.samples[i * 2] - 0.25).abs() < 1.0e-5 }
+
+    // 16 kHz downsample (rational 3/2) and 29999 Hz (direct fallback) stay finite and dual-mono.
+    for hz in [16000u32, 24000u32, 29999u32, 48000u32, 96000u32] {
+        let sr = SampleRate.from_hz(hz)?
+        let b = vpk_resample_mono_to_stereo(mono.view_of(), 24000u32, sr)
+        assert b.sample_rate == hz && b.frames() > 0 && vpkt2_all_finite_dual_mono(b)
+    }
+    let empty: Vec<f32> = []
+    assert vpk_resample_mono_to_stereo(empty.view_of(), 24000u32, r44).frames() == 0
+}
+
+test "voice_pack_stream: CueSheet and Score integration, determinism, and error/NaN safety" {
+    let raw = vpkt_build_pack(VPK_DT_I8, VPK_DT_I8, 3u32, 5.0)
+    let pack = VoicePack.from_bytes(raw.view_of())?
+
+    // JSON round-trip of Cue.voice and strict error when rendered without a VoicePack.
+    let js = "{\"fps\":30,\"bpm\":120,\"sample_rate\":48000,\"seed\":11,\"cues\":[{\"kind\":\"speak\",\"text\":\"hi\",\"voice\":\"demo\",\"at_s\":0.05}]}"
+    let parsed = parse_cue_sheet(js)?
+    assert parsed.cues[0].voice == "demo"
+    let no_pack_err = try { let _ = render_cue_sheet(parsed)?; false } catch { SoundError { .. } => true }
+    assert no_pack_err
+
+    // Render with VoicePack across 24, 44.1, 48, and 96 kHz; verify determinism and SyncEvent.id.
+    let vspec = CueVoicePackSpec {
+        default_voice: "demo",
+        options: VoicePackOptions { max_frames: 8u32, temperature: std.f32.NAN, noise_clamp: std.f32.NAN },
+    }
+    let sheet = CueSheet {
+        fps: 30.0, bpm: 120.0, sample_rate: 48000u32, seed: 55u64,
+        cues: [
+            Cue { kind: "speak", text: "hi", at_s: .Some(0.02), voice: "demo" },
+            Cue { kind: "speak", text: "hi", at_s: .Some(0.10), id: "line2", vel: 0.5 },
+            Cue { kind: "speak", text: "hi", at_s: .Some(0.0), vel: 0.0, bus: "vo_zero" },
+        ],
+    }
+    let r1 = render_cue_sheet_with_voice_pack(sheet, pack, vspec, true)?
+    let r2 = render_cue_sheet_with_voice_pack(sheet, pack, vspec, true)?
+    assert vpkt2_buf_eq(r1.mix, r2.mix)
+    assert r1.sync.events[0].id == "demo" && r1.sync.events[0].bus == "voice"
+    assert r1.sync.events[1].id == "line2"
+    assert r1.sync.events[2].peak_dbfs <= -119.0
+    for i in 0..r1.mix.samples.len() { assert std.f32.is_finite(r1.mix.samples[i]) }
+
+    for hz in [24000u32, 44100u32, 96000u32] {
+        let s_hz = CueSheet {
+            sample_rate: hz, seed: 9u64,
+            cues: [Cue { kind: "speak", text: "hi", at_s: .Some(0.0) }],
+        }
+        let rh = render_cue_sheet_with_voice_pack(s_hz, pack, CueVoicePackSpec { options: VoicePackOptions { max_frames: 6u32 } })?
+        assert rh.mix.sample_rate == hz && rh.mix.frames() > 0
+        assert rh.sync.events[0].id == "demo"
+    }
+
+    // Unknown cue voice and unknown default_voice fail cleanly.
+    let bad_cue = CueSheet { cues: [Cue { kind: "speak", text: "hi", voice: "missing", at_s: .Some(0.0) }] }
+    assert try { let _ = render_cue_sheet_with_voice_pack(bad_cue, pack)?; false } catch { SoundError { .. } => true }
+    let ok_cue = CueSheet { cues: [Cue { kind: "speak", text: "hi", at_s: .Some(0.0) }] }
+    assert try {
+        let _ = render_cue_sheet_with_voice_pack(ok_cue, pack, CueVoicePackSpec { default_voice: "missing" })?
+        false
+    } catch { SoundError { .. } => true }
+
+    // Score.speak_pack places a deterministic spoken clip pre-master and rejects invalid specs.
+    let g = Groove.straight(120.0)
+    let sc1 = Score.new(g, Key.d_minor(), 500_000_000u64)
+    let sc2 = Score.new(g, Key.d_minor(), 500_000_000u64)
+    let sp = VoicePackCueSpec { at_s: 0.05, gain_db: -3.0, pan: 0.25, options: VoicePackOptions { seed: 7u64, max_frames: 8u32 } }
+    let d1 = sc1.speak_pack(pack, "hi", sp)?
+    let d2 = sc2.speak_pack(pack, "hi", sp)?
+    assert d1 > 0.0 && d1 == d2 && sc1.clip_count() == 1
+    let b1 = sc1.bounce_raw(KitBank.empty())
+    let b2 = sc2.bounce_raw(KitBank.empty())
+    assert vpkt2_buf_eq(b1, b2)
+    let f_start = SampleRate.studio().frames(0.05)
+    assert b1.samples[(f_start - 1) * 2] == 0.0
+    let pk: f32 = 0.0
+    for i in f_start..b1.frames() {
+        let a = b1.samples[i * 2].abs()
+        assert std.f32.is_finite(a)
+        if a > pk { pk = a }
+    }
+    assert pk > 0.0
+
+    assert try { let _ = sc1.speak_pack(pack, "hi", VoicePackCueSpec { voice: "nope" })?; false } catch { SoundError { .. } => true }
+    assert try { let _ = sc1.speak_pack(pack, "   ")?; false } catch { SoundError { .. } => true }
+    assert try { let _ = sc1.speak_pack(pack, "hi", VoicePackCueSpec { at_s: std.f64.NAN })?; false } catch { SoundError { .. } => true }
+    assert sc1.clip_count() == 1
+}

@@ -1,0 +1,588 @@
+/// Two real-time, zero-latency, zero-allocation dynamic and harmonic coloring
+/// processors: [[DynamicSaturation]] (level-, transient/sustain-, and external
+/// sidechain-reactive `f64` first-order ADAA harmonic saturator) and
+/// [[HarmonicSculptor]] (envelope-normalized Chebyshev H2..H5 per-harmonic
+/// designer with bipolar polarity, band shaping, and delta audition).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// DynamicSaturation: envelope, sustain & sidechain-reactive saturator (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const DYS_IN_CLAMP: f32 = 32.0
+priv const DYS_LN10_20: f32 = 0.11512925
+priv const DYS_LOG2_TO_DB: f32 = 6.02059991
+priv const DYS_DC_HZ: f32 = 12.0
+priv const DYS_EPS: f32 = 1.0e-18
+priv const DYS_SPAN_DB: f32 = 18.0
+
+/// Dynamic drive-modulation mode for [[DynamicSaturation]].
+@derive(Copy, Eq, Show)
+pub enum DynSatMode {
+    /// Keeps transient attacks clean and pushes drive into sustain and tails.
+    Sustain
+    /// Stays clean on quiet passages and ramps drive up above `threshold_db`.
+    Loud
+    /// Warms quiet passages and tails, backing off cleanly above `threshold_db`.
+    Quiet
+    /// Applies full drive and ducks it down when the detector exceeds `threshold_db`.
+    DuckKey
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dys_mode_to_f32(m: DynSatMode) -> f32 {
+    match m { .Sustain => 0.0, .Loud => 1.0, .Quiet => 2.0, .DuckKey => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dys_mode_from_f32(v: f32) -> DynSatMode {
+    if v < 0.5 { .Sustain } else if v < 1.5 { .Loud } else if v < 2.5 { .Quiet } else { .DuckKey }
+}
+
+/// Configuration for [[DynamicSaturation]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DynamicSaturationSpec {
+    /// Dynamic saturation drive added at full modulation in dB (`0..=30`).
+    pub drive_db: f32 = 12.0
+    /// Always-on floor drive in dB (`0..=18`).
+    pub base_drive_db: f32 = 0.0
+    /// Detector threshold in dBFS (`-48..=0`).
+    pub threshold_db: f32 = -18.0
+    /// Even-harmonic asymmetric shaping amount in `0..=1`.
+    pub asymmetry: f32 = 0.2
+    /// Post-shaper one-pole lowpass damping cutoff in Hz (`1500..=20000`).
+    pub tone_hz: f32 = 11000.0
+    /// Detector sidechain highpass cutoff in Hz (`20..=1000`).
+    pub sc_hp_hz: f32 = 100.0
+    /// Detector and modulation attack time in ms (`0.2..=80`).
+    pub attack_ms: f32 = 3.0
+    /// Detector and modulation release time in ms (`15..=800`).
+    pub release_ms: f32 = 120.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Dynamic drive-modulation mode.
+    pub mode: DynSatMode = .Sustain
+    /// When true, applies smooth drive-linked output level compensation.
+    pub auto_gain: bool = true
+    /// When true, reads the detector from the external sidechain key.
+    pub ext_key: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Keeps drum, guitar, and vocal attacks crisp while warming the sustain tail.
+pub fn DynamicSaturationSpec.clean_attack_warm_tail() -> DynamicSaturationSpec {
+    DynamicSaturationSpec {
+        drive_db: 14.0, base_drive_db: 0.0, threshold_db: -22.0, asymmetry: 0.32,
+        tone_hz: 9500.0, sc_hp_hz: 120.0, attack_ms: 1.5, release_ms: 95.0,
+        output_db: 0.0, mix: 1.0, mode: .Sustain, auto_gain: true,
+    }
+}
+
+/// Stays transparent on soft phrases and adds expressive grit on loud peaks.
+pub fn DynamicSaturationSpec.touch_push_vocal() -> DynamicSaturationSpec {
+    DynamicSaturationSpec {
+        drive_db: 16.0, base_drive_db: 1.0, threshold_db: -20.0, asymmetry: 0.28,
+        tone_hz: 11500.0, sc_hp_hz: 140.0, attack_ms: 4.0, release_ms: 140.0,
+        output_db: 0.0, mix: 0.85, mode: .Loud, auto_gain: true,
+    }
+}
+
+/// Adds rich harmonic body to quiet passages and backs off on loud hits.
+pub fn DynamicSaturationSpec.intimate_quiet_glow() -> DynamicSaturationSpec {
+    DynamicSaturationSpec {
+        drive_db: 12.0, base_drive_db: 0.0, threshold_db: -24.0, asymmetry: 0.40,
+        tone_hz: 8200.0, sc_hp_hz: 90.0, attack_ms: 8.0, release_ms: 220.0,
+        output_db: 0.0, mix: 0.9, mode: .Quiet, auto_gain: true,
+    }
+}
+
+/// Ducks bass, synth, or guitar grit out of the way of an external lead key.
+pub fn DynamicSaturationSpec.vocal_ducked_grit() -> DynamicSaturationSpec {
+    DynamicSaturationSpec {
+        drive_db: 18.0, base_drive_db: 2.0, threshold_db: -24.0, asymmetry: 0.22,
+        tone_hz: 10000.0, sc_hp_hz: 160.0, attack_ms: 5.0, release_ms: 180.0,
+        output_db: 0.0, mix: 1.0, mode: .DuckKey, auto_gain: true, ext_key: true,
+    }
+}
+
+/// Zero-latency dynamic `f64` ADAA stereo saturator (`Module` + `Effect`).
+pub struct DynamicSaturation {
+    priv spec: DynamicSaturationSpec
+    priv rate: SampleRate
+    priv sc_hp_l: RatePole, priv sc_hp_r: RatePole
+    priv tone_l: RatePole, priv tone_r: RatePole
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv x1_l: f64, priv f1_l: f64
+    priv x1_r: f64, priv f1_r: f64
+    priv fast_env: f32, priv slow_env: f32, priv mod_cur: f32
+    priv att_a: f32, priv rel_a: f32
+    priv fast_a: f32, priv fast_r: f32, priv slow_a: f32, priv slow_r: f32
+    priv drv_db: f32, priv base_db: f32, priv thr_db: f32
+    priv asym: f32, priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dys_recalc(mut e: DynamicSaturation) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.45, 2000.0)
+    let sc_hz = std.f32.min(peq_san_f32(s.sc_hp_hz, 100.0, 20.0, 1000.0), max_f)
+    let tn_hz = std.f32.min(peq_san_f32(s.tone_hz, 11000.0, 1500.0, 20000.0), max_f)
+    e.sc_hp_l.set_lp(e.rate, sc_hz); e.sc_hp_r.set_lp(e.rate, sc_hz)
+    e.tone_l.set_lp(e.rate, tn_hz); e.tone_r.set_lp(e.rate, tn_hz)
+    e.dc_l.prepare(e.rate, DYS_DC_HZ); e.dc_r.prepare(e.rate, DYS_DC_HZ)
+    let att = peq_san_f32(s.attack_ms, 3.0, 0.2, 80.0)
+    let rel = peq_san_f32(s.release_ms, 120.0, 15.0, 800.0)
+    e.att_a = e.rate.smooth_alpha(att, 1)
+    e.rel_a = e.rate.smooth_alpha(rel, 1)
+    e.fast_a = e.rate.smooth_alpha(0.5, 1)
+    e.fast_r = e.rate.smooth_alpha(std.f32.min(rel, 45.0), 1)
+    e.slow_a = e.rate.smooth_alpha(28.0, 1)
+    e.slow_r = e.rate.smooth_alpha(200.0, 1)
+    e.drv_db = peq_san_f32(s.drive_db, 12.0, 0.0, 30.0)
+    e.base_db = peq_san_f32(s.base_drive_db, 0.0, 0.0, 18.0)
+    e.thr_db = peq_san_f32(s.threshold_db, -18.0, -48.0, 0.0)
+    e.asym = peq_san_f32(s.asymmetry, 0.2, 0.0, 1.0)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dys_warp(x: f32, g: f32, asym: f32) -> f64 {
+    // Strictly zero at x == 0 so silence never produces DC or bias transients.
+    let u = clamp_f32(x * g, -12.0, 12.0)
+    let ua = u + 0.35 * asym * u * u / (1.0 + 0.35 * u.abs())
+    clamp_f64(ua.to_f64(), -14.0, 14.0)
+}
+
+/// Creates a new [[DynamicSaturation]]; call `prepare` before `process`.
+pub fn DynamicSaturation.new(spec: DynamicSaturationSpec) -> DynamicSaturation {
+    let e = DynamicSaturation {
+        spec, rate: SampleRate.studio(),
+        sc_hp_l: RatePole.new(), sc_hp_r: RatePole.new(),
+        tone_l: RatePole.new(), tone_r: RatePole.new(),
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        x1_l: 0.0, f1_l: 0.0, x1_r: 0.0, f1_r: 0.0,
+        fast_env: 0.0, slow_env: 0.0, mod_cur: 0.0,
+        att_a: 0.007, rel_a: 0.0002,
+        fast_a: 0.04, fast_r: 0.0005, slow_a: 0.0008, slow_r: 0.0001,
+        drv_db: 12.0, base_db: 0.0, thr_db: -18.0, asym: 0.2, out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    dys_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[DynamicSaturation]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn DynamicSaturation.set_spec(mut e: DynamicSaturation, spec: DynamicSaturationSpec) {
+    e.spec = spec; dys_recalc(mut e)
+}
+
+/// Returns the current [[DynamicSaturationSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn DynamicSaturation.spec(e: DynamicSaturation) -> DynamicSaturationSpec { e.spec }
+
+impl Module for DynamicSaturation {
+    fn prepare(mut e: DynamicSaturation, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; dys_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: DynamicSaturation, _seed: u64) {
+        e.sc_hp_l.reset(); e.sc_hp_r.reset()
+        e.tone_l.reset(); e.tone_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.x1_l = 0.0; e.f1_l = 0.0; e.x1_r = 0.0; e.f1_r = 0.0
+        e.fast_env = 0.0; e.slow_env = 0.0
+        e.mod_cur = if e.spec.mode is .DuckKey { 1.0 } else { 0.0 }
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: DynamicSaturation, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "drive_db", label: "Dyn Drive", lo: 0.0, hi: 30.0, nominal: s.drive_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "base_drive_db", label: "Base Drive", lo: 0.0, hi: 18.0, nominal: s.base_drive_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -48.0, hi: 0.0, nominal: s.threshold_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "asymmetry", label: "Asymmetry", lo: 0.0, hi: 1.0, nominal: s.asymmetry, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Tone", lo: 1500.0, hi: 20000.0, nominal: s.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "sc_hp_hz", label: "SC HP", lo: 20.0, hi: 1000.0, nominal: s.sc_hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.2, hi: 80.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 15.0, hi: 800.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 3.0, nominal: dys_mode_to_f32(s.mode), scale: .Choice, choices: "Sustain|Loud|Quiet|DuckKey", role: .Mix })
+        rows.push(ParamDesc { key: "auto_gain", label: "Auto Gain", lo: 0.0, hi: 1.0, nominal: if s.auto_gain { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "ext_key", label: "Ext Key", lo: 0.0, hi: 1.0, nominal: if s.ext_key { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: DynamicSaturation, v: [f32]) {
+        if v.len() < 14 { return }
+        let s = e.spec
+        s.drive_db = v[0]; s.base_drive_db = v[1]; s.threshold_db = v[2]; s.asymmetry = v[3]
+        s.tone_hz = v[4]; s.sc_hp_hz = v[5]; s.attack_ms = v[6]; s.release_ms = v[7]
+        s.output_db = v[8]; s.mix = v[9]; s.mode = dys_mode_from_f32(v[10])
+        s.auto_gain = v[11] >= 0.5; s.ext_key = v[12] >= 0.5; s.bypass = v[13] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for DynamicSaturation {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: DynamicSaturation, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.sc_hp_l.flush(); e.sc_hp_r.flush()
+            e.tone_l.flush(); e.tone_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+            if e.fast_env < DYS_EPS { e.fast_env = 0.0 }
+            if e.slow_env < DYS_EPS { e.slow_env = 0.0 }
+            if e.mod_cur < DYS_EPS { e.mod_cur = 0.0 }
+            if e.x1_l.abs() < 1.0e-18 { e.x1_l = 0.0; e.f1_l = 0.0 }
+            if e.x1_r.abs() < 1.0e-18 { e.x1_r = 0.0; e.f1_r = 0.0 }
+        }
+        let mode = e.spec.mode; let use_ext = e.spec.ext_key
+        let ag = e.spec.auto_gain; let bypass = e.spec.bypass
+        let aa = e.att_a; let ra = e.rel_a
+        let fa = e.fast_a; let fr = e.fast_r; let sa = e.slow_a; let sr_c = e.slow_r
+        let drv = e.drv_db; let base = e.base_db; let thr = e.thr_db
+        let asym = e.asym; let out_g = e.out_lin
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -DYS_IN_CLAMP, DYS_IN_CLAMP)
+            let ir = clamp_f32(xr, -DYS_IN_CLAMP, DYS_IN_CLAMP)
+            let (dl_in, dr_in) = if use_ext {
+                let kl = if std.f32.is_finite(key.l[i]) { clamp_f32(key.l[i], -DYS_IN_CLAMP, DYS_IN_CLAMP) } else { 0.0 }
+                let kr = if std.f32.is_finite(key.r[i]) { clamp_f32(key.r[i], -DYS_IN_CLAMP, DYS_IN_CLAMP) } else { 0.0 }
+                (kl, kr)
+            } else {
+                (il, ir)
+            }
+            let sl = e.sc_hp_l.step_hp(dl_in)
+            let sr_s = e.sc_hp_r.step_hp(dr_in)
+            let det = 0.5 * (sl.abs() + sr_s.abs())
+            let fc = if det > e.fast_env { fa } else { fr }
+            e.fast_env = e.fast_env + fc * (det - e.fast_env)
+            let sc = if e.fast_env > e.slow_env { sa } else { sr_c }
+            e.slow_env = e.slow_env + sc * (e.fast_env - e.slow_env)
+
+            let tgt = match mode {
+                .Sustain => {
+                    let diff = std.f32.max(0.0, e.fast_env - e.slow_env)
+                    let onset = clamp_f32(diff * 3.2 / (e.slow_env + 0.25 * e.fast_env + 1.0e-4), 0.0, 1.0)
+                    let active = clamp_f32((e.slow_env - 1.0e-4) * 1500.0, 0.0, 1.0)
+                    (1.0 - onset) * active
+                }
+                .Loud => {
+                    let db = DYS_LOG2_TO_DB * fast_log2(e.fast_env)
+                    clamp_f32((db - thr) / DYS_SPAN_DB, 0.0, 1.0)
+                }
+                .Quiet => {
+                    let db = DYS_LOG2_TO_DB * fast_log2(e.fast_env)
+                    let gate = clamp_f32((db + 66.0) / 12.0, 0.0, 1.0)
+                    (1.0 - clamp_f32((db - thr) / DYS_SPAN_DB, 0.0, 1.0)) * gate
+                }
+                .DuckKey => {
+                    let db = DYS_LOG2_TO_DB * fast_log2(e.fast_env)
+                    1.0 - clamp_f32((db - thr) / DYS_SPAN_DB, 0.0, 1.0)
+                }
+            }
+            let mc = if (mode is .DuckKey || mode is .Sustain) {
+                if tgt < e.mod_cur { aa } else { ra }
+            } else {
+                if tgt > e.mod_cur { aa } else { ra }
+            }
+            e.mod_cur = e.mod_cur + mc * (tgt - e.mod_cur)
+
+            let eff_db = clamp_f32(base + drv * e.mod_cur, 0.0, 30.0)
+            let sw = clamp_f32(eff_db / 2.5, 0.0, 1.0)
+            let g = fast_exp(eff_db * DYS_LN10_20)
+            let comp = if ag { fast_exp(-0.58 * eff_db * DYS_LN10_20) } else { 1.0 }
+            let ul = dys_warp(il, g, asym)
+            let ur = dys_warp(ir, g, asym)
+            let yl = arr_adaa_tanh(ul, mut e.x1_l, mut e.f1_l).to_f32() * comp
+            let yr = arr_adaa_tanh(ur, mut e.x1_r, mut e.f1_r).to_f32() * comp
+            let fl = e.tone_l.step_lp(e.dc_l.step(yl))
+            let fr_s = e.tone_r.step_lp(e.dc_r.step(yr))
+            let wl = (il * (1.0 - sw) + fl * sw) * out_g
+            let wr = (ir * (1.0 - sw) + fr_s * sw) * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: DynamicSaturation) -> u32 { 0u32 }
+    fn tail_s(_e: DynamicSaturation) -> f32 { 0.04 }
+}
+
+// ---------------------------------------------------------------------------
+// HarmonicSculptor: Chebyshev H2..H5 envelope-normalized designer (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const HSC_IN_CLAMP: f32 = 32.0
+priv const HSC_DC_HZ: f32 = 15.0
+priv const HSC_SCALE: f32 = 0.5
+priv const HSC_GATE_LO: f32 = 1.0e-4
+priv const HSC_EPS: f32 = 1.0e-18
+
+/// Configuration for [[HarmonicSculptor]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct HarmonicSculptorSpec {
+    /// Bipolar 2nd-harmonic (octave, even) weight in `-1..=1`.
+    pub h2: f32 = 0.30
+    /// Bipolar 3rd-harmonic (twelfth, odd) weight in `-1..=1`.
+    pub h3: f32 = 0.12
+    /// Bipolar 4th-harmonic (two octaves, even) weight in `-1..=1`.
+    pub h4: f32 = 0.0
+    /// Bipolar 5th-harmonic (two octaves + major third, odd) weight in `-1..=1`.
+    pub h5: f32 = 0.0
+    /// Master harmonic-layer amount in `0..=1`.
+    pub amount: f32 = 0.5
+    /// Envelope normalization in `0..=1` (`1` = consistent harmonic ratio across levels).
+    pub level_norm: f32 = 0.85
+    /// Highpass cutoff on the added harmonic layer in Hz (`20..=1000`).
+    pub low_cut_hz: f32 = 80.0
+    /// Lowpass cutoff on the added harmonic layer in Hz (`1000..=18000`).
+    pub high_cut_hz: f32 = 10000.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the synthesized harmonic layer.
+    pub delta: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Smooth even-order H2/H4 warmth that stays consistent on soft and loud notes.
+pub fn HarmonicSculptorSpec.velvet_even_warmth() -> HarmonicSculptorSpec {
+    HarmonicSculptorSpec {
+        h2: 0.55, h3: 0.05, h4: 0.14, h5: 0.0, amount: 0.45, level_norm: 0.9,
+        low_cut_hz: 70.0, high_cut_hz: 8500.0, output_db: 0.0, mix: 1.0,
+    }
+}
+
+/// Punchy odd-order H3/H5 definition for bass, snare, and midrange synths.
+pub fn HarmonicSculptorSpec.focused_odd_presence() -> HarmonicSculptorSpec {
+    HarmonicSculptorSpec {
+        h2: 0.08, h3: 0.58, h4: 0.0, h5: 0.22, amount: 0.42, level_norm: 0.75,
+        low_cut_hz: 110.0, high_cut_hz: 9500.0, output_db: -0.5, mix: 1.0,
+    }
+}
+
+/// Balanced H2/H3/H4 lift that keeps lead vocals forward without harshness.
+pub fn HarmonicSculptorSpec.rich_vocal_sheen() -> HarmonicSculptorSpec {
+    HarmonicSculptorSpec {
+        h2: 0.42, h3: 0.20, h4: 0.12, h5: -0.06, amount: 0.35, level_norm: 0.95,
+        low_cut_hz: 160.0, high_cut_hz: 12000.0, output_db: 0.0, mix: 1.0,
+    }
+}
+
+/// Level-reactive upper-harmonic bite for synth pads, keys, and brass.
+pub fn HarmonicSculptorSpec.synth_brass_edge() -> HarmonicSculptorSpec {
+    HarmonicSculptorSpec {
+        h2: 0.30, h3: 0.48, h4: 0.28, h5: 0.34, amount: 0.60, level_norm: 0.35,
+        low_cut_hz: 120.0, high_cut_hz: 14000.0, output_db: -1.0, mix: 1.0,
+    }
+}
+
+/// Zero-latency Chebyshev H2..H5 stereo harmonic designer (`Module` + `Effect`).
+pub struct HarmonicSculptor {
+    priv spec: HarmonicSculptorSpec
+    priv rate: SampleRate
+    priv pre_l: RateBiquad64, priv pre_r: RateBiquad64
+    priv hp_l: RatePole, priv hp_r: RatePole
+    priv lp_l: RatePole, priv lp_r: RatePole
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv env_l: f32, priv env_r: f32
+    priv env_a: f32, priv env_r_c: f32
+    priv h2: f32, priv h3: f32, priv h4: f32, priv h5: f32
+    priv amt: f32, priv norm: f32, priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn hsc_cheb(u: f32, h2: f32, h3: f32, h4: f32, h5: f32) -> f32 {
+    // Zero-at-origin Chebyshev combinations: T2+1, T3, T4-1, T5.
+    // For u = cos(wt), DC terms (+1, -1) are removed by RateDc and H2..H5 stay orthogonal.
+    let u2 = u * u
+    let u3 = u2 * u
+    let u4 = u2 * u2
+    let u5 = u4 * u
+    let t2 = 2.0 * u2
+    let t3 = 4.0 * u3 - 3.0 * u
+    let t4 = 8.0 * u4 - 8.0 * u2
+    let t5 = 16.0 * u5 - 20.0 * u3 + 5.0 * u
+    h2 * t2 + h3 * t3 + h4 * t4 + h5 * t5
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hsc_recalc(mut e: HarmonicSculptor) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 8000.0)
+    let max_f = sr * 0.44
+    // Pre-LP limits 5th-harmonic foldback while keeping fundamentals <= 3 kHz flat.
+    let pre_hz = std.f32.min(sr * 0.16, 14000.0)
+    let pre = RateBiquad64.lowpass(e.rate, pre_hz, 0.70710678)
+    e.pre_l.set_coeffs(pre); e.pre_r.set_coeffs(pre)
+    let lo_hz = std.f32.min(peq_san_f32(s.low_cut_hz, 80.0, 20.0, 1000.0), max_f)
+    let hi_hz = std.f32.min(peq_san_f32(s.high_cut_hz, 10000.0, 1000.0, 18000.0), max_f)
+    e.hp_l.set_lp(e.rate, lo_hz); e.hp_r.set_lp(e.rate, lo_hz)
+    e.lp_l.set_lp(e.rate, hi_hz); e.lp_r.set_lp(e.rate, hi_hz)
+    e.dc_l.prepare(e.rate, HSC_DC_HZ); e.dc_r.prepare(e.rate, HSC_DC_HZ)
+    e.env_a = 1.0
+    e.env_r_c = e.rate.smooth_alpha(260.0, 1)
+    e.h2 = peq_san_f32(s.h2, 0.30, -1.0, 1.0)
+    e.h3 = peq_san_f32(s.h3, 0.12, -1.0, 1.0)
+    e.h4 = peq_san_f32(s.h4, 0.0, -1.0, 1.0)
+    e.h5 = peq_san_f32(s.h5, 0.0, -1.0, 1.0)
+    e.amt = peq_san_f32(s.amount, 0.5, 0.0, 1.0) * HSC_SCALE
+    e.norm = peq_san_f32(s.level_norm, 0.85, 0.0, 1.0)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[HarmonicSculptor]]; call `prepare` before `process`.
+pub fn HarmonicSculptor.new(spec: HarmonicSculptorSpec) -> HarmonicSculptor {
+    let id = RateBiquad64.identity()
+    let e = HarmonicSculptor {
+        spec, rate: SampleRate.studio(),
+        pre_l: id, pre_r: id,
+        hp_l: RatePole.new(), hp_r: RatePole.new(),
+        lp_l: RatePole.new(), lp_r: RatePole.new(),
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        env_l: 0.0, env_r: 0.0, env_a: 0.05, env_r_c: 0.0002,
+        h2: 0.30, h3: 0.12, h4: 0.0, h5: 0.0,
+        amt: 0.25, norm: 0.85, out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    hsc_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[HarmonicSculptor]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn HarmonicSculptor.set_spec(mut e: HarmonicSculptor, spec: HarmonicSculptorSpec) {
+    e.spec = spec; hsc_recalc(mut e)
+}
+
+/// Returns the current [[HarmonicSculptorSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn HarmonicSculptor.spec(e: HarmonicSculptor) -> HarmonicSculptorSpec { e.spec }
+
+impl Module for HarmonicSculptor {
+    fn prepare(mut e: HarmonicSculptor, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; hsc_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: HarmonicSculptor, _seed: u64) {
+        e.pre_l.reset(); e.pre_r.reset()
+        e.hp_l.reset(); e.hp_r.reset()
+        e.lp_l.reset(); e.lp_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.env_l = 0.0; e.env_r = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: HarmonicSculptor, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "h2", label: "H2 Even", lo: -1.0, hi: 1.0, nominal: s.h2, role: .Mix })
+        rows.push(ParamDesc { key: "h3", label: "H3 Odd", lo: -1.0, hi: 1.0, nominal: s.h3, role: .Mix })
+        rows.push(ParamDesc { key: "h4", label: "H4 Even", lo: -1.0, hi: 1.0, nominal: s.h4, role: .Mix })
+        rows.push(ParamDesc { key: "h5", label: "H5 Odd", lo: -1.0, hi: 1.0, nominal: s.h5, role: .Mix })
+        rows.push(ParamDesc { key: "amount", label: "Amount", lo: 0.0, hi: 1.0, nominal: s.amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "level_norm", label: "Level Norm", lo: 0.0, hi: 1.0, nominal: s.level_norm, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "low_cut_hz", label: "Low Cut", lo: 20.0, hi: 1000.0, nominal: s.low_cut_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_cut_hz", label: "High Cut", lo: 1000.0, hi: 18000.0, nominal: s.high_cut_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: HarmonicSculptor, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.h2 = v[0]; s.h3 = v[1]; s.h4 = v[2]; s.h5 = v[3]
+        s.amount = v[4]; s.level_norm = v[5]; s.low_cut_hz = v[6]; s.high_cut_hz = v[7]
+        s.output_db = v[8]; s.mix = v[9]; s.delta = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for HarmonicSculptor {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: HarmonicSculptor, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.pre_l.flush(); e.pre_r.flush()
+            e.hp_l.flush(); e.hp_r.flush()
+            e.lp_l.flush(); e.lp_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+            if e.env_l < HSC_EPS { e.env_l = 0.0 }
+            if e.env_r < HSC_EPS { e.env_r = 0.0 }
+        }
+        let ea = e.env_a; let er = e.env_r_c
+        let h2 = e.h2; let h3 = e.h3; let h4 = e.h4; let h5 = e.h5
+        let amt = e.amt; let norm = e.norm; let out_g = e.out_lin
+        let delta = e.spec.delta; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -HSC_IN_CLAMP, HSC_IN_CLAMP)
+            let ir = clamp_f32(xr, -HSC_IN_CLAMP, HSC_IN_CLAMP)
+            let pl = e.pre_l.step(il)
+            let pr = e.pre_r.step(ir)
+            let al = pl.abs(); let ar = pr.abs()
+            e.env_l = if al > e.env_l { e.env_l + ea * (al - e.env_l) } else { e.env_l + er * (al - e.env_l) }
+            e.env_r = if ar > e.env_r { e.env_r + ea * (ar - e.env_r) } else { e.env_r + er * (ar - e.env_r) }
+
+            let gl = clamp_f32((e.env_l - HSC_GATE_LO) * 2000.0, 0.0, 1.0)
+            let gr = clamp_f32((e.env_r - HSC_GATE_LO) * 2000.0, 0.0, 1.0)
+            let rl = 1.0 + norm * (std.f32.max(e.env_l, HSC_GATE_LO) - 1.0)
+            let rr = 1.0 + norm * (std.f32.max(e.env_r, HSC_GATE_LO) - 1.0)
+            let ul = clamp_f32(pl / rl, -1.0, 1.0)
+            let ur = clamp_f32(pr / rr, -1.0, 1.0)
+            let hl_raw = hsc_cheb(ul, h2, h3, h4, h5) * rl * gl * amt
+            let hr_raw = hsc_cheb(ur, h2, h3, h4, h5) * rr * gr * amt
+            let hl = e.lp_l.step_lp(e.hp_l.step_hp(e.dc_l.step(hl_raw)))
+            let hr = e.lp_r.step_lp(e.hp_r.step_hp(e.dc_r.step(hr_raw)))
+            let wl = (if delta { hl } else { il + hl }) * out_g
+            let wr = (if delta { hr } else { ir + hr }) * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: HarmonicSculptor) -> u32 { 0u32 }
+    fn tail_s(_e: HarmonicSculptor) -> f32 { 0.04 }
+}

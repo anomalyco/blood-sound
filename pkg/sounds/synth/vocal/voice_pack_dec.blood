@@ -27,9 +27,42 @@ priv struct VpkSeaRes {
 
 priv struct VpkSeaStage {
     up_w: VpkTensor
+    up_wp: Vec<f32>
+    up_m_max: u64
     up_b: Vec<f32>
     stride: u64
     res: Vec<VpkSeaRes>
+}
+
+/// Reusable scratch buffers for [[vpk_mimi_decode_into]] so multi-chunk synthesis avoids
+/// reallocating decoder activations and weight-dequantization tiles on every chunk.
+priv struct VpkDecScratch {
+    a: Vec<f32>
+    b: Vec<f32>
+    v: Vec<f32>
+    h: Vec<f32>
+    wbuf: Vec<f32>
+    x: Vec<f32>
+    xn: Vec<f32>
+    qkv: Vec<f32>
+    ao: Vec<f32>
+    upd: Vec<f32>
+    ff: Vec<f32>
+    scores: Vec<f32>
+    tmp: Vec<f32>
+    empty: Vec<f32>
+}
+
+priv fn vpk_dec_scratch_new() -> VpkDecScratch {
+    VpkDecScratch {
+        a: [], b: [], v: [], h: [], wbuf: [],
+        x: [], xn: [], qkv: [], ao: [], upd: [], ff: [], scores: [], tmp: [], empty: [],
+    }
+}
+
+@inline
+priv fn vpk_ensure_f32(mut buf: Vec<f32>, n: u64) {
+    if buf.len() < n { buf = Vec.filled(n, 0.0) }
 }
 
 priv struct VpkDecWeights {
@@ -129,19 +162,21 @@ priv fn vpk_conv1d_tile4(
 }
 
 @overflow(wrap)
-priv fn vpk_conv1d_causal(
+priv fn vpk_conv1d_into(
     data: [u8],
     w: VpkTensor,
     bias: [f32],
     x: [f32],
     t_len: u64,
     dilation: u64,
-) -> Vec<f32> {
+    mut w4: Vec<f32>,
+    mut y: Vec<f32>,
+) {
     let out_c = w.d0.to_u64(); let in_c = w.d1.to_u64(); let k_sz = w.d2.to_u64()
-    let y: Vec<f32> = Vec.filled(out_c * t_len, 0.0)
-    if t_len == 0 { return y }
+    vpk_ensure_f32(mut y, out_c * t_len)
+    if t_len == 0 { return }
     let row_w = in_c * k_sz
-    let w4: Vec<f32> = Vec.filled(4 * row_w, 0.0)
+    vpk_ensure_f32(mut w4, 4 * row_w)
     let has_b = !bias.is_empty()
     let oc4 = out_c & ~3u64; let oc: u64 = 0
     while oc < oc4 {
@@ -175,6 +210,13 @@ priv fn vpk_conv1d_causal(
         }
         oc += 1
     }
+}
+
+priv fn vpk_conv1d_causal(
+    data: [u8], w: VpkTensor, bias: [f32], x: [f32], t_len: u64, dilation: u64,
+) -> Vec<f32> {
+    let w4: Vec<f32> = []; let y: Vec<f32> = []
+    vpk_conv1d_into(data, w, bias, x, t_len, dilation, mut w4, mut y)
     y
 }
 
@@ -287,21 +329,12 @@ priv fn vpk_convtr1d_run(
     }
 }
 
-/// Causal dense `ConvTranspose1d` (`groups = 1`) on channel-major `x [in_c, t_in]` ->
-/// `y [out_c, t_in * stride]`, trimming the trailing `k_sz - stride` overlap samples.
-/// Packs `w` once into `[out_c * stride, ceil(k_sz / stride) * in_c]` and runs a 4x8 `f32x4` kernel.
+/// Packs `ConvTranspose1d` weights `w [in_c, out_c, k_sz]` into polyphase layout
+/// `[out_c * stride, ceil(k_sz / stride) * in_c]` for [[vpk_convtr1d_run]].
 @overflow(wrap)
-priv fn vpk_convtr1d_causal(
-    data: [u8],
-    w: VpkTensor,
-    bias: [f32],
-    x: [f32],
-    t_in: u64,
-    stride: u64,
-) -> Vec<f32> {
+priv fn vpk_pack_convtr1d(data: [u8], w: VpkTensor, stride: u64) -> (Vec<f32>, u64) {
+    if stride == 0 { return ([], 0) }
     let in_c = w.d0.to_u64(); let out_c = w.d1.to_u64(); let k_sz = w.d2.to_u64()
-    let y: Vec<f32> = Vec.filled(out_c * t_in * stride, 0.0)
-    if t_in == 0 || stride == 0 { return y }
     let m_max = (k_sz + stride - 1) / stride
     let row_w = m_max * in_c
     let wp: Vec<f32> = Vec.filled(out_c * stride * row_w, 0.0)
@@ -316,51 +349,52 @@ priv fn vpk_convtr1d_causal(
             }
         }
     }
+    (wp, m_max)
+}
+
+/// Causal dense `ConvTranspose1d` (`groups = 1`) on channel-major `x [in_c, t_in]` ->
+/// `y [out_c, t_in * stride]`, trimming the trailing `k_sz - stride` overlap samples.
+@overflow(wrap)
+priv fn vpk_convtr1d_causal(
+    data: [u8], w: VpkTensor, bias: [f32], x: [f32], t_in: u64, stride: u64,
+) -> Vec<f32> {
+    let in_c = w.d0.to_u64(); let out_c = w.d1.to_u64()
+    let y: Vec<f32> = Vec.filled(out_c * t_in * stride, 0.0)
+    if t_in == 0 || stride == 0 { return y }
+    let (wp, m_max) = vpk_pack_convtr1d(data, w, stride)
     vpk_convtr1d_run(wp.view_of(), bias, x, in_c, out_c, stride, m_max, t_in, mut y)
     y
 }
 
-/// Causal depthwise `ConvTranspose1d` (`groups = C`, `w [C, 1, k_sz]`, no bias).
+/// Causal depthwise `ConvTranspose1d` (`groups = C`, `w [C, 1, k_sz]`, no bias) into `y`.
 @overflow(wrap)
-priv fn vpk_convtr1d_depthwise(
-    data: [u8],
-    w: VpkTensor,
-    x: [f32],
-    t_in: u64,
-    stride: u64,
-) -> Vec<f32> {
-    let ch = w.d0.to_u64()
-    let k_sz = w.d2.to_u64()
-    let t_out = t_in * stride
-    let y: Vec<f32> = Vec.filled(ch * t_out, 0.0)
-    if t_in == 0 { return y }
-    let wk: Vec<f32> = Vec.filled(k_sz, 0.0)
+priv fn vpk_convtr1d_depthwise_into(
+    data: [u8], w: VpkTensor, x: [f32], t_in: u64, stride: u64, mut wk: Vec<f32>, mut y: Vec<f32>,
+) {
+    let ch = w.d0.to_u64(); let k_sz = w.d2.to_u64(); let t_out = t_in * stride
+    let n_out = ch * t_out
+    vpk_ensure_f32(mut y, n_out)
+    for i in 0..n_out { y[i] = 0.0 }
+    if t_in == 0 { return }
+    vpk_ensure_f32(mut wk, k_sz)
     for c in 0..ch {
         vpk_dequant_row(data, w, c, mut wk, 0)
-        let xo = c * t_in
-        let yo = c * t_out
+        let xo = c * t_in; let yo = c * t_out
         for t in 0..t_in {
             let xv = x[xo + t]
             if xv == 0.0 { continue }
             let base = t * stride
             let kend = std.num.min(k_sz, t_out - base)
-            for k in 0..kend {
-                y[yo + base + k] += xv * wk[k]
-            }
+            for k in 0..kend { y[yo + base + k] += xv * wk[k] }
         }
     }
-    y
 }
 
-/// Runs the Mimi `ProjectedTransformer` on channel-major `emb [outer_dim, steps]`.
+/// Runs the Mimi `ProjectedTransformer` from `sc.a` (when `in_a`) or `sc.b` into the opposite buffer.
 @overflow(wrap)
-priv fn vpk_dec_transformer(
-    cfg: VpkConfig,
-    data: [u8],
-    dw: VpkDecWeights,
-    emb_ct: [f32],
-    steps: u64,
-) -> Vec<f32> {
+priv fn vpk_dec_transformer_into(
+    cfg: VpkConfig, data: [u8], dw: VpkDecWeights, steps: u64, in_a: bool, mut sc: VpkDecScratch,
+) {
     let outer = cfg.dec_outer_dim.to_u64()
     let d = cfg.dec_d_model.to_u64()
     let heads = cfg.dec_heads.to_u64()
@@ -368,155 +402,182 @@ priv fn vpk_dec_transformer(
     let ff_dim = cfg.dec_ff_dim.to_u64()
     let ctx = cfg.dec_context.to_u64()
     let max_k = std.num.max(std.num.max(outer, d), ff_dim)
-    let wbuf: Vec<f32> = Vec.filled(4 * max_k, 0.0)
+    vpk_ensure_f32(mut sc.wbuf, 4 * max_k)
+    vpk_ensure_f32(mut sc.x, steps * d)
+    if dw.has_in_proj || dw.has_out_proj { vpk_ensure_f32(mut sc.tmp, steps * outer) }
 
     // Transpose [outer, steps] -> [steps, outer] (and optionally project to d_model).
-    let x: Vec<f32> = Vec.filled(steps * d, 0.0)
+    let emb_ct = if in_a { sc.a.view_of() } else { sc.b.view_of() }
     if dw.has_in_proj {
-        let tmp: Vec<f32> = Vec.filled(steps * outer, 0.0)
         for c in 0..outer {
             let co = c * steps
-            for t in 0..steps { tmp[t * outer + c] = emb_ct[co + t] }
+            for t in 0..steps { sc.tmp[t * outer + c] = emb_ct[co + t] }
         }
-        vpk_matmul_t(data, dw.tr_in_proj, tmp.view_of(), steps, mut x, mut wbuf)
+        vpk_matmul_t(data, dw.tr_in_proj, sc.tmp.view_of(), steps, mut sc.x, mut sc.wbuf)
     } else {
         for c in 0..d {
             let co = c * steps
-            for t in 0..steps { x[t * d + c] = emb_ct[co + t] }
+            for t in 0..steps { sc.x[t * d + c] = emb_ct[co + t] }
         }
     }
 
-    let xn: Vec<f32> = Vec.filled(steps * d, 0.0)
-    let qkv: Vec<f32> = Vec.filled(steps * 3 * d, 0.0)
-    let ao: Vec<f32> = Vec.filled(steps * d, 0.0)
-    let upd: Vec<f32> = Vec.filled(steps * d, 0.0)
-    let ff: Vec<f32> = Vec.filled(steps * ff_dim, 0.0)
+    vpk_ensure_f32(mut sc.xn, steps * d)
+    vpk_ensure_f32(mut sc.qkv, steps * 3 * d)
+    vpk_ensure_f32(mut sc.ao, steps * d)
+    vpk_ensure_f32(mut sc.upd, steps * d)
+    vpk_ensure_f32(mut sc.ff, steps * ff_dim)
     let win_cap = if ctx > 0 && ctx < steps { ctx } else { steps }
-    let scores: Vec<f32> = Vec.filled(std.num.max(1u64, win_cap), 0.0)
+    vpk_ensure_f32(mut sc.scores, std.num.max(1u64, win_cap))
     let scale = 1.0 / std.f32.sqrt(hd.to_f32())
     let rf = dw.rope_freqs.view_of()
     let qkv_stride = 3 * d
 
     for l in 0..dw.layers.len() {
         let ly = dw.layers[l]
-        let n1w = ly.norm1_w.view_of()
-        let n1b = ly.norm1_b.view_of()
-        let xv = x.view_of()
-        for t in 0..steps {
-            vpk_layer_norm(xv, t * d, d, n1w, n1b, 1.0e-5, mut xn, t * d)
-        }
-        vpk_matmul_t(data, ly.in_proj, xn.view_of(), steps, mut qkv, mut wbuf)
+        let n1w = ly.norm1_w.view_of(); let n1b = ly.norm1_b.view_of()
+        let xv = sc.x.view_of()
+        for t in 0..steps { vpk_layer_norm(xv, t * d, d, n1w, n1b, 1.0e-5, mut sc.xn, t * d) }
+        vpk_matmul_t(data, ly.in_proj, sc.xn.view_of(), steps, mut sc.qkv, mut sc.wbuf)
         for t in 0..steps {
             let base = t * qkv_stride
-            vpk_rope_apply(mut qkv, base, heads, hd, t, rf)
-            vpk_rope_apply(mut qkv, base + d, heads, hd, t, rf)
+            vpk_rope_apply(mut sc.qkv, base, heads, hd, t, rf)
+            vpk_rope_apply(mut sc.qkv, base + d, heads, hd, t, rf)
         }
-        for i in 0..(steps * d) { ao[i] = 0.0 }
-        let qkvv = qkv.view_of()
+        for i in 0..(steps * d) { sc.ao[i] = 0.0 }
+        let qkvv = sc.qkv.view_of()
         for t in 0..steps {
             let k_start = if ctx > 0 && t + 1 > ctx { t + 1 - ctx } else { 0u64 }
             let wlen = t + 1 - k_start
-            let qb = t * qkv_stride
-            let aob = t * d
+            let qb = t * qkv_stride; let aob = t * d
             for h in 0..heads {
-                let ho = h * hd
-                let qo = qb + ho
+                let ho = h * hd; let qo = qb + ho
                 for wi in 0..wlen {
                     let tk = k_start + wi
-                    scores[wi] = vpk_dot_f32(qkvv, qo, qkvv, tk * qkv_stride + d + ho, hd) * scale
+                    sc.scores[wi] = vpk_dot_f32(qkvv, qo, qkvv, tk * qkv_stride + d + ho, hd) * scale
                 }
-                vpk_softmax_inplace(mut scores, wlen)
+                vpk_softmax_inplace(mut sc.scores, wlen)
                 for wi in 0..wlen {
                     let tk = k_start + wi
-                    vpk_axpy_f32(mut ao, aob + ho, qkvv, tk * qkv_stride + 2 * d + ho, hd, scores[wi])
+                    vpk_axpy_f32(mut sc.ao, aob + ho, qkvv, tk * qkv_stride + 2 * d + ho, hd, sc.scores[wi])
                 }
             }
         }
-        vpk_matmul_t(data, ly.out_proj, ao.view_of(), steps, mut upd, mut wbuf)
+        vpk_matmul_t(data, ly.out_proj, sc.ao.view_of(), steps, mut sc.upd, mut sc.wbuf)
         for t in 0..steps {
             let to = t * d
-            for c in 0..d { x[to + c] += ly.ls1[c] * upd[to + c] }
+            for c in 0..d { sc.x[to + c] += ly.ls1[c] * sc.upd[to + c] }
         }
 
-        let n2w = ly.norm2_w.view_of()
-        let n2b = ly.norm2_b.view_of()
-        let xv2 = x.view_of()
-        for t in 0..steps {
-            vpk_layer_norm(xv2, t * d, d, n2w, n2b, 1.0e-5, mut xn, t * d)
-        }
-        vpk_matmul_t(data, ly.linear1, xn.view_of(), steps, mut ff, mut wbuf)
-        vpk_gelu_tanh_inplace(mut ff, steps * ff_dim)
-        vpk_matmul_t(data, ly.linear2, ff.view_of(), steps, mut upd, mut wbuf)
+        let n2w = ly.norm2_w.view_of(); let n2b = ly.norm2_b.view_of()
+        let xv2 = sc.x.view_of()
+        for t in 0..steps { vpk_layer_norm(xv2, t * d, d, n2w, n2b, 1.0e-5, mut sc.xn, t * d) }
+        vpk_matmul_t(data, ly.linear1, sc.xn.view_of(), steps, mut sc.ff, mut sc.wbuf)
+        vpk_gelu_tanh_inplace(mut sc.ff, steps * ff_dim)
+        vpk_matmul_t(data, ly.linear2, sc.ff.view_of(), steps, mut sc.upd, mut sc.wbuf)
         for t in 0..steps {
             let to = t * d
-            for c in 0..d { x[to + c] += ly.ls2[c] * upd[to + c] }
+            for c in 0..d { sc.x[to + c] += ly.ls2[c] * sc.upd[to + c] }
         }
     }
 
     // Optional output projection and transpose back to [outer, steps].
-    let out_ct: Vec<f32> = Vec.filled(outer * steps, 0.0)
+    let out_n = outer * steps
     if dw.has_out_proj {
-        let tmp: Vec<f32> = Vec.filled(steps * outer, 0.0)
-        vpk_matmul_t(data, dw.tr_out_proj, x.view_of(), steps, mut tmp, mut wbuf)
-        for c in 0..outer {
-            let co = c * steps
-            for t in 0..steps { out_ct[co + t] = tmp[t * outer + c] }
-        }
-    } else {
-        for c in 0..d {
-            let co = c * steps
-            for t in 0..steps { out_ct[co + t] = x[t * d + c] }
-        }
+        vpk_matmul_t(data, dw.tr_out_proj, sc.x.view_of(), steps, mut sc.tmp, mut sc.wbuf)
     }
-    out_ct
+    if in_a {
+        vpk_ensure_f32(mut sc.b, out_n)
+        let src = if dw.has_out_proj { sc.tmp.view_of() } else { sc.x.view_of() }
+        let ch = if dw.has_out_proj { outer } else { d }
+        for c in 0..ch { let co = c * steps; for t in 0..steps { sc.b[co + t] = src[t * ch + c] } }
+    } else {
+        vpk_ensure_f32(mut sc.a, out_n)
+        let src = if dw.has_out_proj { sc.tmp.view_of() } else { sc.x.view_of() }
+        let ch = if dw.has_out_proj { outer } else { d }
+        for c in 0..ch { let co = c * steps; for t in 0..steps { sc.a[co + t] = src[t * ch + c] } }
+    }
 }
 
-/// Decodes denormalized latents `[t_lat, ldim]` (time-major) into mono PCM at `cfg.sample_rate`.
+/// Returns the exact number of native-rate mono PCM samples produced per latent frame.
+priv fn vpk_mimi_hop(cfg: VpkConfig, dw: VpkDecWeights) -> u64 {
+    let hop: u64 = if dw.has_upsample { cfg.dec_upsample_stride.to_u64() } else { 1 }
+    for si in 0..dw.stages.len() { hop *= dw.stages[si].stride }
+    hop
+}
+
+/// Decodes denormalized latents `[t_lat, ldim]` (time-major) into `sc`, returning `(in_a, pcm_len)`
+/// where the mono PCM lives in `sc.a[0..pcm_len]` (when `in_a`) or `sc.b[0..pcm_len]`.
 @overflow(wrap)
-priv fn vpk_mimi_decode(
-    cfg: VpkConfig,
-    data: [u8],
-    dw: VpkDecWeights,
-    latents: [f32],
-    t_lat: u64,
-) -> Vec<f32> {
-    if t_lat == 0 { return [] }
+priv fn vpk_mimi_decode_into(
+    cfg: VpkConfig, data: [u8], dw: VpkDecWeights, latents: [f32], t_lat: u64, mut sc: VpkDecScratch,
+) -> (bool, u64) {
+    if t_lat == 0 { return (true, 0) }
     let ldim = cfg.latent_dim.to_u64()
-    // Transpose [t_lat, ldim] -> [ldim, t_lat] and run quantizer 1x1 output_proj.
-    let lat_ct: Vec<f32> = Vec.filled(ldim * t_lat, 0.0)
+    vpk_ensure_f32(mut sc.a, ldim * t_lat)
     for c in 0..ldim {
         let co = c * t_lat
-        for t in 0..t_lat { lat_ct[co + t] = latents[t * ldim + c] }
+        for t in 0..t_lat { sc.a[co + t] = latents[t * ldim + c] }
     }
-    let no_b: Vec<f32> = []
-    let z = vpk_conv1d_causal(data, dw.quant_proj, no_b.view_of(), lat_ct.view_of(), t_lat, 1)
+    vpk_conv1d_into(data, dw.quant_proj, sc.empty.view_of(), sc.a.view_of(), t_lat, 1, mut sc.wbuf, mut sc.b)
+    let in_a = false
     let cur_t = t_lat
     if dw.has_upsample {
         let us = cfg.dec_upsample_stride.to_u64()
-        z = vpk_convtr1d_depthwise(data, dw.upsample_w, z.view_of(), cur_t, us)
+        vpk_convtr1d_depthwise_into(data, dw.upsample_w, sc.b.view_of(), cur_t, us, mut sc.wbuf, mut sc.a)
+        in_a = true
         cur_t = cur_t * us
     }
     if !dw.layers.is_empty() || dw.has_in_proj || dw.has_out_proj {
-        z = vpk_dec_transformer(cfg, data, dw, z.view_of(), cur_t)
+        vpk_dec_transformer_into(cfg, data, dw, cur_t, in_a, mut sc)
+        in_a = !in_a
     }
-    // SEANetDecoder
-    z = vpk_conv1d_causal(data, dw.sea_in_w, dw.sea_in_b.view_of(), z.view_of(), cur_t, 1)
+    // SEANetDecoder (ping-ponging sc.a / sc.b, reusing prepacked ConvTranspose1d weights).
+    if in_a {
+        vpk_conv1d_into(data, dw.sea_in_w, dw.sea_in_b.view_of(), sc.a.view_of(), cur_t, 1, mut sc.wbuf, mut sc.b)
+    } else {
+        vpk_conv1d_into(data, dw.sea_in_w, dw.sea_in_b.view_of(), sc.b.view_of(), cur_t, 1, mut sc.wbuf, mut sc.a)
+    }
+    in_a = !in_a
+    let zn = dw.sea_in_w.d0.to_u64() * cur_t
     for si in 0..dw.stages.len() {
         let stg = dw.stages[si]
-        let zn = z.len(); vpk_elu_inplace(mut z, zn)
-        z = vpk_convtr1d_causal(data, stg.up_w, stg.up_b.view_of(), z.view_of(), cur_t, stg.stride)
-        cur_t = cur_t * stg.stride
+        let in_c = stg.up_w.d0.to_u64(); let out_c = stg.up_w.d1.to_u64()
+        let next_t = cur_t * stg.stride; let next_n = out_c * next_t
+        if in_a {
+            vpk_elu_inplace(mut sc.a, zn)
+            vpk_ensure_f32(mut sc.b, next_n)
+            vpk_convtr1d_run(stg.up_wp.view_of(), stg.up_b.view_of(), sc.a.view_of(), in_c, out_c, stg.stride, stg.up_m_max, cur_t, mut sc.b)
+        } else {
+            vpk_elu_inplace(mut sc.b, zn)
+            vpk_ensure_f32(mut sc.a, next_n)
+            vpk_convtr1d_run(stg.up_wp.view_of(), stg.up_b.view_of(), sc.b.view_of(), in_c, out_c, stg.stride, stg.up_m_max, cur_t, mut sc.a)
+        }
+        in_a = !in_a; cur_t = next_t; zn = next_n
+        vpk_ensure_f32(mut sc.v, zn)
         for ri in 0..stg.res.len() {
             let rb = stg.res[ri]
-            let v: Vec<f32> = Vec.filled(z.len(), 0.0)
-            for i in 0..z.len() { v[i] = z[i] }
-            let vn = v.len(); vpk_elu_inplace(mut v, vn)
-            let h = vpk_conv1d_causal(data, rb.c1_w, rb.c1_b.view_of(), v.view_of(), cur_t, rb.dilation)
-            let hn = h.len(); vpk_elu_inplace(mut h, hn)
-            let o = vpk_conv1d_causal(data, rb.c2_w, rb.c2_b.view_of(), h.view_of(), cur_t, 1)
-            for i in 0..z.len() { z[i] += o[i] }
+            if in_a {
+                for i in 0..zn { sc.v[i] = sc.a[i] }
+            } else {
+                for i in 0..zn { sc.v[i] = sc.b[i] }
+            }
+            vpk_elu_inplace(mut sc.v, zn)
+            vpk_conv1d_into(data, rb.c1_w, rb.c1_b.view_of(), sc.v.view_of(), cur_t, rb.dilation, mut sc.wbuf, mut sc.h)
+            vpk_elu_inplace(mut sc.h, rb.c1_w.d0.to_u64() * cur_t)
+            vpk_conv1d_into(data, rb.c2_w, rb.c2_b.view_of(), sc.h.view_of(), cur_t, 1, mut sc.wbuf, mut sc.v)
+            if in_a {
+                for i in 0..zn { sc.a[i] += sc.v[i] }
+            } else {
+                for i in 0..zn { sc.b[i] += sc.v[i] }
+            }
         }
     }
-    let zn = z.len(); vpk_elu_inplace(mut z, zn)
-    vpk_conv1d_causal(data, dw.sea_out_w, dw.sea_out_b.view_of(), z.view_of(), cur_t, 1)
+    if in_a {
+        vpk_elu_inplace(mut sc.a, zn)
+        vpk_conv1d_into(data, dw.sea_out_w, dw.sea_out_b.view_of(), sc.a.view_of(), cur_t, 1, mut sc.wbuf, mut sc.b)
+    } else {
+        vpk_elu_inplace(mut sc.b, zn)
+        vpk_conv1d_into(data, dw.sea_out_w, dw.sea_out_b.view_of(), sc.b.view_of(), cur_t, 1, mut sc.wbuf, mut sc.a)
+    }
+    (!in_a, cur_t)
 }
