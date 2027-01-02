@@ -1,0 +1,567 @@
+/// Two real-time, zero-latency, zero-allocation stereo repair and mixing
+/// processors: [[StereoGuard]] (adaptive L/R level-balance, upper-band HF-tilt
+/// matcher, DC-offset blocker, optional LR4 mono-bass lock, and closed-form
+/// mono-compatibility phase-correlation limiter with delta audition) and
+/// [[CenterFocus]] (phase-coherent 3-band `f64` LR4 coherence-weighted
+/// phantom-center vs. hard-panned/uncorrelated-sides rebalancer).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// StereoGuard: adaptive L/R balance, tilt match & correlation limiter (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const SGR_IN_CLAMP: f32 = 32.0
+priv const SGR_TILT_HZ: f32 = 3000.0
+priv const SGR_LN10_20: f32 = 0.11512925
+priv const SGR_HALF_DB_LOG2: f32 = 1.50515 // 5 * log10(2) for 0.5 * 10 * log10(pr/pl)
+priv const SGR_EPS: f64 = 1.0e-20
+
+/// Configuration for [[StereoGuard]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct StereoGuardSpec {
+    /// Maximum per-channel adaptive L/R balance trim in dB (`0..=12`).
+    pub max_trim_db: f32 = 6.0
+    /// L/R balance RMS tracking and smoothing time in ms (`50..=3000`).
+    pub balance_ms: f32 = 450.0
+    /// Minimum allowed L/R phase correlation (`-0.5..=0.8`).
+    pub min_corr: f32 = 0.15
+    /// Correlation-limiter tracking/release time in ms (`5..=400`).
+    pub corr_ms: f32 = 60.0
+    /// Adaptive L/R high-frequency brightness matching above 3 kHz in `0..=1`.
+    pub tilt_match: f32 = 0.0
+    /// Optional LR4 mono-bass crossover in Hz (`0` = off, `20..=250`).
+    pub mono_bass_hz: f32 = 0.0
+    /// DC-blocker cutoff in Hz (`0` = off, `5..=40`).
+    pub dc_hz: f32 = 10.0
+    /// Silence/dropout gate threshold in dBFS (`-70..=-24`).
+    pub gate_db: f32 = -52.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the correction residual (`wet - dry`).
+    pub delta: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Transparent mono-compatibility guard with gentle balance and sub lock.
+pub fn StereoGuardSpec.mono_safe_bus() -> StereoGuardSpec {
+    StereoGuardSpec {
+        max_trim_db: 2.5, balance_ms: 900.0, min_corr: 0.15, corr_ms: 65.0,
+        tilt_match: 0.0, mono_bass_hz: 110.0, dc_hz: 10.0, gate_db: -52.0, mix: 1.0,
+    }
+}
+
+/// Corrects mismatched stereo mic pairs or lopsided archival transfers.
+pub fn StereoGuardSpec.fix_lopsided_pair() -> StereoGuardSpec {
+    StereoGuardSpec {
+        max_trim_db: 9.0, balance_ms: 350.0, min_corr: 0.05, corr_ms: 80.0,
+        tilt_match: 0.75, mono_bass_hz: 0.0, dc_hz: 12.0, gate_db: -54.0, mix: 1.0,
+    }
+}
+
+/// Steady live stereo-mic balance, HF match, and DC cleanup.
+pub fn StereoGuardSpec.live_mic_stabilize() -> StereoGuardSpec {
+    StereoGuardSpec {
+        max_trim_db: 5.0, balance_ms: 600.0, min_corr: 0.25, corr_ms: 45.0,
+        tilt_match: 0.45, mono_bass_hz: 85.0, dc_hz: 18.0, gate_db: -48.0, mix: 1.0,
+    }
+}
+
+/// Firm broadcast/streaming mono-compatibility correlation floor.
+pub fn StereoGuardSpec.strict_broadcast_guard() -> StereoGuardSpec {
+    StereoGuardSpec {
+        max_trim_db: 4.0, balance_ms: 500.0, min_corr: 0.5, corr_ms: 30.0,
+        tilt_match: 0.25, mono_bass_hz: 150.0, dc_hz: 15.0, gate_db: -50.0, mix: 1.0,
+    }
+}
+
+/// Zero-latency adaptive stereo balance and phase-correlation guard (`Module` + `Effect`).
+pub struct StereoGuard {
+    priv spec: StereoGuardSpec
+    priv rate: SampleRate
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv xo_l: MbcLr4, priv xo_r: MbcLr4
+    priv hf_det_l: RatePole, priv hf_det_r: RatePole
+    priv hs_l: RateBiquad, priv hs_r: RateBiquad
+    priv pl: f64, priv pr: f64
+    priv hl: f64, priv hr: f64
+    priv pm: f64, priv ps: f64
+    priv trim_db: f32, priv tilt_db: f32, priv g_side: f32
+    priv bal_a: f64, priv corr_a: f64
+    priv gs_att: f32, priv gs_rel: f32, priv trim_a: f32
+    priv max_trim: f32, priv min_corr: f64, priv corr_ratio: f64
+    priv tilt_amt: f32, priv gate_p: f64
+    priv use_dc: bool, priv use_mb: bool
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sgr_recalc(mut e: StereoGuard) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 8000.0)
+    e.max_trim = peq_san_f32(s.max_trim_db, 6.0, 0.0, 12.0)
+    let bms = peq_san_f32(s.balance_ms, 450.0, 50.0, 3000.0)
+    let ba = e.rate.smooth_alpha(bms, 1)
+    e.bal_a = ba.to_f64()
+    e.trim_a = ba
+    let mc = peq_san_f32(s.min_corr, 0.15, -0.5, 0.8).to_f64()
+    e.min_corr = mc
+    e.corr_ratio = clamp_f64((1.0 - mc) / std.f64.max(1.0 + mc, 0.05), 0.0, 20.0)
+    let cms = peq_san_f32(s.corr_ms, 60.0, 5.0, 400.0)
+    e.corr_a = e.rate.smooth_alpha(cms, 1).to_f64()
+    e.gs_att = e.rate.smooth_alpha(std.f32.max(cms * 0.25, 1.5), 1)
+    e.gs_rel = e.rate.smooth_alpha(cms, 1)
+    e.tilt_amt = peq_san_f32(s.tilt_match, 0.0, 0.0, 1.0)
+    let thz = std.f32.min(SGR_TILT_HZ, sr * 0.35)
+    e.hf_det_l.set_lp(e.rate, thz); e.hf_det_r.set_lp(e.rate, thz)
+    if e.tilt_amt <= 1.0e-4 {
+        let id = RateBiquad.identity()
+        e.hs_l.set_coeffs(id); e.hs_r.set_coeffs(id)
+        e.tilt_db = 0.0
+    }
+    let mb = peq_san_f32(s.mono_bass_hz, 0.0, 0.0, 250.0)
+    e.use_mb = mb >= 20.0
+    if e.use_mb {
+        mbc_lr4_set(mut e.xo_l, e.rate, mb)
+        mbc_lr4_set(mut e.xo_r, e.rate, mb)
+    }
+    let dch = peq_san_f32(s.dc_hz, 10.0, 0.0, 40.0)
+    e.use_dc = dch >= 1.0
+    if e.use_dc {
+        let fc = std.f32.max(dch, 5.0)
+        e.dc_l.prepare(e.rate, fc); e.dc_r.prepare(e.rate, fc)
+    }
+    let gl = db_to_lin(peq_san_f32(s.gate_db, -52.0, -70.0, -24.0)).to_f64()
+    e.gate_p = gl * gl
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[StereoGuard]]; call `prepare` before `process`.
+pub fn StereoGuard.new(spec: StereoGuardSpec) -> StereoGuard {
+    let id = RateBiquad.identity()
+    let e = StereoGuard {
+        spec, rate: SampleRate.studio(),
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        xo_l: mbc_lr4_new(), xo_r: mbc_lr4_new(),
+        hf_det_l: RatePole.new(), hf_det_r: RatePole.new(),
+        hs_l: id, hs_r: id,
+        pl: 0.0, pr: 0.0, hl: 0.0, hr: 0.0, pm: 0.0, ps: 0.0,
+        trim_db: 0.0, tilt_db: 0.0, g_side: 1.0,
+        bal_a: 0.0001, corr_a: 0.0003,
+        gs_att: 0.001, gs_rel: 0.0003, trim_a: 0.0001,
+        max_trim: 6.0, min_corr: 0.15, corr_ratio: 0.739,
+        tilt_amt: 0.0, gate_p: 6.0e-6,
+        use_dc: true, use_mb: false,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    sgr_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[StereoGuard]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn StereoGuard.set_spec(mut e: StereoGuard, spec: StereoGuardSpec) {
+    e.spec = spec; sgr_recalc(mut e)
+}
+
+/// Returns the current [[StereoGuardSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn StereoGuard.spec(e: StereoGuard) -> StereoGuardSpec { e.spec }
+
+impl Module for StereoGuard {
+    fn prepare(mut e: StereoGuard, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; sgr_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: StereoGuard, _seed: u64) {
+        e.dc_l.reset(); e.dc_r.reset()
+        mbc_lr4_reset(mut e.xo_l); mbc_lr4_reset(mut e.xo_r)
+        e.hf_det_l.reset(); e.hf_det_r.reset()
+        let id = RateBiquad.identity()
+        e.hs_l.set_coeffs(id); e.hs_r.set_coeffs(id)
+        e.hs_l.reset(); e.hs_r.reset()
+        e.pl = 0.0; e.pr = 0.0; e.hl = 0.0; e.hr = 0.0; e.pm = 0.0; e.ps = 0.0
+        e.trim_db = 0.0; e.tilt_db = 0.0; e.g_side = 1.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: StereoGuard, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "max_trim_db", label: "Max Trim", lo: 0.0, hi: 12.0, nominal: s.max_trim_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "balance_ms", label: "Balance Time", lo: 50.0, hi: 3000.0, nominal: s.balance_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "min_corr", label: "Min Corr", lo: -0.5, hi: 0.8, nominal: s.min_corr, role: .Mix })
+        rows.push(ParamDesc { key: "corr_ms", label: "Corr Time", lo: 5.0, hi: 400.0, nominal: s.corr_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_match", label: "Tilt Match", lo: 0.0, hi: 1.0, nominal: s.tilt_match, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mono_bass_hz", label: "Mono Bass", lo: 0.0, hi: 250.0, nominal: s.mono_bass_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "dc_hz", label: "DC Block", lo: 0.0, hi: 40.0, nominal: s.dc_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "gate_db", label: "Gate", lo: -70.0, hi: -24.0, nominal: s.gate_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: StereoGuard, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.max_trim_db = v[0]; s.balance_ms = v[1]; s.min_corr = v[2]; s.corr_ms = v[3]
+        s.tilt_match = v[4]; s.mono_bass_hz = v[5]; s.dc_hz = v[6]; s.gate_db = v[7]
+        s.mix = v[8]; s.delta = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for StereoGuard {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: StereoGuard, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.dc_l.flush(); e.dc_r.flush()
+            mbc_lr4_flush(mut e.xo_l); mbc_lr4_flush(mut e.xo_r)
+            e.hf_det_l.flush(); e.hf_det_r.flush()
+            e.hs_l.flush(); e.hs_r.flush()
+            if e.pl < SGR_EPS { e.pl = 0.0 }; if e.pr < SGR_EPS { e.pr = 0.0 }
+            if e.hl < SGR_EPS { e.hl = 0.0 }; if e.hr < SGR_EPS { e.hr = 0.0 }
+            if e.pm < SGR_EPS { e.pm = 0.0 }; if e.ps < SGR_EPS { e.ps = 0.0 }
+            if e.tilt_amt > 1.0e-4 && e.pl > e.gate_p && e.pr > e.gate_p {
+                let rl = (e.hl + 1.0e-12) / (e.pl + 1.0e-12)
+                let rr = (e.hr + 1.0e-12) / (e.pr + 1.0e-12)
+                let rat = clamp_f32((rr / rl).to_f32(), 0.0625, 16.0)
+                let cap = 4.0 * e.tilt_amt
+                let tgt = clamp_f32(SGR_HALF_DB_LOG2 * fast_log2(rat) * e.tilt_amt, -cap, cap)
+                e.tilt_db = e.tilt_db + 0.08 * (tgt - e.tilt_db)
+                let thz = std.f32.min(SGR_TILT_HZ, e.rate.hz_f32() * 0.35)
+                e.hs_l.set_coeffs(RateBiquad.high_shelf(e.rate, thz, 0.65, e.tilt_db))
+                e.hs_r.set_coeffs(RateBiquad.high_shelf(e.rate, thz, 0.65, -e.tilt_db))
+            }
+        }
+        let ba = e.bal_a; let ca = e.corr_a; let ta = e.trim_a
+        let gsa = e.gs_att; let gsr = e.gs_rel
+        let mt = e.max_trim; let mc = e.min_corr; let cr = e.corr_ratio
+        let gp = e.gate_p; let use_dc = e.use_dc; let use_mb = e.use_mb
+        let use_tilt = e.tilt_amt > 1.0e-4; let delta = e.spec.delta
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -SGR_IN_CLAMP, SGR_IN_CLAMP)
+            let ir = clamp_f32(xr, -SGR_IN_CLAMP, SGR_IN_CLAMP)
+            let cl = if use_dc { e.dc_l.step(il) } else { il }
+            let cr_s = if use_dc { e.dc_r.step(ir) } else { ir }
+
+            let dl = cl.to_f64(); let dr = cr_s.to_f64()
+            e.pl = e.pl + ba * (dl * dl - e.pl)
+            e.pr = e.pr + ba * (dr * dr - e.pr)
+            if use_tilt {
+                let hfl = e.hf_det_l.step_hp(cl).to_f64()
+                let hfr = e.hf_det_r.step_hp(cr_s).to_f64()
+                e.hl = e.hl + ba * (hfl * hfl - e.hl)
+                e.hr = e.hr + ba * (hfr * hfr - e.hr)
+            }
+            if mt > 1.0e-4 && e.pl > gp && e.pr > gp {
+                let rat = clamp_f32((e.pr / e.pl).to_f32(), 1.0e-3, 1.0e3)
+                let tgt = clamp_f32(SGR_HALF_DB_LOG2 * fast_log2(rat), -mt, mt)
+                e.trim_db = e.trim_db + ta * (tgt - e.trim_db)
+            } else if mt <= 1.0e-4 {
+                e.trim_db = 0.0
+            }
+            let gl = fast_exp(e.trim_db * SGR_LN10_20)
+            let gr = fast_exp(-e.trim_db * SGR_LN10_20)
+            let bl0 = cl * gl; let br0 = cr_s * gr
+            let bl = if use_tilt { e.hs_l.step(bl0) } else { bl0 }
+            let br = if use_tilt { e.hs_r.step(br0) } else { br0 }
+
+            let (sl_in, sr_in) = if use_mb {
+                let (ll, hl_b) = mbc_lr4_step(mut e.xo_l, bl.to_f64())
+                let (lr, hr_b) = mbc_lr4_step(mut e.xo_r, br.to_f64())
+                let lm = 0.5 * (ll + lr)
+                ((lm + hl_b).to_f32(), (lm + hr_b).to_f32())
+            } else {
+                (bl, br)
+            }
+
+            let mid = 0.5 * (sl_in + sr_in); let side = 0.5 * (sl_in - sr_in)
+            let md = mid.to_f64(); let sd = side.to_f64()
+            e.pm = e.pm + ca * (md * md - e.pm)
+            e.ps = e.ps + ca * (sd * sd - e.ps)
+            let ptot = e.pm + e.ps
+            let gtgt: f32 = if ptot > gp && e.ps > SGR_EPS {
+                let r = (e.pm - e.ps) / (ptot + SGR_EPS)
+                if r < mc {
+                    std.f64.sqrt(clamp_f64((e.pm / e.ps) * cr, 0.0, 1.0)).to_f32()
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            }
+            let gc = if gtgt < e.g_side { gsa } else { gsr }
+            e.g_side = e.g_side + gc * (gtgt - e.g_side)
+            let ol = mid + side * e.g_side
+            let or_s = mid - side * e.g_side
+            let wl = if delta { ol - il } else { ol }
+            let wr = if delta { or_s - ir } else { or_s }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: StereoGuard) -> u32 { 0u32 }
+    fn tail_s(_e: StereoGuard) -> f32 { 0.04 }
+}
+
+// ---------------------------------------------------------------------------
+// CenterFocus: 3-band coherence-weighted phantom-center rebalancer (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const CTF_IN_CLAMP: f32 = 32.0
+priv const CTF_EPS: f64 = 1.0e-20
+
+/// Configuration for [[CenterFocus]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct CenterFocusSpec {
+    /// Correlated phantom-center gain in dB (`-24..=12`).
+    pub center_db: f32 = 0.0
+    /// Hard-panned and uncorrelated-sides gain in dB (`-24..=12`).
+    pub sides_db: f32 = 0.0
+    /// Low/mid LR4 crossover frequency in Hz (`100..=400`).
+    pub low_hz: f32 = 200.0
+    /// Mid/high LR4 crossover frequency in Hz (`1500..=7000`).
+    pub high_hz: f32 = 3600.0
+    /// Coherence-mask selectivity exponent (`0.5..=4.0`; higher isolates tighter center).
+    pub focus: f32 = 1.5
+    /// Keeps the low band untouched (`0` = full rebalance, `1` = preserve bass/kick).
+    pub low_lock: f32 = 0.5
+    /// Per-band coherence smoothing time in ms (`5..=150`).
+    pub smooth_ms: f32 = 28.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Gently lifts a phantom-center lead vocal without boosting hard-panned guitars.
+pub fn CenterFocusSpec.vocal_up_2db() -> CenterFocusSpec {
+    CenterFocusSpec {
+        center_db: 2.5, sides_db: -0.8, low_hz: 200.0, high_hz: 4000.0,
+        focus: 1.6, low_lock: 0.85, smooth_ms: 28.0, output_db: -0.5, mix: 1.0,
+    }
+}
+
+/// Tucks a prominent center vocal or snare slightly back into the stereo bed.
+pub fn CenterFocusSpec.vocal_tuck_back() -> CenterFocusSpec {
+    CenterFocusSpec {
+        center_db: -3.5, sides_db: 1.0, low_hz: 220.0, high_hz: 3800.0,
+        focus: 1.8, low_lock: 0.9, smooth_ms: 32.0, output_db: 0.5, mix: 1.0,
+    }
+}
+
+/// Strongly isolates correlated phantom-center material for inspection or remixing.
+pub fn CenterFocusSpec.isolate_center() -> CenterFocusSpec {
+    CenterFocusSpec {
+        center_db: 0.0, sides_db: -20.0, low_hz: 180.0, high_hz: 3500.0,
+        focus: 2.2, low_lock: 0.0, smooth_ms: 24.0, output_db: 0.0, mix: 1.0,
+    }
+}
+
+/// Opens a wide backing bed by attenuating center while keeping hard-panned tracks intact.
+pub fn CenterFocusSpec.wide_backing_bed() -> CenterFocusSpec {
+    CenterFocusSpec {
+        center_db: -10.0, sides_db: 2.5, low_hz: 190.0, high_hz: 4200.0,
+        focus: 2.0, low_lock: 0.75, smooth_ms: 30.0, output_db: 0.0, mix: 1.0,
+    }
+}
+
+/// Zero-latency 3-band coherence-weighted phantom-center rebalancer (`Module` + `Effect`).
+pub struct CenterFocus {
+    priv spec: CenterFocusSpec
+    priv rate: SampleRate
+    priv xo_lo_l: MbcLr4, priv xo_lo_r: MbcLr4
+    priv xo_hi_l: MbcLr4, priv xo_hi_r: MbcLr4
+    priv ap_hi_l: RateBiquad64, priv ap_hi_r: RateBiquad64
+    priv pll: [f64; 3], priv prr: [f64; 3], priv plr: [f64; 3]
+    priv sm_a: f64
+    priv gc: f32, priv gs: f32, priv gc0: f32, priv gs0: f32
+    priv focus: f32, priv out_g: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ctf_recalc(mut e: CenterFocus) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.42, 1800.0)
+    let lhz = peq_san_f32(s.low_hz, 200.0, 100.0, 400.0)
+    let hhz = std.f32.min(peq_san_f32(s.high_hz, 3600.0, 1500.0, 7000.0), max_f)
+    mbc_lr4_set(mut e.xo_lo_l, e.rate, lhz)
+    mbc_lr4_set(mut e.xo_lo_r, e.rate, lhz)
+    mbc_lr4_set(mut e.xo_hi_l, e.rate, hhz)
+    mbc_lr4_set(mut e.xo_hi_r, e.rate, hhz)
+    let ap = mbc_ap2(e.rate, hhz)
+    e.ap_hi_l.set_coeffs(ap); e.ap_hi_r.set_coeffs(ap)
+
+    let gc = db_to_lin(peq_san_f32(s.center_db, 0.0, -24.0, 12.0))
+    let gs = db_to_lin(peq_san_f32(s.sides_db, 0.0, -24.0, 12.0))
+    let lk = peq_san_f32(s.low_lock, 0.5, 0.0, 1.0)
+    e.gc = gc; e.gs = gs
+    e.gc0 = gc + lk * (1.0 - gc)
+    e.gs0 = gs + lk * (1.0 - gs)
+    e.focus = peq_san_f32(s.focus, 1.5, 0.5, 4.0)
+    e.sm_a = e.rate.smooth_alpha(peq_san_f32(s.smooth_ms, 28.0, 5.0, 150.0), 1).to_f64()
+    e.out_g = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn ctf_band(
+    bl: f64, br: f64,
+    mut pll: f64, mut prr: f64, mut plr: f64,
+    a: f64, focus: f32, gc: f32, gs: f32,
+) -> (f32, f32) {
+    pll = pll + a * (bl * bl - pll)
+    prr = prr + a * (br * br - prr)
+    plr = plr + a * (bl * br - plr)
+    let den = pll + prr
+    let coh = if den > CTF_EPS && plr > 0.0 {
+        clamp_f32((2.0 * plr / (den + CTF_EPS)).to_f32(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let w = if coh <= 1.0e-6 {
+        0.0
+    } else if coh >= 0.999999 {
+        1.0
+    } else {
+        clamp_f32(fast_exp2(focus * fast_log2(coh)), 0.0, 1.0)
+    }
+    let lf = bl.to_f32(); let rf = br.to_f32()
+    let ctr = 0.5 * (lf + rf) * w
+    let sl = lf - ctr; let sr_b = rf - ctr
+    (ctr * gc + sl * gs, ctr * gc + sr_b * gs)
+}
+
+/// Creates a new [[CenterFocus]]; call `prepare` before `process`.
+pub fn CenterFocus.new(spec: CenterFocusSpec) -> CenterFocus {
+    let id = RateBiquad64.identity()
+    let e = CenterFocus {
+        spec, rate: SampleRate.studio(),
+        xo_lo_l: mbc_lr4_new(), xo_lo_r: mbc_lr4_new(),
+        xo_hi_l: mbc_lr4_new(), xo_hi_r: mbc_lr4_new(),
+        ap_hi_l: id, ap_hi_r: id,
+        pll: [0.0; 3], prr: [0.0; 3], plr: [0.0; 3],
+        sm_a: 0.0007, gc: 1.0, gs: 1.0, gc0: 1.0, gs0: 1.0,
+        focus: 1.5, out_g: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    ctf_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[CenterFocus]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn CenterFocus.set_spec(mut e: CenterFocus, spec: CenterFocusSpec) {
+    e.spec = spec; ctf_recalc(mut e)
+}
+
+/// Returns the current [[CenterFocusSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn CenterFocus.spec(e: CenterFocus) -> CenterFocusSpec { e.spec }
+
+impl Module for CenterFocus {
+    fn prepare(mut e: CenterFocus, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; ctf_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: CenterFocus, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_lo_l); mbc_lr4_reset(mut e.xo_lo_r)
+        mbc_lr4_reset(mut e.xo_hi_l); mbc_lr4_reset(mut e.xo_hi_r)
+        e.ap_hi_l.reset(); e.ap_hi_r.reset()
+        for k in 0..3 { e.pll[k] = 0.0; e.prr[k] = 0.0; e.plr[k] = 0.0 }
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: CenterFocus, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "center_db", label: "Center", lo: -24.0, hi: 12.0, nominal: s.center_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sides_db", label: "Sides", lo: -24.0, hi: 12.0, nominal: s.sides_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "low_hz", label: "Low Xover", lo: 100.0, hi: 400.0, nominal: s.low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_hz", label: "High Xover", lo: 1500.0, hi: 7000.0, nominal: s.high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "focus", label: "Focus", lo: 0.5, hi: 4.0, nominal: s.focus, role: .Mix })
+        rows.push(ParamDesc { key: "low_lock", label: "Low Lock", lo: 0.0, hi: 1.0, nominal: s.low_lock, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_ms", label: "Smooth", lo: 5.0, hi: 150.0, nominal: s.smooth_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: CenterFocus, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.center_db = v[0]; s.sides_db = v[1]; s.low_hz = v[2]; s.high_hz = v[3]
+        s.focus = v[4]; s.low_lock = v[5]; s.smooth_ms = v[6]; s.output_db = v[7]
+        s.mix = v[8]; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for CenterFocus {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: CenterFocus, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            mbc_lr4_flush(mut e.xo_lo_l); mbc_lr4_flush(mut e.xo_lo_r)
+            mbc_lr4_flush(mut e.xo_hi_l); mbc_lr4_flush(mut e.xo_hi_r)
+            e.ap_hi_l.flush(); e.ap_hi_r.flush()
+            for k in 0..3 {
+                if e.pll[k] < CTF_EPS { e.pll[k] = 0.0 }
+                if e.prr[k] < CTF_EPS { e.prr[k] = 0.0 }
+                if e.plr[k].abs() < CTF_EPS { e.plr[k] = 0.0 }
+            }
+        }
+        let a = e.sm_a; let foc = e.focus
+        let gc = e.gc; let gs = e.gs; let gc0 = e.gc0; let gs0 = e.gs0
+        let og = e.out_g
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -CTF_IN_CLAMP, CTF_IN_CLAMP).to_f64()
+            let ir = clamp_f32(xr, -CTF_IN_CLAMP, CTF_IN_CLAMP).to_f64()
+            let (ll0, mhl) = mbc_lr4_step(mut e.xo_lo_l, il)
+            let (ml, hl) = mbc_lr4_step(mut e.xo_hi_l, mhl)
+            let ll = e.ap_hi_l.step_f64(ll0)
+            let (lr0, mhr) = mbc_lr4_step(mut e.xo_lo_r, ir)
+            let (mr, hr) = mbc_lr4_step(mut e.xo_hi_r, mhr)
+            let lr = e.ap_hi_r.step_f64(lr0)
+
+            let (o0l, o0r) = ctf_band(ll, lr, mut e.pll[0], mut e.prr[0], mut e.plr[0], a, foc, gc0, gs0)
+            let (o1l, o1r) = ctf_band(ml, mr, mut e.pll[1], mut e.prr[1], mut e.plr[1], a, foc, gc, gs)
+            let (o2l, o2r) = ctf_band(hl, hr, mut e.pll[2], mut e.prr[2], mut e.plr[2], a, foc, gc, gs)
+            let wl = (o0l + o1l + o2l) * og
+            let wr = (o0r + o1r + o2r) * og
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: CenterFocus) -> u32 { 0u32 }
+    fn tail_s(_e: CenterFocus) -> f32 { 0.04 }
+}
