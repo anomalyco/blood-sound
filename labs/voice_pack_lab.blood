@@ -1,0 +1,485 @@
+/// Pure-Blood CLI for packing, inspecting, tokenizing, and rendering `BSVP` v1 voice packs.
+///   voice_pack_lab pack --model <m.safetensors> --tokenizer <t.model> --config <c.json>
+///                       --voice <name=path[:license]> [--voice ...] --out <pack.bsvp>
+///                       [--quant i8|f16|f32] [--voice-quant i8|f16|f32] [--keep-f16 <substr>]
+///                       [--name <s>] [--license <s>] [--lang <en>]
+///   voice_pack_lab info <pack.bsvp>
+///   voice_pack_lab speak <pack.bsvp> <out.wav> --text "..." [--voice <v>] [--seed 42]
+///                        [--rate 48000] [--temp <f>] [--steps 1] [--max-frames <n>]
+///                        [--eos <f>] [--frames-after-eos <n>] [--lufs <f|none>] [--ceiling <f>] [--no-norm] [--raw] [--mono]
+///   voice_pack_lab batch <pack.bsvp> <in.tsv> <out_dir> [same flags as speak]
+///   voice_pack_lab tokenize <pack.bsvp> (--text "..." | --tsv <in.tsv>)
+namespace sounds_labs.voice_pack_lab
+
+priv fn vpl_is_stripped(name: str) -> bool {
+    name.starts_with("mimi.encoder.")
+        || name.starts_with("mimi.encoder_transformer.")
+        || name.starts_with("mimi.downsample.")
+        || name == "flow_lm.speaker_proj_weight"
+        || name == "flow_lm.bos_before_voice"
+}
+
+priv fn vpl_pick_dtype(name: str, shape: [u32], numel: u64, quant: str, keep_f16: [str]) -> u8 {
+    if quant == "f32" { return VPL_DT_F32 }
+    if shape.len() <= 1 || name == "flow_lm.out_eos.weight" || name == "mimi.upsample.convtr.convtr.weight" {
+        return VPL_DT_F32
+    }
+    if shape.len() == 3 && shape[0] == 1u32 { return VPL_DT_F32 }
+    if quant == "f16" { return VPL_DT_F16 }
+    if name == "flow_lm.conditioner.embed.weight" || numel <= 8192 { return VPL_DT_F16 }
+    for i in 0..keep_f16.len() {
+        if !keep_f16[i].is_empty() && name.contains(keep_f16[i]) { return VPL_DT_F16 }
+    }
+    VPL_DT_I8
+}
+
+priv fn vpl_encode_tensor(vals: [f32], rows: u64, cols: u64, dt: u8, mut payload: Vec<u8>) -> (u64, u64) {
+    vpl_align16(mut payload)
+    let off = payload.len()
+    if dt == VPL_DT_F32 {
+        for i in 0..vals.len() { vpl_push_f32(mut payload, vals[i]) }
+    } else if dt == VPL_DT_F16 {
+        for i in 0..vals.len() { vpl_push_u16(mut payload, vpl_f32_to_f16(vals[i])) }
+    } else {
+        let scales: Vec<f32> = Vec.with_capacity(rows)
+        for r in 0..rows {
+            let rb = r * cols; let mx: f32 = 0.0
+            for c in 0..cols {
+                let a = vals[rb + c].abs()
+                if a > mx { mx = a }
+            }
+            let sc = if mx > 0.0 { mx / 127.0 } else { 0.0 }
+            scales.push(sc)
+            vpl_push_f32(mut payload, sc)
+        }
+        for r in 0..rows {
+            let rb = r * cols; let sc = scales[r]
+            let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 }
+            for c in 0..cols {
+                let qf = std.f64.round((vals[rb + c] * inv).to_f64()).to_i32()
+                let qc = if qf < -127 { -127 } else if qf > 127 { 127 } else { qf }
+                let ub = if qc < 0 { (qc + 256).to_u8() } else { qc.to_u8() }
+                payload.push(ub)
+            }
+        }
+    }
+    (off, payload.len() - off)
+}
+
+priv fn vpl_st_find(entries: [VplStEntry], name: str) -> Option<u64> {
+    for i in 0..entries.len() { if entries[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn vpl_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { sounds.SoundError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail sounds.sound_err("cannot read '$path'")
+    }
+}
+
+priv fn vpl_parse_voice_spec(spec: str) -> (str, str, str) fails { sounds.SoundError } {
+    let eq = spec.find_from("=", 0) catch { NotFound { .. } => fail sounds.sound_err("voice spec must be name=path[:license]") }
+    let nb: Vec<u8> = []; for i in 0..eq { nb.push(spec.byte(i)) }
+    let rest_b: Vec<u8> = []; for i in (eq + 1)..spec.len() { rest_b.push(spec.byte(i)) }
+    let nm = std.text.from_utf8(nb) ?? ""
+    let rest = std.text.from_utf8(rest_b) ?? ""
+    let col = rest.find_from(":", 0) catch { NotFound { .. } => return (nm, rest, "") }
+    let pb: Vec<u8> = []; for i in 0..col { pb.push(rest.byte(i)) }
+    let lb: Vec<u8> = []; for i in (col + 1)..rest.len() { lb.push(rest.byte(i)) }
+    (nm, std.text.from_utf8(pb) ?? "", std.text.from_utf8(lb) ?? "")
+}
+
+priv fn vpl_pack_voice(
+    spec: str, cfg: VplConfig, vdt: u8, mut payload: Vec<u8>,
+) -> VplVoiceMeta needs { std.sys.Fs } fails { sounds.SoundError } {
+    let (vname, vpath, vlic) = vpl_parse_voice_spec(spec)?
+    let raw = vpl_read_file(vpath)?
+    let rv = raw.view_of()
+    let (ents, base) = vpl_parse_safetensors(rv)?
+    let ev = ents.view_of()
+    let hd = cfg.lm_attn_dim / cfg.lm_heads
+    let seq_len: u32 = 0u32; let voff: u32 = 0u32; let vpad: u32 = 0u32
+    let all_vals: Vec<f32> = []
+    for l in 0..cfg.lm_layers.to_u64() {
+        let ck = "transformer.layers.$l.self_attn/cache"
+        let .Some(ci) = vpl_st_find(ev, ck) else { fail sounds.sound_err("voice '$vname' missing $ck") }
+        let ce = ev[ci]
+        if ce.shape.len() != 5 || ce.shape[0] != 2u32 || ce.shape[1] != 1u32
+            || ce.shape[3] != cfg.lm_kv_heads || ce.shape[4] != hd {
+            fail sounds.sound_err("voice '$vname' cache shape mismatch at layer $l")
+        }
+        if l == 0 {
+            seq_len = ce.shape[2]
+            let ok = "transformer.layers.0.self_attn/offset"
+            let pk = "transformer.layers.0.self_attn/pad"
+            voff = match vpl_st_find(ev, ok) {
+                .Some(oi) => vpl_u64_le(rv, base + ev[oi].o0).to_u32()
+                .None => seq_len
+            }
+            vpad = match vpl_st_find(ev, pk) {
+                .Some(pi) => vpl_u64_le(rv, base + ev[pi].o0).to_u32()
+                .None => 0u32
+            }
+        } else if ce.shape[2] != seq_len {
+            fail sounds.sound_err("voice '$vname' inconsistent seq_len")
+        }
+        let vals = vpl_st_read_f32(rv, base, ce)?
+        for i in 0..vals.len() { all_vals.push(vals[i]) }
+    }
+    let kv_dim = (cfg.lm_kv_heads * hd).to_u64()
+    let v_rows = cfg.lm_layers.to_u64() * 2 * seq_len.to_u64()
+    let (doff, dlen) = vpl_encode_tensor(all_vals.view_of(), v_rows, kv_dim, vdt, mut payload)
+    VplVoiceMeta { name: vname, license: vlic, seq_len, offset: voff, pad: vpad, dtype: vdt, data_off: doff, data_len: dlen }
+}
+
+priv fn vpl_flow_code(s: str) -> u32 fails { sounds.SoundError } {
+    if s == "lsd" { 0u32 }
+    else if s == "flow_matching" { 1u32 }
+    else if s == "drifting" { 2u32 }
+    else if s == "pointwise" { 3u32 }
+    else { fail sounds.sound_err("unknown flow_type '$s'") }
+}
+
+priv fn vpl_cmd_pack(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let model_p = ""; let tok_p = ""; let cfg_p = ""; let out_p = ""
+    let quant = "i8"; let vquant = "f16"; let pname = "voice-pack"; let plic = ""; let plang = "en"
+    let vspecs: Vec<str> = []; let keep_f16: Vec<str> = []
+    let i: u64 = 1
+    while i < av.len() {
+        let a = av[i]
+        if i + 1 >= av.len() { vpl_err("missing value for $a"); return 2u8 }
+        let v = av[i + 1].clone()
+        if a == "--model" { model_p = v }
+        else if a == "--tokenizer" { tok_p = v }
+        else if a == "--config" { cfg_p = v }
+        else if a == "--out" { out_p = v }
+        else if a == "--quant" { quant = v }
+        else if a == "--voice-quant" { vquant = v }
+        else if a == "--voice" { vspecs.push(v) }
+        else if a == "--keep-f16" { keep_f16.push(v) }
+        else if a == "--name" { pname = v }
+        else if a == "--license" { plic = v }
+        else if a == "--lang" { plang = v }
+        else { vpl_err("unknown pack flag: $a"); return 2u8 }
+        i += 2
+    }
+    if model_p.is_empty() || tok_p.is_empty() || cfg_p.is_empty() || out_p.is_empty() {
+        vpl_err("pack requires --model, --tokenizer, --config, and --out"); return 2u8
+    }
+    let pa = VplPackArgs { model_p, tok_p, cfg_p, out_p, quant, vquant, pname, plic, plang, vspecs, keep_f16 }
+    let res = try { vpl_do_pack(pa)?; 0u8 } catch {
+        e => { vpl_err("pack failed: ${e.detail}"); 1u8 }
+    }
+    res
+}
+
+priv struct VplPackArgs {
+    model_p: str
+    tok_p: str
+    cfg_p: str
+    out_p: str
+    quant: str
+    vquant: str
+    pname: str
+    plic: str
+    plang: str
+    vspecs: Vec<str>
+    keep_f16: Vec<str>
+}
+
+priv fn vpl_do_pack(pa: VplPackArgs) needs { std.sys.Fs, std.sys.Stdio } fails { sounds.SoundError } {
+    let quant = pa.quant; let vquant = pa.vquant; let out_p = pa.out_p
+    let pname = pa.pname; let plic = pa.plic; let plang = pa.plang
+    let vspecs = pa.vspecs.view_of(); let keep_f16 = pa.keep_f16.view_of()
+    if quant != "i8" && quant != "f16" && quant != "f32" { fail sounds.sound_err("invalid --quant '$quant'") }
+    let vdt = if vquant == "f32" { VPL_DT_F32 } else if vquant == "f16" { VPL_DT_F16 } else if vquant == "i8" { VPL_DT_I8 } else { fail sounds.sound_err("invalid --voice-quant") }
+    let cfg_bytes = vpl_read_file(pa.cfg_p)?
+    let cfg_txt = std.text.from_utf8(cfg_bytes) ?? ""
+    let cfg = std.json.decode<VplConfig>(cfg_txt) catch {
+        std.json.Bad { .. } => fail sounds.sound_err("invalid config JSON '${pa.cfg_p}'")
+    }
+    if cfg.replace_from.len() != cfg.replace_to.len() { fail sounds.sound_err("replace_from/replace_to length mismatch") }
+    let fcode = vpl_flow_code(cfg.flow_type)?
+    let spm_raw = vpl_read_file(pa.tok_p)?
+    let (pieces, spm_dummy) = vpl_parse_spm(spm_raw.view_of())?
+    if pieces.len() != cfg.vocab_size.to_u64() {
+        fail sounds.sound_err("tokenizer piece count ${pieces.len()} != vocab_size ${cfg.vocab_size}")
+    }
+    let mraw = vpl_read_file(pa.model_p)?
+    let mv = mraw.view_of()
+    let (ents, mbase) = vpl_parse_safetensors(mv)?
+    let names: Vec<str> = []
+    for i in 0..ents.len() { names.push(ents[i].name.clone()) }
+    names.sort()
+
+    let payload: Vec<u8> = []
+    let vmetas: Vec<VplVoiceMeta> = []
+    let vbytes: u64 = 0
+    for i in 0..vspecs.len() {
+        let vm = vpl_pack_voice(vspecs[i], cfg, vdt, mut payload)?
+        vbytes += vm.data_len
+        vmetas.push(vm)
+    }
+    let tmetas: Vec<VplTensorMeta> = []
+    let stripped_n: u64 = 0; let stripped_p: u64 = 0; let kept_p: u64 = 0
+    let b_f32: u64 = 0; let b_f16: u64 = 0; let b_i8: u64 = 0
+    let ev = ents.view_of()
+    for i in 0..names.len() {
+        let nm = names[i]
+        let .Some(ei) = vpl_st_find(ev, nm) else { continue }
+        let e = ev[ei]
+        let numel: u64 = 1
+        for k in 0..e.shape.len() { numel *= e.shape[k].to_u64() }
+        if vpl_is_stripped(nm) { stripped_n += 1; stripped_p += numel; continue }
+        let rows = if e.shape.is_empty() { 1u64 } else { e.shape[0].to_u64() }
+        let cols = numel / rows
+        let dt = vpl_pick_dtype(nm, e.shape.view_of(), numel, quant, keep_f16)
+        let vals = vpl_st_read_f32(mv, mbase, e)?
+        let (doff, dlen) = vpl_encode_tensor(vals.view_of(), rows, cols, dt, mut payload)
+        if dt == VPL_DT_F32 { b_f32 += dlen } else if dt == VPL_DT_F16 { b_f16 += dlen } else { b_i8 += dlen }
+        kept_p += numel
+        let sh: Vec<u32> = []; for k in 0..e.shape.len() { sh.push(e.shape[k]) }
+        tmetas.push(VplTensorMeta { name: nm.clone(), dtype: dt, shape: sh, data_off: doff, data_len: dlen })
+    }
+
+    let flags: u32 = (if cfg.append_terminal_punctuation { 1u32 } else { 0u32 })
+        | (if cfg.capitalize_first_letter { 2u32 } else { 0u32 })
+        | (if cfg.remove_semicolons { 4u32 } else { 0u32 })
+        | (if cfg.pad_with_spaces_for_short_inputs { 8u32 } else { 0u32 })
+        | (if cfg.add_dummy_prefix && spm_dummy { 16u32 } else { 0u32 })
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 131072)
+    out.push(0x42u8); out.push(0x53u8); out.push(0x56u8); out.push(0x50u8)
+    vpl_push_u32(mut out, 1u32); vpl_push_u32(mut out, flags); vpl_push_u32(mut out, 0u32)
+    vpl_push_str(mut out, pname); vpl_push_str(mut out, plic); vpl_push_str(mut out, plang)
+    let us: [u32; 28] = [
+        cfg.sample_rate, cfg.latent_dim, cfg.vocab_size, cfg.lut_rank,
+        cfg.lm_d_model, cfg.lm_layers, cfg.lm_heads, cfg.lm_kv_heads,
+        cfg.lm_attn_dim, cfg.lm_ff_dim, cfg.lm_z_dim,
+        fcode, cfg.flow_depth, cfg.flow_dim,
+        cfg.dec_outer_dim, cfg.dec_upsample_stride,
+        cfg.dec_d_model, cfg.dec_layers, cfg.dec_heads, cfg.dec_ff_dim, cfg.dec_context,
+        cfg.sea_n_filters, cfg.sea_n_res, cfg.sea_compress,
+        cfg.sea_kernel, cfg.sea_res_kernel, cfg.sea_last_kernel, cfg.sea_dilation_base,
+    ]
+    for i in 0..28 { vpl_push_u32(mut out, us[i]) }
+    vpl_push_u32(mut out, cfg.ratios.len().to_u32())
+    for i in 0..cfg.ratios.len() { vpl_push_u32(mut out, cfg.ratios[i]) }
+    vpl_push_f32(mut out, cfg.frame_rate); vpl_push_f32(mut out, cfg.lm_max_period)
+    vpl_push_f32(mut out, cfg.dec_max_period); vpl_push_f32(mut out, cfg.default_temp)
+    vpl_push_f32(mut out, cfg.default_eos_threshold); vpl_push_f32(mut out, cfg.rec_frames_after_eos)
+    vpl_push_u32(mut out, cfg.replace_from.len().to_u32())
+    for i in 0..cfg.replace_from.len() {
+        vpl_push_str8(mut out, cfg.replace_from[i]); vpl_push_str8(mut out, cfg.replace_to[i])
+    }
+    for i in 0..pieces.len() {
+        let pc = pieces[i]
+        out.push(pc.kind); vpl_push_f32(mut out, pc.score); vpl_push_u16(mut out, pc.bytes.len().to_u16())
+        for k in 0..pc.bytes.len() { out.push(pc.bytes[k]) }
+    }
+    vpl_push_u32(mut out, vmetas.len().to_u32())
+    for i in 0..vmetas.len() {
+        let vm = vmetas[i]
+        vpl_push_str(mut out, vm.name); vpl_push_str(mut out, vm.license)
+        vpl_push_u32(mut out, vm.seq_len); vpl_push_u32(mut out, vm.offset); vpl_push_u32(mut out, vm.pad)
+        out.push(vm.dtype); vpl_push_u64(mut out, vm.data_off); vpl_push_u64(mut out, vm.data_len)
+    }
+    vpl_push_u32(mut out, tmetas.len().to_u32())
+    for i in 0..tmetas.len() {
+        let tm = tmetas[i]
+        vpl_push_str(mut out, tm.name); out.push(tm.dtype); out.push(tm.shape.len().to_u8())
+        for k in 0..tm.shape.len() { vpl_push_u32(mut out, tm.shape[k]) }
+        vpl_push_u64(mut out, tm.data_off); vpl_push_u64(mut out, tm.data_len)
+    }
+    vpl_align16(mut out)
+    for i in 0..payload.len() { out.push(payload[i]) }
+    // Validate round-trip before writing to disk.
+    let _ = sounds.VoicePack.from_bytes(out.view_of())?
+    let total_b = out.len()
+    try { std.sys.Fs.write(out_p, out)? } catch {
+        std.sys.IoError { .. } => fail sounds.sound_err("cannot write '$out_p'")
+    }
+    vpl_out("packed $out_p: ${total_b} bytes | kept ${tmetas.len()} tensors (${kept_p} params) | stripped ${stripped_n} tensors (${stripped_p} params) | i8=${b_i8}B f16=${b_f16}B f32=${b_f32}B voices=${vbytes}B (${vmetas.len()})")
+}
+
+priv fn vpl_split_tsv_row(line: str) -> Option<(str, str)> {
+    let t = line.trim()
+    if t.is_empty() { return .None }
+    let cols: Vec<str> = []
+    let cur: Vec<u8> = []
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 0x09u8 { cols.push(std.text.from_utf8(cur) ?? ""); cur = [] }
+        else { cur.push(b) }
+    }
+    cols.push(std.text.from_utf8(cur) ?? "")
+    if cols.len() < 2 { return .None }
+    if cols[0] == "id" && (cols[1] == "text" || cols[1] == "category") { return .None }
+    let txt = if cols.len() >= 3 { cols[2].clone() } else { cols[1].clone() }
+    .Some((cols[0].clone(), txt))
+}
+
+priv fn vpl_parse_opts(av: [str], start: u64) -> (sounds.VoicePackOptions, str, str, bool, bool) {
+    let opts = sounds.VoicePackOptions {}
+    let voice = ""; let text = ""; let mono = false; let ok = true
+    let i = start
+    while i < av.len() {
+        let a = av[i]
+        if a == "--mono" { mono = true; i += 1; continue }
+        if a == "--no-norm" { opts.normalize_text = false; i += 1; continue }
+        if a == "--raw" { opts.normalize_text = false; opts.target_lufs = .None; i += 1; continue }
+        if i + 1 >= av.len() { ok = false; break }
+        let v = av[i + 1]
+        if a == "--voice" { voice = v.clone() }
+        else if a == "--text" { text = v.clone() }
+        else if a == "--seed" { opts.seed = std.num.parse_u64(v) ?? 42u64 }
+        else if a == "--temp" { opts.temperature = (std.num.parse_f64(v) ?? -1.0).to_f32() }
+        else if a == "--steps" { opts.lsd_steps = (std.num.parse_u64(v) ?? 1u64).to_u32() }
+        else if a == "--max-frames" { opts.max_frames = (std.num.parse_u64(v) ?? 0u64).to_u32() }
+        else if a == "--eos" { opts.eos_threshold = .Some((std.num.parse_f64(v) ?? -1.0).to_f32()) }
+        else if a == "--frames-after-eos" { opts.frames_after_eos = .Some((std.num.parse_u64(v) ?? 2u64).to_u32()) }
+        else if a == "--lufs" {
+            if v == "none" { opts.target_lufs = .None }
+            else { opts.target_lufs = .Some((std.num.parse_f64(v) ?? -16.1).to_f32()) }
+        }
+        else if a == "--ceiling" { opts.peak_ceiling_db = (std.num.parse_f64(v) ?? -2.0).to_f32() }
+        else if a == "--rate" {
+            let hz = (std.num.parse_u64(v) ?? 48000u64).to_u32()
+            opts.sample_rate = sounds.SampleRate.from_hz(hz) catch { sounds.RateError { .. } => { ok = false; sounds.SampleRate.studio() } }
+        } else { ok = false; break }
+        i += 2
+    }
+    (opts, voice, text, mono, ok)
+}
+
+priv fn vpl_stats(buf: sounds.AudioBuffer) -> (f64, f64) {
+    let n = buf.frames()
+    if n == 0 { return (0.0, 0.0) }
+    let pk: f64 = 0.0; let sq: f64 = 0.0
+    for i in 0..n {
+        let s = buf.samples[i * 2].to_f64()
+        if s.abs() > pk { pk = s.abs() }
+        sq += s * s
+    }
+    (pk, std.f64.sqrt(sq / n.to_f64()))
+}
+
+priv fn vpl_cmd_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pack = sounds.io.load_voice_pack(path) catch { e => { vpl_err("info: ${e.detail}"); return 1u8 } }
+    let inf = pack.info()
+    vpl_out("name=${inf.name} lang=${inf.language} license=${inf.license} flow=${inf.flow_type}")
+    vpl_out("sr=${inf.sample_rate} vocab=${inf.vocab_size} tensors=${inf.tensor_count} params=${inf.param_count} bytes=${inf.byte_len}")
+    vpl_out("default_temp=${sounds.fmt_fixed(inf.default_temperature, 2u32)} default_eos=${sounds.fmt_fixed(inf.default_eos_threshold, 2u32)} voices=${inf.voice_count}")
+    let vs = pack.voices()
+    for i in 0..vs.len() {
+        vpl_out("  voice: ${vs[i].name} frames=${vs[i].prompt_frames} license=${vs[i].license}")
+    }
+    0u8
+}
+
+priv fn vpl_pick_voice(pack: sounds.VoicePack, req: str) -> str {
+    if !req.is_empty() { return req.clone() }
+    let vs = pack.voices()
+    if vs.is_empty() { "" } else { vs[0].name.clone() }
+}
+
+priv fn vpl_write_wav(path: str, buf: sounds.AudioBuffer, mono: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok = try {
+        if mono { sounds.io.write_wav_mono(path, buf)? } else { sounds.io.write_wav(path, buf)? }
+        true
+    } catch { e => { vpl_err("write: ${e.detail}"); false } }
+    ok
+}
+
+priv fn vpl_cmd_speak(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if av.len() < 3 { vpl_err("usage: speak <pack.bsvp> <out.wav> --text ..."); return 2u8 }
+    let (opts, vreq, text, mono, ok) = vpl_parse_opts(av, 3)
+    if !ok || text.is_empty() { vpl_err("invalid speak arguments"); return 2u8 }
+    let pack = sounds.io.load_voice_pack(av[1]) catch { e => { vpl_err("load: ${e.detail}"); return 1u8 } }
+    let voice = vpl_pick_voice(pack, vreq)
+    let t0 = std.sys.Clock.now()
+    let buf = pack.speak(text, voice, opts) catch { e => { vpl_err("speak: ${e.detail}"); return 1u8 } }
+    let wall_s = (std.sys.Clock.now() - t0).to_f64() / 1.0e9
+    if !vpl_write_wav(av[2], buf, mono) { return 1u8 }
+    let dur_s = buf.frames().to_f64() / buf.sample_rate.to_f64()
+    let rtf = if dur_s > 0.0 { wall_s / dur_s } else { 0.0 }
+    let xrt = if wall_s > 0.0 { dur_s / wall_s } else { 0.0 }
+    let (pk, rms) = vpl_stats(buf)
+    vpl_out("wrote ${av[2]} voice=$voice sr=${buf.sample_rate} dur=${sounds.fmt_fixed(dur_s.to_f32(), 3u32)}s wall=${sounds.fmt_fixed(wall_s.to_f32(), 3u32)}s rtf=${sounds.fmt_fixed(rtf.to_f32(), 3u32)} (${sounds.fmt_fixed(xrt.to_f32(), 2u32)}x RT) peak=${sounds.fmt_fixed(pk.to_f32(), 4u32)} rms=${sounds.fmt_fixed(rms.to_f32(), 4u32)}")
+    0u8
+}
+
+priv fn vpl_cmd_batch(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if av.len() < 4 { vpl_err("usage: batch <pack.bsvp> <in.tsv> <out_dir> [flags]"); return 2u8 }
+    let (opts, vreq, _, mono, ok) = vpl_parse_opts(av, 4)
+    if !ok { vpl_err("invalid batch arguments"); return 2u8 }
+    let pack = sounds.io.load_voice_pack(av[1]) catch { e => { vpl_err("load: ${e.detail}"); return 1u8 } }
+    let voice = vpl_pick_voice(pack, vreq)
+    let raw = vpl_read_file(av[2]) catch { e => { vpl_err("${e.detail}"); return 1u8 } }
+    let txt = std.text.from_utf8(raw) ?? ""
+    std.sys.Fs.make_dir_all(av[3]) catch { e => { vpl_err("cannot mkdir ${av[3]}: ${e.kind.message()}"); return 1u8 } }
+    let lines = txt.lines()
+    let tot_dur: f64 = 0.0; let tot_wall: f64 = 0.0; let cnt: u64 = 0
+    for i in 0..lines.len() {
+        let .Some((id, line_txt)) = vpl_split_tsv_row(lines[i]) else { continue }
+        let t0 = std.sys.Clock.now()
+        let buf = pack.speak(line_txt, voice, opts) catch { e => { vpl_err("batch $id: ${e.detail}"); return 1u8 } }
+        let ws = (std.sys.Clock.now() - t0).to_f64() / 1.0e9
+        if !vpl_write_wav("${av[3]}/${id}.wav", buf, mono) { return 1u8 }
+        tot_dur += buf.frames().to_f64() / buf.sample_rate.to_f64()
+        tot_wall += ws; cnt += 1
+    }
+    let rtf = if tot_dur > 0.0 { tot_wall / tot_dur } else { 0.0 }
+    let xrt = if tot_wall > 0.0 { tot_dur / tot_wall } else { 0.0 }
+    vpl_out("batch done: $cnt clips voice=$voice dur=${sounds.fmt_fixed(tot_dur.to_f32(), 2u32)}s wall=${sounds.fmt_fixed(tot_wall.to_f32(), 2u32)}s rtf=${sounds.fmt_fixed(rtf.to_f32(), 3u32)} (${sounds.fmt_fixed(xrt.to_f32(), 2u32)}x RT)")
+    0u8
+}
+
+priv fn vpl_fmt_ids(ids: [u32]) -> str {
+    let s = ""
+    for i in 0..ids.len() {
+        if i > 0 { s.push(",") }
+        s.push("${ids[i]}")
+    }
+    s
+}
+
+priv fn vpl_cmd_tok(av: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if av.len() < 4 { vpl_err("usage: tokenize <pack.bsvp> (--text <s> | --tsv <f>)"); return 2u8 }
+    let pack = sounds.io.load_voice_pack(av[1]) catch { e => { vpl_err("load: ${e.detail}"); return 1u8 } }
+    if av[2] == "--text" {
+        let ids = pack.tokenize(av[3]) catch { e => { vpl_err("tok: ${e.detail}"); return 1u8 } }
+        vpl_out(vpl_fmt_ids(ids.view_of()))
+        return 0u8
+    }
+    if av[2] == "--tsv" {
+        let raw = vpl_read_file(av[3]) catch { e => { vpl_err("${e.detail}"); return 1u8 } }
+        let lines = (std.text.from_utf8(raw) ?? "").lines()
+        for i in 0..lines.len() {
+            let .Some((id, t)) = vpl_split_tsv_row(lines[i]) else { continue }
+            let ids = pack.tokenize(t) catch { e => { vpl_err("tok $id: ${e.detail}"); return 1u8 } }
+            vpl_out("$id\t${vpl_fmt_ids(ids.view_of())}")
+        }
+        return 0u8
+    }
+    vpl_err("expected --text or --tsv"); 2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let av = std.os.args()
+        if av.is_empty() {
+            vpl_err("usage: voice_pack_lab <pack|info|speak|batch|tokenize> ...")
+            return 2u8
+        }
+        let cmd = av[0]
+        if cmd == "pack" { vpl_cmd_pack(av.view_of()) }
+        else if cmd == "info" {
+            if av.len() < 2 { vpl_err("usage: info <pack.bsvp>"); return 2u8 }
+            vpl_cmd_info(av[1])
+        }
+        else if cmd == "speak" { vpl_cmd_speak(av.view_of()) }
+        else if cmd == "batch" { vpl_cmd_batch(av.view_of()) }
+        else if cmd == "tokenize" { vpl_cmd_tok(av.view_of()) }
+        else { vpl_err("unknown command: $cmd"); 2u8 }
+    }
+}

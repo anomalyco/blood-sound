@@ -1,0 +1,705 @@
+/// Clean-room, pure-Blood, zero-allocation WORLD parametric vocoder (Morise, Yokomori & Ozawa,
+/// IEICE 2016; 24 kHz internal, 1024-point FFT, 5 ms default hop, MGC mel-cepstrum + 5-band
+/// aperiodicity, minimum-phase pitch-synchronous OLA, fractional-sample delay, DC removal,
+/// gentle HF phase dispersion, and rate-aware resampling; `priv` prefix `wvc_` / `WVC_`).
+namespace sounds
+
+/// Internal synthesis sample rate in Hz (12 kHz Nyquist).
+pub const WORLD_SR: u32 = 24000u32
+/// Internal FFT length (42.67 ms at 24 kHz; supports CheapTrick down to ~71 Hz).
+pub const WORLD_FFT_N: u64 = 1024u64
+/// Number of non-negative frequency bins (`WORLD_FFT_N / 2 + 1`).
+pub const WORLD_BINS: u64 = 513u64
+/// Default frame hop in milliseconds (120 samples at 24 kHz).
+pub const WORLD_HOP_MS: f32 = 5.0
+/// Default mel-generalized cepstrum (`gamma = 0`) order (`c[0..40]`).
+pub const WORLD_MGC_ORDER: u64 = 40u64
+/// Number of band-aperiodicity channels spanning `0..12 kHz`.
+pub const WORLD_BAP_BANDS: u64 = 5u64
+/// Standard bilinear all-pass warping factor for 24 kHz mel-cepstrum.
+pub const WORLD_ALPHA_24K: f32 = 0.455
+/// Center frequencies (Hz) of the 5 band-aperiodicity channels at 24 kHz.
+pub const WORLD_BAP_HZ: [f32; 5] = [500.0, 2000.0, 4000.0, 6500.0, 9500.0]
+
+priv const WVC_HALF: u64 = 512u64
+priv const WVC_DEFAULT_F0: f64 = 500.0
+priv const WVC_LOG_FLOOR: f32 = -18.0
+priv const WVC_LOG_CEIL: f32 = 6.0
+priv const WVC_AP_MIN: f32 = 0.0005
+priv const WVC_AP_MAX: f32 = 0.9999
+priv const WVC_MGC_MAX: u64 = 64u64
+
+/// Symmetric 31-tap half-band FIR positive-side odd-tap weights (`h[1], h[3], ..., h[15]`,
+/// normalized so `2 * sum(h_odd) == 1.0`, center tap `h[0] = 1.0` for 2x zero-stuffed output).
+/// Kaiser-windowed (`beta = 7.2`) ideal half-band, > 72 dB stopband attenuation.
+priv const WVC_HB_ODD: [f32; 8] = [
+    0.6284025, -0.1885287, 0.0911939, -0.0465324,
+    0.0224539, -0.0095349, 0.0032367, -0.0006910,
+]
+
+/// Synthesis controls for [[WorldVocoder]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct WorldSynthConfig {
+    /// Frame period in milliseconds (`1.0..20.0`).
+    pub hop_ms: f32 = 5.0
+    /// Bilinear warping factor `alpha` used to expand MGC (`-0.8..0.8`; shift for VTLN).
+    pub alpha: f32 = 0.455
+    /// Gentle random phase dispersion above 2 kHz scaled by aperiodicity (`0.0..1.0`, `<= 0.5 ms`).
+    pub phase_disp: f32 = 0.25
+    /// Alternating-pulse diplophonia / vocal-fry depth (`0.0..1.0`).
+    pub subharmonic: f32 = 0.0
+    /// Subtle cycle-to-cycle pitch jitter fraction (`0.0..0.05`).
+    pub jitter: f32 = 0.0
+    /// Subtle cycle-to-cycle amplitude shimmer fraction (`0.0..0.25`).
+    pub shimmer: f32 = 0.0
+    /// Lowest voiced F0 in Hz; frames below this are synthesized as unvoiced.
+    pub f0_floor: f32 = 38.0
+    /// PML-style log-domain noise-masked phase blend (`0.0..1.0`, reduces harmonic buzziness).
+    pub pml_mix: f32 = 0.0
+    /// Deterministic RNG seed.
+    pub seed: u64 = 42u64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wvc_finite(x: f32, def: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_finite(x) { clamp_f32(x, lo, hi) } else { def }
+}
+
+/// Deterministic Box-Muller standard normal sample (zero-alloc).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wvc_randn(mut rng: u64) -> f32 {
+    let u1 = std.num.max(1.0e-7f32, rng_u01(mut rng))
+    let u2 = rng_u01(mut rng)
+    let r = std.f32.sqrt(-2.0 * std.f32.ln(u1))
+    r * std.f32.cos(std.f32.TAU * u2)
+}
+
+/// Bilinear all-pass warped angular frequency `w_tilde(w)` for `w in [0, pi]`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wvc_warp_w(w: f64, alpha: f64) -> f64 {
+    let a2 = alpha * alpha
+    let num = (1.0 - a2) * std.f64.sin(w)
+    let den = (1.0 + a2) * std.f64.cos(w) - 2.0 * alpha
+    std.f64.atan2(num, den)
+}
+
+/// Expands `order` mel-cepstral coefficients (`gamma = 0`, `log |H| = sum c[m] cos(m w_tilde)`)
+/// into `WORLD_BINS` (513) log-amplitude spectrum values using Chebyshev recurrence.
+@budget(max_heap_allocs: 0)
+pub fn world_mgc_to_log_amp(mgc: [f32], order: u64, alpha: f32, mut log_amp: [f32]) {
+    let m_len = std.num.min(order, std.num.min(mgc.len(), WVC_MGC_MAX))
+    let bins = std.num.min(WORLD_BINS, log_amp.len())
+    if bins == 0 { return }
+    if m_len == 0 {
+        for k in 0..bins { log_amp[k] = WVC_LOG_FLOOR }
+        return
+    }
+    let a = wvc_finite(alpha, WORLD_ALPHA_24K, -0.8, 0.8).to_f64()
+    let step = std.f64.PI / WVC_HALF.to_f64()
+    let c0 = mgc[0]
+    for k in 0..bins {
+        let wt = wvc_warp_w(k.to_f64() * step, a)
+        let cw = std.f64.cos(wt).to_f32()
+        let two_cw = 2.0 * cw
+        let acc = c0
+        if m_len > 1 {
+            let t0: f32 = 1.0
+            let t1: f32 = cw
+            acc += mgc[1] * t1
+            for m in 2..m_len {
+                let t2 = two_cw * t1 - t0
+                acc += mgc[m] * t2
+                t0 = t1
+                t1 = t2
+            }
+        }
+        log_amp[k] = wvc_finite(acc, WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+    }
+}
+
+/// Fast `world_mgc_to_log_amp` using precomputed `cos(w_tilde(w_k))` table of length `WORLD_BINS`.
+@budget(max_heap_allocs: 0)
+priv fn wvc_mgc_to_log_amp_tab(mgc: [f32], m_len: u64, cos_wt: [f32], mut log_amp: [f32]) {
+    if m_len == 0 {
+        for k in 0..WORLD_BINS { log_amp[k] = WVC_LOG_FLOOR }
+        return
+    }
+    let c0 = mgc[0]
+    if m_len == 1 {
+        let v = wvc_finite(c0, WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+        for k in 0..WORLD_BINS { log_amp[k] = v }
+        return
+    }
+    let c1 = mgc[1]
+    for k in 0..WORLD_BINS {
+        let cw = cos_wt[k]
+        let two_cw = 2.0 * cw
+        let t0: f32 = 1.0
+        let t1: f32 = cw
+        let acc = c0 + c1 * t1
+        for m in 2..m_len {
+            let t2 = two_cw * t1 - t0
+            acc += mgc[m] * t2
+            t0 = t1
+            t1 = t2
+        }
+        log_amp[k] = wvc_finite(acc, WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+    }
+}
+
+/// Projects `WORLD_BINS` (513) log-amplitude spectrum values onto `order` mel-cepstral
+/// coefficients (`gamma = 0`) via inverse bilinear warping and trapezoidal cosine quadrature.
+@budget(max_heap_allocs: 0)
+pub fn world_log_amp_to_mgc(log_amp: [f32], alpha: f32, order: u64, mut mgc: [f32]) {
+    let m_len = std.num.min(order, std.num.min(mgc.len(), WVC_MGC_MAX))
+    if m_len == 0 { return }
+    for m in 0..m_len { mgc[m] = 0.0 }
+    if log_amp.len() < WORLD_BINS { return }
+    let a = wvc_finite(alpha, WORLD_ALPHA_24K, -0.8, 0.8).to_f64()
+    let n_grid: u64 = 256u64
+    let step = std.f64.PI / n_grid.to_f64()
+    let bin_scale = WVC_HALF.to_f64() / std.f64.PI
+    let inv_n = 1.0 / n_grid.to_f32()
+    for i in 0..=n_grid {
+        let wt = i.to_f64() * step
+        // Inverse of wvc_warp_w(w, a) is wvc_warp_w(wt, -a).
+        let w = wvc_warp_w(wt, -a)
+        let pos = std.num.max(0.0, std.num.min(WVC_HALF.to_f64(), w * bin_scale))
+        let i0 = pos.to_u64()
+        let i1 = std.num.min(WVC_HALF, i0 + 1)
+        let frac = (pos - i0.to_f64()).to_f32()
+        let v0 = wvc_finite(log_amp[i0], WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+        let v1 = wvc_finite(log_amp[i1], WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+        let val = v0 + (v1 - v0) * frac
+        let qw: f32 = if i == 0 || i == n_grid { 0.5 } else { 1.0 }
+        let vw = val * qw
+        mgc[0] += vw
+        if m_len > 1 {
+            let cw = std.f64.cos(wt).to_f32()
+            let two_cw = 2.0 * cw
+            let t0: f32 = 1.0
+            let t1: f32 = cw
+            mgc[1] += vw * t1
+            for m in 2..m_len {
+                let t2 = two_cw * t1 - t0
+                mgc[m] += vw * t2
+                t0 = t1
+                t1 = t2
+            }
+        }
+    }
+    mgc[0] *= inv_n
+    let two_inv = 2.0 * inv_n
+    for m in 1..m_len { mgc[m] *= two_inv }
+}
+
+/// Exact bilinear all-pass frequency transform (`freqt`) in the mel-cepstral domain for VTLN.
+/// Positive `delta_alpha` shifts formants downward (longer vocal tract); negative shifts upward.
+@budget(max_heap_allocs: 0)
+pub fn world_mgc_warp(src: [f32], order: u64, delta_alpha: f32, mut dst: [f32]) {
+    let m_len = std.num.min(order, std.num.min(src.len(), std.num.min(dst.len(), WVC_MGC_MAX)))
+    if m_len == 0 { return }
+    let a = wvc_finite(delta_alpha, 0.0, -0.45, 0.45)
+    if a.abs() < 1.0e-5 {
+        for i in 0..m_len { dst[i] = src[i] }
+        return
+    }
+    let b = 1.0 - a * a
+    let g: [f32; 64] = [0.0; 64]
+    let d: [f32; 64] = [0.0; 64]
+    let idx = m_len
+    while idx > 0 {
+        idx -= 1
+        d[0] = g[0]
+        g[0] = src[idx] + a * d[0]
+        if m_len > 1 {
+            d[1] = g[1]
+            g[1] = b * d[0] + a * d[1]
+            for k in 2..m_len {
+                d[k] = g[k]
+                g[k] = d[k - 1] + a * (d[k] - g[k - 1])
+            }
+        }
+    }
+    for i in 0..m_len { dst[i] = g[i] }
+}
+
+/// Interpolates 5-band aperiodicity (`[0, 1]`) in the log domain across `WORLD_BINS` (513) bins.
+@budget(max_heap_allocs: 0)
+pub fn world_bap_to_ap(bap: [f32], mut ap: [f32]) {
+    let bins = std.num.min(WORLD_BINS, ap.len())
+    if bins == 0 { return }
+    if bap.len() < WORLD_BAP_BANDS {
+        for k in 0..bins { ap[k] = 1.0 }
+        return
+    }
+    let lb: [f32; 5] = [0.0; 5]
+    for b in 0..5 {
+        lb[b] = std.f32.ln(wvc_finite(bap[b], 1.0, WVC_AP_MIN, WVC_AP_MAX))
+    }
+    let df = WORLD_SR.to_f32() / WORLD_FFT_N.to_f32()
+    for k in 0..bins {
+        let hz = k.to_f32() * df
+        let lv: f32 = if hz <= WORLD_BAP_HZ[0] {
+            lb[0]
+        } else if hz >= WORLD_BAP_HZ[4] {
+            lb[4]
+        } else {
+            let bi: u64 = if hz < WORLD_BAP_HZ[1] { 0 }
+                else if hz < WORLD_BAP_HZ[2] { 1 }
+                else if hz < WORLD_BAP_HZ[3] { 2 }
+                else { 3 }
+            let t = (hz - WORLD_BAP_HZ[bi]) / (WORLD_BAP_HZ[bi + 1] - WORLD_BAP_HZ[bi])
+            lb[bi] + (lb[bi + 1] - lb[bi]) * t
+        }
+        ap[k] = clamp_f32(fast_exp(lv), WVC_AP_MIN, WVC_AP_MAX)
+    }
+}
+
+/// Resamples a 24 kHz mono buffer `src` into `dst` at `out_sr` (zero-alloc).
+/// Uses an exact 31-tap Kaiser half-band FIR for `48000 Hz`, direct copy for `24000 Hz`,
+/// and a 16-tap Blackman-windowed sinc for all other rates (e.g. `44100`, `96000`).
+@budget(max_heap_allocs: 0)
+pub fn world_resample_24k(src: [f32], out_sr: u32, mut dst: [f32]) {
+    let sn = src.len()
+    let dn = dst.len()
+    if dn == 0 { return }
+    if sn == 0 || out_sr == 0u32 {
+        for i in 0..dn { dst[i] = 0.0 }
+        return
+    }
+    if out_sr == WORLD_SR {
+        let m = std.num.min(sn, dn)
+        for i in 0..m { dst[i] = src[i] }
+        for i in m..dn { dst[i] = 0.0 }
+        return
+    }
+    if out_sr == 48000u32 {
+        let sn_i = sn.to_i64()
+        for i in 0..dn {
+            if (i & 1u64) == 0u64 {
+                let si = i >> 1
+                dst[i] = if si < sn { src[si] } else { 0.0 }
+            } else {
+                let c = (i >> 1).to_i64()
+                let acc: f32 = 0.0
+                for t in 0..8 {
+                    let ti = t.to_i64()
+                    let il = c - ti
+                    let ir = c + 1 + ti
+                    let sl: f32 = if il >= 0 && il < sn_i { src[il.to_u64()] } else { 0.0 }
+                    let sr_v: f32 = if ir >= 0 && ir < sn_i { src[ir.to_u64()] } else { 0.0 }
+                    acc += WVC_HB_ODD[t] * (sl + sr_v)
+                }
+                dst[i] = acc
+            }
+        }
+        return
+    }
+    let ratio = WORLD_SR.to_f64() / out_sr.to_f64()
+    let cutoff = if ratio > 1.0 { 0.92 / ratio } else { 0.94 }
+    let sn_i = sn.to_i64()
+    let half_taps: i64 = 8
+    for i in 0..dn {
+        let pos = i.to_f64() * ratio
+        let base = std.f64.floor(pos).to_i64()
+        let acc: f64 = 0.0
+        let wsum: f64 = 0.0
+        for k in 0..16 {
+            let idx = base - half_taps + 1 + k.to_i64()
+            let dx = pos - idx.to_f64()
+            let adx = dx.abs()
+            if adx < 8.0 {
+                let u = dx * cutoff
+                let sinc = if u.abs() < 1.0e-7 { 1.0 } else {
+                    let pu = std.f64.PI * u
+                    std.f64.sin(pu) / pu
+                }
+                let wp = std.f64.PI * (dx + 8.0) / 16.0
+                let win = 0.42 - 0.5 * std.f64.cos(2.0 * wp) + 0.08 * std.f64.cos(4.0 * wp)
+                let w = sinc * win * cutoff
+                wsum += w
+                if idx >= 0 && idx < sn_i {
+                    acc += src[idx.to_u64()].to_f64() * w
+                }
+            }
+        }
+        dst[i] = if wsum.abs() > 1.0e-9 { (acc / wsum).to_f32() } else { 0.0 }
+    }
+}
+
+/// Pre-allocated, zero-allocation-in-synthesis 24 kHz WORLD vocoder.
+pub struct WorldVocoder {
+    priv plan: FftPlan
+    priv dc_rem: Vec<f32>
+    priv cos_wt: Vec<f32>
+    priv cached_alpha: f32
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv n_re: Vec<f32>
+    priv n_im: Vec<f32>
+    priv mp_re: Vec<f32>
+    priv mp_im: Vec<f32>
+    priv per_ir: Vec<f32>
+    priv log_amp: Vec<f32>
+    priv ap: Vec<f32>
+    priv tmp_log: Vec<f32>
+    priv tmp_mgc: Vec<f32>
+    priv rng: u64
+}
+
+/// Allocates a [[WorldVocoder]] with all FFT plans and scratch buffers ready for zero-alloc use.
+pub fn WorldVocoder.new() -> WorldVocoder {
+    let n = WORLD_FFT_N
+    let dc_rem: Vec<f32> = Vec.filled(n, 0.0)
+    let dc_sum: f64 = 0.0
+    let denom = (n + 1).to_f64()
+    for i in 0..WVC_HALF {
+        let v = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * (i + 1).to_f64() / denom)
+        dc_rem[i] = v.to_f32()
+        dc_rem[n - 1 - i] = v.to_f32()
+        dc_sum += v * 2.0
+    }
+    let inv_dc = (1.0 / dc_sum).to_f32()
+    for i in 0..n { dc_rem[i] *= inv_dc }
+    let cos_wt: Vec<f32> = Vec.filled(WORLD_BINS, 0.0)
+    let step = std.f64.PI / WVC_HALF.to_f64()
+    for k in 0..WORLD_BINS {
+        cos_wt[k] = std.f64.cos(wvc_warp_w(k.to_f64() * step, WORLD_ALPHA_24K.to_f64())).to_f32()
+    }
+    WorldVocoder {
+        plan: FftPlan.new(n),
+        dc_rem,
+        cos_wt,
+        cached_alpha: WORLD_ALPHA_24K,
+        re: Vec.filled(n, 0.0),
+        im: Vec.filled(n, 0.0),
+        n_re: Vec.filled(n, 0.0),
+        n_im: Vec.filled(n, 0.0),
+        mp_re: Vec.filled(WORLD_BINS, 0.0),
+        mp_im: Vec.filled(WORLD_BINS, 0.0),
+        per_ir: Vec.filled(n, 0.0),
+        log_amp: Vec.filled(WORLD_BINS, WVC_LOG_FLOOR),
+        ap: Vec.filled(WORLD_BINS, 1.0),
+        tmp_log: Vec.filled(WORLD_BINS, WVC_LOG_FLOOR),
+        tmp_mgc: Vec.filled(WVC_MGC_MAX, 0.0),
+        rng: 0x9E37_79B9_7F4A_7C15u64,
+    }
+}
+
+/// Resets the deterministic RNG state of `v` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn WorldVocoder.reset(mut v: WorldVocoder, seed: u64) {
+    v.rng = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed ^ 0x517C_C1B7_2722_0A95u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvc_ensure_alpha(mut v: WorldVocoder, alpha: f32) {
+    let a = wvc_finite(alpha, WORLD_ALPHA_24K, -0.8, 0.8)
+    if (a - v.cached_alpha).abs() < 1.0e-6 { return }
+    let step = std.f64.PI / WVC_HALF.to_f64()
+    let af = a.to_f64()
+    for k in 0..WORLD_BINS {
+        v.cos_wt[k] = std.f64.cos(wvc_warp_w(k.to_f64() * step, af)).to_f32()
+    }
+    v.cached_alpha = a
+}
+
+/// Computes minimum-phase complex spectrum `mp_re/mp_im[0..513]` from `log_spec[0..513]`.
+@budget(max_heap_allocs: 0)
+priv fn wvc_min_phase(
+    plan: FftPlan, log_spec: [f32],
+    mut re: Vec<f32>, mut im: Vec<f32>,
+    mut mp_re: [f32], mut mp_im: [f32],
+) {
+    let n = WORLD_FFT_N
+    re[0] = log_spec[0]; im[0] = 0.0
+    for k in 1..WVC_HALF {
+        let lv = log_spec[k]
+        re[k] = lv; re[n - k] = lv
+        im[k] = 0.0; im[n - k] = 0.0
+    }
+    re[WVC_HALF] = log_spec[WVC_HALF]; im[WVC_HALF] = 0.0
+    plan.exec_inv(mut re, mut im)
+    im[0] = 0.0
+    for k in 1..WVC_HALF { re[k] *= 2.0; im[k] = 0.0 }
+    im[WVC_HALF] = 0.0
+    for k in (WVC_HALF + 1)..n { re[k] = 0.0; im[k] = 0.0 }
+    plan.exec(mut re, mut im)
+    for k in 0..WORLD_BINS {
+        let mag = std.f32.exp(clamp_f32(re[k], -22.0, 8.0))
+        let ph = im[k]
+        mp_re[k] = mag * std.f32.cos(ph)
+        mp_im[k] = mag * std.f32.sin(ph)
+    }
+    mp_im[0] = 0.0
+    mp_im[WVC_HALF] = 0.0
+}
+
+/// Synthesizes one pitch-synchronous (or unvoiced) pulse from `v.log_amp` and `v.ap` and
+/// overlap-adds it into `out` centered at `pulse_idx`.
+@budget(max_heap_allocs: 0)
+priv fn wvc_emit_pulse(
+    mut v: WorldVocoder, pulse_idx: u64, frac: f32, noise_size: u64,
+    vuv: bool, p_gain: f32, phase_disp: f32, pml_mix: f32, mut out: [f32],
+) {
+    let n = WORLD_FFT_N
+    let ns = std.num.max(1u64, std.num.min(n, noise_size))
+    let sqrt_ns = std.f32.sqrt(ns.to_f32()) * p_gain
+
+    if vuv {
+        for k in 0..WORLD_BINS {
+            let a = clamp_f32(v.ap[k], WVC_AP_MIN, WVC_AP_MAX)
+            let p2 = std.num.max(1.0e-12f32, 1.0 - a * a)
+            v.tmp_log[k] = v.log_amp[k] + 0.5 * std.f32.ln(p2)
+        }
+        wvc_min_phase(v.plan, v.tmp_log.view_of(), mut v.re, mut v.im, mut v.mp_re, mut v.mp_im)
+        wph_rotate_periodic(
+            v.mp_re.view_of(), v.mp_im.view_of(), v.ap.view_of(),
+            frac, phase_disp, pml_mix, mut v.rng, mut v.re, mut v.im,
+        )
+        v.plan.exec_inv(mut v.re, mut v.im)
+        let has_pre = phase_disp > 1.0e-4 || pml_mix > 1.0e-4
+        wph_shift_and_taper(v.re.view_of(), v.dc_rem.view_of(), has_pre, mut v.per_ir)
+    }
+
+    // Aperiodic response: zero-mean unit-variance Gaussian burst of length `ns`.
+    let avg: f32 = 0.0
+    for i in 0..ns {
+        let g = wvc_randn(mut v.rng)
+        v.n_re[i] = g
+        avg += g
+    }
+    avg /= ns.to_f32()
+    for i in 0..ns { v.n_re[i] -= avg; v.n_im[i] = 0.0 }
+    for i in ns..n { v.n_re[i] = 0.0; v.n_im[i] = 0.0 }
+    v.plan.exec(mut v.n_re, mut v.n_im)
+
+    if vuv {
+        for k in 0..WORLD_BINS {
+            let a = clamp_f32(v.ap[k], WVC_AP_MIN, WVC_AP_MAX)
+            v.tmp_log[k] = v.log_amp[k] + std.f32.ln(a)
+        }
+    } else {
+        for k in 0..WORLD_BINS { v.tmp_log[k] = v.log_amp[k] }
+    }
+    wvc_min_phase(v.plan, v.tmp_log.view_of(), mut v.re, mut v.im, mut v.mp_re, mut v.mp_im)
+
+    v.n_re[0] = v.n_re[0] * v.mp_re[0]; v.n_im[0] = 0.0
+    for k in 1..WVC_HALF {
+        let nr = v.n_re[k]; let ni = v.n_im[k]
+        let mr = v.mp_re[k]; let mi = v.mp_im[k]
+        let rr = nr * mr - ni * mi
+        let ri = nr * mi + ni * mr
+        v.n_re[k] = rr; v.n_im[k] = ri
+        v.n_re[n - k] = rr; v.n_im[n - k] = -ri
+    }
+    v.n_re[WVC_HALF] = v.n_re[WVC_HALF] * v.mp_re[WVC_HALF]; v.n_im[WVC_HALF] = 0.0
+    v.plan.exec_inv(mut v.n_re, mut v.n_im)
+
+    let y_len = out.len().to_i64()
+    let offset = pulse_idx.to_i64() - WVC_HALF.to_i64() + 1
+    let lo = std.num.max(0i64, -offset).to_u64()
+    let hi = std.num.min(n.to_i64(), y_len - offset)
+    if hi <= lo.to_i64() { return }
+    let hi_u = hi.to_u64()
+    for j in lo..hi_u {
+        let ap_s = v.n_re[(j + WVC_HALF) & (n - 1)]
+        let s = if vuv { v.per_ir[j] * sqrt_ns + ap_s } else { ap_s }
+        let oi = (j.to_i64() + offset).to_u64()
+        out[oi] += s
+    }
+}
+
+/// Evaluates instantaneous `(f0_hz, vuv)` at 24 kHz sample index `si` without interpolating
+/// voiced F0 across `0.0` (eliminates V/UV onset pitch dips).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wvc_f0_at(f0: [f32], n_frames: u64, t_frames: f64, f0_floor: f32) -> (f64, bool) {
+    let tf = std.num.max(0.0, std.num.min((n_frames - 1).to_f64(), t_frames))
+    let i0 = tf.to_u64()
+    let i1 = std.num.min(n_frames - 1, i0 + 1)
+    let u = tf - i0.to_f64()
+    let a = if std.f32.is_finite(f0[i0]) { f0[i0] } else { 0.0 }
+    let b = if std.f32.is_finite(f0[i1]) { f0[i1] } else { 0.0 }
+    let va = a >= f0_floor
+    let vb = b >= f0_floor
+    if va && vb {
+        let hz = a.to_f64() + (b.to_f64() - a.to_f64()) * u
+        (std.num.min(2000.0, hz), true)
+    } else if va && u < 0.5 {
+        (std.num.min(2000.0, a.to_f64()), true)
+    } else if vb && u >= 0.5 {
+        (std.num.min(2000.0, b.to_f64()), true)
+    } else {
+        (WVC_DEFAULT_F0, false)
+    }
+}
+
+/// Loads linearly interpolated `(log_amp, ap)` at fractional frame position `tf` into `v`.
+@budget(max_heap_allocs: 0)
+priv fn wvc_load_frame(
+    mut v: WorldVocoder, tf: f64, n_frames: u64, f0: [f32], f0_floor: f32,
+    use_mgc: bool, spec_data: [f32], mgc_order: u64, ap_data: [f32],
+) {
+    let tc = std.num.max(0.0, std.num.min((n_frames - 1).to_f64(), tf))
+    let i0 = tc.to_u64()
+    let i1 = std.num.min(n_frames - 1, i0 + 1)
+    let u = (tc - i0.to_f64()).to_f32()
+    if use_mgc {
+        let o0 = i0 * mgc_order
+        let o1 = i1 * mgc_order
+        for m in 0..mgc_order {
+            let a = spec_data[o0 + m]
+            let b = spec_data[o1 + m]
+            v.tmp_mgc[m] = a + (b - a) * u
+        }
+        wvc_mgc_to_log_amp_tab(v.tmp_mgc.view_of(), mgc_order, v.cos_wt.view_of(), mut v.log_amp)
+        let bi: [f32; 5] = [0.0; 5]
+        let v0 = std.f32.is_finite(f0[i0]) && f0[i0] >= f0_floor
+        let v1 = std.f32.is_finite(f0[i1]) && f0[i1] >= f0_floor
+        let vm: u8 = (if v0 { 1u8 } else { 0u8 }) | (if v1 { 2u8 } else { 0u8 })
+        wph_interp_bap(ap_data, i0, i1, u, vm, mut bi)
+        world_bap_to_ap(bi, mut v.ap)
+    } else {
+        let o0 = i0 * WORLD_BINS
+        let o1 = i1 * WORLD_BINS
+        for k in 0..WORLD_BINS {
+            let a = wvc_finite(spec_data[o0 + k], WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+            let b = wvc_finite(spec_data[o1 + k], WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+            v.log_amp[k] = a + (b - a) * u
+            let pa = wvc_finite(ap_data[o0 + k], 1.0, WVC_AP_MIN, WVC_AP_MAX)
+            let pb = wvc_finite(ap_data[o1 + k], 1.0, WVC_AP_MIN, WVC_AP_MAX)
+            v.ap[k] = pa + (pb - pa) * u
+        }
+    }
+}
+
+/// Shared zero-allocation streaming pulse-location and OLA loop at 24 kHz.
+@budget(max_heap_allocs: 0)
+priv fn wvc_synth_core(
+    mut v: WorldVocoder, f0: [f32],
+    use_mgc: bool, spec_data: [f32], mgc_order: u64, ap_data: [f32],
+    spec: WorldSynthConfig, mut out: [f32],
+) {
+    let y_len = out.len()
+    for i in 0..y_len { out[i] = 0.0 }
+    let n_frames = f0.len()
+    if y_len == 0 || n_frames == 0 { return }
+    let hop_s = wvc_finite(spec.hop_ms, WORLD_HOP_MS, 1.0, 20.0).to_f64() * 0.001
+    let f0_floor = wvc_finite(spec.f0_floor, 38.0, 25.0, 200.0)
+    let disp = wvc_finite(spec.phase_disp, 0.25, 0.0, 1.0)
+    let pml = wvc_finite(spec.pml_mix, 0.0, 0.0, 1.0)
+    let sub = wvc_finite(spec.subharmonic, 0.0, 0.0, 1.0)
+    let jit = wvc_finite(spec.jitter, 0.0, 0.0, 0.05)
+    let shm = wvc_finite(spec.shimmer, 0.0, 0.0, 0.25)
+    if use_mgc { wvc_ensure_alpha(mut v, spec.alpha) }
+    v.reset(spec.seed)
+
+    let inv_fs = 1.0 / WORLD_SR.to_f64()
+    let inv_hop = 1.0 / hop_s
+    let phase: f64 = 0.0
+    let has_prev = false
+    let prev_idx: u64 = 0
+    let prev_frac: f32 = 0.0
+    let prev_vuv = false
+    let voiced_count: u64 = 0
+    let cur_jit: f64 = 1.0
+    let def_ns: u64 = (WORLD_SR.to_f64() / WVC_DEFAULT_F0 + 0.5).to_u64()
+
+    for si in 0..y_len {
+        let tf = si.to_f64() * inv_fs * inv_hop
+        let (hz, vuv) = wvc_f0_at(f0, n_frames, tf, f0_floor)
+        let step_hz = if vuv { hz * cur_jit } else { hz }
+        let next_ph = phase + step_hz * inv_fs
+        if next_ph >= 1.0 {
+            let frac = clamp_f32(((1.0 - phase) / (next_ph - phase)).to_f32(), 0.0, 0.9999)
+            phase = next_ph - std.f64.floor(next_ph)
+            if has_prev {
+                let ns = si - prev_idx
+                let p_tf = prev_idx.to_f64() * inv_fs * inv_hop
+                wvc_load_frame(mut v, p_tf, n_frames, f0, f0_floor, use_mgc, spec_data, mgc_order, ap_data)
+                let pg: f32 = 1.0
+                if prev_vuv {
+                    if sub > 1.0e-4 && (voiced_count & 1u64) == 1u64 {
+                        pg *= 1.0 - 0.52 * sub
+                    }
+                    if shm > 1.0e-4 {
+                        pg *= 1.0 + shm * rng_bipolar(mut v.rng)
+                    }
+                    voiced_count += 1
+                }
+                wvc_emit_pulse(mut v, prev_idx, prev_frac, ns, prev_vuv, pg, disp, pml, mut out)
+            }
+            if vuv {
+                let j = if jit > 1.0e-5 { 1.0 + (jit * rng_bipolar(mut v.rng)).to_f64() } else { 1.0 }
+                let s_alt = if sub > 1.0e-4 {
+                    if (voiced_count & 1u64) == 0u64 { 1.0 + 0.025 * sub.to_f64() } else { 1.0 - 0.025 * sub.to_f64() }
+                } else { 1.0 }
+                cur_jit = j * s_alt
+            } else {
+                cur_jit = 1.0
+            }
+            prev_idx = si
+            prev_frac = frac
+            prev_vuv = vuv
+            has_prev = true
+        } else {
+            phase = next_ph
+        }
+    }
+    if has_prev {
+        let p_tf = prev_idx.to_f64() * inv_fs * inv_hop
+        wvc_load_frame(mut v, p_tf, n_frames, f0, f0_floor, use_mgc, spec_data, mgc_order, ap_data)
+        let ns = std.num.max(1u64, std.num.min(def_ns, y_len - prev_idx))
+        wvc_emit_pulse(mut v, prev_idx, prev_frac, ns, prev_vuv, 1.0, disp, pml, mut out)
+    }
+}
+
+/// Synthesizes 24 kHz mono audio into `out` from `f0[n]`, `mgc[n * mgc_order]`, and `bap[n * 5]`.
+/// Strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn WorldVocoder.synth_mgc_24k(
+    mut v: WorldVocoder, f0: [f32], mgc: [f32], mgc_order: u64,
+    bap: [f32], spec: WorldSynthConfig, mut out: [f32],
+) {
+    let nf = f0.len()
+    if nf == 0 || mgc_order == 0 || mgc_order > WVC_MGC_MAX { return }
+    if mgc.len() < nf * mgc_order || bap.len() < nf * WORLD_BAP_BANDS { return }
+    wvc_synth_core(mut v, f0, true, mgc, mgc_order, bap, spec, mut out)
+}
+
+/// Synthesizes 24 kHz mono audio into `out` directly from `f0[n]`, `log_amp[n * 513]`, and
+/// `ap[n * 513]` (useful for singing synthesis and unquantized copy-synthesis). Zero-alloc.
+@budget(max_heap_allocs: 0)
+pub fn WorldVocoder.synth_sp_24k(
+    mut v: WorldVocoder, f0: [f32], log_amp: [f32], ap: [f32],
+    spec: WorldSynthConfig, mut out: [f32],
+) {
+    let nf = f0.len()
+    if nf == 0 || log_amp.len() < nf * WORLD_BINS || ap.len() < nf * WORLD_BINS { return }
+    wvc_synth_core(mut v, f0, false, log_amp, 0, ap, spec, mut out)
+}
+
+/// Allocates and renders `out_frames` of mono audio at `rate` from MGC + 5-band BAP tracks.
+pub fn WorldVocoder.render_mgc(
+    mut v: WorldVocoder, f0: [f32], mgc: [f32], mgc_order: u64,
+    bap: [f32], spec: WorldSynthConfig, rate: SampleRate, out_frames: u64,
+) -> Vec<f32> {
+    if out_frames == 0 || f0.is_empty() { return Vec.filled(out_frames, 0.0) }
+    let sr = rate.hz_u32()
+    let n24 = if sr == WORLD_SR {
+        out_frames
+    } else {
+        std.num.max(1u64, (out_frames.to_f64() * WORLD_SR.to_f64() / sr.to_f64() + 0.5).to_u64())
+    }
+    let buf24: Vec<f32> = Vec.filled(n24, 0.0)
+    v.synth_mgc_24k(f0, mgc, mgc_order, bap, spec, mut buf24)
+    if sr == WORLD_SR { return buf24 }
+    let out: Vec<f32> = Vec.filled(out_frames, 0.0)
+    world_resample_24k(buf24.view_of(), sr, mut out)
+    out
+}

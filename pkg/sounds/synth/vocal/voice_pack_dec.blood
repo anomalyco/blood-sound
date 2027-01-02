@@ -1,0 +1,522 @@
+/// Pure-Blood Mimi latent decoder (quantizer output projection, depthwise upsampler,
+/// causal sliding-window decoder transformer with LayerScale, and SEANet decoder) for [[VoicePack]].
+namespace sounds
+
+priv const VPK_CONV_TILE: u64 = 256
+
+priv struct VpkDecLayer {
+    norm1_w: Vec<f32>
+    norm1_b: Vec<f32>
+    in_proj: VpkTensor
+    out_proj: VpkTensor
+    ls1: Vec<f32>
+    norm2_w: Vec<f32>
+    norm2_b: Vec<f32>
+    linear1: VpkTensor
+    linear2: VpkTensor
+    ls2: Vec<f32>
+}
+
+priv struct VpkSeaRes {
+    c1_w: VpkTensor
+    c1_b: Vec<f32>
+    c2_w: VpkTensor
+    c2_b: Vec<f32>
+    dilation: u64
+}
+
+priv struct VpkSeaStage {
+    up_w: VpkTensor
+    up_b: Vec<f32>
+    stride: u64
+    res: Vec<VpkSeaRes>
+}
+
+priv struct VpkDecWeights {
+    quant_proj: VpkTensor
+    has_upsample: bool
+    upsample_w: VpkTensor
+    has_in_proj: bool
+    tr_in_proj: VpkTensor
+    has_out_proj: bool
+    tr_out_proj: VpkTensor
+    layers: Vec<VpkDecLayer>
+    rope_freqs: Vec<f32>
+    sea_in_w: VpkTensor
+    sea_in_b: Vec<f32>
+    stages: Vec<VpkSeaStage>
+    sea_out_w: VpkTensor
+    sea_out_b: Vec<f32>
+}
+
+/// Causal stride-1 `Conv1d` on channel-major `x [in_c, t_len]` -> `y [out_c, t_len]`
+/// with zero left-padding (`pad_mode = "constant"`).
+/// Register-blocks 4 output channels by 8 time steps (two `f32x4` vectors per channel) across
+/// the full `in_c * k_sz` reduction so `x` is loaded once per 4 output channels.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vpk_conv1d_tile4(
+    w4: [f32],
+    bias4: [f32; 4],
+    x: [f32],
+    in_c: u64, k_sz: u64, t_len: u64, dilation: u64,
+    mut y: [f32], oc: u64,
+) {
+    let b0 = bias4[0]; let b1 = bias4[1]; let b2 = bias4[2]; let b3 = bias4[3]
+    let row_w = in_c * k_sz
+    let wr0 = w4[0..row_w]; let wr1 = w4[row_w..2 * row_w]
+    let wr2 = w4[2 * row_w..3 * row_w]; let wr3 = w4[3 * row_w..4 * row_w]
+    let pad = (k_sz - 1) * dilation
+    let y0 = oc * t_len; let y1 = y0 + t_len; let y2 = y1 + t_len; let y3 = y2 + t_len
+    let t_head = if pad < t_len { pad } else { t_len }
+    // Left-padded boundary (t < pad).
+    for t in 0..t_head {
+        let s0 = b0; let s1 = b1; let s2 = b2; let s3 = b3
+        for ic in 0..in_c {
+            let xo = ic * t_len; let wo = ic * k_sz
+            for k in 0..k_sz {
+                let sh = (k_sz - 1 - k) * dilation
+                if t >= sh {
+                    let xv = x[xo + t - sh]; let wi = wo + k
+                    s0 += xv * wr0[wi]; s1 += xv * wr1[wi]; s2 += xv * wr2[wi]; s3 += xv * wr3[wi]
+                }
+            }
+        }
+        y[y0 + t] = s0; y[y1 + t] = s1; y[y2 + t] = s2; y[y3 + t] = s3
+    }
+    // Branch-free interior (t >= pad), 8 time steps at a time.
+    let vb0 = std.simd.f32x4.splat(b0); let vb1 = std.simd.f32x4.splat(b1)
+    let vb2 = std.simd.f32x4.splat(b2); let vb3 = std.simd.f32x4.splat(b3)
+    let t = t_head
+    while t + 8 <= t_len {
+        let a00 = vb0; let a01 = vb0; let a10 = vb1; let a11 = vb1
+        let a20 = vb2; let a21 = vb2; let a30 = vb3; let a31 = vb3
+        for ic in 0..in_c {
+            let xo = ic * t_len; let wo = ic * k_sz
+            for k in 0..k_sz {
+                let xi = xo + t - (k_sz - 1 - k) * dilation
+                let x0 = std.simd.f32x4.load_slice(x, xi)
+                let x1 = std.simd.f32x4.load_slice(x, xi + 4)
+                let wi = wo + k
+                let c0 = std.simd.f32x4.splat(wr0[wi])
+                a00 = ft_mul_add4(x0, c0, a00); a01 = ft_mul_add4(x1, c0, a01)
+                let c1 = std.simd.f32x4.splat(wr1[wi])
+                a10 = ft_mul_add4(x0, c1, a10); a11 = ft_mul_add4(x1, c1, a11)
+                let c2 = std.simd.f32x4.splat(wr2[wi])
+                a20 = ft_mul_add4(x0, c2, a20); a21 = ft_mul_add4(x1, c2, a21)
+                let c3 = std.simd.f32x4.splat(wr3[wi])
+                a30 = ft_mul_add4(x0, c3, a30); a31 = ft_mul_add4(x1, c3, a31)
+            }
+        }
+        std.simd.f32x4.store_slice(a00, mut y, y0 + t); std.simd.f32x4.store_slice(a01, mut y, y0 + t + 4)
+        std.simd.f32x4.store_slice(a10, mut y, y1 + t); std.simd.f32x4.store_slice(a11, mut y, y1 + t + 4)
+        std.simd.f32x4.store_slice(a20, mut y, y2 + t); std.simd.f32x4.store_slice(a21, mut y, y2 + t + 4)
+        std.simd.f32x4.store_slice(a30, mut y, y3 + t); std.simd.f32x4.store_slice(a31, mut y, y3 + t + 4)
+        t += 8
+    }
+    while t < t_len {
+        let s0 = b0; let s1 = b1; let s2 = b2; let s3 = b3
+        for ic in 0..in_c {
+            let xo = ic * t_len; let wo = ic * k_sz
+            for k in 0..k_sz {
+                let xv = x[xo + t - (k_sz - 1 - k) * dilation]; let wi = wo + k
+                s0 += xv * wr0[wi]; s1 += xv * wr1[wi]; s2 += xv * wr2[wi]; s3 += xv * wr3[wi]
+            }
+        }
+        y[y0 + t] = s0; y[y1 + t] = s1; y[y2 + t] = s2; y[y3 + t] = s3
+        t += 1
+    }
+}
+
+@overflow(wrap)
+priv fn vpk_conv1d_causal(
+    data: [u8],
+    w: VpkTensor,
+    bias: [f32],
+    x: [f32],
+    t_len: u64,
+    dilation: u64,
+) -> Vec<f32> {
+    let out_c = w.d0.to_u64(); let in_c = w.d1.to_u64(); let k_sz = w.d2.to_u64()
+    let y: Vec<f32> = Vec.filled(out_c * t_len, 0.0)
+    if t_len == 0 { return y }
+    let row_w = in_c * k_sz
+    let w4: Vec<f32> = Vec.filled(4 * row_w, 0.0)
+    let has_b = !bias.is_empty()
+    let oc4 = out_c & ~3u64; let oc: u64 = 0
+    while oc < oc4 {
+        vpk_dequant_row(data, w, oc, mut w4, 0)
+        vpk_dequant_row(data, w, oc + 1, mut w4, row_w)
+        vpk_dequant_row(data, w, oc + 2, mut w4, 2 * row_w)
+        vpk_dequant_row(data, w, oc + 3, mut w4, 3 * row_w)
+        let b0 = if has_b { bias[oc] } else { 0.0 }
+        let b1 = if has_b { bias[oc + 1] } else { 0.0 }
+        let b2 = if has_b { bias[oc + 2] } else { 0.0 }
+        let b3 = if has_b { bias[oc + 3] } else { 0.0 }
+        vpk_conv1d_tile4(w4.view_of(), [b0, b1, b2, b3], x, in_c, k_sz, t_len, dilation, mut y, oc)
+        oc += 4
+    }
+    while oc < out_c {
+        vpk_dequant_row(data, w, oc, mut w4, 0)
+        let bv = if has_b { bias[oc] } else { 0.0 }
+        let yo = oc * t_len; let t0: u64 = 0
+        while t0 < t_len {
+            let t1 = std.num.min(t0 + VPK_CONV_TILE, t_len)
+            for t in t0..t1 { y[yo + t] = bv }
+            for ic in 0..in_c {
+                let xo = ic * t_len; let wo = ic * k_sz
+                for k in 0..k_sz {
+                    let shift = (k_sz - 1 - k) * dilation
+                    let ts = if t0 > shift { t0 } else { shift }
+                    if ts < t1 { vpk_axpy_f32(mut y, yo + ts, x, xo + ts - shift, t1 - ts, w4[wo + k]) }
+                }
+            }
+            t0 = t1
+        }
+        oc += 1
+    }
+    y
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vpk_scatter8(mut y: [f32], base: u64, stride: u64, v0: simd<f32, 4>, v1: simd<f32, 4>) {
+    let a0 = std.simd.f32x4.to_array(v0); let a1 = std.simd.f32x4.to_array(v1)
+    y[base] = a0[0]; y[base + stride] = a0[1]; y[base + 2 * stride] = a0[2]; y[base + 3 * stride] = a0[3]
+    y[base + 4 * stride] = a1[0]; y[base + 5 * stride] = a1[1]
+    y[base + 6 * stride] = a1[2]; y[base + 7 * stride] = a1[3]
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vpk_convtr1d_run(
+    wp: [f32], bias: [f32], x: [f32],
+    in_c: u64, out_c: u64, stride: u64, m_max: u64, t_in: u64,
+    mut y: [f32],
+) {
+    let t_out = t_in * stride; let p_rows = out_c * stride; let row_w = m_max * in_c
+    let has_b = !bias.is_empty()
+    let t_head = if m_max > 0 && m_max - 1 < t_in { m_max - 1 } else { t_in }
+    let p4 = p_rows & ~3u64; let p: u64 = 0
+    while p < p4 {
+        let wr0 = wp[p * row_w..(p + 1) * row_w]; let wr1 = wp[(p + 1) * row_w..(p + 2) * row_w]
+        let wr2 = wp[(p + 2) * row_w..(p + 3) * row_w]; let wr3 = wp[(p + 3) * row_w..(p + 4) * row_w]
+        let oc0 = p / stride; let r0 = p - oc0 * stride
+        let oc1 = (p + 1) / stride; let r1 = (p + 1) - oc1 * stride
+        let oc2 = (p + 2) / stride; let r2 = (p + 2) - oc2 * stride
+        let oc3 = (p + 3) / stride; let r3 = (p + 3) - oc3 * stride
+        let b0 = if has_b { bias[oc0] } else { 0.0 }; let b1 = if has_b { bias[oc1] } else { 0.0 }
+        let b2 = if has_b { bias[oc2] } else { 0.0 }; let b3 = if has_b { bias[oc3] } else { 0.0 }
+        let yb0 = oc0 * t_out + r0; let yb1 = oc1 * t_out + r1
+        let yb2 = oc2 * t_out + r2; let yb3 = oc3 * t_out + r3
+        for t in 0..t_head {
+            let s0 = b0; let s1 = b1; let s2 = b2; let s3 = b3
+            for m in 0..m_max {
+                if t >= m {
+                    let mo = m * in_c; let tm = t - m
+                    for ic in 0..in_c {
+                        let xv = x[ic * t_in + tm]; let wi = mo + ic
+                        s0 += xv * wr0[wi]; s1 += xv * wr1[wi]; s2 += xv * wr2[wi]; s3 += xv * wr3[wi]
+                    }
+                }
+            }
+            let ts = t * stride
+            y[yb0 + ts] = s0; y[yb1 + ts] = s1; y[yb2 + ts] = s2; y[yb3 + ts] = s3
+        }
+        let vb0 = std.simd.f32x4.splat(b0); let vb1 = std.simd.f32x4.splat(b1)
+        let vb2 = std.simd.f32x4.splat(b2); let vb3 = std.simd.f32x4.splat(b3)
+        let t = t_head
+        while t + 8 <= t_in {
+            let a00 = vb0; let a01 = vb0; let a10 = vb1; let a11 = vb1
+            let a20 = vb2; let a21 = vb2; let a30 = vb3; let a31 = vb3
+            for m in 0..m_max {
+                let mo = m * in_c; let tm = t - m
+                for ic in 0..in_c {
+                    let xi = ic * t_in + tm
+                    let x0 = std.simd.f32x4.load_slice(x, xi)
+                    let x1 = std.simd.f32x4.load_slice(x, xi + 4)
+                    let wi = mo + ic
+                    let c0 = std.simd.f32x4.splat(wr0[wi])
+                    a00 = ft_mul_add4(x0, c0, a00); a01 = ft_mul_add4(x1, c0, a01)
+                    let c1 = std.simd.f32x4.splat(wr1[wi])
+                    a10 = ft_mul_add4(x0, c1, a10); a11 = ft_mul_add4(x1, c1, a11)
+                    let c2 = std.simd.f32x4.splat(wr2[wi])
+                    a20 = ft_mul_add4(x0, c2, a20); a21 = ft_mul_add4(x1, c2, a21)
+                    let c3 = std.simd.f32x4.splat(wr3[wi])
+                    a30 = ft_mul_add4(x0, c3, a30); a31 = ft_mul_add4(x1, c3, a31)
+                }
+            }
+            let ts = t * stride
+            vpk_scatter8(mut y, yb0 + ts, stride, a00, a01)
+            vpk_scatter8(mut y, yb1 + ts, stride, a10, a11)
+            vpk_scatter8(mut y, yb2 + ts, stride, a20, a21)
+            vpk_scatter8(mut y, yb3 + ts, stride, a30, a31)
+            t += 8
+        }
+        while t < t_in {
+            let s0 = b0; let s1 = b1; let s2 = b2; let s3 = b3
+            for m in 0..m_max {
+                let mo = m * in_c; let tm = t - m
+                for ic in 0..in_c {
+                    let xv = x[ic * t_in + tm]; let wi = mo + ic
+                    s0 += xv * wr0[wi]; s1 += xv * wr1[wi]; s2 += xv * wr2[wi]; s3 += xv * wr3[wi]
+                }
+            }
+            let ts = t * stride
+            y[yb0 + ts] = s0; y[yb1 + ts] = s1; y[yb2 + ts] = s2; y[yb3 + ts] = s3
+            t += 1
+        }
+        p += 4
+    }
+    while p < p_rows {
+        let wr = wp[p * row_w..(p + 1) * row_w]
+        let oc = p / stride; let r = p - oc * stride
+        let bv = if has_b { bias[oc] } else { 0.0 }; let yb = oc * t_out + r
+        for t in 0..t_in {
+            let s = bv
+            for m in 0..m_max {
+                if t >= m {
+                    let mo = m * in_c; let tm = t - m
+                    for ic in 0..in_c { s += x[ic * t_in + tm] * wr[mo + ic] }
+                }
+            }
+            y[yb + t * stride] = s
+        }
+        p += 1
+    }
+}
+
+/// Causal dense `ConvTranspose1d` (`groups = 1`) on channel-major `x [in_c, t_in]` ->
+/// `y [out_c, t_in * stride]`, trimming the trailing `k_sz - stride` overlap samples.
+/// Packs `w` once into `[out_c * stride, ceil(k_sz / stride) * in_c]` and runs a 4x8 `f32x4` kernel.
+@overflow(wrap)
+priv fn vpk_convtr1d_causal(
+    data: [u8],
+    w: VpkTensor,
+    bias: [f32],
+    x: [f32],
+    t_in: u64,
+    stride: u64,
+) -> Vec<f32> {
+    let in_c = w.d0.to_u64(); let out_c = w.d1.to_u64(); let k_sz = w.d2.to_u64()
+    let y: Vec<f32> = Vec.filled(out_c * t_in * stride, 0.0)
+    if t_in == 0 || stride == 0 { return y }
+    let m_max = (k_sz + stride - 1) / stride
+    let row_w = m_max * in_c
+    let wp: Vec<f32> = Vec.filled(out_c * stride * row_w, 0.0)
+    let w_ic: Vec<f32> = Vec.filled(out_c * k_sz, 0.0)
+    for ic in 0..in_c {
+        vpk_dequant_row(data, w, ic, mut w_ic, 0)
+        for oc in 0..out_c {
+            let cb = oc * k_sz; let pb = oc * stride
+            for k in 0..k_sz {
+                let m = k / stride; let r = k - m * stride
+                wp[(pb + r) * row_w + m * in_c + ic] = w_ic[cb + k]
+            }
+        }
+    }
+    vpk_convtr1d_run(wp.view_of(), bias, x, in_c, out_c, stride, m_max, t_in, mut y)
+    y
+}
+
+/// Causal depthwise `ConvTranspose1d` (`groups = C`, `w [C, 1, k_sz]`, no bias).
+@overflow(wrap)
+priv fn vpk_convtr1d_depthwise(
+    data: [u8],
+    w: VpkTensor,
+    x: [f32],
+    t_in: u64,
+    stride: u64,
+) -> Vec<f32> {
+    let ch = w.d0.to_u64()
+    let k_sz = w.d2.to_u64()
+    let t_out = t_in * stride
+    let y: Vec<f32> = Vec.filled(ch * t_out, 0.0)
+    if t_in == 0 { return y }
+    let wk: Vec<f32> = Vec.filled(k_sz, 0.0)
+    for c in 0..ch {
+        vpk_dequant_row(data, w, c, mut wk, 0)
+        let xo = c * t_in
+        let yo = c * t_out
+        for t in 0..t_in {
+            let xv = x[xo + t]
+            if xv == 0.0 { continue }
+            let base = t * stride
+            let kend = std.num.min(k_sz, t_out - base)
+            for k in 0..kend {
+                y[yo + base + k] += xv * wk[k]
+            }
+        }
+    }
+    y
+}
+
+/// Runs the Mimi `ProjectedTransformer` on channel-major `emb [outer_dim, steps]`.
+@overflow(wrap)
+priv fn vpk_dec_transformer(
+    cfg: VpkConfig,
+    data: [u8],
+    dw: VpkDecWeights,
+    emb_ct: [f32],
+    steps: u64,
+) -> Vec<f32> {
+    let outer = cfg.dec_outer_dim.to_u64()
+    let d = cfg.dec_d_model.to_u64()
+    let heads = cfg.dec_heads.to_u64()
+    let hd = d / heads
+    let ff_dim = cfg.dec_ff_dim.to_u64()
+    let ctx = cfg.dec_context.to_u64()
+    let max_k = std.num.max(std.num.max(outer, d), ff_dim)
+    let wbuf: Vec<f32> = Vec.filled(4 * max_k, 0.0)
+
+    // Transpose [outer, steps] -> [steps, outer] (and optionally project to d_model).
+    let x: Vec<f32> = Vec.filled(steps * d, 0.0)
+    if dw.has_in_proj {
+        let tmp: Vec<f32> = Vec.filled(steps * outer, 0.0)
+        for c in 0..outer {
+            let co = c * steps
+            for t in 0..steps { tmp[t * outer + c] = emb_ct[co + t] }
+        }
+        vpk_matmul_t(data, dw.tr_in_proj, tmp.view_of(), steps, mut x, mut wbuf)
+    } else {
+        for c in 0..d {
+            let co = c * steps
+            for t in 0..steps { x[t * d + c] = emb_ct[co + t] }
+        }
+    }
+
+    let xn: Vec<f32> = Vec.filled(steps * d, 0.0)
+    let qkv: Vec<f32> = Vec.filled(steps * 3 * d, 0.0)
+    let ao: Vec<f32> = Vec.filled(steps * d, 0.0)
+    let upd: Vec<f32> = Vec.filled(steps * d, 0.0)
+    let ff: Vec<f32> = Vec.filled(steps * ff_dim, 0.0)
+    let win_cap = if ctx > 0 && ctx < steps { ctx } else { steps }
+    let scores: Vec<f32> = Vec.filled(std.num.max(1u64, win_cap), 0.0)
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let rf = dw.rope_freqs.view_of()
+    let qkv_stride = 3 * d
+
+    for l in 0..dw.layers.len() {
+        let ly = dw.layers[l]
+        let n1w = ly.norm1_w.view_of()
+        let n1b = ly.norm1_b.view_of()
+        let xv = x.view_of()
+        for t in 0..steps {
+            vpk_layer_norm(xv, t * d, d, n1w, n1b, 1.0e-5, mut xn, t * d)
+        }
+        vpk_matmul_t(data, ly.in_proj, xn.view_of(), steps, mut qkv, mut wbuf)
+        for t in 0..steps {
+            let base = t * qkv_stride
+            vpk_rope_apply(mut qkv, base, heads, hd, t, rf)
+            vpk_rope_apply(mut qkv, base + d, heads, hd, t, rf)
+        }
+        for i in 0..(steps * d) { ao[i] = 0.0 }
+        let qkvv = qkv.view_of()
+        for t in 0..steps {
+            let k_start = if ctx > 0 && t + 1 > ctx { t + 1 - ctx } else { 0u64 }
+            let wlen = t + 1 - k_start
+            let qb = t * qkv_stride
+            let aob = t * d
+            for h in 0..heads {
+                let ho = h * hd
+                let qo = qb + ho
+                for wi in 0..wlen {
+                    let tk = k_start + wi
+                    scores[wi] = vpk_dot_f32(qkvv, qo, qkvv, tk * qkv_stride + d + ho, hd) * scale
+                }
+                vpk_softmax_inplace(mut scores, wlen)
+                for wi in 0..wlen {
+                    let tk = k_start + wi
+                    vpk_axpy_f32(mut ao, aob + ho, qkvv, tk * qkv_stride + 2 * d + ho, hd, scores[wi])
+                }
+            }
+        }
+        vpk_matmul_t(data, ly.out_proj, ao.view_of(), steps, mut upd, mut wbuf)
+        for t in 0..steps {
+            let to = t * d
+            for c in 0..d { x[to + c] += ly.ls1[c] * upd[to + c] }
+        }
+
+        let n2w = ly.norm2_w.view_of()
+        let n2b = ly.norm2_b.view_of()
+        let xv2 = x.view_of()
+        for t in 0..steps {
+            vpk_layer_norm(xv2, t * d, d, n2w, n2b, 1.0e-5, mut xn, t * d)
+        }
+        vpk_matmul_t(data, ly.linear1, xn.view_of(), steps, mut ff, mut wbuf)
+        vpk_gelu_tanh_inplace(mut ff, steps * ff_dim)
+        vpk_matmul_t(data, ly.linear2, ff.view_of(), steps, mut upd, mut wbuf)
+        for t in 0..steps {
+            let to = t * d
+            for c in 0..d { x[to + c] += ly.ls2[c] * upd[to + c] }
+        }
+    }
+
+    // Optional output projection and transpose back to [outer, steps].
+    let out_ct: Vec<f32> = Vec.filled(outer * steps, 0.0)
+    if dw.has_out_proj {
+        let tmp: Vec<f32> = Vec.filled(steps * outer, 0.0)
+        vpk_matmul_t(data, dw.tr_out_proj, x.view_of(), steps, mut tmp, mut wbuf)
+        for c in 0..outer {
+            let co = c * steps
+            for t in 0..steps { out_ct[co + t] = tmp[t * outer + c] }
+        }
+    } else {
+        for c in 0..d {
+            let co = c * steps
+            for t in 0..steps { out_ct[co + t] = x[t * d + c] }
+        }
+    }
+    out_ct
+}
+
+/// Decodes denormalized latents `[t_lat, ldim]` (time-major) into mono PCM at `cfg.sample_rate`.
+@overflow(wrap)
+priv fn vpk_mimi_decode(
+    cfg: VpkConfig,
+    data: [u8],
+    dw: VpkDecWeights,
+    latents: [f32],
+    t_lat: u64,
+) -> Vec<f32> {
+    if t_lat == 0 { return [] }
+    let ldim = cfg.latent_dim.to_u64()
+    // Transpose [t_lat, ldim] -> [ldim, t_lat] and run quantizer 1x1 output_proj.
+    let lat_ct: Vec<f32> = Vec.filled(ldim * t_lat, 0.0)
+    for c in 0..ldim {
+        let co = c * t_lat
+        for t in 0..t_lat { lat_ct[co + t] = latents[t * ldim + c] }
+    }
+    let no_b: Vec<f32> = []
+    let z = vpk_conv1d_causal(data, dw.quant_proj, no_b.view_of(), lat_ct.view_of(), t_lat, 1)
+    let cur_t = t_lat
+    if dw.has_upsample {
+        let us = cfg.dec_upsample_stride.to_u64()
+        z = vpk_convtr1d_depthwise(data, dw.upsample_w, z.view_of(), cur_t, us)
+        cur_t = cur_t * us
+    }
+    if !dw.layers.is_empty() || dw.has_in_proj || dw.has_out_proj {
+        z = vpk_dec_transformer(cfg, data, dw, z.view_of(), cur_t)
+    }
+    // SEANetDecoder
+    z = vpk_conv1d_causal(data, dw.sea_in_w, dw.sea_in_b.view_of(), z.view_of(), cur_t, 1)
+    for si in 0..dw.stages.len() {
+        let stg = dw.stages[si]
+        let zn = z.len(); vpk_elu_inplace(mut z, zn)
+        z = vpk_convtr1d_causal(data, stg.up_w, stg.up_b.view_of(), z.view_of(), cur_t, stg.stride)
+        cur_t = cur_t * stg.stride
+        for ri in 0..stg.res.len() {
+            let rb = stg.res[ri]
+            let v: Vec<f32> = Vec.filled(z.len(), 0.0)
+            for i in 0..z.len() { v[i] = z[i] }
+            let vn = v.len(); vpk_elu_inplace(mut v, vn)
+            let h = vpk_conv1d_causal(data, rb.c1_w, rb.c1_b.view_of(), v.view_of(), cur_t, rb.dilation)
+            let hn = h.len(); vpk_elu_inplace(mut h, hn)
+            let o = vpk_conv1d_causal(data, rb.c2_w, rb.c2_b.view_of(), h.view_of(), cur_t, 1)
+            for i in 0..z.len() { z[i] += o[i] }
+        }
+    }
+    let zn = z.len(); vpk_elu_inplace(mut z, zn)
+    vpk_conv1d_causal(data, dw.sea_out_w, dw.sea_out_b.view_of(), z.view_of(), cur_t, 1)
+}

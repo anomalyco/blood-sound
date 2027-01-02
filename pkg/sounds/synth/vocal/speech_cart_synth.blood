@@ -1,0 +1,556 @@
+/// Hybrid 5-state context-dependent CART + `SP6D` diphone-anchor + `O(T)` banded-Cholesky MLPG +
+/// energy-preserving GV & modulation-spectrum postfilter + un-stretched medoid stop-burst/affricate
+/// speech synthesizer driving [[WorldVocoder]] with PML-style noise-masked phase (zero raw PCM,
+/// zero neural weights; `priv` prefix `sp7_` / `SP7_`).
+namespace sounds
+
+priv const SP7_HOP_MS: f32 = 5.0
+priv const SP7_SIL_C0: f32 = -13.5
+
+@derive(Copy)
+priv struct Sp7SynthSpec {
+    gv_weight: f32 = 1.0
+    gv_hi: f32 = 4.0
+    ms_weight: f32 = 0.35
+    c0_comp: f32 = 0.60
+    dyn_scale: f32 = 1.5
+    burst_mix: f32 = 0.80
+    f0_cart_mix: f32 = 0.45
+    phase_disp: f32 = 0.0
+    pml_mix: f32 = 0.45
+    dph_mix: f32 = 0.65
+    bap_scale: f32 = 1.0
+}
+
+@derive(Copy)
+priv struct Sp7F0Spec {
+    base_hz: f32
+    prange: f32
+    wob: f32
+    is_whisper: bool
+    f0_mix: f32
+    seed: u64
+}
+
+/// Shapes `text_to_phonemes` durations using the speaker's corpus-fitted `SP7C` duration CART,
+/// blended in the log domain with the frontend's Klatt (1976) durations (no double-shaping).
+/// Preserves `is_flap()` short voiced taps, `LOUD` emphatic lengthening, and punctuation pauses.
+priv fn sp7_shape_text_durs(mut evs: Vec<PhonemeEvent>, spec: TalkSpec, mix: f32) {
+    let n = evs.len()
+    if n == 0 { return }
+    let base_hz = sp5_finite(spec.base_hz, 122.0, 38.0, 900.0)
+    let tscale = sp5_finite(spec.tract_scale, 1.0, 0.55, 1.65)
+    let female = dph_use_female(base_hz, tscale)
+    let .Some(tbl) = sp7_load_anchor(female) else {
+        dph_shape_text_durs(mut evs)
+        return
+    }
+    let ctxs = sp7_ctxs_from_events(evs.view_of())
+    let w = clamp_f32(mix, 0.0, 1.0)
+    for i in 0..n {
+        let ev = evs[i]; let ph = ev.phoneme
+        if ph is .Sil || ph is .Breath || ph is .Gasp || ph is .GlottalStop {
+            if (ph is .Sil) && ev.dur_ms < 25.0 { evs[i].dur_ms = 10.0 }
+            continue
+        }
+        if ev.is_flap() {
+            evs[i].dur_ms = clamp_f32(ev.dur_ms, 24.0, 36.0)
+            continue
+        }
+        let pred = sp7_pred_dur_ms(tbl, ctxs[i])
+        let ls = ev.lexical_stress()
+        let emp: f32 = if ls == 2u8 { 1.24 } else { 1.0 }
+        let k_ms = clamp_f32(ev.dur_ms, 20.0, 4000.0)
+        let ld = (1.0 - w) * std.f32.ln(k_ms) + w * std.f32.ln(clamp_f32(pred * emp, 22.0, 480.0))
+        let lo: f32 = if dph_is_unvoiced_stop(ph) { 42.0 }
+            else if dph_is_stop_or_aff(ph) { 34.0 }
+            else if ph.is_vowel() && ls != 0u8 { 48.0 }
+            else { 26.0 }
+        evs[i].dur_ms = clamp_f32(std.f32.exp(ld), lo, 4000.0)
+    }
+}
+
+/// Builds a smooth 5 ms F0 contour (Hz, `0.0` where unvoiced) blending the frontend's continuous
+/// Fujisaki/ToBI contour with the speaker's corpus-fitted 3-point F0 CART, preserving question
+/// rises, `LOUD` emphasis, `lexical_stress()`, and `TalkSpec.pitch_range`.
+priv fn sp7_build_f0(
+    tbl: Sp7Table, segs: [VtlSeg], ctxs: [Sp7Context],
+    f_start: [u64], f_end: [u64], vuv: [bool], nf: u64, fp: Sp7F0Spec,
+) -> Vec<f32> {
+    let f0: Vec<f32> = Vec.filled(nf, 0.0)
+    if fp.is_whisper || nf == 0 || segs.is_empty() { return f0 }
+    let st: Vec<f32> = Vec.filled(nf, 0.0)
+    let vib_arr: Vec<f32> = Vec.filled(nf, 0.0)
+    let last_st: f32 = sp5_finite(segs[0].ev.pitch_st, 0.0, -24.0, 24.0)
+    let fm = clamp_f32(fp.f0_mix, 0.0, 0.85)
+    for si in 0..segs.len() {
+        let seg = segs[si]
+        let a = f_start[si]; let b = f_end[si]
+        if b <= a { continue }
+        let ph = seg.ev.phoneme
+        let is_sil = ph is .Sil || ph is .Breath || ph is .Gasp || ph is .GlottalStop
+        let p0 = if is_sil { last_st } else { sp5_finite(seg.ev.pitch_st, last_st, -24.0, 24.0) }
+        let p1 = if is_sil { last_st } else { sp5_finite(seg.ev.pitch_end_st, p0, -24.0, 24.0) }
+        if !is_sil { last_st = p1 }
+        let (c0, c1, c2) = if !is_sil && fm > 0.001 { sp7_pred_f0_st(tbl, ctxs[si]) } else { (0.0f32, 0.0f32, 0.0f32) }
+        let ls = seg.ev.lexical_stress()
+        let w_c: f32 = if is_sil || ctxs[si].is_q != 0u8 || ls == 2u8 { fm * 0.25 } else { fm }
+        let prev_ph = if si > 0 { segs[si - 1].ev.phoneme } else { Phoneme.Sil }
+        let post_uv_on = ph.is_vowel() && (prev_ph is .P || prev_ph is .T || prev_ph is .K
+            || prev_ph is .CH || prev_ph is .S || prev_ph is .SH || prev_ph is .F || prev_ph is .TH)
+        let intr = if ph.is_vowel() { vtl_intrinsic_f0_st(ph) * 0.65 } else { 0.0 }
+        let len_f = std.num.max(1u64, b - a).to_f32()
+        for fi in a..b {
+            let u = (fi - a).to_f32() / len_f
+            let loc_ms = (fi - a).to_f32() * SP7_HOP_MS
+            let post_uv = if post_uv_on && loc_ms < 35.0 { 0.55 * (1.0 - loc_ms / 35.0) } else { 0.0 }
+            let arch = if ph.is_vowel() {
+                let amp: f32 = if ls == 2u8 { 1.15 } else if ls == 1u8 { 0.40 } else if ls == 3u8 { 0.16 } else { 0.0 }
+                amp * fast_sin01(0.5 * u)
+            } else { 0.0 }
+            let fuj = p0 + (p1 - p0) * u
+            let cart_st = if u < 0.5 { c0 + (c1 - c0) * (u * 2.0) } else { c1 + (c2 - c1) * ((u - 0.5) * 2.0) }
+            let base_st = (1.0 - w_c) * fuj + w_c * cart_st
+            st[fi] = (base_st + intr + post_uv + arch) * fp.prange
+            let venv = clamp_f32((u - 0.15) / 0.30, 0.0, 1.0)
+            vib_arr[fi] = seg.vib_st * (if ph.is_vowel() { 0.25 + 0.75 * venv } else { 0.10 })
+        }
+    }
+    let fs0 = f_start[0]; let fe_last = f_end[segs.len() - 1]
+    if fs0 < nf { for i in 0..fs0 { st[i] = st[fs0] } }
+    if fe_last > 0 && fe_last < nf { for i in fe_last..nf { st[i] = st[fe_last - 1] } }
+
+    let tmp: Vec<f32> = Vec.filled(nf, 0.0)
+    for _ in 0..4 {
+        for i in 0..nf {
+            let i0 = if i >= 2 { i - 2 } else { 0 }
+            let i1 = if i >= 1 { i - 1 } else { 0 }
+            let i3 = std.num.min(nf - 1, i + 1)
+            let i4 = std.num.min(nf - 1, i + 2)
+            tmp[i] = 0.10 * st[i0] + 0.22 * st[i1] + 0.36 * st[i] + 0.22 * st[i3] + 0.10 * st[i4]
+        }
+        for i in 0..nf { st[i] = tmp[i] }
+    }
+    let ph_off = ((fp.seed & 0xFFFFu64).to_f32()) / 65536.0
+    let vib_hz = 5.3 + 0.4 * fp.wob
+    for i in 0..nf {
+        if !vuv[i] { continue }
+        let ts = i.to_f32() * 0.005
+        let fl = (0.040 + 0.13 * fp.wob) * (
+            fast_sin01(wrap01(ts * 12.7 + ph_off))
+            + fast_sin01(wrap01(ts * 7.1 + ph_off * 1.7))
+            + fast_sin01(wrap01(ts * 4.7 + ph_off * 2.3))
+        ) * 0.33
+        let wb = fp.wob * 0.45 * fast_sin01(wrap01(ts * 2.9 + 0.2))
+        let vb = vib_arr[i] * fast_sin01(wrap01(ts * vib_hz + 0.1))
+        let hz = fp.base_hz * fast_exp2((st[i] + fl + wb + vb) / 12.0)
+        f0[i] = clamp_f32(hz, 40.0, 900.0)
+    }
+    f0
+}
+
+@inline
+priv fn sp7_state_bounds(b_raw: [u8], sfrac_off: u64, pid: u8, a: u64, b: u64, mut sb: [u64; 6]) {
+    let ln = b - a
+    sb[0] = a; sb[5] = b
+    if ln == 0 { for s in 1..5 { sb[s] = a }; return }
+    let o = sfrac_off + pid.to_u64() * 5
+    let sum: f32 = 0.0
+    for s in 0..5 { sum += std.num.max(8u8, b_raw[o + s]).to_f32() }
+    let acc: f32 = 0.0
+    for s in 0..4 {
+        acc += std.num.max(8u8, b_raw[o + s]).to_f32()
+        let pos = a + ((acc / sum) * ln.to_f32() + 0.5).to_u64()
+        sb[s + 1] = std.num.min(b, std.num.max(sb[s], pos))
+    }
+}
+
+/// Splices un-stretched medoid parametric stop-burst/affricate templates (and enforces crisp
+/// quiet closures on unvoiced stops) after MLPG. Skips alveolar flaps (`is_flap()`).
+priv fn sp7_splice_bursts(
+    tbl: Sp7Table, segs: [VtlSeg], ctxs: [Sp7Context],
+    f_start: [u64], f_end: [u64], burst_mix: f32, is_whisper: bool,
+    mut mgc: Vec<f32>, mut bap: Vec<f32>, mut vuv: Vec<bool>,
+) {
+    let b = tbl.raw.view_of()
+    let ord = SP7_ORD
+    let cls_cap = tbl.gv_mean[0] - 4.5
+    let fm: [f32; 40] = [0.0; 40]; let fb: [f32; 5] = [0.999; 5]
+    let wm = clamp_f32(burst_mix, 0.0, 1.0)
+    for i in 0..segs.len() {
+        let ev = segs[i].ev; let ph = ev.phoneme
+        if !dph_is_stop_or_aff(ph) || ev.is_flap() { continue }
+        let a = f_start[i]; let e = f_end[i]
+        if e <= a + 1 { continue }
+        let ln = e - a; let pid = ctxs[i].p0
+        if pid < 22u8 || pid > 29u8 { continue }
+        let is_uv = dph_is_unvoiced_stop(ph)
+        let slot = (pid - 22u8).to_u64() * 6 + sp7_burst_rclass(ctxs[i].pp1)
+        let mo = tbl.burst_meta_off + slot * 2
+        let nb_raw = std.num.min(SP7_BURST_MAX_F, b[mo].to_u64())
+        let vmask = b[mo + 1]
+        let max_b = if ln >= 10 { (ln * 55) / 100 } else if ln >= 5 { ln - 2 } else { ln - 1 }
+        let nb = if nb_raw > 0 && wm > 0.01 { std.num.min(nb_raw, max_b) } else { 0u64 }
+        let cls_end = e - (if nb > 0 { nb } else { std.num.min(max_b, if is_uv { 3u64 } else { 2u64 }) })
+        if is_uv && cls_end > a + 1 {
+            for fi in (a + 1)..cls_end {
+                let target = std.num.min(mgc[fi * ord], cls_cap)
+                let edge_w: f32 = if fi == a + 1 { 0.65 } else { 1.0 }
+                mgc[fi * ord] = mgc[fi * ord] + (target - mgc[fi * ord]) * edge_w
+                for k in 0..5 { bap[fi * 5 + k] = 0.999 }
+                vuv[fi] = false
+            }
+        }
+        if nb > 0 {
+            let g_ln = std.f32.ln(sp5_finite(ev.gain, 1.0, 0.05, 1.5))
+            let base_off = tbl.burst_data_off + slot * SP7_BURST_MAX_F * SP7_FRM_B
+            for j in 0..nb {
+                sp7_unpack_static_frame(tbl, base_off + j * SP7_FRM_B, mut fm, mut fb)
+                let fi = cls_end + j
+                let w: f32 = if j + 1 == nb && nb >= 3 { wm * 0.65 } else { wm }
+                let wb: f32 = if is_whisper { 0.25 } else { 0.0 }
+                mgc[fi * ord] = mgc[fi * ord] * (1.0 - w) + (fm[0] + g_ln + wb) * w
+                for m in 1..ord { mgc[fi * ord + m] = mgc[fi * ord + m] * (1.0 - w) + fm[m] * w }
+                for k in 0..5 {
+                    let la = std.f32.ln(clamp_f32(bap[fi * 5 + k], 0.0005, 0.9999))
+                    let lb = std.f32.ln(clamp_f32(fb[k], 0.0005, 0.9999))
+                    bap[fi * 5 + k] = clamp_f32(std.f32.exp(la + (lb - la) * w), 0.0005, 0.9999)
+                }
+                let bv = ((vmask.to_u64() >> j) & 1u64) != 0u64
+                vuv[fi] = if is_uv { false } else { bv }
+            }
+        }
+    }
+}
+
+priv fn sp7_load_anchor(female: bool) -> Option<Sp7Table> {
+    if female { sp7_load_table(SP7_F_DATA) } else { sp7_load_table(SP7_M_DATA) }
+}
+
+priv fn sp7_render_segs(
+    segs: [VtlSeg], total_frames: u64, spec: TalkSpec, rate: SampleRate,
+) -> Option<AudioBuffer> {
+    sp7_render_with(segs, total_frames, spec, rate, Sp7SynthSpec {})
+}
+
+priv fn sp7_render_with(
+    segs: [VtlSeg], total_frames: u64, spec: TalkSpec, rate: SampleRate, cfg7: Sp7SynthSpec,
+) -> Option<AudioBuffer> {
+    let sr_u32 = rate.hz_u32()
+    if total_frames == 0 || segs.is_empty() { return .Some(AudioBuffer.silent(sr_u32, 0)) }
+    let base_hz = sp5_finite(spec.base_hz, 122.0, 38.0, 900.0)
+    let prange = sp5_finite(spec.pitch_range, 1.0, 0.0, 2.8)
+    let tscale = sp5_finite(spec.tract_scale, 1.0, 0.55, 1.65)
+    let tense = sp5_finite(spec.tenseness, 0.70, 0.05, 0.98)
+    let vmix = sp5_finite(spec.voiced, 1.0, 0.0, 1.0)
+    let is_whisper = vmix < 0.12
+    let nas = sp5_finite(spec.nasality, 0.0, 0.0, 0.85)
+    let wob = sp5_finite(spec.wobble, 0.02, 0.0, 1.0)
+    let sub = sp5_finite(spec.subharmonic, 0.0, 0.0, 1.0)
+
+    let female = dph_use_female(base_hz, tscale)
+    let .Some(tbl) = sp7_load_anchor(female) else { return .None }
+    let b = tbl.raw.view_of()
+    let ord = SP7_ORD
+    let sr = rate.hz()
+    let dur_ms = total_frames.to_f64() * 1000.0 / sr
+    let nf = std.num.max(4u64, (dur_ms / SP7_HOP_MS.to_f64() + 0.5).to_u64() + 1)
+    let ns = segs.len()
+
+    let evs: Vec<PhonemeEvent> = Vec.with_capacity(ns)
+    let f_start: Vec<u64> = Vec.filled(ns, 0)
+    let f_end: Vec<u64> = Vec.filled(ns, 0)
+    let ms_per_samp = 1000.0 / sr
+    for i in 0..ns {
+        evs.push(segs[i].ev)
+        let a = std.num.min(nf - 1, (segs[i].start.to_f64() * ms_per_samp / 5.0 + 0.5).to_u64())
+        let e = std.num.min(nf, ((segs[i].start + segs[i].len).to_f64() * ms_per_samp / 5.0 + 0.5).to_u64())
+        let e2 = std.num.max(a + 1, std.num.min(nf, e))
+        let a2 = if i > 0 { std.num.max(f_end[i - 1], a) } else { a }
+        f_start[i] = a2; f_end[i] = std.num.min(nf, std.num.max(a2, e2))
+    }
+    let ctxs = sp7_ctxs_from_events(evs.view_of())
+
+    let f_leaf: Vec<u64> = Vec.filled(nf, 0)
+    let f_ps: Vec<u64> = Vec.filled(nf, DPH_SIL.to_u64() * 5 + 2)
+    let f_sil: Vec<bool> = Vec.filled(nf, true)
+    let f_brk: Vec<bool> = Vec.filled(nf, true)
+    let vuv: Vec<bool> = Vec.filled(nf, false)
+    let is_son: Vec<bool> = Vec.filled(nf, false)
+    let sb: [u64; 6] = [0u64; 6]
+
+    for i in 0..ns {
+        let a = f_start[i]; let e = f_end[i]
+        if e <= a { continue }
+        let ev = segs[i].ev; let ph = ev.phoneme; let pid = ctxs[i].p0
+        if pid == DPH_SIL { continue }
+        let prev_uv_st = i > 0 && dph_is_unvoiced_stop(segs[i - 1].ev.phoneme)
+        let is_flap = ev.is_flap()
+        sp7_state_bounds(b, tbl.sfrac_off, pid, a, e, mut sb)
+        for s in 0..5 {
+            let sa = sb[s]; let se = sb[s + 1]
+            if se <= sa { continue }
+            let ps_i = pid.to_u64() * 5 + s
+            let root = dph_u16_le(b, tbl.ac_root_off + ps_i * 2)
+            let li = sp7_walk(b, root, tbl.ac_node_off, tbl.n_ac_nodes, tbl.n_ac_leaves, ctxs[i])
+            let vp = b[tbl.ac_leaf_off + li * SP7_LEAF_B + 93].to_f32() / 255.0
+            for fi in sa..se {
+                f_leaf[fi] = li; f_ps[fi] = ps_i; f_sil[fi] = false; f_brk[fi] = false
+                let j = fi - a
+                let vv = if !ph.is_voiced() { false }
+                    else if is_flap { true }
+                    else if prev_uv_st && j < 2 { false }
+                    else if prev_uv_st && j < 4 { vp >= 0.55 }
+                    else if dph_is_sonorant(ph) { true }
+                    else { vp >= 0.45 }
+                vuv[fi] = vv
+                is_son[fi] = (dph_is_sonorant(ph) || is_flap) && vv
+            }
+        }
+    }
+    for fi in 0..nf {
+        if f_sil[fi] || (fi > 0 && f_sil[fi - 1]) || (fi + 1 < nf && f_sil[fi + 1]) { f_brk[fi] = true }
+    }
+
+    let tgt = Sp7Targets {
+        sm: Vec.filled(nf * 40, 0.0), dm: Vec.filled(nf * 40, 0.0), am: Vec.filled(nf * 40, 0.0),
+        sb: Vec.filled(nf * 5, 0.0), db: Vec.filled(nf * 5, 0.0), ab: Vec.filled(nf * 5, 0.0),
+    }
+    let l_vs: Vec<f32> = Vec.filled(nf, 0.0)
+    let l_vd: Vec<f32> = Vec.filled(nf, 0.0)
+    let tsm: [f32; 40] = [0.0; 40]; let tdm: [f32; 40] = [0.0; 40]; let tam: [f32; 40] = [0.0; 40]
+    let tsb: [f32; 5] = [0.0; 5]; let tdb: [f32; 5] = [0.0; 5]; let tab: [f32; 5] = [0.0; 5]
+    let prev_li: u64 = 0xFFFF_FFFFu64
+    let cur_vs: f32 = 0.0; let cur_vd: f32 = 0.0
+    for fi in 0..nf {
+        if f_sil[fi] { tgt.sm[fi * 40] = SP7_SIL_C0; continue }
+        let li = f_leaf[fi]
+        if li != prev_li {
+            let lo = tbl.ac_leaf_off + li * SP7_LEAF_B
+            sp7_unpack_mgc(b, lo, 16u64, tbl.q_off, mut tsm)
+            sp7_unpack_mgc(b, lo + 28, 12u64, tbl.q_off + 320, mut tdm)
+            sp7_unpack_mgc(b, lo + 54, 8u64, tbl.q_off + 640, mut tam)
+            sp7_unpack_bap5(b, lo + 78, tbl.q_off + 960, mut tsb)
+            sp7_unpack_bap5(b, lo + 83, tbl.q_off + 1000, mut tdb)
+            sp7_unpack_bap5(b, lo + 88, tbl.q_off + 1040, mut tab)
+            cur_vs = (b[lo + 94].to_f32() / 255.0) * 2.4 - 1.2
+            cur_vd = (b[lo + 95].to_f32() / 255.0) * 2.4 - 1.2
+            prev_li = li
+        }
+        let o40 = fi * 40
+        for m in 0..40 { tgt.sm[o40 + m] = tsm[m]; tgt.dm[o40 + m] = tdm[m]; tgt.am[o40 + m] = tam[m] }
+        let o5 = fi * 5
+        for k in 0..5 { tgt.sb[o5 + k] = tsb[k]; tgt.db[o5 + k] = tdb[k]; tgt.ab[o5 + k] = tab[k] }
+        l_vs[fi] = cur_vs; l_vd[fi] = cur_vd
+    }
+
+    if cfg7.dph_mix > 0.005 {
+        sp7_blend_diphone(female, segs, ctxs.view_of(), f_start.view_of(), f_end.view_of(), f_sil.view_of(), nf, cfg7.dph_mix, mut tgt)
+    }
+
+    // Solve O(T) banded-Cholesky MLPG for MGC-40 and log-BAP-5 (zero-alloc inner solver).
+    let mgc: Vec<f32> = Vec.filled(nf * ord, 0.0)
+    let bap: Vec<f32> = Vec.filled(nf * 5, 0.999)
+    let sc = mlp_scratch_new(nf)
+    let m0: Vec<f32> = Vec.filled(nf, 0.0); let m1: Vec<f32> = Vec.filled(nf, 0.0); let m2: Vec<f32> = Vec.filled(nf, 0.0)
+    let p0: Vec<f32> = Vec.filled(nf, 1.0); let p1: Vec<f32> = Vec.filled(nf, 0.0); let p2: Vec<f32> = Vec.filled(nf, 0.0)
+    let ds = clamp_f32(cfg7.dyn_scale, 0.05, 32.0)
+    let lmn = tbl.lstd_min; let lsp = tbl.lstd_span / 255.0
+    for m in 0..40 {
+        for fi in 0..nf {
+            if f_sil[fi] {
+                m0[fi] = if m == 0 { SP7_SIL_C0 } else { 0.0 }
+                m1[fi] = 0.0; m2[fi] = 0.0; p0[fi] = 100.0; p1[fi] = 0.0; p2[fi] = 0.0
+            } else {
+                let vo = tbl.var_off + f_ps[fi] * SP7_VAR_B
+                let ls0 = lmn + b[vo + m].to_f32() * lsp + l_vs[fi]
+                let ls1 = lmn + b[vo + 40 + m].to_f32() * lsp + l_vd[fi]
+                let ls2 = lmn + b[vo + 80 + m].to_f32() * lsp + l_vd[fi]
+                m0[fi] = tgt.sm[fi * 40 + m]; m1[fi] = tgt.dm[fi * 40 + m]; m2[fi] = tgt.am[fi * 40 + m]
+                p0[fi] = std.f32.exp(clamp_f32(-2.0 * ls0, -10.0, 12.0))
+                if f_brk[fi] { p1[fi] = 0.0; p2[fi] = 0.0 }
+                else {
+                    p1[fi] = std.f32.exp(clamp_f32(-2.0 * ls1, -10.0, 15.0)) * ds
+                    p2[fi] = std.f32.exp(clamp_f32(-2.0 * ls2, -10.0, 15.0)) * ds
+                }
+            }
+        }
+        mlp_solve_1d(mut sc, nf, m0.view_of(), m1.view_of(), m2.view_of(), p0.view_of(), p1.view_of(), p2.view_of(), mut mgc, 40, m)
+    }
+    let lbap: Vec<f32> = Vec.filled(nf * 5, 0.0)
+    for k in 0..5 {
+        for fi in 0..nf {
+            if f_sil[fi] {
+                m0[fi] = -0.001; m1[fi] = 0.0; m2[fi] = 0.0; p0[fi] = 100.0; p1[fi] = 0.0; p2[fi] = 0.0
+            } else {
+                let vo = tbl.var_off + f_ps[fi] * SP7_VAR_B + 120
+                let ls0 = lmn + b[vo + k].to_f32() * lsp + l_vs[fi]
+                let ls1 = lmn + b[vo + 5 + k].to_f32() * lsp + l_vd[fi]
+                let ls2 = lmn + b[vo + 10 + k].to_f32() * lsp + l_vd[fi]
+                m0[fi] = tgt.sb[fi * 5 + k]; m1[fi] = tgt.db[fi * 5 + k]; m2[fi] = tgt.ab[fi * 5 + k]
+                p0[fi] = std.f32.exp(clamp_f32(-2.0 * ls0, -10.0, 12.0))
+                let v_edge = (fi > 0 && vuv[fi - 1] != vuv[fi]) || (fi + 1 < nf && vuv[fi + 1] != vuv[fi])
+                if f_brk[fi] || v_edge { p1[fi] = 0.0; p2[fi] = 0.0 }
+                else {
+                    p1[fi] = std.f32.exp(clamp_f32(-2.0 * ls1, -10.0, 15.0)) * ds
+                    p2[fi] = std.f32.exp(clamp_f32(-2.0 * ls2, -10.0, 15.0)) * ds
+                }
+            }
+        }
+        mlp_solve_1d(mut sc, nf, m0.view_of(), m1.view_of(), m2.view_of(), p0.view_of(), p1.view_of(), p2.view_of(), mut lbap, 5, k)
+    }
+    for fi in 0..nf {
+        for k in 0..5 {
+            bap[fi * 5 + k] = if f_sil[fi] { 0.999 } else { clamp_f32(std.f32.exp(lbap[fi * 5 + k]), 0.0005, 0.9999) }
+        }
+        if vuv[fi] && (cfg7.bap_scale - 1.0).abs() > 0.01 {
+            for k in 1..5 { bap[fi * 5 + k] = clamp_f32(bap[fi * 5 + k] * cfg7.bap_scale, 0.0005, 0.98) }
+        }
+        if vuv[fi] && is_son[fi] {
+            bap[fi * 5] = std.num.min(bap[fi * 5], 0.025)
+            bap[fi * 5 + 1] = std.num.min(bap[fi * 5 + 1], 0.24)
+            bap[fi * 5 + 2] = std.num.min(bap[fi * 5 + 2], 0.82)
+        }
+    }
+
+    let ps = MlpPostSpec {
+        gv_weight: if is_whisper { cfg7.gv_weight * 0.85 } else { cfg7.gv_weight },
+        gv_lo: 0.80, gv_hi: cfg7.gv_hi,
+        ms_weight: if is_whisper { 0.0 } else { cfg7.ms_weight },
+        ms_hi: 1.80, c0_comp: cfg7.c0_comp, alpha: tbl.alpha, sil_c0: SP7_SIL_C0,
+    }
+    mlp_apply_gv_ms(mut mgc, vuv.view_of(), nf, ord, tbl.gv_std, tbl.ms_std, ps)
+
+    let fm: [f32; 40] = [0.0; 40]; let fb: [f32; 5] = [0.999; 5]
+    for i in 0..ns {
+        let seg = segs[i]; let ph = seg.ev.phoneme
+        let a = f_start[i]; let e = f_end[i]
+        if e <= a { continue }
+        let ln_f = (e - a).to_f32()
+        if ph is .Breath || ph is .Gasp {
+            let boost: f32 = if ph is .Gasp { -1.1 } else { -2.2 }
+            let nb = std.num.max(1u64, tbl.n_breath)
+            for fi in a..e {
+                let u = (fi - a).to_f32() / ln_f
+                let bi = std.num.min(nb - 1, (u * (nb - 1).to_f32() + 0.5).to_u64())
+                sp7_unpack_static_frame(tbl, tbl.breath_off + bi * SP7_FRM_B, mut fm, mut fb)
+                let env = std.f32.sin(std.f32.PI * clamp_f32(u, 0.02, 0.98))
+                fm[0] = tbl.gv_mean[0] + boost + std.f32.ln(std.num.max(0.05f32, env))
+                for m in 0..ord { mgc[fi * ord + m] = fm[m] }
+                for k in 0..5 { bap[fi * 5 + k] = 0.999 }
+                vuv[fi] = false
+            }
+            continue
+        }
+        if ctxs[i].p0 == DPH_SIL { continue }
+        let g_ln = std.f32.ln(sp5_finite(seg.ev.gain, 1.0, 0.05, 1.5))
+        let ls = seg.ev.lexical_stress()
+        let st_ln: f32 = if ph.is_vowel() {
+            if ls == 2u8 { 0.24 } else if ls == 1u8 { 0.05 } else if ls == 3u8 { 0.0 } else { -0.08 }
+        } else if seg.ev.is_flap() { -0.18 } else { 0.0 }
+        let next_pause = i + 1 == ns || (ctxs[i + 1].p0 == DPH_SIL && (f_end[i + 1] - f_start[i + 1]) >= 18)
+        for fi in a..e {
+            let u = (fi - a).to_f32() / ln_f
+            let end_d = if next_pause && u > 0.45 { -0.30 * ((u - 0.45) / 0.55) } else { 0.0 }
+            let laugh_d = if ph is .Laugh { std.f32.ln(0.25 + 0.75 * fast_sin01(wrap01(u * 3.0)).abs()) } else { 0.0 }
+            mgc[fi * ord] = clamp_f32(mgc[fi * ord] + g_ln + st_ln + end_d + laugh_d, SP7_SIL_C0, 4.0)
+        }
+    }
+
+    sp7_splice_bursts(tbl, segs, ctxs.view_of(), f_start.view_of(), f_end.view_of(), cfg7.burst_mix, is_whisper, mut mgc, mut bap, mut vuv)
+
+    for i in 1..(if nf > 1 { nf - 1 } else { 1 }) {
+        if f_sil[i] && mgc[i * ord] <= SP7_SIL_C0 + 0.1 {
+            if !f_sil[i + 1] && mgc[(i + 1) * ord] > SP7_SIL_C0 + 3.0 {
+                for m in 1..ord { mgc[i * ord + m] = mgc[(i + 1) * ord + m] }
+                mgc[i * ord] = mgc[(i + 1) * ord] - 2.4
+            } else if !f_sil[i - 1] && mgc[(i - 1) * ord] > SP7_SIL_C0 + 3.0 {
+                for m in 1..ord { mgc[i * ord + m] = mgc[(i - 1) * ord + m] }
+                mgc[i * ord] = mgc[(i - 1) * ord] - 2.4
+            }
+        }
+    }
+
+    let dt = tense - 0.70
+    let ap_boost = clamp_f32((1.0 - vmix) * 0.60 + std.num.max(0.0f32, 0.66 - tense) * 0.42, 0.0, 1.0)
+    let band_w: [f32; 5] = [0.25, 0.55, 0.85, 1.0, 1.0]
+    for i in 0..nf {
+        if mgc[i * ord] <= SP7_SIL_C0 + 0.5 { continue }
+        let o = i * ord
+        if is_whisper {
+            if vuv[i] {
+                mgc[o + 1] -= 0.34
+                mgc[o + 2] += 0.04
+                for m in 3..std.num.min(ord, 20u64) { mgc[o + m] *= 0.92 }
+            } else {
+                mgc[o] -= 0.18
+            }
+            for k in 0..5 { bap[i * 5 + k] = 0.999 }
+            vuv[i] = false
+        } else {
+            mgc[o + 1] += -0.42 * dt + 0.15 * nas
+            mgc[o + 2] += 0.09 * dt
+            if nas > 0.01 && ord > 3 { mgc[o + 3] -= 0.13 * nas }
+            if ap_boost > 0.005 {
+                for k in 0..5 {
+                    let cur = bap[i * 5 + k]
+                    bap[i * 5 + k] = clamp_f32(cur + (1.0 - cur) * ap_boost * band_w[k], 0.0005, 0.9999)
+                }
+            }
+        }
+    }
+
+    let f0 = sp7_build_f0(
+        tbl, segs, ctxs.view_of(), f_start.view_of(), f_end.view_of(), vuv.view_of(), nf,
+        Sp7F0Spec { base_hz, prange, wob, is_whisper, f0_mix: cfg7.f0_cart_mix, seed: spec.seed },
+    )
+
+    let ref_tscale: f32 = if female { 0.87 } else { 1.00 }
+    let rel = clamp_f32(tscale / ref_tscale, 0.65, 1.50)
+    let wh_da: f32 = if is_whisper { -0.025 } else { 0.0 }
+    let alpha_eff = clamp_f32(tbl.alpha + 0.36 * std.f32.ln(rel) + wh_da, 0.20, 0.68)
+
+    let voc = WorldVocoder.new()
+    let wcfg = WorldSynthConfig {
+        hop_ms: SP7_HOP_MS, alpha: alpha_eff,
+        phase_disp: if is_whisper { 0.0 } else { cfg7.phase_disp },
+        subharmonic: sub, jitter: 0.0007 + 0.0045 * wob, shimmer: 0.005 + 0.014 * wob,
+        f0_floor: 38.0, pml_mix: if is_whisper { 0.0 } else { cfg7.pml_mix },
+        seed: spec.seed ^ 0x507C_0001u64,
+    }
+    let mono = voc.render_mgc(f0.view_of(), mgc.view_of(), ord, bap.view_of(), wcfg, rate, total_frames)
+
+    let hp_hz: f32 = if is_whisper { 185.0 } else { clamp_f32(base_hz * 0.48, 38.0, 82.0) }
+    let hp = RateBiquad.highpass(rate, hp_hz, 0.707)
+    let use_lp = sr_u32 != 48000u32 && sr_u32 != WORLD_SR
+    let lp = RateBiquad.lowpass(rate, std.num.min(11600.0, 0.44 * rate.hz_f32()), 0.707)
+    let samples: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+    for i in 0..total_frames {
+        let d = hp.step(mono[i])
+        let y = if use_lp { lp.step(d) } else { d }
+        let s = if std.f32.is_finite(y) { y } else { 0.0 }
+        samples[i * 2] = s; samples[i * 2 + 1] = s
+        if (i & 63u64) == 0u64 { hp.flush(); lp.flush() }
+    }
+    let fade = std.num.min(total_frames / 2, std.num.max(1u64, (0.008 * sr).to_u64()))
+    for i in 0..fade {
+        let g = i.to_f32() / fade.to_f32()
+        samples[i * 2] *= g; samples[i * 2 + 1] *= g
+        let j = total_frames - 1 - i
+        samples[j * 2] *= g; samples[j * 2 + 1] *= g
+    }
+    let pk: f32 = 0.0; let e_sum: f64 = 0.0
+    for i in 0..total_frames {
+        let s = samples[i * 2]; let a = s.abs()
+        if a > pk { pk = a }
+        e_sum += s.to_f64() * s.to_f64()
+    }
+    if pk > 1.0e-5 {
+        let rms = std.f64.sqrt(e_sum / total_frames.to_f64()).to_f32()
+        let want_rms: f32 = if is_whisper { 0.085 } else { 0.125 }
+        let g_rms = if rms > 1.0e-5 { clamp_f32(want_rms / rms, 0.10, 12.0) } else { 1.0 }
+        let g = std.num.min(g_rms, 0.72 / pk)
+        for i in 0..samples.len() { samples[i] *= g }
+    }
+    .Some(AudioBuffer { sample_rate: sr_u32, samples })
+}

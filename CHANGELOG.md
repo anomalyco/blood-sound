@@ -4,6 +4,14 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **String section tremolo:** `Speed` above 0.6 turns a held note of `chamber_strings` into bow tremolo
+  (full at 1), so a `Piece` can move from one into the other. Every player has a speed of their own, and
+  every stroke starts the string anew. While it lasts, back desks join in: eleven violins, seven violas, and
+  six cellos in all. In a MIDI file, CC92 (Tremolo Depth) and GM program 44 (0-based, Tremolo Strings)
+  play it. Notes without tremolo sound as before.
+
 ### Changed
 
 - **`trumpet` sounds like somebody is playing it:** the horn engine gained `HornConfig.player`
@@ -21,6 +29,15 @@ All notable changes to `blood-sound` are documented in this file.
   the pitch wheel in a MIDI file) the built-in player stops making up. More breath is brighter at once, 1 dB
   above 1.7 kHz for every dB of loudness, `Bright` moves those highs by 9 dB either way and leaves the
   partials under 700 Hz alone, and a note speaks within 20 ms when it is asked to.
+
+### Fixed
+
+- **Timpani, tidied up after their review (#240):** after `reset()` a `timpani` plays the same bytes again, also
+  after a hand-stop, and its high partials stop at the recipe's own speed from the first roll on
+  (`ArmSkin.rel_hf`). Opening it at 44.1, 48, 88.2 or 96 kHz no longer measures its takes, which was most of
+  the load time of `Blood Mallets`. `MalletEngineSpec.spot_db` is held to 0 to 18 dB, `push_timpani_roll` drops
+  a roll that starts before 0, an eleventh ringing drum no longer cuts one off, and a roll takes voices from
+  its own drum before it takes them from others. A plain roll on one drum is unchanged.
 
 ## [0.4.0] - 2027-01-02
 
