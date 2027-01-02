@@ -1,0 +1,175 @@
+/// Zero-allocation live parameter-automation adapter for instruments implementing both
+/// [[Playable]] and [[Module]]. Mounts `Module.describe` into a [[ParamTable]] once at
+/// construction and leaves untouched renders bit-identical by never calling `Module.configure`
+/// until a matching `SetParam` or `RampParam` gesture arrives.
+///
+/// Private prefix: `aut_` (unique inside `namespace sounds`).
+namespace sounds
+
+/// True when `key` names a built-in room, hall, or spring-reverb send bypassed in dry mode.
+priv fn aut_is_reverb_key(key: str) -> bool {
+    key == "room_mix" || key.ends_with(".room_mix")
+        || key == "hall_mix" || key.ends_with(".hall_mix")
+        || key == "reverb" || key.ends_with(".reverb")
+}
+
+/// Adapts a `Playable + Module` instrument to accept sample-accurate `SetParam` and `RampParam`
+/// gestures with quantum-rate smoothing and zero heap allocations inside `send` and `run`.
+pub struct Automated<P> {
+    priv inst: P
+    priv table: ParamTable
+    priv scratch: Vec<f32>
+    priv last_phys: Vec<f32>
+    priv dry_zero: Vec<bool>
+    priv dry: bool
+    priv touched: bool
+    priv pending_sync: bool
+    priv has_note: bool
+}
+
+/// Wraps `inst` and mounts its `Module.describe` descriptors into a pre-allocated [[ParamTable]].
+/// Does not invoke `Module.configure` until a matching `SetParam` or `RampParam` is received.
+pub fn Automated.new<P: Playable + Module>(move inst: P) -> Automated<P> {
+    let rows: Vec<ParamDesc> = []
+    inst.describe(mut rows)
+    let table = ParamTable.new()
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => { assert false; ParamGroup {} } }
+    let n = table.len()
+    let scratch: Vec<f32> = Vec.with_capacity(n)
+    let last_phys: Vec<f32> = Vec.with_capacity(n)
+    let dry_zero: Vec<bool> = Vec.with_capacity(n)
+    let dv = table.descs_view()
+    for i in 0..n {
+        let pv = table.physical_at(i)
+        scratch.push(pv)
+        last_phys.push(pv)
+        dry_zero.push(aut_is_reverb_key(dv[i].key))
+    }
+    table.clear_dirty()
+    Automated {
+        inst: move inst,
+        table,
+        scratch,
+        last_phys,
+        dry_zero,
+        dry: false,
+        touched: false,
+        pending_sync: false,
+        has_note: false,
+    }
+}
+
+/// When `dry` is true, clamps automated room, hall, and reverb-send parameters to `0.0` so
+/// `Module.configure` cannot re-enable baked-in ambience on dry stems.
+pub fn Automated.set_dry<P>(mut a: Automated<P>, dry: bool) {
+    a.dry = dry
+    if dry {
+        for i in 0..a.dry_zero.len() {
+            if a.dry_zero[i] {
+                a.scratch[i] = 0.0
+                a.last_phys[i] = 0.0
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aut_sync<P: Playable + Module>(mut a: Automated<P>) {
+    a.pending_sync = false
+    let n = a.table.len()
+    let any = false
+    for i in 0..n {
+        let raw = a.table.physical_at(i)
+        let v = if a.dry && a.dry_zero[i] { 0.0 } else { raw }
+        a.scratch[i] = v
+        if v != a.last_phys[i] {
+            a.last_phys[i] = v
+            any = true
+        }
+    }
+    a.table.clear_dirty()
+    if any {
+        a.inst.configure(a.scratch.view_of())
+    }
+}
+
+impl<P: Playable + Module> Playable for Automated<P> {
+    fn prepare(mut a: Automated<P>, spec: StreamSpec) {
+        a.table.prepare(spec.rate)
+        a.has_note = false
+        Playable.prepare(mut a.inst, spec)
+    }
+
+    fn reset(mut a: Automated<P>, seed: u64) {
+        if a.touched {
+            let n = a.table.len()
+            for i in 0..n {
+                let d = a.table.descs_view()[i]
+                let nm = d.to_norm(d.nominal)
+                a.table.snap_idx(i, nm)
+                let raw = a.table.physical_at(i)
+                let v = if a.dry && a.dry_zero[i] { 0.0 } else { raw }
+                a.scratch[i] = v
+                a.last_phys[i] = v
+            }
+            a.table.clear_dirty()
+            a.inst.configure(a.scratch.view_of())
+            a.touched = false
+            a.pending_sync = false
+        }
+        a.has_note = false
+        Playable.reset(mut a.inst, seed)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut a: Automated<P>, g: Gesture, frame: u64) {
+        match g {
+            .NoteOn { .. } => {
+                if a.touched {
+                    let committed = a.table.commit_next_note()
+                    if committed || a.pending_sync { aut_sync(mut a) }
+                }
+                a.has_note = true
+                a.inst.send(g, frame)
+            }
+            .SetParam { id, to } => {
+                // Snap at frame 0 or before the first note so the opening note never glides from default.
+                let instant = frame == 0u64 || !a.has_note
+                let hit = if instant { a.table.snap(id, to) } else { a.table.aim(id, to) }
+                if hit {
+                    a.touched = true
+                    if instant { aut_sync(mut a) } else { a.pending_sync = true }
+                } else {
+                    a.inst.send(g, frame)
+                }
+            }
+            .RampParam { id, to, over_ms } => {
+                if a.table.aim_over(id, to, over_ms) {
+                    a.touched = true
+                    a.pending_sync = true
+                } else {
+                    a.inst.send(g, frame)
+                }
+            }
+            _ => a.inst.send(g, frame)
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut a: Automated<P>, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 && a.touched {
+            let changed = a.table.step_quantum()
+            if changed || a.pending_sync { aut_sync(mut a) }
+        }
+        a.inst.run(ctx, mut out)
+    }
+
+    fn supports(a: Automated<P>, rate: SampleRate) -> bool { a.inst.supports(rate) }
+    fn latency(a: Automated<P>) -> u32 { a.inst.latency() }
+    fn tail_s(a: Automated<P>) -> f32 { a.inst.tail_s() }
+    fn prepare_duration(mut a: Automated<P>, total_frames: u64) { a.inst.prepare_duration(total_frames) }
+    fn drain_hits(mut a: Automated<P>, mut out: Vec<HitStamp>) { a.inst.drain_hits(mut out) }
+    fn collect_stages(a: Automated<P>, mut out: Vec<StageReport>) { a.inst.collect_stages(mut out) }
+}
