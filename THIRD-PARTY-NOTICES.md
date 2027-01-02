@@ -15,7 +15,7 @@ The only embedded acoustic filter or impulse-response data in `pkg/sounds` are:
 
 1. One 2-layer, 512-tap (10.7 ms at 48 kHz) minimum-phase Harmon stem-out mute transfer FIR pair in
    `pkg/sounds/synth/data/horn_harmon.blood`.
-2. Four short, direct-stripped measured stereo room and chamber impulse responses (0.60 to 1.60 s
+2. Eight short, direct-stripped measured stereo room and chamber impulse responses (0.60 to 1.60 s
    at 48 kHz, packed as 128-frame block-floating-point `i16` stereo) in `pkg/sounds/dsp/data/ir_*.blood`.
 3. Three short, 2048-tap (42.7 ms at 48 kHz) minimum-phase unit-RMS mono speaker-cabinet impulse
    responses in `pkg/sounds/dsp/data/cab_irs.blood` (two 4x12 guitar cabinets and one physically
@@ -88,7 +88,7 @@ redistributed in this repository.
 | Jazz drums & cymbals | `pkg/sounds/synth/data/drum_hits_jazz{,_shells,_cym}.blood` | [Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums) (Virtuosity Musical Instruments, Boston, MA; drummer Austin McMahon; Versilian Studios / SFZ community); brushed ride from [Karoryfer Swirly Drums](https://github.com/sfzinstruments/karoryfer.swirly-drums) (Karoryfer Samples) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Jazz wire brushes (snare, crash, hi-hat, toms) | `pkg/sounds/synth/data/drum_hits_jazz_brush{,_cym}.blood` | [Karoryfer Swirly Drums](https://github.com/sfzinstruments/karoryfer.swirly-drums), Karoryfer Samples (dry samples only) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Orchestral & folk percussion | `pkg/sounds/synth/data/drum_hits_{orch,folk}.blood` | [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL) (rope-tension snare, triangles, gong, anvil, finger cymbals, bell tree, mark trees, sleigh bells, ratchet, frame drum, darbuka, conga, bongos, tambourine, woodblock, claves, small shaker) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
-| Concert bass drum (`ConcertBass`, and `Kick` in the `orchestral` kit) | `pkg/sounds/synth/data/drum_hits_concert_bass.blood` | [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE/tree/52ceb8232052f43e60090dbdccc6eff7d0252ac2) at commit `52ceb82`, `Percussion/BDrumNewhit_v{1..7}_rr1_Sum.wav` (soft beater, one `train` take per strength), and for the click of the wooden stick [VCSL](https://github.com/sgossner/VCSL/tree/7f9e4b50cf48d03092cbcb8091c77bc67cd81409) at commit `7f9e4b5`, `Tom 2/Stick/TomL_HitS_v{2,3,4}_rr1_Mid.wav`, both Versilian Studios. Resampled to 48 kHz, balanced left to right and fitted into parametric mode and noise tables (zero raw PCM retained). The stick stroke is derived, not recorded: the ring of the bass drum lifted by up to 6 dB from 250 to 1000 Hz, plus the tom's stick click above 900 Hz | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Concert bass drum (`ConcertBass`, and `Kick` in the `orchestral` kit) | `pkg/sounds/synth/data/drum_hits_concert_bass.blood` | [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE/tree/52ceb8232052f43e60090dbdccc6eff7d0252ac2) at commit `52ceb82`, `Percussion/BDrumNewhit_v{1..7}_rr1_Sum.wav` (soft beater, one `train` take per strength), and for the click of the wooden stick [VCSL](https://github.com/sgossner/VCSL/tree/7f9e4b50cf48d03092cbcb8091c77bc67cd81409) at commit `7f9e4b5`, `Membranophones/Struck Membranophones/Tom 2/Stick/TomL_HitS_v{2,3,4}_rr1_Mid.wav`, both Versilian Studios. Resampled to 48 kHz, balanced left to right and fitted into parametric mode and noise tables (zero raw PCM retained). The stick stroke is derived, not recorded: the ring of the bass drum lifted by up to 6 dB from 250 to 1000 Hz, plus the tom's stick click above 900 Hz | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Concert snare drum (`orchestral` kit `Snare`) | `pkg/sounds/synth/data/drum_hits_concert_snare.blood` | [VSCO 2 Community Edition](https://github.com/sgossner/VSCO-2-CE/tree/52ceb8232052f43e60090dbdccc6eff7d0252ac2) at commit `52ceb82`, `Percussion/Snare2-HitSN_v{1,3,5,7,9}_rr1_Sum.wav`, Versilian Studios: five strengths of a concert snare with its wires on, one take each (`train`). Resampled to 48 kHz, balanced left to right and fitted into parametric mode and noise tables (zero raw PCM retained). Spacing and evenness of closed rolls follow measurements of `Snare2-rollSN_v{1,3,5}` and `Snare2-rollNS_v5` from the same library | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Orchestral clash and suspended cymbals (`orchestral` kit `Crash`, `Ride`, `Splash`) | `pkg/sounds/synth/data/drum_hits_orch_cym.blood` | [Versilian Community Sample Library (VCSL)](https://github.com/sgossner/VCSL/tree/7f9e4b50cf48d03092cbcb8091c77bc67cd81409) at commit `7f9e4b5` ("Clash Cymbals 2" and "Suspended Cymbal 1", Versilian Studios and VCSL contributors); 10 `train` takes (three clashes, four soft-mallet and three stick strokes). Modifications: cut to 14 s, resampled to 48 kHz, and fitted into parametric `CyPlateTable` mode and noise-envelope tables with the noise floor of the recordings taken out (zero raw PCM retained) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 | Concert flute, oboe, clarinet, bassoon | `pkg/sounds/synth/data/ww_{flute,oboe,clarinet,bassoon}.blood` | [TinySOL v6.0](https://zenodo.org/records/3685367) (DOI: `10.5281/zenodo.3685367`), Carmine-Emanuele Cella, Daniele Ghisi, Vincent Lostanlen, Fabien Lévy, Joshua Fineberg, and Yan Maresz (2020), *TinySOL: an audio dataset of isolated musical notes* (derived from IRCAM Studio On Line); `Fl`, `Ob`, `ClBb`, `Bn` `train` splits | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
@@ -371,11 +371,21 @@ synthesized output).
 | [Freesound 68642](https://freesound.org/s/68642/) ("Lone Piper Outdoors.wav") | Benboncan | `uilleann_pipes` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 677538](https://freesound.org/s/677538/) ("morin khuur.wav") | Qleq | `morin_khuur` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 232410](https://freesound.org/s/232410/) ("Mongolian Welcoming Song") | RTB45 | `morin_khuur` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 376532](https://freesound.org/people/womb_affliction/sounds/376532/) | womb_affliction | `concert_flute` slur/trill offline comparison only (`pkg/sounds/synth/wind/`, no tables fitted) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
+
+### 1.6 Parametric Singing-Voice and Throat-Singing Tables
+
+Only compact parametric rows (576 bytes/row, base64-encoded) are stored; no sampled audio or raw PCM is retained.
+
+| Table / Instrument | Generated File | Source & Modifications | License |
+| --- | --- | --- | --- |
+| Singing-voice parametric banks (`VocBank.{Soprano,Alto,Tenor,Bass,SoloF,SoloM}`) | `pkg/sounds/synth/data/voc_{soprano,alto,tenor,bass,solo_f,solo_m}.blood` | [VocalSet: A Singing Voice Dataset](https://zenodo.org/records/1442513) v1.2 (`VocalSet11.zip`, DOI: `10.5281/zenodo.1442513`), Julia Wilkins, Prem Seetharaman, Alison Wahl, and Bryan Pardo (2018), 15 `train`-split singers (`f1-f6, f8, m1-m3, m5, m8-m11`), resampled from 44.1 kHz to 48 kHz, high-pass filtered (50-75 Hz), and reduced to 576-byte parametric spectral-envelope, source-residual, aperiodicity, noise-band, phase, trajectory, and formant-anchor rows (2,688 rows total; no audio retained). The `/m/` humming vowel applies a smooth 128-bin nasal-transfer delta fitted from 6 CC0 1.0 humming recordings (Freesound IDs `439504` by drotzruhn, `816688` by Pennywind, `368817` by mahakush, `727700` by owstu, `251706` by henriquedesa, `183565` by PSsoundproject; band-limited to 8 kHz) onto each singer's own `/u/` envelope | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (VocalSet); [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (`/m/` delta) |
+| Throat-singing, unvoiced, breath, and CV bank (`VocBank.Throat`) | `pkg/sounds/synth/data/voc_throat.blood` | [Overtone focusing in biphonic Tuvan throat singing](https://zenodo.org/records/4966580) (`SoundboothRecordings.zip`, DOI: `10.5061/dryad.cvdncjt14`), Christopher Bergevin et al. (2020, *eLife* 9:e50476), `train`-split singers `T1`, `T2` (Sygyt/Khoomei, 96 rows), and `T4` (Kargyraa, 32 rows), channel 0 resampled to 48 kHz and reduced to parametric rows; 26 breath rows from [VocalSet v1.2](https://zenodo.org/records/1442513) `train`-split `inhaled` takes (Wilkins et al. 2018); 26 unvoiced and 12 CV parametric rows derived from 4 CC0 1.0 unvoiced-voice recordings (Freesound IDs `790475` by GreasyPlastic, `254014` by annB, `369913` by germanio, `850703` by IENBA; band-limited to 11 kHz). No audio retained | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (Bergevin 2020, unvoiced); [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (VocalSet breath) |
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
-All four IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
+All eight IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
 short `sin^2` fade-in, trimmed with a `cos^2` tail fade to exact `0.0`, and stored as 128-frame
 block-floating-point `i16` stereo at 48 kHz.
 
@@ -385,6 +395,10 @@ block-floating-point `i16` stereo at 48 kHz.
 | `st_margarets` | `pkg/sounds/dsp/data/ir_st_margarets.blood` | St. Margaret's Church (NCEM), York (1.56 s, pos 3, native stereo Rode NT1 room pair, resampled from 44.1 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Jack Hallybone (`page_id=702`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `guildhall` | `pkg/sounds/dsp/data/ir_guildhall.blood` | York Guildhall Council Chamber (1.08 s, `s1r1`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York (`page_id=790`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `heslington` | `pkg/sounds/dsp/data/ir_heslington.blood` | Heslington Church, York (1.60 s, VAA Group 2 impulse `003`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Marc Ciufo Green, Michael Lovedee-Turner, and Yuchen Gong (`page_id=508`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `york_minster` | `pkg/sounds/dsp/data/ir_york_minster.blood` | York Minster, York (1.44 s early+mid-field, 500 ms `cos^2` taper, `minster1_000_ortf_48k.wav`, 23.69 m nave, native stereo Neumann KM 140 ORTF pair, 48 kHz / 24-bit; full-space T30 ~7.38 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/york-minster/) (www.openairlib.net), AudioLab, University of York; measurement by Damian T. Murphy (`page_id=797`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `lady_chapel` | `pkg/sounds/dsp/data/ir_lady_chapel.blood` | Lady Chapel, St Albans Cathedral (1.44 s, `stalbans_a_ortf.wav`, pos A, native stereo Neumann KM 140 ORTF pair, resampled from 44.1 kHz / 24-bit to 48 kHz; full-space T30 ~2.09 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/lady-chapel-st-albans-cathedral/) (www.openairlib.net), AudioLab, University of York; measurement by Marcin Gorzel, Gavin Kearney, Aglaia Foteinou, Sorrel Hoare, and Simon Shelley (`page_id=595`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `dixon_studio` | `pkg/sounds/dsp/data/ir_dixon_studio.blood` | The Dixon Studio Theatre, University of York (1.04 s, `r1_rir_bformat.wav`, 6.4 m, Soundfield SPS422B FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz / 16-bit to 48 kHz; full-space T30 ~1.07 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/dixon-studio-theatre-university-york/) (www.openairlib.net), University of York; measurement by Ben Lavin, Darren Robinson, and Ya-Hsin Chou (`page_id=452`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `hamilton_mausoleum` | `pkg/sounds/dsp/data/ir_hamilton_mausoleum.blood` | Hamilton Mausoleum, Scotland (1.28 s early+mid-field, 500 ms `cos^2` taper, `hm2_000_ortf_48k.wav`, 4.79 m, native stereo Neumann KM 140 ORTF pair, 48 kHz / 24-bit; full-space T30 ~13.84 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/hamilton-mausoleum/) (www.openairlib.net), AudioLab, University of York; measurement by Damian T. Murphy (`page_id=502`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 ### Speaker Cabinet Impulse Responses (`pkg/sounds/dsp/data/cab_irs.blood`, `cab_4x12_blend.blood`, `cab_4x12_tight.blood`)
 
@@ -519,3 +533,120 @@ plugin bundle):
 | [steinbergmedia/vst3sdk](https://github.com/steinbergmedia/vst3sdk) | `v3.8.0_build_66` | `9fad9770f2ae8542ab1a548a68c1ad1ac690abe0` | `base`, `cmake`, `pluginterfaces`, `public.sdk` submodules only | MIT |
 | [apple/AudioUnitSDK](https://github.com/apple/AudioUnitSDK) | `AudioUnitSDK-1.1.0` | `53a9a2008aae7fb1b0a9f093dd523b9b12f6c0d9` | macOS AUv2 builds only | Apache-2.0 |
 | [lv2/lv2](https://github.com/lv2/lv2) | `v1.18.10` | `0bcde338db1c63bbc503b4d1f6d7b55ed43154af` | LV2 headers only | ISC |
+
+## 6. Speech Pronunciation Lexicon and Text Data
+
+`pkg/sounds/synth/data/g2p_cmudict.blood` embeds a packed 36,000-word subset of the CMU Pronouncing
+Dictionary (`cmudict`) and clean-room 26-letter CART letter-to-sound trees derived from it (no
+sampled audio or raw PCM). Word-frequency ranking used the OpenSLR 11 LibriSpeech language-model
+unigram counts plus audio and computing vocabulary.
+
+| Dataset | Source | Version / Commit | Scope | License |
+| --- | --- | --- | --- | --- |
+| CMU Pronouncing Dictionary (`cmudict`) | [cmusphinx/cmudict](https://github.com/cmusphinx/cmudict) | `74790861f652b15e4ac49015a90074ad62a27690` | 36,000-word packed lexicon and CART LTS trees in `pkg/sounds/synth/data/g2p_cmudict.blood` | BSD 2-Clause (CMU) |
+| LibriSpeech LM unigrams (OpenSLR 11) | [openslr.org/11](https://www.openslr.org/11/) | OpenSLR 11 | Offline word-frequency ranking only (no LM text embedded) | Public Domain |
+
+### CMU Pronouncing Dictionary License (`cmusphinx/cmudict` `LICENSE`)
+
+```text
+Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+   The contents of this file are deemed to be source code.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+This work was supported in part by funding from the Defense Advanced
+Research Projects Agency, the Office of Naval Research and the National
+Science Foundation of the United States of America, and by member
+companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge
+the contributions of many volunteers to the expansion and improvement of
+this dictionary.
+
+THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## 7. Optional Voice-Pack Runtime Reference (MIT, No Weights Bundled)
+
+The optional `BSVP` v1 inference runtime (`pkg/sounds/synth/vocal/voice_pack*.blood`) and offline
+converter (`labs/voice_pack_{lab,fmt}.blood`) are a clean pure-Blood reimplementation of the
+architecture and inference math listed below. **Zero model weights, tokenizers, voice embeddings,
+audio, or voice-cloning encoder code are bundled in this repository.** Any external `.bsvp` pack
+supplied or converted by a user is governed separately by that pack's own upstream license and terms.
+
+| Component | Source / Upstream | Scope | License |
+| --- | --- | --- | --- |
+| Pocket TTS (CALM / FlowLM / Mimi / SEANet architecture and inference reference) | [kyutai-labs/pocket-tts](https://github.com/kyutai-labs/pocket-tts) (commit `04646ed`) | Clean pure-Blood reimplementation of the optional `BSVP` v1 inference runtime and offline converter; no weights, tokenizers, voice embeddings, or voice-cloning encoder bundled | MIT |
+| `SimpleMLPAdaLN` (`diffloss.py` reference) | [LTH14/mar](https://github.com/LTH14/mar) (Copyright (c) 2024 Tianhong Li) | Conditioning MLP block adapted via Pocket TTS into the pure-Blood `BSVP` v1 flow head | MIT |
+
+### Pocket TTS `LICENSE` (`kyutai-labs/pocket-tts`, commit `04646ed`)
+
+```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+### MAR `LICENSE` (`LTH14/mar`)
+
+```text
+MIT License
+
+Copyright (c) 2024 Tianhong Li
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

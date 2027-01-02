@@ -3,16 +3,16 @@
 `./scripts/sounds instruments --json` prints the current list with descriptions. If this page and the
 command disagree, trust the command.
 
-## Instruments: 211 in 11 families
+## Instruments: 238 in 11 families
 
 | Family | Count | IDs |
 | --- | ---: | --- |
+| Strings | 76 | `acoustic_bass_guitar` `acoustic_guitar` `balalaika` `banjo` `baritone_guitar` `bouzouki` `bowed_bass` `bowed_cello` `bridge_crunch` `celtic_harp` `chamber_strings` `charango` `chorded_zither` `cimbalom` `coil_guitar` `concert_harp` `dan_tranh` `doom_fuzz_guitar` `electric_bass` `erhu` `extended_drop_guitar` `five_string_bass` `flamenco_guitar` `folk_harp` `fretless_bass` `fuzz_bass` `guqin` `guzheng` `hammered_dulcimer` `hardanger_fiddle` `high_gain_guitar` `hollowbody_guitar` `hurdy_gurdy` `jazz_guitar` `kantele` `kora` `koto` `lead_guitar` `lute` `mandolin` `manouche_guitar` `morin_khuur` `neck_humbucker` `nyckelharpa` `nylon_guitar` `octave_bass_guitar` `oud` `parlor_guitar` `pedal_steel` `picked_bass` `pipa` `pizzicato_strings` `psaltery` `qanun` `resonator_guitar` `santoor` `sarod` `saz_baglama` `shamisen` `single_coil_clean` `single_coil_quack` `single_coil_twang` `sitar` `slap_bass` `slide_guitar` `soapbar_guitar` `solo_violin` `surf_trem_guitar` `tanpura` `theorbo` `twelve_string_electric` `twelve_string_guitar` `ukulele` `upright_bass` `viola` `viola_da_gamba` |
 | Synths | 59 | **`Piece` (49):** `acid_mono_bass` `add_crystal_bell` `add_ice_pad` `add_spectral_organ` `analog_drum_kit` `chip_arp_chord` `chip_pulse_lead` `chip_tri_bass` `chip_wave_bell` `dark_brass_poly` `dark_string_machine` `ensemble_brass_strings` `fm_brass_swell` `fm_glass_bell` `fm_slap_bass` `fm_tine_keys` `gran_broken_glass` `gran_cloud_pad` `gran_frozen_choir` `gran_shimmer_dust` `hollow_pwm_keys` `ks_detuned_keys` `ks_infinite_sustain` `ks_metallic_harp` `ks_obsidian_pluck` `modal_bowed_plate` `modal_dark_membrane` `modal_glass_marimba` `modal_hollow_pipe` `pd_glass_keys` `pd_hollow_pad` `pd_reso_bass` `sync_lead` `tape_brass` `tape_choir` `tape_flute` `tape_strings` `theremin` `vec_drifting_glass` `vec_hybrid_pluck` `vec_obsidian_pad` `vintage_string_ensemble` `warm_poly_pad` `wc_folded_lead` `wc_vactrol_pluck` `wide_unison_saw` `wt_evolving_pad` `wt_glass_keys` `wt_growl_bass` · **`Score` (10):** `analog_sub` `braam` `cinema_boom` `fm_pluck` `glass` `modal_glass` `modal_metal` `modal_wood` `reese` `swell` |
-| Strings | 60 | `acoustic_bass_guitar` `acoustic_guitar` `baritone_guitar` `bouzouki` `bowed_bass` `bowed_cello` `bridge_crunch` `chamber_strings` `coil_guitar` `concert_harp` `dan_tranh` `doom_fuzz_guitar` `electric_bass` `erhu` `extended_drop_guitar` `five_string_bass` `flamenco_guitar` `folk_harp` `fretless_bass` `fuzz_bass` `guzheng` `hammered_dulcimer` `high_gain_guitar` `hollowbody_guitar` `hurdy_gurdy` `jazz_guitar` `kora` `koto` `lead_guitar` `lute` `mandolin` `manouche_guitar` `neck_humbucker` `nyckelharpa` `nylon_guitar` `octave_bass_guitar` `oud` `parlor_guitar` `pedal_steel` `picked_bass` `pipa` `pizzicato_strings` `psaltery` `resonator_guitar` `shamisen` `single_coil_clean` `single_coil_quack` `single_coil_twang` `sitar` `slap_bass` `slide_guitar` `soapbar_guitar` `solo_violin` `surf_trem_guitar` `tanpura` `twelve_string_electric` `twelve_string_guitar` `ukulele` `upright_bass` `viola` |
-| Woodwinds | 19 | `alto_flute` `bagpipe` `bansuri` `bass_clarinet` `bassoon` `clarinet` `concert_flute` `contrabassoon` `didgeridoo` `duduk` `english_horn` `harmonica` `oboe` `ocarina` `pan_flute` `piccolo` `recorder` `shakuhachi` `tin_whistle` |
-| Mallets | 18 | `cajon` `celesta` `crotales` `djembe` `glockenspiel` `hand_chimes` `handpan` `kalimba` `marimba` `music_box` `singing_bowl` `steel_drum` `taiko` `tam_tam` `timpani` `tubular_bells` `vibraphone` `xylophone` |
-| Keys | 16 | `accordion` `bandoneon` `barrel_organ` `clavichord` `combo_organ` `concertina` `electric_grand` `felt_grand` `harmonium` `harpsichord` `melodica` `pipe_organ` `tack_piano` `tangent_clav` `tonewheel_organ` `toy_piano` |
-| Horns | 14 | `alto_sax` `bari_sax` `bass_trombone` `brass_section` `euphonium` `flugelhorn` `french_horn` `muted_trumpet` `scream_sax` `soprano_sax` `tenor_sax` `trombone` `trumpet` `tuba` |
+| Mallets | 23 | `balafon` `cajon` `celesta` `crotales` `djembe` `glockenspiel` `hand_chimes` `handpan` `kalimba` `marimba` `mbira` `music_box` `singing_bowl` `steel_drum` `taiko` `talking_drum` `tam_tam` `timbales` `timpani` `tubular_bells` `udu_drum` `vibraphone` `xylophone` |
+| Woodwinds | 22 | `alto_flute` `bagpipe` `bansuri` `bass_clarinet` `bass_flute` `bassoon` `clarinet` `concert_flute` `contrabassoon` `didgeridoo` `dizi` `duduk` `english_horn` `harmonica` `oboe` `ocarina` `pan_flute` `piccolo` `recorder` `shakuhachi` `tin_whistle` `uilleann_pipes` |
+| Keys | 18 | `accordion` `bandoneon` `barrel_organ` `clavichord` `combo_organ` `concertina` `electric_grand` `felt_grand` `harmonium` `harpsichord` `melodica` `pipe_organ` `prepared_piano` `pump_organ` `tack_piano` `tangent_clav` `tonewheel_organ` `toy_piano` |
+| Horns | 15 | `alto_sax` `bari_sax` `bass_trombone` `brass_section` `cornet` `euphonium` `flugelhorn` `french_horn` `muted_trumpet` `scream_sax` `soprano_sax` `tenor_sax` `trombone` `trumpet` `tuba` |
 | Voices | 10 | `choir_alto` `choir_bass` `choir_cathedral` `choir_satb` `choir_soprano` `choir_tenor` `choir_whisper` `solo_singer` `throat_singer` `vocal_tract` |
 | Pianos | 7 | `close_grand` `felt_upright` `jazz_grand` `modal_grand` `rhodes_mk1` `waveguide_grand` `wurlitzer_200` |
 | Hybrids | 3 | `bowed_glass` `bowed_piano` `bowed_vibes` |
@@ -21,29 +21,43 @@ command disagree, trust the command.
 
 Of the 59 `Synths`, 49 are playable `Piece` entries (including `theremin` and GM-mapped
 `analog_drum_kit`, notes 36 to 51) and 10 belong to `Score` (render those 10 with `Score` methods
-or `render_instrument_notes`). All 201 non-`Score` entries work in `Piece`, `catalog_render` and
-`catalog_params`. Five additional engines stay outside the main catalog as standalone modules:
-`banjo` (`guitar_family_entries()`), `tabla` and `steelpan` (`world_catalog()`), `glass_armonica`
-(`heritage_entries()`) and `gamelan` (`atlas_entries()`).
+or `render_instrument_notes`). All 228 non-`Score` entries work in `Piece`, `catalog_render` and
+`catalog_params`. Twenty-one additional instrument engines stay outside the main catalog as
+standalone modules: 10 held from earlier families (`tabla` and `steelpan` in `world_catalog()`,
+`glass_armonica` in `heritage_entries()`, `gamelan` in `atlas_entries()`, `musical_saw` in
+`horizon_catalog_entries()`, `jaw_harp` and `berimbau` in `solstice_catalog_entries()`, `angklung`
+and `cuica` in `meridian_catalog_entries()`, and `ney` in `equinox_catalog_entries()`), 8 in
+`nocturne_catalog_entries()` (`sarangi`, `appalachian_dulcimer`, `fortepiano`, `carillon`,
+`handbells`, `tongue_drum`, `alphorn`, `quena`, with `handbells` held for a second voicing pass),
+and 3 percussion engines in `pkg/sounds/synth/percussion/` (`Blackwater`, `Fault`, `Shear`, plus the
+shared `Chassis` resonator; see
+[docs/blackwater.md](https://github.com/anomalyco/blood-sound/blob/main/docs/blackwater.md)).
 
-`./scripts/sounds compose <id>` renders a short phrase for any of the 211 (defaulting to
+`./scripts/sounds compose <id>` renders a short phrase for any of the 238 (defaulting to
 `EngineGen.Studio`). Add `--classic` for `0.1.0` engines, `--dyn` for soft, medium and loud, or
-`--dry` to remove the room. `Chain` provides 130 rate-aware effects (119 compact 64-byte `Fx`
-variants plus 11 `FxExt`-only variants), and `plugins/` packages 130 DAW plugins (31 instruments,
-99 effects; see [plugins/README.md](https://github.com/anomalyco/blood-sound/blob/main/plugins/README.md)).
+`--dry` to remove the room. `Chain` provides 170 rate-aware effects (159 compact 64-byte `Fx`
+variants plus 11 `FxExt`-only variants) and 24 curated `FxRackPreset`s (`./scripts/sounds fx`), and
+`plugins/` packages 185 DAW plugins (36 instruments, 149 effects; see
+[plugins/README.md](https://github.com/anomalyco/blood-sound/blob/main/plugins/README.md)).
 
 Organ channels: on `pipe_organ`, channel 0 is Great, 1 is Swell and 2 is Pedal. On `accordion`, channel
 1 is the bass side. On `bagpipe`, channel 1 holds the drones, and so do keys below C4 on any channel.
+
+`timpani` rings on under new strokes, and two hands take turns when they come fast. Roll with
+`PartBuilder.timpani_roll` in a `Piece`, `push_timpani_roll` on a `Timeline`, or aftertouch on a held note in
+a MIDI file (the harder the key is pressed, the louder the roll). The roll stops right before its end, so put a
+stroke there. A note ends with a hand on the skin if its release velocity is above 0.75, `Pressure` rests a hand
+there at any time, and `Bend` is the pedal.
 
 `tanpura` has four open strings and no frets. Channels 1 to 4 pluck the first string (Pa), the two Sa
 strings and the low Sa. On any other channel a key plucks the string nearest to it. Set the pitch of Sa
 with the `tanpura.sa_key` parameter, and write the usual pattern with `tanpura_drone`.
 
-## Drum kits: 16 styles, 41 pieces
+## Drum kits: 22 styles, 41 pieces
 
 Styles: `studio_tight` `jazz_brush` `jazz_stick` `punchy_funk` `electronic` `cinematic` `hyper_tight`
 `orchestral` `chamber_folk` `metal` `lofi_dusty` `vintage_dry` `breakbeat` `afro_latin` `industrial`
-`dub_reggae`
+`dub_reggae` `boom_bap` `sub_trap` `neo_soul` `synthwave` `garage_rock` `bossa_brush`
 
 Pieces, written as `DrumPiece` variants:
 
@@ -70,10 +84,10 @@ soft mallets (GM 55). Repeat `Splash` 12 to 14 times a second with rising veloci
 ./scripts/sounds drums --style jazz_brush --out target/brushes.wav
 ```
 
-## Foley and SFX: 240 catalog presets + `MechKeyboard`
+## Foley and SFX: 292 catalog presets + `MechKeyboard`
 
-Run `./scripts/sounds sfx --list` (or `--json`) to list all 240 named presets in `sfx_catalog`
-across 27 categories: 212 rate-aware presets from 25 engines plus the 18 `tactile` and 10 `whoosh`
+Run `./scripts/sounds sfx --list` (or `--json`) to list all 292 named presets in `sfx_catalog`
+across 36 categories: 264 rate-aware presets from 34 engines plus the 18 `tactile` and 10 `whoosh`
 48 kHz presets. See [sfx-pack.md](sfx-pack.md) for every rate-aware preset ID and CLI flag.
 
 - **`SwitchPreset` (10, `MechKeyboard`):** `BlackInk` `Cream` `HolyPanda` `BoxNavy` `Topre` `MxBrown` `Alpaca` `MxBlue`
@@ -107,7 +121,7 @@ rooms carry CC BY attribution requirements. Ship
 [THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood-sound/blob/main/THIRD-PARTY-NOTICES.md) whenever you redistribute the WebAssembly
 module, the piano app or anything else that embeds these tables, cabinet IRs or measured rooms.
 
-## Charts: 34
+## Charts: 45
 
 - **Jazz and ensemble (19):** `quintet` `nonet` `clown` `trio` `tenor_ballad` `tenor_bop` `swing_drums`
   `brushes` `amber_lamp` `cedar_mode` `vanguard_waltz` `amber_lamp_w10` `cedar_mode_w10`
@@ -115,8 +129,10 @@ module, the piano app or anything else that embeds these tables, cabinet IRs or 
 - **Chamber, folk and orchestral (9):** `salt_and_tradewind` `sunken_reliquary` `cinnabar_canyon`
   `highland_vigil` `belfry_of_ash` `millwright_waltz` `lanterns_in_the_hollow` `clocktower_lullaby`
   `night_trestle`
-- **Dark miniatures (6):** `basalt_pass` `iron_milonga` `rain_on_copper` `salt_vespers`
-  `cold_telemetry` `monsoon_courtyard`
+- **Dark miniatures (17):** `basalt_pass` `iron_milonga` `rain_on_copper` `salt_vespers`
+  `cold_telemetry` `monsoon_courtyard` `cinder_fandango` `black_tarmac` `obsidian_monolith`
+  `amber_caravan` `jade_harbor` `sunken_vault` `tallow_tombeau` `velvet_cistern` `slate_archive`
+  `ochre_meridian` `thorn_causeway`
 
 ```sh
 ./scripts/sounds band highland_vigil target/vigil.wav
