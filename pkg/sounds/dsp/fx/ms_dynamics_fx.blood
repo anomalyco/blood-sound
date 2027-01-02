@@ -1,0 +1,535 @@
+/// Two real-time, zero-latency, zero-allocation Mid/Side dynamics processors:
+/// [[MidSideTransient]] (independent Mid and Side dual-envelope differential
+/// transient shaper with C1 soft-clip guard and solo audition) and
+/// [[MidSideGate]] (independent Mid and Side downward expander/gate with hold,
+/// hysteresis, and optional Mid-to-Side key linking).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// MidSideTransient: independent Mid/Side attack & sustain shaper (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const MST_IN_CLAMP: f32 = 32.0
+priv const MST_LN10_20: f32 = 0.11512925
+priv const MST_EPS: f32 = 1.0e-18
+priv const MST_CLIP_KNEE: f32 = 0.85
+
+/// Output audition routing for [[MidSideTransient]].
+@derive(Copy, Eq, Show)
+pub enum MsTransSolo {
+    /// Full decoded stereo output (`L = M + S`, `R = M - S`).
+    Both
+    /// Audition only the processed Mid channel.
+    Mid
+    /// Audition only the processed Side channel.
+    Side
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mst_solo_to_f32(s: MsTransSolo) -> f32 {
+    match s { .Both => 0.0, .Mid => 1.0, .Side => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mst_solo_from_f32(v: f32) -> MsTransSolo {
+    if v < 0.5 { .Both } else if v < 1.5 { .Mid } else { .Side }
+}
+
+/// Configuration for [[MidSideTransient]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct MidSideTransientSpec {
+    /// Mid-channel attack shaping in `-1..=1` (up to +/-18 dB).
+    pub mid_attack: f32 = 0.0
+    /// Mid-channel sustain shaping in `-1..=1` (up to -24/+18 dB).
+    pub mid_sustain: f32 = 0.0
+    /// Side-channel attack shaping in `-1..=1` (up to +/-18 dB).
+    pub side_attack: f32 = 0.0
+    /// Side-channel sustain shaping in `-1..=1` (up to -24/+18 dB).
+    pub side_sustain: f32 = 0.0
+    /// Differential detector sensitivity in `0.1..=2.0`.
+    pub sensitivity: f32 = 1.0
+    /// Envelope speed multiplier in `0.25..=3.0` (higher = snappier).
+    pub speed: f32 = 1.0
+    /// Side-channel detector highpass cutoff in Hz (`20..=400`).
+    pub side_hp_hz: f32 = 80.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Output audition routing.
+    pub solo: MsTransSolo = .Both
+    /// When true, applies a C1-continuous soft-clip guard above `0.85`.
+    pub soft_clip: bool = true
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Punches up center kick and snare attacks while tightening wide room tails.
+pub fn MidSideTransientSpec.punch_center_dry_sides() -> MidSideTransientSpec {
+    MidSideTransientSpec {
+        mid_attack: 0.45, mid_sustain: -0.10, side_attack: -0.15, side_sustain: -0.45,
+        sensitivity: 1.0, speed: 1.15, side_hp_hz: 110.0, output_db: 0.0, mix: 1.0,
+    }
+}
+
+/// Keeps the center crisp and focused while blooming stereo room sustain.
+pub fn MidSideTransientSpec.tight_mid_bloom_room() -> MidSideTransientSpec {
+    MidSideTransientSpec {
+        mid_attack: 0.25, mid_sustain: -0.25, side_attack: -0.20, side_sustain: 0.55,
+        sensitivity: 1.05, speed: 0.9, side_hp_hz: 90.0, output_db: 0.0, mix: 1.0,
+    }
+}
+
+/// Softens harsh wide cymbal and guitar transients without dulling the lead.
+pub fn MidSideTransientSpec.tame_wide_transients() -> MidSideTransientSpec {
+    MidSideTransientSpec {
+        mid_attack: 0.05, mid_sustain: 0.0, side_attack: -0.55, side_sustain: 0.15,
+        sensitivity: 1.1, speed: 1.25, side_hp_hz: 160.0, output_db: 0.0, mix: 0.9,
+    }
+}
+
+/// Subtle stereo-bus articulation lift with slightly wider sustaining tails.
+pub fn MidSideTransientSpec.master_depth_polish() -> MidSideTransientSpec {
+    MidSideTransientSpec {
+        mid_attack: 0.18, mid_sustain: -0.05, side_attack: 0.10, side_sustain: 0.20,
+        sensitivity: 0.85, speed: 1.0, side_hp_hz: 120.0, output_db: 0.0, mix: 0.8,
+    }
+}
+
+/// Zero-latency independent Mid/Side transient shaper (`Module` + `Effect`).
+pub struct MidSideTransient {
+    priv spec: MidSideTransientSpec
+    priv rate: SampleRate
+    priv side_hp: RatePole
+    priv m_af: f32, priv m_as: f32, priv m_sf: f32, priv m_ss: f32, priv m_gdb: f32
+    priv s_af: f32, priv s_as: f32, priv s_sf: f32, priv s_ss: f32, priv s_gdb: f32
+    priv af_a: f32, priv as_a: f32, priv a_r: f32
+    priv s_a: f32, priv sf_r: f32, priv ss_r: f32, priv g_a: f32
+    priv ma_amt: f32, priv ms_amt: f32, priv sa_amt: f32, priv ss_amt: f32
+    priv sens: f32, priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mst_recalc(mut e: MidSideTransient) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.45, 2000.0)
+    let shp = std.f32.min(peq_san_f32(s.side_hp_hz, 80.0, 20.0, 400.0), max_f)
+    e.side_hp.set_lp(e.rate, shp)
+    let spd = peq_san_f32(s.speed, 1.0, 0.25, 3.0)
+    let inv_s = 1.0 / spd
+    e.af_a = e.rate.smooth_alpha(std.f32.max(0.1, 0.35 * inv_s), 1)
+    e.as_a = e.rate.smooth_alpha(16.0 * inv_s, 1)
+    e.a_r = e.rate.smooth_alpha(20.0 * inv_s, 1)
+    e.s_a = e.rate.smooth_alpha(1.5 * inv_s, 1)
+    e.sf_r = e.rate.smooth_alpha(32.0 * inv_s, 1)
+    e.ss_r = e.rate.smooth_alpha(220.0 * inv_s, 1)
+    e.g_a = e.rate.smooth_alpha(0.8, 1)
+    e.ma_amt = peq_san_f32(s.mid_attack, 0.0, -1.0, 1.0)
+    e.ms_amt = peq_san_f32(s.mid_sustain, 0.0, -1.0, 1.0)
+    e.sa_amt = peq_san_f32(s.side_attack, 0.0, -1.0, 1.0)
+    e.ss_amt = peq_san_f32(s.side_sustain, 0.0, -1.0, 1.0)
+    e.sens = peq_san_f32(s.sensitivity, 1.0, 0.1, 2.0) * 1.5
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mst_step_det(
+    det: f32,
+    mut af: f32, mut as_e: f32, mut sf: f32, mut ss: f32, mut gdb: f32,
+    c: [f32; 7], att_amt: f32, sus_amt: f32, sens: f32,
+) -> f32 {
+    af = af + (if det > af { c[0] } else { c[2] }) * (det - af)
+    as_e = as_e + (if det > as_e { c[1] } else { c[2] }) * (det - as_e)
+    sf = sf + (if det > sf { c[3] } else { c[4] }) * (det - sf)
+    ss = ss + (if det > ss { c[3] } else { c[5] }) * (det - ss)
+    let act_a = clamp_f32((af - 1.0e-5) * 4000.0, 0.0, 1.0)
+    let act_s = clamp_f32((ss - 1.0e-5) * 4000.0, 0.0, 1.0)
+    let a_idx = clamp_f32(std.f32.max(0.0, af - as_e) / (af + 1.0e-4) * sens, 0.0, 1.0) * act_a
+    let s_idx = clamp_f32(std.f32.max(0.0, ss - sf) / (ss + 1.0e-4) * sens, 0.0, 1.0) * act_s
+    let sus_scale = if sus_amt < 0.0 { 24.0 } else { 18.0 }
+    let tgt_db = clamp_f32(att_amt * 18.0 * a_idx + sus_amt * sus_scale * s_idx, -24.0, 18.0)
+    gdb = gdb + c[6] * (tgt_db - gdb)
+    if gdb.abs() < 1.0e-5 { 1.0 } else { fast_exp(gdb * MST_LN10_20) }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn mst_soft_clip(x: f32) -> f32 {
+    let ax = x.abs()
+    if ax <= MST_CLIP_KNEE { return x }
+    let y = MST_CLIP_KNEE + 0.15 * tanh7((ax - MST_CLIP_KNEE) * (1.0 / 0.15))
+    if x < 0.0 { -y } else { y }
+}
+
+/// Creates a new [[MidSideTransient]]; call `prepare` before `process`.
+pub fn MidSideTransient.new(spec: MidSideTransientSpec) -> MidSideTransient {
+    let e = MidSideTransient {
+        spec, rate: SampleRate.studio(), side_hp: RatePole.new(),
+        m_af: 0.0, m_as: 0.0, m_sf: 0.0, m_ss: 0.0, m_gdb: 0.0,
+        s_af: 0.0, s_as: 0.0, s_sf: 0.0, s_ss: 0.0, s_gdb: 0.0,
+        af_a: 0.05, as_a: 0.001, a_r: 0.001, s_a: 0.01, sf_r: 0.0006, ss_r: 0.0001, g_a: 0.025,
+        ma_amt: 0.0, ms_amt: 0.0, sa_amt: 0.0, ss_amt: 0.0, sens: 1.5, out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    mst_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[MidSideTransient]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn MidSideTransient.set_spec(mut e: MidSideTransient, spec: MidSideTransientSpec) {
+    e.spec = spec; mst_recalc(mut e)
+}
+
+/// Returns the current [[MidSideTransientSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MidSideTransient.spec(e: MidSideTransient) -> MidSideTransientSpec { e.spec }
+
+impl Module for MidSideTransient {
+    fn prepare(mut e: MidSideTransient, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; mst_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: MidSideTransient, _seed: u64) {
+        e.side_hp.reset()
+        e.m_af = 0.0; e.m_as = 0.0; e.m_sf = 0.0; e.m_ss = 0.0; e.m_gdb = 0.0
+        e.s_af = 0.0; e.s_as = 0.0; e.s_sf = 0.0; e.s_ss = 0.0; e.s_gdb = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: MidSideTransient, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "mid_attack", label: "Mid Attack", lo: -1.0, hi: 1.0, nominal: s.mid_attack, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mid_sustain", label: "Mid Sustain", lo: -1.0, hi: 1.0, nominal: s.mid_sustain, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "side_attack", label: "Side Attack", lo: -1.0, hi: 1.0, nominal: s.side_attack, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "side_sustain", label: "Side Sustain", lo: -1.0, hi: 1.0, nominal: s.side_sustain, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.1, hi: 2.0, nominal: s.sensitivity, role: .Mix })
+        rows.push(ParamDesc { key: "speed", label: "Speed", lo: 0.25, hi: 3.0, nominal: s.speed, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "side_hp_hz", label: "Side SC HP", lo: 20.0, hi: 400.0, nominal: s.side_hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "solo", label: "Solo", lo: 0.0, hi: 2.0, nominal: mst_solo_to_f32(s.solo), scale: .Choice, choices: "Both|Mid|Side", role: .Mix })
+        rows.push(ParamDesc { key: "soft_clip", label: "Soft Clip", lo: 0.0, hi: 1.0, nominal: if s.soft_clip { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: MidSideTransient, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.mid_attack = v[0]; s.mid_sustain = v[1]; s.side_attack = v[2]; s.side_sustain = v[3]
+        s.sensitivity = v[4]; s.speed = v[5]; s.side_hp_hz = v[6]; s.output_db = v[7]
+        s.mix = v[8]; s.solo = mst_solo_from_f32(v[9])
+        s.soft_clip = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MidSideTransient {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MidSideTransient, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.side_hp.flush()
+            if e.m_af < MST_EPS { e.m_af = 0.0 }; if e.m_as < MST_EPS { e.m_as = 0.0 }
+            if e.m_sf < MST_EPS { e.m_sf = 0.0 }; if e.m_ss < MST_EPS { e.m_ss = 0.0 }
+            if e.s_af < MST_EPS { e.s_af = 0.0 }; if e.s_as < MST_EPS { e.s_as = 0.0 }
+            if e.s_sf < MST_EPS { e.s_sf = 0.0 }; if e.s_ss < MST_EPS { e.s_ss = 0.0 }
+            if e.m_gdb.abs() < MST_EPS { e.m_gdb = 0.0 }
+            if e.s_gdb.abs() < MST_EPS { e.s_gdb = 0.0 }
+        }
+        let solo = e.spec.solo; let sc = e.spec.soft_clip; let bypass = e.spec.bypass
+        let cc: [f32; 7] = [e.af_a, e.as_a, e.a_r, e.s_a, e.sf_r, e.ss_r, e.g_a]
+        let ma_k = e.ma_amt; let ms_k = e.ms_amt; let sa_k = e.sa_amt; let ss_k = e.ss_amt
+        let sens = e.sens; let out_g = e.out_lin
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -MST_IN_CLAMP, MST_IN_CLAMP)
+            let ir = clamp_f32(xr, -MST_IN_CLAMP, MST_IN_CLAMP)
+            let mid = 0.5 * (il + ir)
+            let side = 0.5 * (il - ir)
+            let s_det = e.side_hp.step_hp(side).abs()
+
+            let gm = mst_step_det(mid.abs(), mut e.m_af, mut e.m_as, mut e.m_sf, mut e.m_ss, mut e.m_gdb,
+                cc, ma_k, ms_k, sens)
+            let gs = mst_step_det(s_det, mut e.s_af, mut e.s_as, mut e.s_sf, mut e.s_ss, mut e.s_gdb,
+                cc, sa_k, ss_k, sens)
+
+            let mo = mid * gm; let so = side * gs
+            let (rl, rr) = match solo {
+                .Both => ((mo + so) * out_g, (mo - so) * out_g)
+                .Mid => (mo * out_g, mo * out_g)
+                .Side => (so * out_g, -so * out_g)
+            }
+            let wl = if sc { mst_soft_clip(rl) } else { rl }
+            let wr = if sc { mst_soft_clip(rr) } else { rr }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: MidSideTransient) -> u32 { 0u32 }
+    fn tail_s(_e: MidSideTransient) -> f32 { 0.02 }
+}
+
+// ---------------------------------------------------------------------------
+// MidSideGate: independent Mid/Side downward expander & gate (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const MSG_IN_CLAMP: f32 = 32.0
+priv const MSG_LN10_20: f32 = 0.11512925
+priv const MSG_LOG2_TO_DB: f32 = 6.02059991
+priv const MSG_HYST_DB: f32 = 2.0
+priv const MSG_EPS: f32 = 1.0e-18
+
+/// Configuration for [[MidSideGate]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct MidSideGateSpec {
+    /// Mid-channel gate threshold in dBFS (`-72..=0`).
+    pub mid_thresh_db: f32 = -42.0
+    /// Side-channel gate threshold in dBFS (`-72..=0`).
+    pub side_thresh_db: f32 = -30.0
+    /// Maximum Mid-channel attenuation in dB (`0..=60`).
+    pub mid_range_db: f32 = 12.0
+    /// Maximum Side-channel attenuation in dB (`0..=60`).
+    pub side_range_db: f32 = 24.0
+    /// Downward expansion ratio (`1.0..=20.0`).
+    pub ratio: f32 = 4.0
+    /// Gate opening attack time in ms (`0.1..=50`).
+    pub attack_ms: f32 = 1.5
+    /// Gate hold time before release in ms (`0..=500`).
+    pub hold_ms: f32 = 35.0
+    /// Gate closing release time in ms (`10..=1500`).
+    pub release_ms: f32 = 140.0
+    /// Side-channel detector highpass cutoff in Hz (`20..=500`).
+    pub side_hp_hz: f32 = 100.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, Mid energy also keeps the Side gate open.
+    pub link_mid_to_side: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Leaves the center open while cleanly tightening noisy or washy stereo sides.
+pub fn MidSideGateSpec.tighten_room_sides() -> MidSideGateSpec {
+    MidSideGateSpec {
+        mid_thresh_db: -60.0, side_thresh_db: -26.0, mid_range_db: 0.0, side_range_db: 28.0,
+        ratio: 4.5, attack_ms: 1.5, hold_ms: 40.0, release_ms: 150.0, side_hp_hz: 120.0,
+        mix: 1.0, link_mid_to_side: false,
+    }
+}
+
+/// Opens wide stereo ambience strictly while the center vocal or snare speaks.
+pub fn MidSideGateSpec.center_keyed_ambience() -> MidSideGateSpec {
+    MidSideGateSpec {
+        mid_thresh_db: -48.0, side_thresh_db: -24.0, mid_range_db: 6.0, side_range_db: 32.0,
+        ratio: 6.0, attack_ms: 2.0, hold_ms: 65.0, release_ms: 220.0, side_hp_hz: 90.0,
+        mix: 1.0, link_mid_to_side: true,
+    }
+}
+
+/// Gentle, natural M/S downward expansion for stereo acoustic and piano mics.
+pub fn MidSideGateSpec.gentle_stereo_cleanup() -> MidSideGateSpec {
+    MidSideGateSpec {
+        mid_thresh_db: -46.0, side_thresh_db: -38.0, mid_range_db: 10.0, side_range_db: 16.0,
+        ratio: 2.0, attack_ms: 4.0, hold_ms: 80.0, release_ms: 320.0, side_hp_hz: 80.0,
+        mix: 0.9, link_mid_to_side: false,
+    }
+}
+
+/// Tightly snaps both center and side tails for punchy modern drum loops.
+pub fn MidSideGateSpec.snappy_drum_pocket() -> MidSideGateSpec {
+    MidSideGateSpec {
+        mid_thresh_db: -30.0, side_thresh_db: -22.0, mid_range_db: 20.0, side_range_db: 40.0,
+        ratio: 10.0, attack_ms: 0.5, hold_ms: 25.0, release_ms: 90.0, side_hp_hz: 140.0,
+        mix: 1.0, link_mid_to_side: false,
+    }
+}
+
+/// Zero-latency independent Mid/Side downward expander and gate (`Module` + `Effect`).
+pub struct MidSideGate {
+    priv spec: MidSideGateSpec
+    priv rate: SampleRate
+    priv side_hp: RatePole
+    priv m_env: f32, priv s_env: f32
+    priv m_gr: f32, priv s_gr: f32
+    priv m_hold: u64, priv s_hold: u64
+    priv m_open: bool, priv s_open: bool
+    priv env_a: f32, priv env_r: f32
+    priv att_a: f32, priv rel_a: f32, priv hold_n: u64
+    priv m_thr: f32, priv s_thr: f32
+    priv m_rng: f32, priv s_rng: f32
+    priv slope: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msg_recalc(mut e: MidSideGate) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.45, 2000.0)
+    e.side_hp.set_lp(e.rate, std.f32.min(peq_san_f32(s.side_hp_hz, 100.0, 20.0, 500.0), max_f))
+    e.env_a = e.rate.smooth_alpha(0.5, 1)
+    e.env_r = e.rate.smooth_alpha(18.0, 1)
+    e.att_a = e.rate.smooth_alpha(peq_san_f32(s.attack_ms, 1.5, 0.1, 50.0), 1)
+    e.rel_a = e.rate.smooth_alpha(peq_san_f32(s.release_ms, 140.0, 10.0, 1500.0), 1)
+    e.hold_n = e.rate.frames_ms(peq_san_f32(s.hold_ms, 35.0, 0.0, 500.0))
+    e.m_thr = peq_san_f32(s.mid_thresh_db, -42.0, -72.0, 0.0)
+    e.s_thr = peq_san_f32(s.side_thresh_db, -30.0, -72.0, 0.0)
+    e.m_rng = peq_san_f32(s.mid_range_db, 12.0, 0.0, 60.0)
+    e.s_rng = peq_san_f32(s.side_range_db, 24.0, 0.0, 60.0)
+    let rat = peq_san_f32(s.ratio, 4.0, 1.0, 20.0)
+    e.slope = rat - 1.0
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn msg_step_chan(
+    det: f32, mut env: f32, mut gr: f32, mut hold: u64, mut is_open: bool,
+    tc: [f32; 4], hold_n: u64, thr: f32, rng: f32, slope: f32,
+) -> f32 {
+    env = env + (if det > env { tc[0] } else { tc[1] }) * (det - env)
+    if rng <= 1.0e-5 {
+        gr = 0.0; return 1.0
+    }
+    let db = MSG_LOG2_TO_DB * fast_log2(env)
+    let eff_thr = if is_open { thr - MSG_HYST_DB } else { thr }
+    let tgt_gr = if db >= eff_thr {
+        is_open = true; hold = hold_n; 0.0
+    } else if hold > 0 {
+        hold -= 1; 0.0
+    } else {
+        is_open = false
+        let below = eff_thr - db
+        -std.f32.min(below * slope, rng)
+    }
+    let c = if tgt_gr > gr { tc[2] } else { tc[3] }
+    gr = gr + c * (tgt_gr - gr)
+    if gr > -1.0e-5 { 1.0 } else { fast_exp(gr * MSG_LN10_20) }
+}
+
+/// Creates a new [[MidSideGate]]; call `prepare` before `process`.
+pub fn MidSideGate.new(spec: MidSideGateSpec) -> MidSideGate {
+    let e = MidSideGate {
+        spec, rate: SampleRate.studio(), side_hp: RatePole.new(),
+        m_env: 0.0, s_env: 0.0, m_gr: 0.0, s_gr: 0.0,
+        m_hold: 0, s_hold: 0, m_open: false, s_open: false,
+        env_a: 0.04, env_r: 0.001, att_a: 0.014, rel_a: 0.00015, hold_n: 0,
+        m_thr: -42.0, s_thr: -30.0, m_rng: 12.0, s_rng: 24.0, slope: 3.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    msg_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[MidSideGate]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn MidSideGate.set_spec(mut e: MidSideGate, spec: MidSideGateSpec) {
+    e.spec = spec; msg_recalc(mut e)
+}
+
+/// Returns the current [[MidSideGateSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn MidSideGate.spec(e: MidSideGate) -> MidSideGateSpec { e.spec }
+
+impl Module for MidSideGate {
+    fn prepare(mut e: MidSideGate, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; msg_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: MidSideGate, _seed: u64) {
+        e.side_hp.reset()
+        e.m_env = 0.0; e.s_env = 0.0; e.m_gr = 0.0; e.s_gr = 0.0
+        e.m_hold = 0; e.s_hold = 0; e.m_open = false; e.s_open = false
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: MidSideGate, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "mid_thresh_db", label: "Mid Thresh", lo: -72.0, hi: 0.0, nominal: s.mid_thresh_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "side_thresh_db", label: "Side Thresh", lo: -72.0, hi: 0.0, nominal: s.side_thresh_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mid_range_db", label: "Mid Range", lo: 0.0, hi: 60.0, nominal: s.mid_range_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "side_range_db", label: "Side Range", lo: 0.0, hi: 60.0, nominal: s.side_range_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ratio", label: "Ratio", lo: 1.0, hi: 20.0, nominal: s.ratio, scale: .Log, unit: .Ratio, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.1, hi: 50.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "hold_ms", label: "Hold", lo: 0.0, hi: 500.0, nominal: s.hold_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 10.0, hi: 1500.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "side_hp_hz", label: "Side SC HP", lo: 20.0, hi: 500.0, nominal: s.side_hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "link_mid_to_side", label: "Link M->S", lo: 0.0, hi: 1.0, nominal: if s.link_mid_to_side { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: MidSideGate, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.mid_thresh_db = v[0]; s.side_thresh_db = v[1]; s.mid_range_db = v[2]; s.side_range_db = v[3]
+        s.ratio = v[4]; s.attack_ms = v[5]; s.hold_ms = v[6]; s.release_ms = v[7]
+        s.side_hp_hz = v[8]; s.mix = v[9]; s.link_mid_to_side = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for MidSideGate {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: MidSideGate, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.side_hp.flush()
+            if e.m_env < MSG_EPS { e.m_env = 0.0 }; if e.s_env < MSG_EPS { e.s_env = 0.0 }
+            if e.m_gr.abs() < MSG_EPS { e.m_gr = 0.0 }; if e.s_gr.abs() < MSG_EPS { e.s_gr = 0.0 }
+        }
+        let link = e.spec.link_mid_to_side; let bypass = e.spec.bypass
+        let tc: [f32; 4] = [e.env_a, e.env_r, e.att_a, e.rel_a]; let hn = e.hold_n
+        let mt = e.m_thr; let st = e.s_thr; let mr = e.m_rng; let sr_g = e.s_rng; let slp = e.slope
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -MSG_IN_CLAMP, MSG_IN_CLAMP)
+            let ir = clamp_f32(xr, -MSG_IN_CLAMP, MSG_IN_CLAMP)
+            let mid = 0.5 * (il + ir)
+            let side = 0.5 * (il - ir)
+            let md = mid.abs()
+            let sd_raw = e.side_hp.step_hp(side).abs()
+            let sd = if link { std.f32.max(sd_raw, md) } else { sd_raw }
+
+            let gm = msg_step_chan(md, mut e.m_env, mut e.m_gr, mut e.m_hold, mut e.m_open,
+                tc, hn, mt, mr, slp)
+            let gs = msg_step_chan(sd, mut e.s_env, mut e.s_gr, mut e.s_hold, mut e.s_open,
+                tc, hn, st, sr_g, slp)
+
+            let mo = mid * gm; let so = side * gs
+            let wl = mo + so; let wr = mo - so
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: MidSideGate) -> u32 { 0u32 }
+    fn tail_s(_e: MidSideGate) -> f32 { 0.01 }
+}

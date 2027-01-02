@@ -1,0 +1,566 @@
+/// Two real-time, zero-latency, zero-allocation amplifier-feel and mirrored-EQ
+/// saturation processors: [[PowerSag]] (dynamic power-supply rail sag,
+/// rectifier droop, recovery bloom, and load-dependent asymmetric bias shift)
+/// and [[EmphasisDrive]] (exact-inverse `f64` pre/de-emphasis mirrored-EQ
+/// harmonic saturator). (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// PowerSag: dynamic power-supply sag, rectifier droop & bias shift (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const PSG_IN_CLAMP: f32 = 32.0
+priv const PSG_DC_HZ: f32 = 12.0
+priv const PSG_PRES_HZ: f32 = 2800.0
+priv const PSG_BLOOM_HZ: f32 = 190.0
+priv const PSG_EPS: f32 = 1.0e-18
+
+/// Power-supply rectifier response profile for [[PowerSag]].
+@derive(Copy, Eq, Show)
+pub enum RectifierKind {
+    /// Spongy, slow-drooping vacuum-tube rectifier with generous sag.
+    SoftTube
+    /// Firmer, faster-responding vacuum-tube rectifier.
+    TightTube
+    /// Crisp, fast solid-state rectifier with subtle rail droop.
+    Silicon
+    /// Reduced-voltage brownout rail with deep sag and strong bias drift.
+    Starved
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn psg_rect_to_f32(r: RectifierKind) -> f32 {
+    match r { .SoftTube => 0.0, .TightTube => 1.0, .Silicon => 2.0, .Starved => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn psg_rect_from_f32(v: f32) -> RectifierKind {
+    if v < 0.5 { .SoftTube } else if v < 1.5 { .TightTube } else if v < 2.5 { .Silicon } else { .Starved }
+}
+
+/// Configuration for [[PowerSag]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PowerSagSpec {
+    /// Input stage drive in dB (`0..=24`).
+    pub drive_db: f32 = 8.0
+    /// Power-supply rail sag depth in `0..=1`.
+    pub sag: f32 = 0.55
+    /// Reservoir-capacitor rail recovery time in ms (`20..=600`).
+    pub recovery_ms: f32 = 140.0
+    /// Load-dependent asymmetric class-A/AB bias shift in `0..=1`.
+    pub bias_shift: f32 = 0.35
+    /// Post-droop low-mid rebound and warmth bloom in `0..=1`.
+    pub bloom: f32 = 0.30
+    /// Pre-shaper bass-tightening highpass cutoff in Hz (`20..=300`).
+    pub tight_hp_hz: f32 = 75.0
+    /// Post-shaper upper-mid presence shelf gain in dB (`-6..=9`).
+    pub presence_db: f32 = 1.5
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Rectifier droop and nominal-rail profile.
+    pub rectifier: RectifierKind = .SoftTube
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Spongy, touch-sensitive combo-amp feel for clean-to-edge electric guitar.
+pub fn PowerSagSpec.spongy_combo_feel() -> PowerSagSpec {
+    PowerSagSpec {
+        drive_db: 9.0, sag: 0.62, recovery_ms: 165.0, bias_shift: 0.42,
+        bloom: 0.38, tight_hp_hz: 85.0, presence_db: 1.5, output_db: 0.0,
+        mix: 1.0, rectifier: .SoftTube,
+    }
+}
+
+/// Punchy, controlled rectifier bounce for bass guitar and low synths.
+pub fn PowerSagSpec.tight_bass_rail() -> PowerSagSpec {
+    PowerSagSpec {
+        drive_db: 7.0, sag: 0.40, recovery_ms: 95.0, bias_shift: 0.25,
+        bloom: 0.22, tight_hp_hz: 32.0, presence_db: 0.5, output_db: 0.0,
+        mix: 0.9, rectifier: .TightTube,
+    }
+}
+
+/// Fast, cohesive solid-state droop and snap for drum buses.
+pub fn PowerSagSpec.drum_bus_bounce() -> PowerSagSpec {
+    PowerSagSpec {
+        drive_db: 10.0, sag: 0.50, recovery_ms: 80.0, bias_shift: 0.20,
+        bloom: 0.45, tight_hp_hz: 45.0, presence_db: 2.0, output_db: -1.0,
+        mix: 0.75, rectifier: .Silicon,
+    }
+}
+
+/// Heavy brownout rail collapse with rich asymmetric grit for leads and keys.
+pub fn PowerSagSpec.brownout_lead() -> PowerSagSpec {
+    PowerSagSpec {
+        drive_db: 15.0, sag: 0.82, recovery_ms: 240.0, bias_shift: 0.72,
+        bloom: 0.55, tight_hp_hz: 110.0, presence_db: 2.5, output_db: 1.0,
+        mix: 1.0, rectifier: .Starved,
+    }
+}
+
+/// Zero-latency dynamic power-supply sag and bias-shift processor (`Module` + `Effect`).
+pub struct PowerSag {
+    priv spec: PowerSagSpec
+    priv rate: SampleRate
+    priv hp_l: RatePole, priv hp_r: RatePole
+    priv bl_l: RatePole, priv bl_r: RatePole
+    priv pres_l: RateBiquad64, priv pres_r: RateBiquad64
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv x1_l: f64, priv f1_l: f64
+    priv x1_r: f64, priv f1_r: f64
+    priv load_env: f32, priv bloom_env: f32
+    priv droop_a: f32, priv rec_a: f32
+    priv bl_a: f32, priv bl_r_a: f32
+    priv drv_lin: f32, priv sag_amt: f32
+    priv nom_rail: f32, priv min_rail: f32
+    priv bias_k: f32, priv bloom_k: f32
+    priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn psg_recalc(mut e: PowerSag) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.45, 2000.0)
+    let hp_hz = std.f32.min(peq_san_f32(s.tight_hp_hz, 75.0, 20.0, 300.0), max_f)
+    e.hp_l.set_lp(e.rate, hp_hz); e.hp_r.set_lp(e.rate, hp_hz)
+    e.bl_l.set_lp(e.rate, PSG_BLOOM_HZ); e.bl_r.set_lp(e.rate, PSG_BLOOM_HZ)
+    let pres_db = peq_san_f32(s.presence_db, 1.5, -6.0, 9.0)
+    let pc = RateBiquad64.high_shelf1(e.rate, std.f32.min(PSG_PRES_HZ, max_f), pres_db)
+    e.pres_l.set_coeffs(pc); e.pres_r.set_coeffs(pc)
+    e.dc_l.prepare(e.rate, PSG_DC_HZ); e.dc_r.prepare(e.rate, PSG_DC_HZ)
+
+    let (droop_ms, depth_s, nom_r, min_r, bias_s) = match s.rectifier {
+        .SoftTube => (12.0f32, 1.00f32, 1.00f32, 0.30f32, 1.00f32)
+        .TightTube => (5.0f32, 0.78f32, 1.00f32, 0.42f32, 0.80f32)
+        .Silicon => (1.5f32, 0.46f32, 1.00f32, 0.60f32, 0.48f32)
+        .Starved => (20.0f32, 1.25f32, 0.78f32, 0.20f32, 1.35f32)
+    }
+    let rec_ms = peq_san_f32(s.recovery_ms, 140.0, 20.0, 600.0)
+    e.droop_a = e.rate.smooth_alpha(droop_ms, 1)
+    e.rec_a = e.rate.smooth_alpha(rec_ms, 1)
+    e.bl_a = e.rate.smooth_alpha(rec_ms * 1.4, 1)
+    e.bl_r_a = e.rate.smooth_alpha(rec_ms * 2.6, 1)
+    e.drv_lin = db_to_lin(peq_san_f32(s.drive_db, 8.0, 0.0, 24.0))
+    e.sag_amt = peq_san_f32(s.sag, 0.55, 0.0, 1.0) * depth_s
+    e.nom_rail = nom_r; e.min_rail = min_r
+    e.bias_k = peq_san_f32(s.bias_shift, 0.35, 0.0, 1.0) * bias_s
+    e.bloom_k = peq_san_f32(s.bloom, 0.30, 0.0, 1.0)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn psg_warp(x: f32, inv_rail: f32, bias: f32) -> f64 {
+    // Strictly zero at x == 0 so silence produces zero DC or bias transient.
+    let u = clamp_f32(x * inv_rail, -12.0, 12.0)
+    let ua = u + 0.48 * bias * u * u / (1.0 + 0.32 * u.abs())
+    clamp_f64(ua.to_f64(), -15.0, 15.0)
+}
+
+/// Creates a new [[PowerSag]]; call `prepare` before `process`.
+pub fn PowerSag.new(spec: PowerSagSpec) -> PowerSag {
+    let id = RateBiquad64.identity()
+    let e = PowerSag {
+        spec, rate: SampleRate.studio(),
+        hp_l: RatePole.new(), hp_r: RatePole.new(),
+        bl_l: RatePole.new(), bl_r: RatePole.new(),
+        pres_l: id, pres_r: id,
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        x1_l: 0.0, f1_l: 0.0, x1_r: 0.0, f1_r: 0.0,
+        load_env: 0.0, bloom_env: 0.0,
+        droop_a: 0.002, rec_a: 0.00015, bl_a: 0.0001, bl_r_a: 0.00005,
+        drv_lin: 2.5, sag_amt: 0.55, nom_rail: 1.0, min_rail: 0.30,
+        bias_k: 0.35, bloom_k: 0.30, out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    psg_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[PowerSag]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn PowerSag.set_spec(mut e: PowerSag, spec: PowerSagSpec) {
+    e.spec = spec; psg_recalc(mut e)
+}
+
+/// Returns the current [[PowerSagSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn PowerSag.spec(e: PowerSag) -> PowerSagSpec { e.spec }
+
+impl Module for PowerSag {
+    fn prepare(mut e: PowerSag, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; psg_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: PowerSag, _seed: u64) {
+        e.hp_l.reset(); e.hp_r.reset(); e.bl_l.reset(); e.bl_r.reset()
+        e.pres_l.reset(); e.pres_r.reset(); e.dc_l.reset(); e.dc_r.reset()
+        e.x1_l = 0.0; e.f1_l = 0.0; e.x1_r = 0.0; e.f1_r = 0.0
+        e.load_env = 0.0; e.bloom_env = 0.0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: PowerSag, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "drive_db", label: "Drive", lo: 0.0, hi: 24.0, nominal: s.drive_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sag", label: "Sag", lo: 0.0, hi: 1.0, nominal: s.sag, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "recovery_ms", label: "Recovery", lo: 20.0, hi: 600.0, nominal: s.recovery_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "bias_shift", label: "Bias Shift", lo: 0.0, hi: 1.0, nominal: s.bias_shift, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "bloom", label: "Bloom", lo: 0.0, hi: 1.0, nominal: s.bloom, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "tight_hp_hz", label: "Tight HP", lo: 20.0, hi: 300.0, nominal: s.tight_hp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "presence_db", label: "Presence", lo: -6.0, hi: 9.0, nominal: s.presence_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "rectifier", label: "Rectifier", lo: 0.0, hi: 3.0, nominal: psg_rect_to_f32(s.rectifier), scale: .Choice, choices: "SoftTube|TightTube|Silicon|Starved", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: PowerSag, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.drive_db = v[0]; s.sag = v[1]; s.recovery_ms = v[2]; s.bias_shift = v[3]
+        s.bloom = v[4]; s.tight_hp_hz = v[5]; s.presence_db = v[6]; s.output_db = v[7]
+        s.mix = v[8]; s.rectifier = psg_rect_from_f32(v[9]); s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for PowerSag {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: PowerSag, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_l.flush(); e.hp_r.flush(); e.bl_l.flush(); e.bl_r.flush()
+            e.pres_l.flush(); e.pres_r.flush(); e.dc_l.flush(); e.dc_r.flush()
+            if e.load_env < PSG_EPS { e.load_env = 0.0 }
+            if e.bloom_env < PSG_EPS { e.bloom_env = 0.0 }
+            if e.x1_l.abs() < 1.0e-18 { e.x1_l = 0.0; e.f1_l = 0.0 }
+            if e.x1_r.abs() < 1.0e-18 { e.x1_r = 0.0; e.f1_r = 0.0 }
+        }
+        let bypass = e.spec.bypass
+        let da = e.droop_a; let ra = e.rec_a; let ba = e.bl_a; let bra = e.bl_r_a
+        let drv = e.drv_lin; let sag = e.sag_amt; let nom_r = e.nom_rail; let min_r = e.min_rail
+        let bk = e.bias_k; let blk = e.bloom_k; let out_g = e.out_lin
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -PSG_IN_CLAMP, PSG_IN_CLAMP)
+            let ir = clamp_f32(xr, -PSG_IN_CLAMP, PSG_IN_CLAMP)
+            let hl = e.hp_l.step_hp(il) * drv
+            let hr = e.hp_r.step_hp(ir) * drv
+            let draw = 0.5 * (hl.abs() + hr.abs())
+            let lc = if draw > e.load_env { da } else { ra }
+            e.load_env = e.load_env + lc * (draw - e.load_env)
+            let bc = if e.load_env > e.bloom_env { ba } else { bra }
+            e.bloom_env = e.bloom_env + bc * (e.load_env - e.bloom_env)
+
+            let droop = sag * (e.load_env / (e.load_env + 0.55))
+            let rail = clamp_f32(nom_r * (1.0 - droop), min_r, 1.0)
+            let inv_rail = 1.0 / rail
+            let bias = bk * (0.25 + 0.75 * clamp_f32(e.load_env, 0.0, 1.5))
+
+            let ul = psg_warp(hl, inv_rail, bias)
+            let ur = psg_warp(hr, inv_rail, bias)
+            let yl = rail * arr_adaa_tanh(ul, mut e.x1_l, mut e.f1_l).to_f32()
+            let yr = rail * arr_adaa_tanh(ur, mut e.x1_r, mut e.f1_r).to_f32()
+
+            let rebound = clamp_f32(e.bloom_env - e.load_env, 0.0, 1.0)
+            let bg = 1.0 + blk * 0.40 * rebound
+            let warm = blk * 0.28 * clamp_f32(e.bloom_env, 0.0, 1.0)
+            let sl = (yl + warm * e.bl_l.step_lp(yl)) * bg
+            let sr_s = (yr + warm * e.bl_r.step_lp(yr)) * bg
+            let wl = e.dc_l.step(e.pres_l.step(sl)) * out_g
+            let wr = e.dc_r.step(e.pres_r.step(sr_s)) * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: PowerSag) -> u32 { 0u32 }
+    fn tail_s(_e: PowerSag) -> f32 { 0.06 }
+}
+
+// ---------------------------------------------------------------------------
+// EmphasisDrive: exact-inverse pre/de-emphasis mirrored-EQ saturator (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const EMD_IN_CLAMP: f32 = 32.0
+priv const EMD_DC_HZ: f32 = 10.0
+priv const EMD_LN10_20: f32 = 0.11512925
+
+/// Waveshaper transfer character for [[EmphasisDrive]].
+@derive(Copy, Eq, Show)
+pub enum EmphasisCurve {
+    /// Smooth, transparent hyperbolic-tangent saturation.
+    Soft
+    /// Gentle even-harmonic-leaning warm saturation.
+    Warm
+    /// Slightly firmer odd-harmonic magnetic-style knee.
+    Tape
+    /// Assertive, sharper-knee clipping saturation.
+    Hard
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn emd_curve_to_f32(c: EmphasisCurve) -> f32 {
+    match c { .Soft => 0.0, .Warm => 1.0, .Tape => 2.0, .Hard => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn emd_curve_from_f32(v: f32) -> EmphasisCurve {
+    if v < 0.5 { .Soft } else if v < 1.5 { .Warm } else if v < 2.5 { .Tape } else { .Hard }
+}
+
+/// Configuration for [[EmphasisDrive]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct EmphasisDriveSpec {
+    /// Core saturation drive in dB (`0..=28`).
+    pub drive_db: f32 = 10.0
+    /// Mirrored peaking-bell focus frequency in Hz (`80..=12000`).
+    pub focus_hz: f32 = 1800.0
+    /// Mirrored peaking-bell Q (`0.3..=6.0`).
+    pub focus_q: f32 = 1.0
+    /// Pre-emphasis bell gain in dB (`-18..=18`); exact `-emphasis_db` follows.
+    pub emphasis_db: f32 = 9.0
+    /// Pre-emphasis 1st-order high-shelf tilt in dB (`-12..=12`); exact inverse follows.
+    pub tilt_db: f32 = 0.0
+    /// Mirrored high-shelf corner frequency in Hz (`250..=8000`).
+    pub tilt_hz: f32 = 2200.0
+    /// Even-harmonic asymmetry in `0..=1`.
+    pub asymmetry: f32 = 0.15
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Saturation curve character (all unity-slope at the origin).
+    pub curve: EmphasisCurve = .Soft
+    /// When true, applies smooth drive-linked output level compensation.
+    pub auto_gain: bool = true
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Focuses rich harmonic grit into vocal and guitar upper mids with flat balance.
+pub fn EmphasisDriveSpec.focused_mid_bite() -> EmphasisDriveSpec {
+    EmphasisDriveSpec {
+        drive_db: 12.0, focus_hz: 2100.0, focus_q: 0.9, emphasis_db: 10.0,
+        tilt_db: 2.0, tilt_hz: 2400.0, asymmetry: 0.25, output_db: 0.0,
+        mix: 1.0, curve: .Warm, auto_gain: true,
+    }
+}
+
+/// Saturates lows and low-mids warmly while keeping bright highs crisp and clean.
+pub fn EmphasisDriveSpec.warm_low_glue() -> EmphasisDriveSpec {
+    EmphasisDriveSpec {
+        drive_db: 10.0, focus_hz: 240.0, focus_q: 0.8, emphasis_db: 9.0,
+        tilt_db: -6.0, tilt_hz: 1800.0, asymmetry: 0.35, output_db: 0.0,
+        mix: 0.9, curve: .Tape, auto_gain: true,
+    }
+}
+
+/// Gently softens and enriches sharp high-frequency transients without dulling EQ.
+pub fn EmphasisDriveSpec.crisp_top_polish() -> EmphasisDriveSpec {
+    EmphasisDriveSpec {
+        drive_db: 8.0, focus_hz: 5200.0, focus_q: 0.7, emphasis_db: 6.0,
+        tilt_db: 8.0, tilt_hz: 2800.0, asymmetry: 0.10, output_db: 0.0,
+        mix: 0.85, curve: .Soft, auto_gain: true,
+    }
+}
+
+/// Protects a punchy bass pocket while driving aggressive harmonics around it.
+pub fn EmphasisDriveSpec.hollow_clean_lows() -> EmphasisDriveSpec {
+    EmphasisDriveSpec {
+        drive_db: 16.0, focus_hz: 140.0, focus_q: 1.1, emphasis_db: -10.0,
+        tilt_db: 4.0, tilt_hz: 1600.0, asymmetry: 0.20, output_db: 0.0,
+        mix: 1.0, curve: .Hard, auto_gain: true,
+    }
+}
+
+/// Zero-latency exact-inverse pre/de-emphasis `f64` ADAA saturator (`Module` + `Effect`).
+pub struct EmphasisDrive {
+    priv spec: EmphasisDriveSpec
+    priv rate: SampleRate
+    priv pre_pk_l: RateBiquad64, priv pre_pk_r: RateBiquad64
+    priv pre_sh_l: RateBiquad64, priv pre_sh_r: RateBiquad64
+    priv de_pk_l: RateBiquad64, priv de_pk_r: RateBiquad64
+    priv de_sh_l: RateBiquad64, priv de_sh_r: RateBiquad64
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv x1_l: f64, priv f1_l: f64
+    priv x1_r: f64, priv f1_r: f64
+    priv drv_g: f64, priv comp_g: f64, priv asym: f64
+    priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emd_recalc(mut e: EmphasisDrive) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.44, 2000.0)
+    let f_hz = std.f32.min(peq_san_f32(s.focus_hz, 1800.0, 80.0, 12000.0), max_f)
+    let f_q = peq_san_f32(s.focus_q, 1.0, 0.3, 6.0)
+    let emp = peq_san_f32(s.emphasis_db, 9.0, -18.0, 18.0)
+    let t_hz = std.f32.min(peq_san_f32(s.tilt_hz, 2200.0, 250.0, 8000.0), max_f)
+    let t_db = peq_san_f32(s.tilt_db, 0.0, -12.0, 12.0)
+
+    let pp = RateBiquad64.peak(e.rate, f_hz, f_q, emp)
+    let dp = RateBiquad64.peak(e.rate, f_hz, f_q, -emp)
+    let ps = RateBiquad64.high_shelf1(e.rate, t_hz, t_db)
+    let ds = RateBiquad64.high_shelf1(e.rate, t_hz, -t_db)
+    e.pre_pk_l.set_coeffs(pp); e.pre_pk_r.set_coeffs(pp)
+    e.de_pk_l.set_coeffs(dp); e.de_pk_r.set_coeffs(dp)
+    e.pre_sh_l.set_coeffs(ps); e.pre_sh_r.set_coeffs(ps)
+    e.de_sh_l.set_coeffs(ds); e.de_sh_r.set_coeffs(ds)
+    e.dc_l.prepare(e.rate, EMD_DC_HZ); e.dc_r.prepare(e.rate, EMD_DC_HZ)
+
+    let d_db = peq_san_f32(s.drive_db, 10.0, 0.0, 28.0)
+    e.drv_g = db_to_lin(d_db).to_f64()
+    e.comp_g = if s.auto_gain { fast_exp(-0.62 * d_db * EMD_LN10_20).to_f64() } else { 1.0 }
+    e.asym = peq_san_f32(s.asymmetry, 0.15, 0.0, 1.0).to_f64()
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn emd_shape_in(p: f64, g: f64, asym: f64, curve: EmphasisCurve) -> f64 {
+    // Every curve is strictly 0 at p == 0 with exact unity small-signal slope.
+    let u = clamp_f64(p * g, -16.0, 16.0)
+    let ua = u + 0.36 * asym * u * u / (1.0 + 0.35 * u.abs())
+    let k = match curve {
+        .Soft => ua
+        .Warm => ua + 0.22 * ua * ua / (1.0 + 0.40 * ua.abs())
+        .Tape => ua * (1.0 + 0.18 * ua * ua / (1.0 + ua * ua))
+        .Hard => ua * (1.0 + 0.65 * ua * ua / (1.0 + 0.45 * ua * ua))
+    }
+    clamp_f64(k, -18.0, 18.0)
+}
+
+/// Creates a new [[EmphasisDrive]]; call `prepare` before `process`.
+pub fn EmphasisDrive.new(spec: EmphasisDriveSpec) -> EmphasisDrive {
+    let id = RateBiquad64.identity()
+    let e = EmphasisDrive {
+        spec, rate: SampleRate.studio(),
+        pre_pk_l: id, pre_pk_r: id, pre_sh_l: id, pre_sh_r: id,
+        de_pk_l: id, de_pk_r: id, de_sh_l: id, de_sh_r: id,
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        x1_l: 0.0, f1_l: 0.0, x1_r: 0.0, f1_r: 0.0,
+        drv_g: 1.0, comp_g: 1.0, asym: 0.15, out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    emd_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[EmphasisDrive]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn EmphasisDrive.set_spec(mut e: EmphasisDrive, spec: EmphasisDriveSpec) {
+    e.spec = spec; emd_recalc(mut e)
+}
+
+/// Returns the current [[EmphasisDriveSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn EmphasisDrive.spec(e: EmphasisDrive) -> EmphasisDriveSpec { e.spec }
+
+impl Module for EmphasisDrive {
+    fn prepare(mut e: EmphasisDrive, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; emd_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: EmphasisDrive, _seed: u64) {
+        e.pre_pk_l.reset(); e.pre_pk_r.reset(); e.pre_sh_l.reset(); e.pre_sh_r.reset()
+        e.de_pk_l.reset(); e.de_pk_r.reset(); e.de_sh_l.reset(); e.de_sh_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.x1_l = 0.0; e.f1_l = 0.0; e.x1_r = 0.0; e.f1_r = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: EmphasisDrive, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "drive_db", label: "Drive", lo: 0.0, hi: 28.0, nominal: s.drive_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "focus_hz", label: "Focus Hz", lo: 80.0, hi: 12000.0, nominal: s.focus_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "focus_q", label: "Focus Q", lo: 0.3, hi: 6.0, nominal: s.focus_q, scale: .Log, role: .Mix })
+        rows.push(ParamDesc { key: "emphasis_db", label: "Emphasis", lo: -18.0, hi: 18.0, nominal: s.emphasis_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_db", label: "Tilt", lo: -12.0, hi: 12.0, nominal: s.tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "tilt_hz", label: "Tilt Hz", lo: 250.0, hi: 8000.0, nominal: s.tilt_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "asymmetry", label: "Asymmetry", lo: 0.0, hi: 1.0, nominal: s.asymmetry, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "curve", label: "Curve", lo: 0.0, hi: 3.0, nominal: emd_curve_to_f32(s.curve), scale: .Choice, choices: "Soft|Warm|Tape|Hard", role: .Mix })
+        rows.push(ParamDesc { key: "auto_gain", label: "Auto Gain", lo: 0.0, hi: 1.0, nominal: if s.auto_gain { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: EmphasisDrive, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.drive_db = v[0]; s.focus_hz = v[1]; s.focus_q = v[2]; s.emphasis_db = v[3]
+        s.tilt_db = v[4]; s.tilt_hz = v[5]; s.asymmetry = v[6]; s.output_db = v[7]
+        s.mix = v[8]; s.curve = emd_curve_from_f32(v[9])
+        s.auto_gain = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for EmphasisDrive {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: EmphasisDrive, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.pre_pk_l.flush(); e.pre_pk_r.flush(); e.pre_sh_l.flush(); e.pre_sh_r.flush()
+            e.de_pk_l.flush(); e.de_pk_r.flush(); e.de_sh_l.flush(); e.de_sh_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+            if e.x1_l.abs() < 1.0e-18 { e.x1_l = 0.0; e.f1_l = 0.0 }
+            if e.x1_r.abs() < 1.0e-18 { e.x1_r = 0.0; e.f1_r = 0.0 }
+        }
+        let curve = e.spec.curve; let bypass = e.spec.bypass
+        let g = e.drv_g; let cg = e.comp_g; let asym = e.asym; let out_g = e.out_lin
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -EMD_IN_CLAMP, EMD_IN_CLAMP).to_f64()
+            let ir = clamp_f32(xr, -EMD_IN_CLAMP, EMD_IN_CLAMP).to_f64()
+
+            let pl = e.pre_sh_l.step_f64(e.pre_pk_l.step_f64(il))
+            let pr = e.pre_sh_r.step_f64(e.pre_pk_r.step_f64(ir))
+            let ul = emd_shape_in(pl, g, asym, curve)
+            let ur = emd_shape_in(pr, g, asym, curve)
+            let sl = arr_adaa_tanh(ul, mut e.x1_l, mut e.f1_l) * cg
+            let sr_s = arr_adaa_tanh(ur, mut e.x1_r, mut e.f1_r) * cg
+            let dl = clamp_f64(e.de_pk_l.step_f64(e.de_sh_l.step_f64(sl)), -32.0, 32.0).to_f32()
+            let dr = clamp_f64(e.de_pk_r.step_f64(e.de_sh_r.step_f64(sr_s)), -32.0, 32.0).to_f32()
+            let wl = e.dc_l.step(dl) * out_g
+            let wr = e.dc_r.step(dr) * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: EmphasisDrive) -> u32 { 0u32 }
+    fn tail_s(_e: EmphasisDrive) -> f32 { 0.05 }
+}
