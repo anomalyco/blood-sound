@@ -1,0 +1,460 @@
+/// Active voice state, zero-alloc trigger, steal fade-out tail, and 64-frame Weinreich modal
+/// stepper for `PianofisGrand`. Split from `pianofis_grand.blood` to keep every file within budget.
+namespace sounds
+
+priv const PFS_STEAL_TAIL: u64 = 128
+priv const PFS_STEAL_MASK: u64 = 255
+
+/// 256-sample mono ring buffer carrying 128-sample cosine fade-outs of stolen voices,
+/// with up to 63 samples of delay so mid-quantum steals (`lo > 0`) never overlap `q_mono`.
+priv struct PfsStealTail {
+    buf: [f32; 256] = [0.0; 256]
+    pos: u64 = 0
+    left: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pfs_steal_tail_reset(mut tail: PfsStealTail) {
+    tail.buf = [0.0; 256]
+    tail.pos = 0
+    tail.left = 0
+}
+
+/// Renders a 128-sample cosine fade-out of a voice about to be stolen into `tail`.
+/// `delay = (64 - (frame & 63)) & 63` skips samples already summed into `q_mono[lo..64]`
+/// at `lo == 0`, so mid-quantum steals stay continuous at both `lo` and the quantum boundary.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pfs_steal_tail_capture(
+    v: PfsVoice,
+    tpl: PfsKeyTemplate,
+    sr: f64,
+    pitch_ratio: f64,
+    delay: u64,
+    mut tail: PfsStealTail,
+) {
+    if !v.active { return }
+    let inv_sr = 1.0 / sr
+    let w_nyq = 0.48 * std.f64.TAU * sr
+    let shifted = std.f64.abs(pitch_ratio - 1.0) > 1.0e-6
+    let pre_rem = if v.pre_pos < v.pre_len { v.pre_len - v.pre_pos } else { 0u64 }
+
+    if pre_rem > 0u64 && v.handoff_rem == 0u64 {
+        // Pure contact-transient voice: `q_mono` holds nothing for it; cosine-fade `pre` directly.
+        let avail = std.num.min(pre_rem, PFS_STEAL_TAIL)
+        let inv_a = std.f64.PI / avail.to_f64()
+        let sc = (v.smo * v.sout).to_f32()
+        for t in 0..avail {
+            let g = (0.5 + 0.5 * std.f64.cos(inv_a * t.to_f64())).to_f32()
+            let at = (tail.pos + t) & PFS_STEAL_MASK
+            tail.buf[at] += v.pre[v.pre_pos + t] * sc * g
+        }
+        if avail > tail.left { tail.left = avail }
+        return
+    }
+
+    if pre_rem > 0u64 {
+        // Mid-quantum handoff (`v.handoff_rem > 0`): copy remaining `pre` at unity so it meets
+        // `q_mono[rem_pre..64]`, then fall through to the delayed modal fade starting at `delay`.
+        let copy_n = std.num.min(pre_rem, delay)
+        let sc = (v.smo * v.sout).to_f32()
+        for t in 0..copy_n {
+            let at = (tail.pos + t) & PFS_STEAL_MASK
+            tail.buf[at] += v.pre[v.pre_pos + t] * sc
+        }
+        if copy_n > tail.left { tail.left = copy_n }
+    }
+
+    if v.na == 0u64 { return }
+    let inv_n = std.f64.PI / PFS_STEAL_TAIL.to_f64()
+    let tmp: [f32; 128] = [0.0; 128]
+    let smo = if v.handoff_rem > 0u64 && !v.undamped && v.handoff_loss > 0.0 {
+        let rem_damp = (pre_rem + v.handoff_rem).to_f64()
+        fast_exp((-v.sd * (v.damped_equiv + v.handoff_loss * rem_damp) * inv_sr).to_f32()).to_f64()
+    } else {
+        v.smo
+    }
+    for a in 0..v.na {
+        let k = v.idx[a]
+        let wk = tpl.w[k] * pitch_ratio
+        if wk > w_nyq { continue }
+        let r1r = if shifted {
+            let dec1 = std.f64.exp(-tpl.sig[k] * inv_sr)
+            dec1 * std.f64.cos(wk * inv_sr)
+        } else { tpl.r1r[k].to_f64() }
+        let r1i = if shifted {
+            let dec1 = std.f64.exp(-tpl.sig[k] * inv_sr)
+            dec1 * std.f64.sin(wk * inv_sr)
+        } else { tpl.r1i[k].to_f64() }
+        let zr = v.ev[k] * v.pcr[k]
+        let zi = v.ev[k] * v.pci[k]
+        let pr = v.b0r[k] * smo
+        let pi_ = v.b0i[k] * smo
+        for t in 0..PFS_STEAL_TAIL {
+            tmp[t] += (pr * zr - pi_ * zi).to_f32()
+            let nzr = zr * r1r - zi * r1i
+            zi = zr * r1i + zi * r1r
+            zr = nzr
+        }
+    }
+    for t in 0..PFS_STEAL_TAIL {
+        let g = (0.5 + 0.5 * std.f64.cos(inv_n * t.to_f64())).to_f32()
+        let at = (tail.pos + delay + t) & PFS_STEAL_MASK
+        tail.buf[at] += tmp[t] * g
+    }
+    let end_need = delay + PFS_STEAL_TAIL
+    if end_need > tail.left { tail.left = end_need }
+}
+
+/// Preallocated active voice slot (all vectors allocated once in `prepare()`).
+priv struct PfsVoice {
+    active: bool = false
+    held: bool = false
+    midi: u64 = 60
+    order: u64 = 0
+    level: f32 = 0.0
+    sout: f64 = 1.0
+    s0: i64 = 0
+    sd: f64 = 5.75
+    smo: f64 = 1.0
+    undamped: bool = false
+    damped_equiv: f64 = 0.0
+    handoff_rem: u64 = 0
+    handoff_loss: f64 = 0.0
+    pre: Vec<f32>
+    pre_len: u64 = 0
+    pre_pos: u64 = 0
+    na: u64 = 0
+    na_init: u64 = 0
+    idx: Vec<u64>
+    are: Vec<f64>
+    aim: Vec<f64>
+    b0r: Vec<f64>
+    b0i: Vec<f64>
+    pcr: Vec<f64>
+    pci: Vec<f64>
+    ev: Vec<f64>
+    longitudinal: PfsLongitudinal
+}
+
+priv fn pfs_voice_alloc(pre_cap: u64) -> PfsVoice {
+    PfsVoice {
+        pre: Vec.filled(pre_cap, 0.0f32),
+        idx: Vec.filled(PFS_KP_MAX, 0u64),
+        are: Vec.filled(PFS_KP_MAX * PFS_MCH, 0.0f64),
+        aim: Vec.filled(PFS_KP_MAX * PFS_MCH, 0.0f64),
+        b0r: Vec.filled(PFS_KP_MAX, 0.0f64),
+        b0i: Vec.filled(PFS_KP_MAX, 0.0f64),
+        pcr: Vec.filled(PFS_KP_MAX, 1.0f64),
+        pci: Vec.filled(PFS_KP_MAX, 0.0f64),
+        ev: Vec.filled(PFS_KP_MAX, 1.0f64),
+        longitudinal: PfsLongitudinal {},
+    }
+}
+
+/// Initializes a preallocated [[PfsVoice]] in place after hammer simulation (zero allocations).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pfs_voice_trigger(
+    mut v: PfsVoice,
+    tpl: PfsKeyTemplate,
+    mi: u64,
+    order: u64,
+    frame: i64,
+    sr: f64,
+    uc: f64,
+    damper_db: f64,
+    hs: PfsHammerStats,
+    sim_cre: [f64],
+    sim_cim: [f64],
+) {
+    let n_str = tpl.q.n_strings
+    let m_ch = tpl.m_ch
+    let nk = tpl.nk
+    let (w_str, n_eff) = pfs_una_corda_weights(n_str, uc)
+    let sout = if uc > 0.0 && n_str > 1 {
+        let rc = tpl.u[1]
+        let acc: f64 = 0.0
+        for j in 0..n_str { acc += w_str[j] * (tpl.av[j] + rc * tpl.ah[j]) }
+        acc
+    } else { tpl.sout }
+
+    let na: u64 = 0u64
+    let peak_b0: f64 = 0.0
+    for k in 0..nk {
+        let abase = k * PFS_MCH
+        let ck_r = sim_cre[k]; let ck_i = sim_cim[k]
+        for j in 0..n_str {
+            let wj = w_str[j]
+            v.are[abase + 2 * j] = ck_r * tpl.av[j] * wj
+            v.aim[abase + 2 * j] = ck_i * tpl.av[j] * wj
+            v.are[abase + 2 * j + 1] = ck_r * tpl.ah[j] * wj
+            v.aim[abase + 2 * j + 1] = ck_i * tpl.ah[j] * wj
+        }
+        let gk = tpl.g_base[k]
+        let br: f64 = 0.0; let bi: f64 = 0.0
+        for a in 0..m_ch {
+            br += tpl.u[a] * v.are[abase + a]
+            bi += tpl.u[a] * v.aim[abase + a]
+        }
+        v.b0r[k] = br * gk; v.b0i[k] = bi * gk
+        v.pcr[k] = 1.0; v.pci[k] = 0.0; v.ev[k] = 1.0
+        let mag = std.f64.hypot(v.b0r[k], v.b0i[k])
+        if mag > peak_b0 { peak_b0 = mag }
+        if mag >= 2.0e-7 {
+            v.idx[na] = k
+            na += 1u64
+        }
+    }
+
+    pfs_long_trigger(
+        mut v.longitudinal, tpl, frame, sr,
+        sim_cre, sim_cim, w_str, hs.f_max, n_eff, hs.t_contact, 1.0,
+    )
+    v.active = true
+    v.held = true
+    v.midi = mi
+    v.order = order
+    v.level = std.num.max(peak_b0, 1.0e-5).to_f32()
+    v.sout = sout
+    v.s0 = frame
+    v.sd = damper_db / 8.685889638
+    v.smo = 1.0
+    v.undamped = mi >= PFS_UNDAMPED_FROM.to_u64()
+    v.damped_equiv = 0.0
+    v.handoff_rem = 0u64
+    v.handoff_loss = 0.0
+    v.pre_len = hs.pre_len
+    v.pre_pos = 0u64
+    v.na = na
+    v.na_init = na
+}
+
+/// Per-quantum read-only parameters for stepping one voice's modal bank.
+@derive(Copy)
+priv struct PfsStepContext {
+    off: u64
+    sr: f64
+    pitch_ratio: f64
+    simp_gain: f64
+    use_bank: bool
+    all_up: bool
+}
+
+/// Preallocated modal-sum scratch buffers owned by [[PianofisGrand]].
+priv struct PfsModalScratch {
+    zr: Vec<f32>
+    zi: Vec<f32>
+    br: Vec<f32>
+    bi: Vec<f32>
+    dbr: Vec<f32>
+    dbi: Vec<f32>
+    pidx: Vec<u64>
+    y: [f32; 64]
+}
+
+priv fn pfs_modal_scratch_new() -> PfsModalScratch {
+    PfsModalScratch {
+        zr: Vec.filled(PFS_KP_MAX, 0.0f32),
+        zi: Vec.filled(PFS_KP_MAX, 0.0f32),
+        br: Vec.filled(PFS_KP_MAX, 0.0f32),
+        bi: Vec.filled(PFS_KP_MAX, 0.0f32),
+        dbr: Vec.filled(PFS_KP_MAX, 0.0f32),
+        dbi: Vec.filled(PFS_KP_MAX, 0.0f32),
+        pidx: Vec.filled(PFS_KP_MAX, 0u64),
+        y: [0.0f32; 64],
+    }
+}
+
+/// Steps one active voice's modal bank for `[sc.off..64)` samples into `q_mono`.
+/// Uses precomputed 4-wide SIMD `pfs_somma_potenze_64` when `off == 0` and `pitch_ratio == 1.0`;
+/// uses exact per-sample phasor rotation with Nyquist guard during contact handoff (`off > 0`)
+/// or live tuning shift.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pfs_step_voice_modal(
+    mut v: PfsVoice,
+    tpl: PfsKeyTemplate,
+    sc: PfsStepContext,
+    damper_loss: [f64; 128],
+    banco_ro: PfsBancoRo,
+    mut banco_st: PfsBancoState,
+    mut scratch: PfsModalScratch,
+    mut q_mono: [f32; 64],
+) {
+    let na = v.na
+    let off = sc.off
+    if na == 0u64 {
+        if off == 0u64 && !v.longitudinal.active { v.active = false }
+        return
+    }
+    let n_frames = PFS_BLK - off
+    let inv_sr = 1.0 / sc.sr
+    let inv_blk = 1.0 / PFS_BLK.to_f64()
+    let midi = v.midi
+    let shifted = std.f64.abs(sc.pitch_ratio - 1.0) > 1.0e-6
+    let w_nyq = 0.48 * std.f64.TAU * sc.sr
+    let loss = if v.undamped { 0.0 } else { damper_loss[midi] }
+
+    if off > 0u64 {
+        // Exact contact-to-modal handoff over `off..64`, preserving `v.damped_equiv` for `0..off`.
+        let damped_at_off = v.damped_equiv + loss * off.to_f64()
+        let damped_at_end = damped_at_off + loss * n_frames.to_f64()
+        let smo0_h = if !v.undamped && loss > 0.0 {
+            fast_exp((-v.sd * damped_at_off * inv_sr).to_f32()).to_f64()
+        } else { v.smo }
+        let smo1_h = if !v.undamped && loss > 0.0 {
+            fast_exp((-v.sd * damped_at_end * inv_sr).to_f32()).to_f64()
+        } else { v.smo }
+        let dsmo = (smo1_h - smo0_h) / n_frames.to_f64()
+        let picco_h: f64 = 0.0
+        for a in 0..na {
+            let k = v.idx[a]
+            let wk = tpl.w[k] * sc.pitch_ratio
+            let zr = v.ev[k] * v.pcr[k]
+            let zi = v.ev[k] * v.pci[k]
+            let pr = v.b0r[k]; let pi_ = v.b0i[k]
+            let am = v.ev[k] * std.f64.sqrt(pr * pr + pi_ * pi_)
+            if am > picco_h { picco_h = am }
+            if !shifted || wk <= w_nyq {
+                let r1r = if shifted { std.f64.exp(-tpl.sig[k] * inv_sr) * std.f64.cos(wk * inv_sr) } else { tpl.r1r[k].to_f64() }
+                let r1i = if shifted { std.f64.exp(-tpl.sig[k] * inv_sr) * std.f64.sin(wk * inv_sr) } else { tpl.r1i[k].to_f64() }
+                let smo_i = smo0_h
+                for i in off..PFS_BLK {
+                    q_mono[i] += ((pr * zr - pi_ * zi) * smo_i).to_f32()
+                    let nzr = zr * r1r - zi * r1i
+                    zi = zr * r1i + zi * r1r
+                    zr = nzr
+                    smo_i += dsmo
+                }
+            }
+            let ang = wk * (n_frames.to_f64() * inv_sr)
+            let ca = std.f64.cos(ang); let sa = std.f64.sin(ang)
+            let pc = v.pcr[k]; let ps_ = v.pci[k]
+            v.pcr[k] = pc * ca - ps_ * sa
+            v.pci[k] = pc * sa + ps_ * ca
+            v.ev[k] *= std.f64.exp(-tpl.sig[k] * (n_frames.to_f64() * inv_sr))
+        }
+        v.handoff_rem = n_frames
+        v.handoff_loss = loss
+        v.level = (picco_h * smo1_h).to_f32()
+        return
+    }
+
+    let smo0 = v.smo
+    if !v.undamped && loss > 0.0 {
+        v.damped_equiv += loss * PFS_BLK.to_f64()
+        v.smo = fast_exp((-v.sd * v.damped_equiv * inv_sr).to_f32()).to_f64()
+    }
+    let smo1 = v.smo
+    let m_ch = tpl.m_ch
+    let banco_base = if sc.use_bank { banco_ro.base[midi] } else { 0u64 }
+    let picco: f64 = 0.0
+    let dead_pos: [u64; 128] = [0u64; 128]
+    let n_dead: u64 = 0u64
+
+    // Full aligned 64-frame quantum: Weinreich 6x6 evolution + sympathetic push + SIMD/shifted sum.
+    let dt_blk = PFS_BLK.to_f64() * inv_sr
+    for a in 0..na {
+        let k = v.idx[a]
+        let ev_k = v.ev[k]
+        let gv_k = tpl.gv[k]
+        v.ev[k] = ev_k * gv_k
+        let pc = v.pcr[k]; let ps_ = v.pci[k]
+        let wk = tpl.w[k] * sc.pitch_ratio
+        let qcr_k = if shifted { std.f64.cos(wk * dt_blk) } else { tpl.qcr[k] }
+        let qci_k = if shifted { std.f64.sin(wk * dt_blk) } else { tpl.qci[k] }
+        v.pcr[k] = pc * qcr_k - ps_ * qci_k
+        v.pci[k] = pc * qci_k + ps_ * qcr_k
+
+        let abase = k * PFS_MCH
+        if ev_k < 1.0e-30 {
+            for c in 0..m_ch { v.are[abase + c] *= ev_k; v.aim[abase + c] *= ev_k }
+            v.b0r[k] *= ev_k; v.b0i[k] *= ev_k
+            ev_k = 1.0; v.ev[k] = gv_k
+        }
+
+        let pr = v.b0r[k]; let pi_ = v.b0i[k]
+        if sc.use_bank && !shifted {
+            let j = banco_base + k
+            if j < banco_ro.np && banco_ro.nc[j] > 0u64 {
+                let sc_g = ev_k * smo0
+                pfs_banco_push(
+                    banco_ro, j, (pr * pc - pi_ * ps_) * sc_g, (pr * ps_ + pi_ * pc) * sc_g,
+                    sc.simp_gain, sc.all_up, damper_loss, mut banco_st,
+                )
+            }
+        }
+
+        let (nr, ni) = pfs_matvec_at(m_ch, tpl.ere, tpl.eim, k * PFS_MCH * PFS_MCH, v.are, v.aim, abase)
+        let br_n: f64 = 0.0; let bi_n: f64 = 0.0; let mnorm: f64 = 0.0
+        for c in 0..m_ch {
+            let nrc = nr[c]; let nic = ni[c]
+            v.are[abase + c] = nrc; v.aim[abase + c] = nic
+            mnorm += std.f64.abs(nrc) + std.f64.abs(nic)
+            let uc = tpl.u[c]
+            br_n += uc * nrc; bi_n += uc * nic
+        }
+        let gk = tpl.g_base[k]
+        let nb0r = br_n * gk; let nb0i = bi_n * gk
+        v.b0r[k] = nb0r; v.b0i[k] = nb0i
+
+        let b0r_s = pr * smo0; let b0i_s = pi_ * smo0
+        let b1r_s = nb0r * smo1; let b1i_s = nb0i * smo1
+        let dbr = (b1r_s - b0r_s) * inv_blk
+        let dbi = (b1i_s - b0i_s) * inv_blk
+
+        if shifted {
+            if wk <= w_nyq {
+                let dec1 = std.f64.exp(-tpl.sig[k] * inv_sr)
+                let r1r = dec1 * std.f64.cos(wk * inv_sr)
+                let r1i = dec1 * std.f64.sin(wk * inv_sr)
+                let zr = ev_k * pc; let zi = ev_k * ps_
+                let br_i = b0r_s; let bi_i = b0i_s
+                for i in 0..PFS_BLK {
+                    q_mono[i] += (br_i * zr - bi_i * zi).to_f32()
+                    let nzr = zr * r1r - zi * r1i
+                    zi = zr * r1i + zi * r1r
+                    zr = nzr
+                    br_i += dbr; bi_i += dbi
+                }
+            }
+        } else {
+            scratch.zr[a] = (ev_k * pc).to_f32()
+            scratch.zi[a] = (ev_k * ps_).to_f32()
+            scratch.br[a] = b0r_s.to_f32()
+            scratch.bi[a] = b0i_s.to_f32()
+            scratch.dbr[a] = dbr.to_f32()
+            scratch.dbi[a] = dbi.to_f32()
+            scratch.pidx[a] = k
+        }
+
+        let am = ev_k * std.f64.sqrt(pr * pr + pi_ * pi_)
+        if am > picco { picco = am }
+        if v.ev[k] * mnorm * gk * smo1 < 5.0e-9 {
+            dead_pos[n_dead] = a
+            n_dead += 1u64
+        }
+    }
+
+    if !shifted {
+        pfs_somma_potenze_64(
+            na, scratch.br, scratch.bi, scratch.dbr, scratch.dbi,
+            scratch.zr, scratch.zi, tpl.pot, scratch.pidx, mut scratch.y,
+        )
+        for i in 0..PFS_BLK { q_mono[i] += scratch.y[i] }
+    }
+
+    v.level = (picco * smo1).to_f32()
+    let di_p = n_dead
+    while di_p > 0u64 {
+        di_p -= 1u64
+        let pos = dead_pos[di_p]
+        v.na -= 1u64
+        v.idx[pos] = v.idx[v.na]
+    }
+    if v.na == 0u64 || picco * v.na_init.to_f64() * v.smo < 1.0e-6 {
+        v.na = 0u64
+        if !v.longitudinal.active { v.active = false }
+    }
+}

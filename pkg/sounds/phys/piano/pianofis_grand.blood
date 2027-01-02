@@ -1,0 +1,626 @@
+/// First-principles physical-modeling concert grand piano (`PianofisGrand`, `phys` layer,
+/// `caps: []`):
+/// - 88 stiff inharmonic strings with Railsback stretched tuning (or equal temperament).
+/// - 4x-oversampled Hunt-Crossley nonlinear hammer-string impact with continuous Una Corda.
+/// - Weinreich coupled 2-polarization 6x6 matrix-exponential chorus.
+/// - 28-mode soundboard impact thump and Bank & Sujbert longitudinal / phantom partials.
+/// - Sympathetic free-string bank (~4,869 partials / ~23,316 pairs at 48 kHz) with continuous
+///   half-pedal dampers.
+/// - Native rate-aware (22.05 to 96 kHz) `Module` + 48 kHz `KeyedInstrument`, zero-allocation
+///   64-frame quantum kernel, and exact sub-block bit-identity (`7/19/13/25` vs `64`).
+namespace sounds
+
+/// First-principles acoustic concert grand piano (`Module` rate-aware + `KeyedInstrument` 48 kHz).
+pub struct PianofisGrand {
+    priv spec: PianofisGrandSpec
+    priv rate: SampleRate
+    priv sr: f64
+    priv pitch_ratio: f64
+    priv bank_active: bool
+    priv templates: Vec<PfsKeyTemplate>
+    priv banco_ro: PfsBancoRo
+    priv banco_st: PfsBancoState
+    priv voices: Vec<PfsVoice>
+    priv colpi: Vec<PfsColpo>
+    priv steal_tail: PfsStealTail
+    // Preallocated scratch for zero-alloc hammer simulation & 64-frame SIMD modal sum.
+    priv sim_q: Vec<f64>
+    priv sim_w: Vec<f64>
+    priv sim_cre: Vec<f64>
+    priv sim_cim: Vec<f64>
+    priv scratch: PfsModalScratch
+    priv q_mono: [f32; 64]
+    // Output conditioning: 40 Hz subsonic HPF, optional lid LP, broadband stereo stage, concert room.
+    priv hpf: RateBiquad
+    priv lid_lp: RateBiquad
+    priv use_lid_lp: bool
+    priv stage: PfsStereoStage
+    priv room: PfsConcertRoom
+    // Real-time pedal & key-damper state.
+    priv key_down: [bool; 88]
+    priv key_lift: [f32; 88]
+    priv damper_loss: [f64; 128]
+    priv damp_factor: [f64; 128]
+    priv sustain_target: f32
+    priv sustain_cur: f32
+    priv uc_target: f32
+    priv pedal_step: f32
+    priv key_step: f32
+    priv gain_lin: f32
+    priv strikes: u64
+    priv frame: i64
+}
+
+priv fn pfs_rebuild_all(mut p: PianofisGrand, rate: SampleRate, s_in: PianofisGrandSpec) {
+    let s = pfs_clean_spec(s_in)
+    let sr = rate.hz()
+    p.spec = s
+    p.rate = rate
+    p.sr = sr
+    p.pitch_ratio = 1.0
+
+    let tuning = if s.equal_temp {
+        Vec.filled(128, 0.0f64)
+    } else {
+        pfs_calc_tuning(sr, s.tuning_hz.to_f64(), s.damper_db.to_f64())
+    }
+    p.templates.clear()
+    let max_pre: u64 = 2400
+    for m in 21..=108i32 {
+        let tpl = pfs_build_key_template(m, tuning[m.to_u64()], sr, s.tuning_hz.to_f64(), s.damper_db.to_f64())
+        if tpl.pre_cap > max_pre { max_pre = tpl.pre_cap }
+        p.templates.push(move tpl)
+    }
+    let (bro, bst) = if s.enable_sympathetic {
+        pfs_banco_build(p.templates.view_of(), sr, s.damper_db.to_f64())
+    } else {
+        pfs_banco_empty(sr, s.damper_db.to_f64())
+    }
+    p.banco_ro = move bro
+    p.banco_st = move bst
+
+    p.voices.clear()
+    for _ in 0..PFS_MAX_VOICES { p.voices.push(pfs_voice_alloc(max_pre)) }
+    p.colpi.clear()
+    for _ in 0..PFS_MAX_COLPI { p.colpi.push(PfsColpo {}) }
+
+    p.hpf = RateBiquad.highpass(rate, 40.0, 0.70710678)
+    p.use_lid_lp = false
+    p.lid_lp = RateBiquad.identity()
+    pfs_update_tone_fields(mut p, s)
+    p.stage = pfs_stage_new(sr, s.stereo_width)
+    p.room = pfs_room_new(sr, if s.dry { 0.0 } else { s.room_mix })
+    p.pedal_step = (1.0 / std.num.max(0.020 * sr, 1.0)).to_f32()
+    p.key_step = (1.0 / std.num.max(0.018 * sr, 1.0)).to_f32()
+    pfs_reset_state(mut p)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pfs_update_tone_fields(mut p: PianofisGrand, s: PianofisGrandSpec) {
+    p.gain_lin = (PFS_BASE_GAIN * std.f64.pow(10.0, s.gain_db.to_f64() / 20.0)).to_f32()
+    let want_lid = s.lid < 0.995
+    if want_lid {
+        let fc = 1400.0 + 16600.0 * s.lid * s.lid
+        let coeffs = RateBiquad.lowpass(p.rate, std.num.min(fc, 0.44 * p.rate.hz_f32()), 0.65)
+        if p.use_lid_lp {
+            p.lid_lp.set_coeffs(coeffs)
+        } else {
+            p.lid_lp = coeffs
+            p.use_lid_lp = true
+        }
+    } else if p.use_lid_lp {
+        p.use_lid_lp = false
+        p.lid_lp = RateBiquad.identity()
+    }
+    p.banco_ro.smorz_rate = s.damper_db.to_f64() / 8.685889638
+    p.banco_ro.fatt_smorz = fast_exp((-p.banco_ro.smorz_rate * PFS_BLK.to_f64() / p.sr).to_f32()).to_f64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pfs_reset_state(mut p: PianofisGrand) {
+    p.strikes = 0; p.frame = 0; p.bank_active = false
+    for i in 0..p.voices.len() {
+        p.voices[i].active = false
+        p.voices[i].held = false
+        p.voices[i].level = 0.0
+        p.voices[i].handoff_rem = 0u64
+        p.voices[i].longitudinal.active = false
+    }
+    for i in 0..p.colpi.len() { p.colpi[i].active = false }
+    pfs_steal_tail_reset(mut p.steal_tail)
+    pfs_banco_reset(mut p.banco_st)
+    for k in 0..88u64 { p.key_down[k] = false; p.key_lift[k] = 0.0 }
+    for m in 0..128u64 {
+        let und = m >= PFS_UNDAMPED_FROM.to_u64()
+        p.damper_loss[m] = if und { 0.0 } else { 1.0 }
+        p.damp_factor[m] = if und { 1.0 } else { p.banco_ro.fatt_smorz }
+    }
+    p.sustain_target = 0.0; p.sustain_cur = 0.0
+    p.uc_target = 0.0
+    for i in 0..PFS_BLK { p.q_mono[i] = 0.0 }
+    p.hpf.reset(); p.lid_lp.reset()
+    pfs_stage_reset(mut p.stage); pfs_room_reset(mut p.room)
+}
+
+/// Constructs a new [[PianofisGrand]] prepared at 48 kHz (`SampleRate.studio()`).
+/// Call `Module.prepare(StreamSpec)` to retarget to 22.05, 44.1, 48, 88.2, or 96 kHz.
+pub fn PianofisGrand.new(spec: PianofisGrandSpec) -> PianofisGrand {
+    let s = pfs_clean_spec(spec)
+    let rate = SampleRate.studio()
+    let (bro, bst) = pfs_banco_empty(rate.hz(), s.damper_db.to_f64())
+    let inst = PianofisGrand {
+        spec: s, rate, sr: rate.hz(), pitch_ratio: 1.0, bank_active: false,
+        templates: Vec.with_capacity<PfsKeyTemplate>(88),
+        banco_ro: move bro, banco_st: move bst,
+        voices: Vec.with_capacity<PfsVoice>(PFS_MAX_VOICES),
+        colpi: Vec.with_capacity<PfsColpo>(PFS_MAX_COLPI),
+        steal_tail: PfsStealTail {},
+        sim_q: Vec.filled(PFS_NSIM_MAX, 0.0f64),
+        sim_w: Vec.filled(PFS_NSIM_MAX, 0.0f64),
+        sim_cre: Vec.filled(PFS_KP_MAX, 0.0f64),
+        sim_cim: Vec.filled(PFS_KP_MAX, 0.0f64),
+        scratch: pfs_modal_scratch_new(),
+        q_mono: [0.0f32; 64],
+        hpf: RateBiquad.identity(), lid_lp: RateBiquad.identity(), use_lid_lp: false,
+        stage: pfs_stage_empty(), room: pfs_room_empty(),
+        key_down: [false; 88], key_lift: [0.0f32; 88],
+        damper_loss: [1.0f64; 128], damp_factor: [1.0f64; 128],
+        sustain_target: 0.0, sustain_cur: 0.0, uc_target: 0.0,
+        pedal_step: 0.001, key_step: 0.001,
+        gain_lin: 1.0, strikes: 0, frame: 0,
+    }
+    pfs_rebuild_all(mut inst, rate, s)
+    inst
+}
+
+/// Returns the active [[PianofisGrandSpec]].
+pub fn PianofisGrand.spec(p: PianofisGrand) -> PianofisGrandSpec { p.spec }
+
+/// Updates live parameters with zero heap allocations. Structural fields (`tuning_hz`,
+/// `equal_temp`, and enabling an unbuilt sympathetic bank) require [[PianofisGrand.set_spec]].
+@budget(max_heap_allocs: 0)
+pub fn PianofisGrand.set_spec_rt(mut p: PianofisGrand, spec: PianofisGrandSpec) {
+    let s = pfs_clean_spec(spec)
+    p.spec.sympathetic = s.sympathetic
+    p.spec.thump = s.thump
+    p.spec.damper_db = s.damper_db
+    p.spec.hammer_hardness = s.hammer_hardness
+    p.spec.lid = s.lid
+    p.spec.stereo_width = s.stereo_width
+    p.spec.room_mix = s.room_mix
+    p.spec.gain_db = s.gain_db
+    p.spec.enable_sympathetic = s.enable_sympathetic
+    p.spec.enable_thump = s.enable_thump
+    p.spec.dry = s.dry
+    let cur = p.spec
+    pfs_update_tone_fields(mut p, cur)
+    pfs_stage_set_amount(mut p.stage, cur.stereo_width)
+    p.room.amount = if cur.dry { 0.0 } else { cur.room_mix }
+}
+
+/// Updates the full [[PianofisGrandSpec]] (rebuilds templates only if tuning/temp/bank changed,
+/// and resets any live `set_knobs` pitch-ratio shift).
+pub fn PianofisGrand.set_spec(mut p: PianofisGrand, spec: PianofisGrandSpec) {
+    let s = pfs_clean_spec(spec)
+    let need_rebuild = (s.tuning_hz - p.spec.tuning_hz).abs() > 1.0e-3
+        || s.equal_temp != p.spec.equal_temp
+        || (s.enable_sympathetic && p.banco_ro.np == 0u64)
+    if need_rebuild {
+        let rate = p.rate
+        pfs_rebuild_all(mut p, rate, s)
+    } else {
+        p.pitch_ratio = 1.0
+        p.set_spec_rt(s)
+    }
+}
+
+/// Resets voice, sympathetic bank, and filter state deterministically (zero allocations).
+@budget(max_heap_allocs: 0)
+pub fn PianofisGrand.reset_seed(mut p: PianofisGrand, _seed: u64) {
+    pfs_reset_state(mut p)
+}
+
+/// Triggers a key strike (`midi` in `21..=108`, `vel` in `(0, 1]`) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PianofisGrand.note_on(mut p: PianofisGrand, midi: u8, vel: f32) {
+    if midi < 21u8 || midi > 108u8 { return }
+    if p.templates.len() < 88u64 { return }
+    let v_f = pfs_fin(vel, 0.01, 1.0, 0.5).to_f64()
+    let mi = midi.to_u64()
+    let ki = mi - 21u64
+    p.key_down[ki] = true
+    p.strikes += 1u64
+
+    // Select a free voice slot, or steal the quietest / oldest active voice with a fade-out tail.
+    let slot: u64 = 0u64
+    let stealing = false
+    for i in 0..p.voices.len() {
+        if !p.voices[i].active { slot = i; break }
+    } else {
+        stealing = true
+        let best_score: f32 = 1.0e30
+        let best_order: u64 = std.u64.MAX
+        let age_scale = 48000.0 / p.sr
+        for i in 0..p.voices.len() {
+            let raw_age = if p.frame > p.voices[i].s0 { (p.frame - p.voices[i].s0).to_u64() } else { 0u64 }
+            let age_48 = (raw_age.to_f64() * age_scale).to_u64()
+            let sc = pg_steal_score(p.voices[i].level, p.voices[i].held, age_48)
+            let ord = p.voices[i].order
+            if sc < best_score || (sc == best_score && ord < best_order) {
+                best_score = sc
+                best_order = ord
+                slot = i
+            }
+        }
+    }
+    if stealing {
+        let old_ki = p.voices[slot].midi - 21u64
+        let delay = (PFS_BLK - (p.frame.to_u64() & 63u64)) & 63u64
+        pfs_steal_tail_capture(
+            p.voices[slot], p.templates[old_ki], p.sr, p.pitch_ratio, delay, mut p.steal_tail,
+        )
+    }
+
+    let uc = clamp_f64(p.uc_target.to_f64(), 0.0, 1.0)
+    let hs = pfs_simula_martello(
+        p.templates[ki], p.sr, v_f, 1.0, uc, p.spec.hammer_hardness.to_f64(),
+        mut p.sim_q, mut p.sim_w, mut p.voices[slot].pre, mut p.sim_cre, mut p.sim_cim,
+    )
+
+    if p.spec.enable_thump && p.spec.thump > 1.0e-5 && !p.colpi.is_empty() {
+        let cs: u64 = 0u64
+        for i in 0..p.colpi.len() {
+            if !p.colpi[i].active { cs = i; break }
+        } else {
+            let oldest: i64 = 0
+            for i in 0..p.colpi.len() {
+                if p.colpi[i].pos > oldest { oldest = p.colpi[i].pos; cs = i }
+            }
+        }
+        pfs_colpo_trigger(mut p.colpi[cs], p.templates[ki], p.frame, p.sr, hs.impulse, hs.t_contact, 1.0, p.spec.thump)
+    }
+
+    pfs_voice_trigger(
+        mut p.voices[slot], p.templates[ki], mi, p.strikes, p.frame, p.sr,
+        uc, p.spec.damper_db.to_f64(), hs, p.sim_cre, p.sim_cim,
+    )
+}
+
+/// Releases a held key (`midi` in `21..=108`) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn PianofisGrand.note_off(mut p: PianofisGrand, midi: u8, _rel_vel: f32) {
+    if midi < 21u8 || midi > 108u8 { return }
+    let mi = midi.to_u64()
+    p.key_down[mi - 21u64] = false
+    for i in 0..p.voices.len() {
+        if p.voices[i].active && p.voices[i].midi == mi && p.voices[i].held {
+            p.voices[i].held = false
+        }
+    }
+}
+
+/// Sets continuous sustain pedal target depth in `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn PianofisGrand.set_sustain(mut p: PianofisGrand, value: f32) {
+    p.sustain_target = clamp_f32(value, 0.0, 1.0)
+}
+
+/// Sets continuous Una Corda (soft pedal) target depth in `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn PianofisGrand.set_una_corda(mut p: PianofisGrand, value: f32) {
+    p.uc_target = clamp_f32(value, 0.0, 1.0)
+}
+
+/// Renders sub-block `ctx.lo..ctx.hi` into planar `out` with zero heap allocations and exact
+/// sub-block bit-identity (`7/19/13/25` vs `64`).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn PianofisGrand.render_ctx(mut p: PianofisGrand, ctx: ProcessContext, mut out: StereoBlock) {
+    let lo = ctx.lo
+    let hi = if ctx.hi > QUANTUM { QUANTUM } else { ctx.hi }
+    if lo >= hi { return }
+    if p.templates.len() < 88u64 {
+        out.clear_range(lo, hi)
+        return
+    }
+
+    // Quantum-start modal & sympathetic bank evaluation (gated on `ctx.lo == 0`).
+    if lo == 0u64 {
+        for i in 0..PFS_BLK { p.q_mono[i] = 0.0 }
+        let dt_blk = PFS_BLK.to_f64() / p.sr
+        let all_up = p.sustain_cur >= 0.995f32
+        for k in 0..88u64 {
+            let m = k + 21u64
+            let d = if p.key_down[k] { 1.0 } else { std.num.max(p.sustain_cur, p.key_lift[k]).to_f64() }
+            let loss = pfs_damper_loss(m, d)
+            p.damper_loss[m] = loss
+            p.damp_factor[m] = if loss <= 0.0 { 1.0 }
+                else if loss >= 0.999 { p.banco_ro.fatt_smorz }
+                else { fast_exp((-p.banco_ro.smorz_rate * loss * dt_blk).to_f32()).to_f64() }
+        }
+
+        let pratio = p.pitch_ratio
+        let bank_on = p.spec.enable_sympathetic && p.spec.sympathetic > 1.0e-5
+            && p.banco_ro.np > 0u64 && std.f64.abs(pratio - 1.0) <= 1.0e-6
+        if !bank_on && p.bank_active {
+            pfs_banco_reset(mut p.banco_st)
+        }
+        p.bank_active = bank_on
+
+        let simp_g = p.spec.sympathetic.to_f64()
+        let s_block = p.frame
+        for vi in 0..p.voices.len() {
+            if !p.voices[vi].active { continue }
+            let rem_pre = if p.voices[vi].pre_pos < p.voices[vi].pre_len {
+                p.voices[vi].pre_len - p.voices[vi].pre_pos
+            } else { 0u64 }
+            if rem_pre >= PFS_BLK { continue }
+            let ki = p.voices[vi].midi - 21u64
+            let step_ctx = PfsStepContext {
+                off: rem_pre, sr: p.sr, pitch_ratio: pratio,
+                simp_gain: simp_g, use_bank: bank_on, all_up,
+            }
+            pfs_step_voice_modal(
+                mut p.voices[vi], p.templates[ki], step_ctx, p.damper_loss,
+                p.banco_ro, mut p.banco_st, mut p.scratch, mut p.q_mono,
+            )
+        }
+        if bank_on {
+            pfs_banco_step_64(p.banco_ro, mut p.banco_st, p.damper_loss, p.damp_factor, s_block, p.sr, mut p.q_mono)
+        }
+    }
+
+    // Strict sample-by-sample path for contact transient, soundboard impact, longitudinal modes,
+    // steal fade-out tail, subsonic HPF, lid LP, stereo stage, optional concert room, and soft guard.
+    let inv_sr = 1.0 / p.sr
+    let dry = p.spec.dry
+    let use_lid = p.use_lid_lp
+    let g_lin = p.gain_lin
+
+    for i in lo..hi {
+        // Slew continuous sustain pedal and key dampers per sample.
+        let ds = p.sustain_target - p.sustain_cur
+        if ds > p.pedal_step { p.sustain_cur += p.pedal_step }
+        else if ds < -p.pedal_step { p.sustain_cur -= p.pedal_step }
+        else { p.sustain_cur = p.sustain_target }
+
+        for k in 0..88u64 {
+            let tgt: f32 = if p.key_down[k] { 1.0 } else { 0.0 }
+            let dk = tgt - p.key_lift[k]
+            if dk > p.key_step { p.key_lift[k] += p.key_step }
+            else if dk < -p.key_step { p.key_lift[k] -= p.key_step }
+            else { p.key_lift[k] = tgt }
+        }
+
+        let s_now = p.frame
+        let mono = p.q_mono[i]
+        if p.steal_tail.left > 0u64 {
+            let sp = p.steal_tail.pos
+            mono += p.steal_tail.buf[sp]
+            p.steal_tail.buf[sp] = 0.0
+            p.steal_tail.pos = (sp + 1u64) & PFS_STEAL_MASK
+            p.steal_tail.left -= 1u64
+        }
+
+        for vi in 0..p.voices.len() {
+            if !p.voices[vi].active { continue }
+            if p.voices[vi].pre_pos < p.voices[vi].pre_len {
+                let mi = p.voices[vi].midi
+                if !p.voices[vi].undamped {
+                    let ki = mi - 21u64
+                    let d = if p.key_down[ki] { 1.0 } else { std.num.max(p.sustain_cur, p.key_lift[ki]).to_f64() }
+                    let loss = pfs_damper_loss(mi, d)
+                    if loss > 0.0 {
+                        p.voices[vi].damped_equiv += loss
+                        p.voices[vi].smo = fast_exp((-p.voices[vi].sd * p.voices[vi].damped_equiv * inv_sr).to_f32()).to_f64()
+                    }
+                }
+                let ppos = p.voices[vi].pre_pos
+                mono += p.voices[vi].pre[ppos] * (p.voices[vi].smo * p.voices[vi].sout).to_f32()
+                p.voices[vi].pre_pos = ppos + 1u64
+            }
+            if p.voices[vi].longitudinal.active {
+                mono += pfs_long_step(mut p.voices[vi].longitudinal, s_now, p.voices[vi].smo)
+            }
+        }
+
+        for ci in 0..p.colpi.len() {
+            if p.colpi[ci].active {
+                mono += pfs_colpo_step(mut p.colpi[ci], s_now)
+            }
+        }
+
+        let shaped = p.hpf.step(mono * g_lin)
+        let tone = if use_lid { p.lid_lp.step(shaped) } else { shaped }
+        let (sl, sr_) = pfs_stage_step(mut p.stage, tone)
+        let (rl, rr) = if dry { (sl, sr_) } else { pfs_room_step(mut p.room, sl, sr_) }
+        out.l[i] = pfs_soft_guard(rl)
+        out.r[i] = pfs_soft_guard(rr)
+        p.frame = s_now + 1
+    }
+
+    // End-of-quantum housekeeping (gated on `ctx.hi == QUANTUM`).
+    if hi == QUANTUM {
+        for ci in 0..p.colpi.len() {
+            if p.colpi[ci].active && p.colpi[ci].pos >= p.colpi[ci].max_fine {
+                p.colpi[ci].active = false
+            }
+        }
+        for vi in 0..p.voices.len() {
+            if !p.voices[vi].active { continue }
+            if p.voices[vi].handoff_rem > 0u64 {
+                if !p.voices[vi].undamped && p.voices[vi].handoff_loss > 0.0 {
+                    p.voices[vi].damped_equiv += p.voices[vi].handoff_loss * p.voices[vi].handoff_rem.to_f64()
+                    p.voices[vi].smo = fast_exp((-p.voices[vi].sd * p.voices[vi].damped_equiv * inv_sr).to_f32()).to_f64()
+                }
+                p.voices[vi].handoff_rem = 0u64
+                p.voices[vi].handoff_loss = 0.0
+            }
+            if p.voices[vi].longitudinal.active {
+                pfs_long_prune(mut p.voices[vi].longitudinal, p.voices[vi].smo)
+            }
+            if p.voices[vi].pre_pos >= p.voices[vi].pre_len && p.voices[vi].na == 0u64 && !p.voices[vi].longitudinal.active {
+                p.voices[vi].active = false
+            }
+        }
+        p.hpf.flush()
+        p.lid_lp.flush()
+    }
+}
+
+priv fn pfs_push_param_descs(s: PianofisGrandSpec, mut rows: Vec<ParamDesc>) {
+    rows.push(ParamDesc { key: "sympathetic", label: "Sympathetic", lo: 0.0, hi: 2.0, nominal: s.sympathetic, role: .Physics })
+    rows.push(ParamDesc { key: "thump", label: "Soundboard Thump", lo: 0.0, hi: 2.0, nominal: s.thump, role: .Physics })
+    rows.push(ParamDesc { key: "damper_db", label: "Damper Speed", lo: 15.0, hi: 140.0, nominal: s.damper_db, role: .Physics })
+    rows.push(ParamDesc { key: "hammer_hardness", label: "Hammer Hardness", lo: 0.0, hi: 1.0, nominal: s.hammer_hardness, role: .Macro })
+    rows.push(ParamDesc { key: "lid", label: "Lid", lo: 0.0, hi: 1.0, nominal: s.lid, role: .Macro })
+    rows.push(ParamDesc { key: "stereo_width", label: "Stereo Width", lo: 0.0, hi: 1.5, nominal: s.stereo_width, role: .Mix })
+    rows.push(ParamDesc { key: "room_mix", label: "Room Mix", lo: 0.0, hi: 1.0, nominal: s.room_mix, role: .Mix })
+    rows.push(ParamDesc { key: "gain_db", label: "Gain", lo: -24.0, hi: 12.0, nominal: s.gain_db, unit: .Db, role: .Mix })
+}
+
+/// Returns automatable [[ParamDesc]] metadata for [[PianofisGrand]].
+pub fn pianofis_grand_param_descs(s: PianofisGrandSpec) -> Vec<ParamDesc> {
+    let rows: Vec<ParamDesc> = Vec.with_capacity<ParamDesc>(8)
+    pfs_push_param_descs(s, mut rows)
+    rows
+}
+
+impl Module for PianofisGrand {
+    fn prepare(mut p: Self, spec: StreamSpec) {
+        let bank_missing = p.spec.enable_sympathetic && p.banco_ro.np == 0u64
+        if spec.rate == p.rate && p.templates.len() == 88u64 && !bank_missing {
+            p.pitch_ratio = 1.0
+            pfs_reset_state(mut p)
+        } else {
+            let cur = p.spec
+            pfs_rebuild_all(mut p, spec.rate, cur)
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn reset(mut p: Self, _seed: u64) {
+        pfs_reset_state(mut p)
+    }
+
+    fn describe(p: Self, mut rows: Vec<ParamDesc>) {
+        pfs_push_param_descs(p.spec, mut rows)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn configure(mut p: Self, vals: [f32]) {
+        let s = p.spec
+        if vals.len() > 0 { s.sympathetic = vals[0] }
+        if vals.len() > 1 { s.thump = vals[1] }
+        if vals.len() > 2 { s.damper_db = vals[2] }
+        if vals.len() > 3 { s.hammer_hardness = vals[3] }
+        if vals.len() > 4 { s.lid = vals[4] }
+        if vals.len() > 5 { s.stereo_width = vals[5] }
+        if vals.len() > 6 { s.room_mix = vals[6] }
+        if vals.len() > 7 { s.gain_db = vals[7] }
+        p.set_spec_rt(s)
+    }
+}
+
+/// `KeyedInstrument` adapter at 48 kHz. Maps `hammer_hardness`, `lid`, `sympathetic`, `body`,
+/// `stereo_width`, `room_mix`, and live `tuning_hz` (live tuning shifts pause the sympathetic
+/// bank and leave contact/longitudinal tables at the prepared `tuning_hz`; `felt`, `mech_noise`,
+/// `unison_detune`, `inharmonicity`, `string_length`, `age_wear`, `drive`, and tremolo knobs are
+/// currently unmapped).
+impl KeyedInstrument for PianofisGrand {
+    fn create() -> Self {
+        PianofisGrand.new(PianofisGrandSpec { room_mix: 0.0, dry: false, stereo_width: 0.65 })
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn reset(mut inst: Self, _seed: u64) {
+        pfs_reset_state(mut inst)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn set_knobs(mut inst: Self, knobs: PhysKnobs) {
+        let k = knobs.clamped()
+        inst.pitch_ratio = k.tuning_hz.to_f64() / inst.spec.tuning_hz.to_f64()
+        let s = inst.spec
+        s.hammer_hardness = k.hammer_hardness
+        s.lid = k.lid
+        s.sympathetic = clamp_f32(k.sympathetic * 2.0, 0.0, 2.0)
+        s.thump = clamp_f32(k.body * 2.0, 0.0, 2.0)
+        s.stereo_width = clamp_f32(k.stereo_width * 0.65, 0.0, 1.5)
+        s.room_mix = clamp_f32(k.room_mix, 0.0, 1.0)
+        if s.room_mix > 1.0e-4 { s.dry = false }
+        inst.set_spec_rt(s)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn note_on(mut inst: Self, midi: u8, vel: f32) {
+        PianofisGrand.note_on(mut inst, midi, vel)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn note_off(mut inst: Self, midi: u8, rel_vel: f32) {
+        PianofisGrand.note_off(mut inst, midi, rel_vel)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn set_sustain(mut inst: Self, value: f32) {
+        PianofisGrand.set_sustain(mut inst, value)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn set_una_corda(mut inst: Self, value: f32) {
+        PianofisGrand.set_una_corda(mut inst, value)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn render_block(mut inst: Self, frames: u64, mut out: [f32; 128]) {
+        let n = std.num.min(frames, QUANTUM)
+        let blk = StereoBlock {}
+        let done: u64 = 0u64
+        while done < n {
+            let lo = inst.frame.to_u64() & 63u64
+            let step = std.num.min(n - done, QUANTUM - lo)
+            let base = inst.frame.to_u64() - lo
+            let ctx = ProcessContext { frame: base, lo, hi: lo + step, bpm: 120.0 }
+            inst.render_ctx(ctx, mut blk)
+            for i in 0..step {
+                out[(done + i) * 2u64] = blk.l[lo + i]
+                out[(done + i) * 2u64 + 1u64] = blk.r[lo + i]
+            }
+            done += step
+        }
+    }
+
+    fn param_count(_inst: Self) -> u64 { 8u64 }
+
+    fn param_spec(_inst: Self, idx: u64) -> ParamSpec {
+        let d = PianofisGrandSpec {}
+        match idx {
+            0 => ParamSpec.new("sympathetic", d.sympathetic, 0.0, 2.0)
+            1 => ParamSpec.new("thump", d.thump, 0.0, 2.0)
+            2 => ParamSpec.new("damper_db", d.damper_db, 15.0, 140.0)
+            3 => ParamSpec.new("hammer_hardness", d.hammer_hardness, 0.0, 1.0)
+            4 => ParamSpec.new("lid", d.lid, 0.0, 1.0)
+            5 => ParamSpec.new("stereo_width", d.stereo_width, 0.0, 1.5)
+            6 => ParamSpec.new("room_mix", d.room_mix, 0.0, 1.0)
+            _ => ParamSpec.new("gain_db", d.gain_db, -24.0, 12.0)
+        }
+    }
+
+    fn get_params(inst: Self, mut out: Vec<f32>) {
+        out.clear()
+        out.push(inst.spec.sympathetic)
+        out.push(inst.spec.thump)
+        out.push(inst.spec.damper_db)
+        out.push(inst.spec.hammer_hardness)
+        out.push(inst.spec.lid)
+        out.push(inst.spec.stereo_width)
+        out.push(inst.spec.room_mix)
+        out.push(inst.spec.gain_db)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn set_params(mut inst: Self, vals: [f32]) {
+        Module.configure(mut inst, vals)
+    }
+}
