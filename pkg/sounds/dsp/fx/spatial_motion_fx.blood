@@ -1,0 +1,607 @@
+/// Two real-time, zero-latency, zero-allocation dynamic stereo-field and
+/// motion processors: [[DynamicWidth]] (level- and external-sidechain-driven
+/// stereo width and center-pocket rider with phase-coherent LR4 bass lock) and
+/// [[TransientPanner]] (onset/hit-triggered equal-power stereo panner with
+/// alternating, deterministic-random, 4-step sweep, and velocity-spread modes).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// DynamicWidth: level & sidechain-driven stereo width / pocket rider (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const DYW_IN_CLAMP: f32 = 32.0
+priv const DYW_LN10_20: f32 = 0.11512925
+priv const DYW_LOG2_TO_DB: f32 = 6.02059991
+priv const DYW_EPS: f32 = 1.0e-18
+
+/// Width-riding mode for [[DynamicWidth]].
+@derive(Copy, Eq, Show)
+pub enum WidthRideMode {
+    /// Moves from `rest_width` toward `active_width` as input rises above `threshold_db`.
+    BloomLoud
+    /// Uses `active_width` when quiet and pulls inward to `rest_width` when loud.
+    FocusLoud
+    /// Reads the external sidechain key to widen and tuck Mid around a lead element.
+    PartForKey
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dyw_mode_to_f32(m: WidthRideMode) -> f32 {
+    match m { .BloomLoud => 0.0, .FocusLoud => 1.0, .PartForKey => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn dyw_mode_from_f32(v: f32) -> WidthRideMode {
+    if v < 0.5 { .BloomLoud } else if v < 1.5 { .FocusLoud } else { .PartForKey }
+}
+
+/// Configuration for [[DynamicWidth]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DynamicWidthSpec {
+    /// Resting stereo width multiplier (`0..=2`; `0` = mono, `1` = unity).
+    pub rest_width: f32 = 0.85
+    /// Active stereo width multiplier (`0..=2`).
+    pub active_width: f32 = 1.55
+    /// Optional Mid attenuation applied when active in dB (`-12..=0`).
+    pub mid_tuck_db: f32 = 0.0
+    /// Detector threshold in dBFS (`-54..=-2`).
+    pub threshold_db: f32 = -24.0
+    /// Transition span above `threshold_db` in dB (`2..=36`).
+    pub range_db: f32 = 14.0
+    /// Optional LR4 low-band lock crossover in Hz (`0` = off, `20..=400`).
+    pub low_lock_hz: f32 = 140.0
+    /// Width-rider attack time in ms (`1..=500`).
+    pub attack_ms: f32 = 25.0
+    /// Width-rider release time in ms (`20..=2000`).
+    pub release_ms: f32 = 260.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Width-riding mode.
+    pub mode: WidthRideMode = .BloomLoud
+    /// When true and `low_lock_hz >= 20`, sums the locked low band to mono.
+    pub mono_bass: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Keeps quiet verses focused and smoothly opens loud choruses wide.
+pub fn DynamicWidthSpec.verse_to_chorus_bloom() -> DynamicWidthSpec {
+    DynamicWidthSpec {
+        rest_width: 0.78, active_width: 1.55, mid_tuck_db: 0.0,
+        threshold_db: -24.0, range_db: 14.0, low_lock_hz: 130.0,
+        attack_ms: 45.0, release_ms: 380.0, output_db: 0.0, mix: 1.0,
+        mode: .BloomLoud, mono_bass: true,
+    }
+}
+
+/// Parts a stereo pad or guitar bus wide and tucks its center for a lead key.
+pub fn DynamicWidthSpec.vocal_pocket_part() -> DynamicWidthSpec {
+    DynamicWidthSpec {
+        rest_width: 1.0, active_width: 1.60, mid_tuck_db: -3.5,
+        threshold_db: -28.0, range_db: 12.0, low_lock_hz: 150.0,
+        attack_ms: 12.0, release_ms: 220.0, output_db: 0.0, mix: 1.0,
+        mode: .PartForKey, mono_bass: false,
+    }
+}
+
+/// Centers loud peaks while letting quiet decays and reverb tails bloom wide.
+pub fn DynamicWidthSpec.tight_hits_wide_tail() -> DynamicWidthSpec {
+    DynamicWidthSpec {
+        rest_width: 0.65, active_width: 1.50, mid_tuck_db: 0.0,
+        threshold_db: -22.0, range_db: 12.0, low_lock_hz: 120.0,
+        attack_ms: 6.0, release_ms: 240.0, output_db: 0.0, mix: 1.0,
+        mode: .FocusLoud, mono_bass: true,
+    }
+}
+
+/// Gentle, mono-safe stereo-bus breathing for mastering and mix buses.
+pub fn DynamicWidthSpec.subtle_master_breath() -> DynamicWidthSpec {
+    DynamicWidthSpec {
+        rest_width: 0.92, active_width: 1.18, mid_tuck_db: 0.0,
+        threshold_db: -20.0, range_db: 16.0, low_lock_hz: 110.0,
+        attack_ms: 90.0, release_ms: 600.0, output_db: 0.0, mix: 1.0,
+        mode: .BloomLoud, mono_bass: true,
+    }
+}
+
+/// Zero-latency dynamic stereo width and center-pocket rider (`Module` + `Effect`).
+pub struct DynamicWidth {
+    priv spec: DynamicWidthSpec
+    priv rate: SampleRate
+    priv xo_l: MbcLr4, priv xo_r: MbcLr4
+    priv env: f32, priv env_a: f32, priv env_r: f32
+    priv w_cur: f32, priv att_a: f32, priv rel_a: f32
+    priv rest_w: f32, priv act_w: f32, priv tuck_db: f32
+    priv thr_db: f32, priv inv_range: f32, priv out_lin: f32
+    priv use_xo: bool
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dyw_recalc(mut e: DynamicWidth) {
+    let s = e.spec
+    let lo_hz = peq_san_f32(s.low_lock_hz, 140.0, 0.0, 400.0)
+    if lo_hz >= 20.0 {
+        e.use_xo = true
+        mbc_lr4_set(mut e.xo_l, e.rate, lo_hz)
+        mbc_lr4_set(mut e.xo_r, e.rate, lo_hz)
+    } else {
+        e.use_xo = false
+    }
+    e.env_a = e.rate.smooth_alpha(4.0, 1)
+    e.env_r = e.rate.smooth_alpha(60.0, 1)
+    e.att_a = e.rate.smooth_alpha(peq_san_f32(s.attack_ms, 25.0, 1.0, 500.0), 1)
+    e.rel_a = e.rate.smooth_alpha(peq_san_f32(s.release_ms, 260.0, 20.0, 2000.0), 1)
+    e.rest_w = peq_san_f32(s.rest_width, 0.85, 0.0, 2.0)
+    e.act_w = peq_san_f32(s.active_width, 1.55, 0.0, 2.0)
+    e.tuck_db = peq_san_f32(s.mid_tuck_db, 0.0, -12.0, 0.0)
+    e.thr_db = peq_san_f32(s.threshold_db, -24.0, -54.0, -2.0)
+    e.inv_range = 1.0 / peq_san_f32(s.range_db, 14.0, 2.0, 36.0)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[DynamicWidth]]; call `prepare` before `process`.
+pub fn DynamicWidth.new(spec: DynamicWidthSpec) -> DynamicWidth {
+    let e = DynamicWidth {
+        spec, rate: SampleRate.studio(),
+        xo_l: mbc_lr4_new(), xo_r: mbc_lr4_new(),
+        env: 0.0, env_a: 0.005, env_r: 0.0003,
+        w_cur: 0.0, att_a: 0.001, rel_a: 0.0001,
+        rest_w: 0.85, act_w: 1.55, tuck_db: 0.0,
+        thr_db: -24.0, inv_range: 0.0714, out_lin: 1.0, use_xo: true,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    dyw_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[DynamicWidth]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn DynamicWidth.set_spec(mut e: DynamicWidth, spec: DynamicWidthSpec) {
+    e.spec = spec; dyw_recalc(mut e)
+}
+
+/// Returns the current [[DynamicWidthSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn DynamicWidth.spec(e: DynamicWidth) -> DynamicWidthSpec { e.spec }
+
+impl Module for DynamicWidth {
+    fn prepare(mut e: DynamicWidth, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; dyw_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: DynamicWidth, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_l); mbc_lr4_reset(mut e.xo_r)
+        e.env = 0.0; e.w_cur = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: DynamicWidth, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "rest_width", label: "Rest Width", lo: 0.0, hi: 2.0, nominal: s.rest_width, role: .Mix })
+        rows.push(ParamDesc { key: "active_width", label: "Active Width", lo: 0.0, hi: 2.0, nominal: s.active_width, role: .Mix })
+        rows.push(ParamDesc { key: "mid_tuck_db", label: "Mid Tuck", lo: -12.0, hi: 0.0, nominal: s.mid_tuck_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -54.0, hi: -2.0, nominal: s.threshold_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "range_db", label: "Range", lo: 2.0, hi: 36.0, nominal: s.range_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "low_lock_hz", label: "Low Lock", lo: 0.0, hi: 400.0, nominal: s.low_lock_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 1.0, hi: 500.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 20.0, hi: 2000.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 2.0, nominal: dyw_mode_to_f32(s.mode), scale: .Choice, choices: "BloomLoud|FocusLoud|PartForKey", role: .Mix })
+        rows.push(ParamDesc { key: "mono_bass", label: "Mono Bass", lo: 0.0, hi: 1.0, nominal: if s.mono_bass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: DynamicWidth, v: [f32]) {
+        if v.len() < 13 { return }
+        let s = e.spec
+        s.rest_width = v[0]; s.active_width = v[1]; s.mid_tuck_db = v[2]
+        s.threshold_db = v[3]; s.range_db = v[4]; s.low_lock_hz = v[5]
+        s.attack_ms = v[6]; s.release_ms = v[7]; s.output_db = v[8]; s.mix = v[9]
+        s.mode = dyw_mode_from_f32(v[10]); s.mono_bass = v[11] >= 0.5; s.bypass = v[12] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for DynamicWidth {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: DynamicWidth, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            if e.use_xo { mbc_lr4_flush(mut e.xo_l); mbc_lr4_flush(mut e.xo_r) }
+            if e.env < DYW_EPS { e.env = 0.0 }
+            if e.w_cur < DYW_EPS { e.w_cur = 0.0 }
+        }
+        let mode = e.spec.mode; let use_xo = e.use_xo; let mb = e.spec.mono_bass
+        let ea = e.env_a; let er = e.env_r; let aa = e.att_a; let ra = e.rel_a
+        let rw = e.rest_w; let aw = e.act_w; let tuck = e.tuck_db
+        let thr = e.thr_db; let irng = e.inv_range; let out_g = e.out_lin
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -DYW_IN_CLAMP, DYW_IN_CLAMP)
+            let ir = clamp_f32(xr, -DYW_IN_CLAMP, DYW_IN_CLAMP)
+            let det = if mode is .PartForKey {
+                let kl = if std.f32.is_finite(key.l[i]) { clamp_f32(key.l[i], -DYW_IN_CLAMP, DYW_IN_CLAMP) } else { 0.0 }
+                let kr = if std.f32.is_finite(key.r[i]) { clamp_f32(key.r[i], -DYW_IN_CLAMP, DYW_IN_CLAMP) } else { 0.0 }
+                0.5 * (kl.abs() + kr.abs())
+            } else {
+                0.5 * (il.abs() + ir.abs())
+            }
+            let ec = if det > e.env { ea } else { er }
+            e.env = e.env + ec * (det - e.env)
+            let db = DYW_LOG2_TO_DB * fast_log2(e.env)
+            let tgt = clamp_f32((db - thr) * irng, 0.0, 1.0)
+            let wc = if tgt > e.w_cur { aa } else { ra }
+            e.w_cur = e.w_cur + wc * (tgt - e.w_cur)
+
+            let blend = if mode is .FocusLoud { 1.0 - e.w_cur } else { e.w_cur }
+            let width = rw + (aw - rw) * blend
+            let mid_g = if tuck < -0.001 { fast_exp(tuck * e.w_cur * DYW_LN10_20) } else { 1.0 }
+
+            let (ll, lr, hl, hr): (f32, f32, f32, f32) = if use_xo {
+                let (l0, h0) = mbc_lr4_step(mut e.xo_l, il.to_f64())
+                let (l1, h1) = mbc_lr4_step(mut e.xo_r, ir.to_f64())
+                let a = l0.to_f32(); let b = l1.to_f32()
+                if mb {
+                    let lm = 0.5 * (a + b)
+                    (lm, lm, h0.to_f32(), h1.to_f32())
+                } else {
+                    (a, b, h0.to_f32(), h1.to_f32())
+                }
+            } else {
+                (0.0, 0.0, il, ir)
+            }
+            let mid = 0.5 * (hl + hr) * mid_g
+            let side = 0.5 * (hl - hr) * width
+            let wl = (ll + mid + side) * out_g
+            let wr = (lr + mid - side) * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: DynamicWidth) -> u32 { 0u32 }
+    fn tail_s(_e: DynamicWidth) -> f32 { 0.04 }
+}
+
+// ---------------------------------------------------------------------------
+// TransientPanner: onset/hit-triggered equal-power stereo panner (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const TPN_IN_CLAMP: f32 = 32.0
+priv const TPN_SQRT2: f32 = 1.41421356
+priv const TPN_EPS: f32 = 1.0e-18
+priv const TPN_SWEEP4: [f32; 4] = [-1.0, -0.33, 0.33, 1.0]
+
+/// Hit-placement pattern for [[TransientPanner]].
+@derive(Copy, Eq, Show)
+pub enum HitPanMode {
+    /// Alternates cleanly left and right on each detected hit.
+    Alternate
+    /// Deterministic seeded random stereo scatter avoiding near-repeats.
+    Random
+    /// Steps across four evenly spaced positions from left to right.
+    Sweep4
+    /// Alternates sides while scaling pan width by hit strength.
+    VelocitySpread
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tpn_mode_to_f32(m: HitPanMode) -> f32 {
+    match m { .Alternate => 0.0, .Random => 1.0, .Sweep4 => 2.0, .VelocitySpread => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tpn_mode_from_f32(v: f32) -> HitPanMode {
+    if v < 0.5 { .Alternate } else if v < 1.5 { .Random } else if v < 2.5 { .Sweep4 } else { .VelocitySpread }
+}
+
+/// Configuration for [[TransientPanner]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TransientPannerSpec {
+    /// Maximum pan excursion around `center_pan` in `0..=1`.
+    pub spread: f32 = 0.75
+    /// Resting/center pan position in `-0.8..=0.8`.
+    pub center_pan: f32 = 0.0
+    /// Onset trigger threshold in dBFS (`-54..=-4`).
+    pub threshold_db: f32 = -28.0
+    /// Fast-vs-slow onset ratio sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.6
+    /// Minimum debounce interval between triggers in ms (`15..=500`).
+    pub retrig_ms: f32 = 55.0
+    /// Click-free pan slew time in ms (`0.5..=80`).
+    pub glide_ms: f32 = 6.0
+    /// Optional drift-back time toward `center_pan` in ms (`0` = hold, `10..=2000`).
+    pub return_ms: f32 = 0.0
+    /// Optional LR4 crossover keeping bass un-panned in Hz (`0` = off, `20..=400`).
+    pub low_lock_hz: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Hit-placement pattern.
+    pub mode: HitPanMode = .Alternate
+    /// When true, triggers from the external sidechain key.
+    pub ext_key: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Crisp left/right alternation for hi-hats, shakers, and rimshots.
+pub fn TransientPannerSpec.ping_pong_hats() -> TransientPannerSpec {
+    TransientPannerSpec {
+        spread: 0.72, center_pan: 0.0, threshold_db: -30.0, sensitivity: 0.65,
+        retrig_ms: 45.0, glide_ms: 4.0, return_ms: 0.0, low_lock_hz: 160.0,
+        mix: 1.0, mode: .Alternate,
+    }
+}
+
+/// Deterministic stereo scatter for arpeggiated plucks and picked guitars.
+pub fn TransientPannerSpec.random_pluck_scatter() -> TransientPannerSpec {
+    TransientPannerSpec {
+        spread: 0.80, center_pan: 0.0, threshold_db: -28.0, sensitivity: 0.60,
+        retrig_ms: 65.0, glide_ms: 8.0, return_ms: 600.0, low_lock_hz: 140.0,
+        mix: 1.0, mode: .Random,
+    }
+}
+
+/// Keeps soft ghost notes centered while throwing accented hits wide.
+pub fn TransientPannerSpec.accent_wide_perc() -> TransientPannerSpec {
+    TransientPannerSpec {
+        spread: 0.90, center_pan: 0.0, threshold_db: -34.0, sensitivity: 0.70,
+        retrig_ms: 50.0, glide_ms: 5.0, return_ms: 320.0, low_lock_hz: 180.0,
+        mix: 1.0, mode: .VelocitySpread,
+    }
+}
+
+/// Walks vocal ad-libs and short phrases across four stereo positions.
+pub fn TransientPannerSpec.four_step_adlib() -> TransientPannerSpec {
+    TransientPannerSpec {
+        spread: 0.68, center_pan: 0.0, threshold_db: -26.0, sensitivity: 0.55,
+        retrig_ms: 140.0, glide_ms: 18.0, return_ms: 0.0, low_lock_hz: 0.0,
+        mix: 1.0, mode: .Sweep4,
+    }
+}
+
+/// Zero-latency onset-triggered equal-power stereo panner (`Module` + `Effect`).
+pub struct TransientPanner {
+    priv spec: TransientPannerSpec
+    priv rate: SampleRate
+    priv xo_l: MbcLr4, priv xo_r: MbcLr4
+    priv fast_env: f32, priv slow_env: f32
+    priv fast_a: f32, priv fast_r: f32, priv slow_a: f32, priv slow_r: f32
+    priv pan_tgt: f32, priv pan_cur: f32, priv last_dir: f32
+    priv glide_a: f32, priv ret_a: f32
+    priv spread: f32, priv center: f32, priv thr: f32, priv ratio_thr: f32
+    priv retrig_smp: u64, priv wait_smp: u64, priv peak_win: u64, priv hit_pk: f32, priv step_idx: u64
+    priv rng: u64, priv armed: bool, priv use_xo: bool
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tpn_recalc(mut e: TransientPanner) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 8000.0)
+    let lo_hz = peq_san_f32(s.low_lock_hz, 0.0, 0.0, 400.0)
+    if lo_hz >= 20.0 {
+        e.use_xo = true
+        mbc_lr4_set(mut e.xo_l, e.rate, lo_hz)
+        mbc_lr4_set(mut e.xo_r, e.rate, lo_hz)
+    } else {
+        e.use_xo = false
+    }
+    e.fast_a = e.rate.smooth_alpha(0.4, 1)
+    e.fast_r = e.rate.smooth_alpha(18.0, 1)
+    e.slow_a = e.rate.smooth_alpha(28.0, 1)
+    e.slow_r = e.rate.smooth_alpha(120.0, 1)
+    e.spread = peq_san_f32(s.spread, 0.75, 0.0, 1.0)
+    e.center = peq_san_f32(s.center_pan, 0.0, -0.8, 0.8)
+    e.thr = db_to_lin(peq_san_f32(s.threshold_db, -28.0, -54.0, -4.0))
+    let sens = peq_san_f32(s.sensitivity, 0.6, 0.0, 1.0)
+    e.ratio_thr = 2.4 - 1.15 * sens
+    let rt_ms = peq_san_f32(s.retrig_ms, 55.0, 15.0, 500.0)
+    e.retrig_smp = std.num.max(1u64, (rt_ms * 0.001 * sr).to_u64())
+    e.glide_a = e.rate.smooth_alpha(peq_san_f32(s.glide_ms, 6.0, 0.5, 80.0), 1)
+    let ret_ms = peq_san_f32(s.return_ms, 0.0, 0.0, 2000.0)
+    e.ret_a = if ret_ms >= 10.0 { e.rate.smooth_alpha(ret_ms, 1) } else { 0.0 }
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tpn_next_pan(mut e: TransientPanner, det: f32) -> f32 {
+    let u = match e.spec.mode {
+        .Alternate => {
+            let d = if e.last_dir >= 0.0 { -1.0 } else { 1.0 }
+            e.last_dir = d; d
+        }
+        .Random => {
+            let r = rng_bipolar(mut e.rng)
+            let r2 = if (r - e.last_dir).abs() < 0.35 { -r } else { r }
+            e.last_dir = r2; r2
+        }
+        .Sweep4 => {
+            let d = TPN_SWEEP4[e.step_idx & 3]
+            e.step_idx = (e.step_idx + 1) & 3
+            e.last_dir = d; d
+        }
+        .VelocitySpread => {
+            let sgn = if e.last_dir >= 0.0 { -1.0 } else { 1.0 }
+            e.last_dir = sgn
+            let vel = clamp_f32((det - e.thr) / std.f32.max(0.45 - e.thr, 0.05), 0.15, 1.0)
+            sgn * vel
+        }
+    }
+    clamp_f32(e.center + u * e.spread, -1.0, 1.0)
+}
+
+/// Creates a new [[TransientPanner]]; call `prepare` before `process`.
+pub fn TransientPanner.new(spec: TransientPannerSpec) -> TransientPanner {
+    let e = TransientPanner {
+        spec, rate: SampleRate.studio(),
+        xo_l: mbc_lr4_new(), xo_r: mbc_lr4_new(),
+        fast_env: 0.0, slow_env: 0.0,
+        fast_a: 0.05, fast_r: 0.001, slow_a: 0.0007, slow_r: 0.0002,
+        pan_tgt: 0.0, pan_cur: 0.0, last_dir: 1.0,
+        glide_a: 0.003, ret_a: 0.0,
+        spread: 0.75, center: 0.0, thr: 0.04, ratio_thr: 1.7,
+        retrig_smp: 2640, wait_smp: 0, peak_win: 0, hit_pk: 0.0, step_idx: 0,
+        rng: 0x9E3779B97F4A7C15u64, armed: true, use_xo: false,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    tpn_recalc(mut e); e.pan_tgt = e.center; e.pan_cur = e.center; e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[TransientPanner]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn TransientPanner.set_spec(mut e: TransientPanner, spec: TransientPannerSpec) {
+    e.spec = spec; tpn_recalc(mut e)
+}
+
+/// Returns the current [[TransientPannerSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TransientPanner.spec(e: TransientPanner) -> TransientPannerSpec { e.spec }
+
+impl Module for TransientPanner {
+    fn prepare(mut e: TransientPanner, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; tpn_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: TransientPanner, seed: u64) {
+        mbc_lr4_reset(mut e.xo_l); mbc_lr4_reset(mut e.xo_r)
+        e.fast_env = 0.0; e.slow_env = 0.0
+        e.pan_tgt = e.center; e.pan_cur = e.center; e.last_dir = 1.0
+        e.wait_smp = 0; e.peak_win = 0; e.hit_pk = 0.0; e.step_idx = 0; e.armed = true
+        let st = seed ^ 0x517CC1B727220A95u64
+        let _ = splitmix64_next(mut st)
+        e.rng = if st == 0u64 { 1u64 } else { st }
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: TransientPanner, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "spread", label: "Spread", lo: 0.0, hi: 1.0, nominal: s.spread, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "center_pan", label: "Center", lo: -0.8, hi: 0.8, nominal: s.center_pan, unit: .Pan, role: .Mix })
+        rows.push(ParamDesc { key: "threshold_db", label: "Threshold", lo: -54.0, hi: -4.0, nominal: s.threshold_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "retrig_ms", label: "Retrig", lo: 15.0, hi: 500.0, nominal: s.retrig_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "glide_ms", label: "Glide", lo: 0.5, hi: 80.0, nominal: s.glide_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "return_ms", label: "Return", lo: 0.0, hi: 2000.0, nominal: s.return_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "low_lock_hz", label: "Low Lock", lo: 0.0, hi: 400.0, nominal: s.low_lock_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 3.0, nominal: tpn_mode_to_f32(s.mode), scale: .Choice, choices: "Alternate|Random|Sweep4|VelocitySpread", role: .Mix })
+        rows.push(ParamDesc { key: "ext_key", label: "Ext Key", lo: 0.0, hi: 1.0, nominal: if s.ext_key { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: TransientPanner, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.spread = v[0]; s.center_pan = v[1]; s.threshold_db = v[2]; s.sensitivity = v[3]
+        s.retrig_ms = v[4]; s.glide_ms = v[5]; s.return_ms = v[6]; s.low_lock_hz = v[7]
+        s.mix = v[8]; s.mode = tpn_mode_from_f32(v[9])
+        s.ext_key = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for TransientPanner {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: TransientPanner, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            if e.use_xo { mbc_lr4_flush(mut e.xo_l); mbc_lr4_flush(mut e.xo_r) }
+            if e.fast_env < TPN_EPS { e.fast_env = 0.0 }
+            if e.slow_env < TPN_EPS { e.slow_env = 0.0 }
+        }
+        let fa = e.fast_a; let fr = e.fast_r; let sa = e.slow_a; let sr_c = e.slow_r
+        let thr = e.thr; let rthr = e.ratio_thr; let rt = e.retrig_smp
+        let ga = e.glide_a; let ra = e.ret_a; let ctr = e.center
+        let use_ext = e.spec.ext_key; let use_xo = e.use_xo; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -TPN_IN_CLAMP, TPN_IN_CLAMP)
+            let ir = clamp_f32(xr, -TPN_IN_CLAMP, TPN_IN_CLAMP)
+            let det = if use_ext {
+                let kl = if std.f32.is_finite(key.l[i]) { clamp_f32(key.l[i], -TPN_IN_CLAMP, TPN_IN_CLAMP) } else { 0.0 }
+                let kr = if std.f32.is_finite(key.r[i]) { clamp_f32(key.r[i], -TPN_IN_CLAMP, TPN_IN_CLAMP) } else { 0.0 }
+                std.f32.max(kl.abs(), kr.abs())
+            } else {
+                std.f32.max(il.abs(), ir.abs())
+            }
+            let fc = if det > e.fast_env { fa } else { fr }
+            e.fast_env = e.fast_env + fc * (det - e.fast_env)
+            let sc = if e.fast_env > e.slow_env { sa } else { sr_c }
+            e.slow_env = e.slow_env + sc * (e.fast_env - e.slow_env)
+
+            if e.wait_smp > 0 { e.wait_smp -= 1 }
+            let is_hit = e.fast_env > thr && e.fast_env > e.slow_env * rthr + 1.0e-4
+            if is_hit && e.armed && e.wait_smp == 0 {
+                e.pan_tgt = tpn_next_pan(mut e, det)
+                e.hit_pk = det
+                e.peak_win = std.num.max(1u64, (0.004 * e.rate.hz_f32()).to_u64())
+                e.wait_smp = rt
+                e.armed = false
+            } else {
+                if e.peak_win > 0 {
+                    e.peak_win -= 1
+                    if e.spec.mode is .VelocitySpread && det > e.hit_pk {
+                        e.hit_pk = det
+                        let vel = clamp_f32((det - thr) / std.f32.max(0.45 - thr, 0.05), 0.15, 1.0)
+                        e.pan_tgt = clamp_f32(ctr + e.last_dir * vel * e.spread, -1.0, 1.0)
+                    }
+                }
+                if !is_hit && e.fast_env <= e.slow_env * 1.15 + thr * 0.5 {
+                    e.armed = true
+                }
+            }
+            if ra > 0.0 { e.pan_tgt = e.pan_tgt + ra * (ctr - e.pan_tgt) }
+            e.pan_cur = e.pan_cur + ga * (e.pan_tgt - e.pan_cur)
+
+            let ang = (clamp_f32(e.pan_cur, -1.0, 1.0) + 1.0) * 0.125
+            let gl = fast_sin01(0.25 - ang) * TPN_SQRT2
+            let gr = fast_sin01(ang) * TPN_SQRT2
+            let (wl, wr) = if use_xo {
+                let (l0, h0) = mbc_lr4_step(mut e.xo_l, il.to_f64())
+                let (l1, h1) = mbc_lr4_step(mut e.xo_r, ir.to_f64())
+                (l0.to_f32() + h0.to_f32() * gl, l1.to_f32() + h1.to_f32() * gr)
+            } else {
+                (il * gl, ir * gr)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: TransientPanner) -> u32 { 0u32 }
+    fn tail_s(_e: TransientPanner) -> f32 { 0.02 }
+}
