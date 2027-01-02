@@ -1,0 +1,666 @@
+/// Offline two-stage dialogue dereverberation: delayed multi-tap complex linear
+/// prediction (WPE-style) followed by a blind multi-band RT60 late-reverb
+/// variance estimator with harmonic and trailing-sibilant preservation
+/// (`DialogueDereverbSpec`, `DialogueDereverbReport`, `dialogue_dereverb`,
+/// `dialogue_dereverb_report`, `dialogue_dereverb_delta`).
+/// (`namespace sounds`, `caps: []`, `priv` prefix `vdr_` / `VDR_`).
+namespace sounds
+
+priv const VDR_BANDS: u64 = 6
+priv const VDR_MAX_TAPS: u64 = 8
+priv const VDR_WPE_ITERS: u64 = 2
+priv const VDR_LN_1E6: f64 = 13.815510557964274
+priv const VDR_EPS: f64 = 1.0e-18
+priv const VDR_SMOOTH_OCT: f32 = 0.20
+priv const VDR_BAND_EDGES: [f64; 7] = [70.0, 250.0, 550.0, 1200.0, 2600.0, 5500.0, 16000.0]
+
+/// Settings for `dialogue_dereverb`. Off (bit-identical) at `reduction_db <= 0.0`.
+/// Size: 40 bytes (`<= 64`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DialogueDereverbSpec {
+    /// Maximum late-reverb attenuation in dB. `<= 0.0` returns a bit-identical copy.
+    pub reduction_db: f32 = 0.0
+    /// Late-reverb variance scaling (`0.0..=1.5`).
+    pub strength: f32 = 0.75
+    /// Direct-sound and early-reflection guard window in ms (`12.0..=80.0`).
+    pub guard_ms: f32 = 30.0
+    /// Optional RT60 anchor in seconds (`<= 0.0` estimates per-band RT60 blindly).
+    pub rt60_hint_s: f32 = 0.0
+    /// Blend of delayed multi-tap complex linear prediction (`0.0..=1.0`).
+    pub wpe_mix: f32 = 0.65
+    /// Upper frequency bound in Hz for the linear-prediction stage (`500..=12000`).
+    pub wpe_max_hz: f32 = 6000.0
+    /// Preservation of prominent voiced harmonic peaks (`0.0..=1.0`).
+    pub harmonic_keep: f32 = 0.55
+    /// Preservation of unvoiced fricatives and decaying trailing `/s/` tails (`0.0..=1.0`).
+    pub sibilant_keep: f32 = 0.65
+    /// Extra attenuation weight in the `120..550 Hz` room-boom region (`0.5..=2.0`).
+    pub low_mid_weight: f32 = 1.20
+    /// Number of delayed complex prediction taps (`0..=8`; `0` skips linear prediction).
+    pub wpe_taps: u32 = 6u32
+}
+
+/// Curated settings for untreated, boomy, or reverberant dialogue rooms.
+pub fn DialogueDereverbSpec.untreated_room() -> DialogueDereverbSpec {
+    DialogueDereverbSpec {
+        reduction_db: 12.0,
+        strength: 0.92,
+        guard_ms: 28.0,
+        rt60_hint_s: 0.0,
+        wpe_mix: 0.70,
+        wpe_max_hz: 6000.0,
+        harmonic_keep: 0.55,
+        sibilant_keep: 0.72,
+        low_mid_weight: 1.25,
+        wpe_taps: 6u32,
+    }
+}
+
+/// Curated gentle settings for light room tightening in field or mixed dialogue.
+pub fn DialogueDereverbSpec.gentle() -> DialogueDereverbSpec {
+    DialogueDereverbSpec {
+        reduction_db: 7.0,
+        strength: 0.62,
+        guard_ms: 32.0,
+        rt60_hint_s: 0.0,
+        wpe_mix: 0.45,
+        wpe_max_hz: 5000.0,
+        harmonic_keep: 0.65,
+        sibilant_keep: 0.78,
+        low_mid_weight: 1.15,
+        wpe_taps: 4u32,
+    }
+}
+
+/// Summary diagnostics returned by `dialogue_dereverb_report` (28 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct DialogueDereverbReport {
+    pub est_rt60_low_s: f32 = 0.0
+    pub est_rt60_mid_s: f32 = 0.0
+    pub mean_cut_db: f32 = 0.0
+    pub max_cut_db: f32 = 0.0
+    pub tail_reduction_db: f32 = 0.0
+    pub active_frames: u32 = 0u32
+    pub total_frames: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct VdrSegConfig {
+    sr_hz: f64
+    n_fft: u64
+    hop: u64
+    nyq_cap_hz: f32
+}
+
+@derive(Copy)
+priv struct VdrAccum {
+    rt_low_sum: f64 = 0.0
+    rt_mid_sum: f64 = 0.0
+    cut_sum_db: f64 = 0.0
+    tail_in: f64 = 0.0
+    tail_out: f64 = 0.0
+    max_cut_db: f32 = 0.0
+    segs: u32 = 0u32
+    active_frames: u32 = 0u32
+    total_frames: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct VdrWpeConfig {
+    frames: u64
+    bins: u64
+    delta: u64
+    taps: u64
+    mix: f64
+    g_min: f64
+}
+
+@derive(Copy)
+priv struct VdrWienerConfig {
+    bins: u64
+    guard: u64
+    ring_len: u64
+    k_sib: u64
+    log_g_min: f64
+    harm_keep: f64
+    sib_keep: f64
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vdr_fin(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+/// Solves a `k x k` (`k <= 8`) complex linear system `A x = b` in place via
+/// Gaussian elimination with partial pivoting. Returns `false` if singular.
+@budget(max_heap_allocs: 0)
+priv fn vdr_solve_complex(
+    k: u64,
+    mut ar: [f64; 64], mut ai: [f64; 64],
+    mut br: [f64; 8], mut bi: [f64; 8],
+) -> bool {
+    for col in 0..k {
+        let piv = col
+        let best = ar[col * 8 + col] * ar[col * 8 + col] + ai[col * 8 + col] * ai[col * 8 + col]
+        for row in (col + 1)..k {
+            let idx = row * 8 + col
+            let m2 = ar[idx] * ar[idx] + ai[idx] * ai[idx]
+            if m2 > best { best = m2; piv = row }
+        }
+        if best < 1.0e-30 || !std.f64.is_finite(best) { return false }
+        if piv != col {
+            for j in col..k {
+                let a = col * 8 + j; let b = piv * 8 + j
+                let tr = ar[a]; ar[a] = ar[b]; ar[b] = tr
+                let ti = ai[a]; ai[a] = ai[b]; ai[b] = ti
+            }
+            let tr = br[col]; br[col] = br[piv]; br[piv] = tr
+            let ti = bi[col]; bi[col] = bi[piv]; bi[piv] = ti
+        }
+        let pr = ar[col * 8 + col]; let pi = ai[col * 8 + col]
+        let inv = 1.0 / (pr * pr + pi * pi)
+        for row in (col + 1)..k {
+            let ridx = row * 8 + col
+            let nr = ar[ridx]; let ni = ai[ridx]
+            let fr = (nr * pr + ni * pi) * inv
+            let fi = (ni * pr - nr * pi) * inv
+            ar[ridx] = 0.0; ai[ridx] = 0.0
+            for j in (col + 1)..k {
+                let cj = col * 8 + j; let rj = row * 8 + j
+                ar[rj] -= fr * ar[cj] - fi * ai[cj]
+                ai[rj] -= fr * ai[cj] + fi * ar[cj]
+            }
+            br[row] -= fr * br[col] - fi * bi[col]
+            bi[row] -= fr * bi[col] + fi * br[col]
+        }
+    }
+    let ii = k
+    while ii > 0 {
+        ii -= 1
+        let sr = br[ii]; let si = bi[ii]
+        for j in (ii + 1)..k {
+            let idx = ii * 8 + j
+            sr -= ar[idx] * br[j] - ai[idx] * bi[j]
+            si -= ar[idx] * bi[j] + ai[idx] * br[j]
+        }
+        let dr = ar[ii * 8 + ii]; let di = ai[ii * 8 + ii]
+        let d2 = dr * dr + di * di
+        if d2 < 1.0e-30 { return false }
+        let inv = 1.0 / d2
+        let xr = (sr * dr + si * di) * inv
+        let xi = (si * dr - sr * di) * inv
+        if !std.f64.is_finite(xr) || !std.f64.is_finite(xi) { return false }
+        br[ii] = xr; bi[ii] = xi
+    }
+    true
+}
+
+/// Runs 2-iteration IRLS delayed complex linear prediction on a single STFT bin.
+@budget(max_heap_allocs: 0)
+priv fn vdr_wpe_bin(
+    cfg: VdrWpeConfig, bin: u64,
+    mut re: Vec<f32>, mut im: Vec<f32>,
+    mut yr: Vec<f64>, mut yi: Vec<f64>,
+    mut xr: Vec<f64>, mut xi: Vec<f64>,
+) {
+    let nf = cfg.frames; let k = cfg.taps; let delta = cfg.delta
+    let start = delta + k - 1
+    let sum_p: f64 = 0.0; let max_p: f64 = 0.0
+    for t in 0..nf {
+        let idx = t * cfg.bins + bin
+        let r = re[idx].to_f64(); let m = im[idx].to_f64()
+        yr[t] = r; yi[t] = m; xr[t] = r; xi[t] = m
+        let p = r * r + m * m
+        sum_p += p
+        if p > max_p { max_p = p }
+    }
+    if max_p < 1.0e-12 { return }
+    let lam_floor = 1.0e-4 * (sum_p / nf.to_f64()) + VDR_EPS
+    let ar: [f64; 64] = [0.0; 64]; let ai: [f64; 64] = [0.0; 64]
+    let br: [f64; 8] = [0.0; 8]; let bi: [f64; 8] = [0.0; 8]
+
+    for _it in 0..VDR_WPE_ITERS {
+        for i in 0..64 { ar[i] = 0.0; ai[i] = 0.0 }
+        for i in 0..8 { br[i] = 0.0; bi[i] = 0.0 }
+        for t in start..nf {
+            let p0 = xr[t] * xr[t] + xi[t] * xi[t]
+            let pm = if t > 0 { xr[t - 1] * xr[t - 1] + xi[t - 1] * xi[t - 1] } else { p0 }
+            let pp = if t + 1 < nf { xr[t + 1] * xr[t + 1] + xi[t + 1] * xi[t + 1] } else { p0 }
+            let lam = std.f64.max((pm + 2.0 * p0 + pp) * 0.25, lam_floor)
+            let w = 1.0 / lam
+            let ytr = yr[t]; let yti = yi[t]
+            for i in 0..k {
+                let ti = t - delta - i
+                let uir = yr[ti]; let uii = yi[ti]
+                br[i] += w * (uir * ytr + uii * yti)
+                bi[i] += w * (uir * yti - uii * ytr)
+                for m in i..k {
+                    let tm = t - delta - m
+                    let umr = yr[tm]; let umi = yi[tm]
+                    let idx = i * 8 + m
+                    ar[idx] += w * (uir * umr + uii * umi)
+                    ai[idx] += w * (uir * umi - uii * umr)
+                }
+            }
+        }
+        let trace: f64 = 0.0
+        for i in 0..k {
+            trace += ar[i * 8 + i]
+            for m in 0..i {
+                ar[i * 8 + m] = ar[m * 8 + i]
+                ai[i * 8 + m] = -ai[m * 8 + i]
+            }
+        }
+        let reg = 0.008 * (trace / k.to_f64()) + 1.0e-14
+        for i in 0..k { ar[i * 8 + i] += reg; ai[i * 8 + i] = 0.0 }
+        if !vdr_solve_complex(k, mut ar, mut ai, mut br, mut bi) { return }
+        let gnorm: f64 = 0.0
+        for i in 0..k { gnorm += br[i] * br[i] + bi[i] * bi[i] }
+        if gnorm > 2.0 {
+            let sc = std.f64.sqrt(2.0 / gnorm)
+            for i in 0..k { br[i] *= sc; bi[i] *= sc }
+        }
+        for t in start..nf {
+            let pr: f64 = 0.0; let pi: f64 = 0.0
+            for m in 0..k {
+                let tm = t - delta - m
+                pr += br[m] * yr[tm] - bi[m] * yi[tm]
+                pi += br[m] * yi[tm] + bi[m] * yr[tm]
+            }
+            let y2 = yr[t] * yr[t] + yi[t] * yi[t]
+            let p2 = pr * pr + pi * pi
+            if p2 > 1.32 * y2 && p2 > VDR_EPS {
+                let sc = std.f64.sqrt(1.32 * y2 / p2)
+                pr *= sc; pi *= sc
+            }
+            xr[t] = yr[t] - pr; xi[t] = yi[t] - pi
+        }
+    }
+
+    let e_after: f64 = 0.0
+    for t in 0..nf {
+        let nr = yr[t] + cfg.mix * (xr[t] - yr[t])
+        let ni = yi[t] + cfg.mix * (xi[t] - yi[t])
+        e_after += nr * nr + ni * ni
+    }
+    if e_after > sum_p * 1.02 { return }
+    let g_min2 = cfg.g_min * cfg.g_min
+    for t in start..nf {
+        let nr = yr[t] + cfg.mix * (xr[t] - yr[t])
+        let ni = yi[t] + cfg.mix * (xi[t] - yi[t])
+        let y2 = yr[t] * yr[t] + yi[t] * yi[t]
+        let n2 = nr * nr + ni * ni
+        if n2 > 1.10 * y2 && n2 > VDR_EPS {
+            let sc = std.f64.sqrt(1.10 * y2 / n2)
+            nr *= sc; ni *= sc
+        } else if n2 < g_min2 * y2 && n2 > VDR_EPS {
+            let sc = std.f64.sqrt(g_min2 * y2 / n2)
+            nr *= sc; ni *= sc
+        }
+        let idx = t * cfg.bins + bin
+        re[idx] = nr.to_f32(); im[idx] = ni.to_f32()
+    }
+}
+
+/// Estimates RT60 (seconds) for one band from free-decay log-energy runs.
+priv fn vdr_band_rt60(e_db: [f32], hop_s: f64, hint_s: f64) -> f64 {
+    let nf = e_db.len()
+    if nf < 8 { return if hint_s > 0.0 { hint_s } else { 0.12 } }
+    let floor_db = percentile_f32(e_db, 10.0)
+    let peak_db = percentile_f32(e_db, 95.0)
+    if peak_db - floor_db < 10.0 {
+        return if hint_s > 0.0 { hint_s } else { 0.08 }
+    }
+    let lo_gate = floor_db + 6.0
+    let slopes: Vec<f32> = []
+    let f: u64 = 1
+    while f < nf {
+        if e_db[f - 1] > lo_gate && e_db[f - 1] - e_db[f] >= 0.12 {
+            let s0 = f - 1
+            let bumps: u32 = 0u32
+            let j = f
+            while j < nf && e_db[j] > lo_gate {
+                let drop = e_db[j - 1] - e_db[j]
+                if drop >= 0.05 && drop <= 14.0 {
+                    j += 1
+                } else if drop > -0.45 && drop < 0.05 && bumps == 0u32 {
+                    bumps += 1u32; j += 1
+                } else {
+                    break
+                }
+            }
+            let len = j - s0
+            let total_drop = (e_db[s0] - e_db[j - 1]).to_f64()
+            if len >= 4 && total_drop >= 6.0 {
+                let dur = (len - 1).to_f64() * hop_s
+                let rt = clamp_f64(60.0 * dur / total_drop, 0.06, 2.5)
+                slopes.push(rt.to_f32())
+            }
+            f = if j > f { j } else { f + 1 }
+        } else {
+            f += 1
+        }
+    }
+    if slopes.len() == 0 {
+        return if hint_s > 0.0 { hint_s } else { 0.10 }
+    }
+    // Lower-quartile decay rate reflects free room decay rather than slow speech tails.
+    let est = if slopes.len() == 1 { slopes[0].to_f64() }
+        else { percentile_f32(slopes.view_of(), 28.0).to_f64() }
+    let clamped = clamp_f64(est, 0.06, 2.5)
+    if hint_s > 0.0 { 0.55 * hint_s + 0.45 * clamped } else { clamped }
+}
+
+priv fn vdr_estimate_rt60(g: StftGrid, sr_hz: f64, nyq_cap: f64, hint_s: f64) -> [f64; 6] {
+    let out: [f64; 6] = [0.12; 6]
+    let bin_hz = sr_hz / g.n_fft.to_f64()
+    let hop_s = g.hop.to_f64() / sr_hz
+    let raw: Vec<f32> = Vec.filled(g.frames, -120.0)
+    let sm: Vec<f32> = Vec.filled(g.frames, -120.0)
+    let band_pk: [f32; 6] = [-180.0; 6]
+    let global_pk: f32 = -180.0
+    for b in 0..VDR_BANDS {
+        let f_lo = VDR_BAND_EDGES[b]
+        let f_hi = std.f64.min(VDR_BAND_EDGES[b + 1], nyq_cap)
+        if f_hi <= f_lo * 1.15 {
+            out[b] = if b > 0 { out[b - 1] * 0.85 } else { 0.12 }
+            continue
+        }
+        let k0 = std.num.max(1u64, std.f64.floor(f_lo / bin_hz).to_u64())
+        let k1 = std.num.min(g.bins - 1, std.f64.ceil(f_hi / bin_hz).to_u64())
+        if k1 <= k0 { out[b] = if b > 0 { out[b - 1] } else { 0.12 }; continue }
+        for f in 0..g.frames {
+            let row = f * g.bins
+            let acc: f64 = 0.0
+            for k in k0..=k1 {
+                let r = g.re[row + k].to_f64(); let m = g.im[row + k].to_f64()
+                acc += r * r + m * m
+            }
+            raw[f] = (10.0 * std.f64.log10(acc + VDR_EPS)).to_f32()
+        }
+        for f in 0..g.frames {
+            let a = if f > 0 { raw[f - 1] } else { raw[f] }
+            let c = if f + 1 < g.frames { raw[f + 1] } else { raw[f] }
+            sm[f] = 0.25 * a + 0.5 * raw[f] + 0.25 * c
+        }
+        let bpk = percentile_f32(sm.view_of(), 95.0)
+        band_pk[b] = bpk
+        if bpk > global_pk { global_pk = bpk }
+        out[b] = vdr_band_rt60(sm.view_of(), hop_s, hint_s)
+    }
+    // Ignore near-silent bands dominated by FFT sidelobe/boundary leakage.
+    let min_active = global_pk - 42.0
+    for b in 0..VDR_BANDS {
+        if band_pk[b] < min_active && hint_s <= 0.0 { out[b] = 0.08 }
+    }
+    out
+}
+
+priv fn vdr_interp_band_rt60(hz: f64, rt: [f64; 6]) -> f64 {
+    let centers: [f64; 6] = [132.0, 370.0, 812.0, 1766.0, 3781.0, 9380.0]
+    if hz <= centers[0] { return rt[0] }
+    if hz >= centers[5] { return rt[5] }
+    for b in 0..5 {
+        if hz <= centers[b + 1] {
+            let t = std.f64.ln(hz / centers[b]) / std.f64.ln(centers[b + 1] / centers[b])
+            return rt[b] + t * (rt[b + 1] - rt[b])
+        }
+    }
+    rt[5]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vdr_wiener_frame(
+    cfg: VdrWienerConfig, f: u64, sib_gate: f64,
+    pow_row: [f64], alpha: [f64], gdecay: [f64],
+    mut env: Vec<f64>, mut ring: Vec<f64>, mut raw_lg: Vec<f32>,
+) -> f64 {
+    let bins = cfg.bins
+    let w_slot = (f % cfg.ring_len) * bins
+    let r_slot = ((f + 1) % cfg.ring_len) * bins
+    let tail_score: f64 = 0.0
+    let tail_w: f64 = 0.0
+    for k in 0..bins {
+        let y2 = pow_row[k]
+        let prev_d = env[k] * alpha[k] + VDR_EPS
+        let ek = if y2 > prev_d { y2 } else { prev_d }
+        env[k] = ek
+        ring[w_slot + k] = ek
+        if f < cfg.guard || gdecay[k] <= 0.0 {
+            raw_lg[k] = 0.0
+            continue
+        }
+        let delayed = ring[r_slot + k]
+        let dr_db = (10.0 * std.f64.log10((delayed + VDR_EPS) / (y2 + VDR_EPS))).to_f32()
+        let t_gate = smooth_gate(dr_db, -1.0, 5.5).to_f64()
+        let late = delayed * gdecay[k] * (0.12 + 0.88 * t_gate)
+        // Preserve prominent voiced harmonic peaks when not deep in a decaying tail.
+        if k >= 3 && k + 4 < bins && k < cfg.k_sib && dr_db < 9.0 && cfg.harm_keep > 0.0 {
+            let loc = (pow_row[k - 3] + pow_row[k - 2] + pow_row[k + 2] + pow_row[k + 3]) * 0.25
+            let prom_db = (10.0 * std.f64.log10((y2 + VDR_EPS) / (loc + VDR_EPS))).to_f32()
+            let h_gate = smooth_gate(prom_db, 4.5, 11.0).to_f64()
+            late *= 1.0 - cfg.harm_keep * 0.68 * h_gate
+        }
+        let floor_lg = if k >= cfg.k_sib && sib_gate > 0.0 {
+            let relax = cfg.sib_keep * sib_gate
+            late *= 1.0 - 0.72 * relax
+            cfg.log_g_min * (1.0 - 0.60 * relax)
+        } else {
+            cfg.log_g_min
+        }
+        let direct = if y2 > late { y2 - late } else { 0.0 }
+        let gw = std.f64.sqrt(direct / (y2 + VDR_EPS))
+        let lg = if gw <= 1.0e-6 { floor_lg } else { std.f64.max(floor_lg, std.f64.ln(gw)) }
+        raw_lg[k] = lg.to_f32()
+        tail_score += t_gate * y2
+        tail_w += y2
+    }
+    if tail_w > 1.0e-12 { tail_score / tail_w } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vdr_apply_gain_row(
+    mut re: Vec<f32>, mut im: Vec<f32>, row: u64, bins: u64,
+    lg: [f32], mut e_in: f64, mut e_out: f64,
+) -> f32 {
+    let min_lg: f32 = 0.0
+    for k in 0..bins {
+        let l = lg[k]
+        if l < min_lg { min_lg = l }
+        let r = re[row + k]; let m = im[row + k]
+        let p = (r * r + m * m).to_f64()
+        e_in += p
+        let gain = if l >= -1.0e-5 { 1.0 } else { fast_exp(l) }
+        let nr = r * gain; let nm = m * gain
+        re[row + k] = nr; im[row + k] = nm
+        e_out += (nr * nr + nm * nm).to_f64()
+    }
+    -min_lg * 8.6858896
+}
+
+priv fn vdr_process_seg(
+    seg: [f32], cfg: VdrSegConfig, spec: DialogueDereverbSpec, mut acc: VdrAccum,
+) -> Vec<f32> {
+    let g = stft_forward(seg, cfg.n_fft, cfg.hop)
+    let nf = g.frames; let bins = g.bins
+    if nf < 6 || bins < 16 { return vs_copy_f32(seg) }
+    let sr_hz = cfg.sr_hz; let bin_hz = sr_hz / cfg.n_fft.to_f64()
+    let hop_s = cfg.hop.to_f64() / sr_hz
+    let hop_ms = hop_s * 1000.0
+    let nyq_cap = cfg.nyq_cap_hz.to_f64()
+    let hint = if spec.rt60_hint_s > 0.0 { clamp_f64(vdr_fin(spec.rt60_hint_s, 0.0).to_f64(), 0.08, 3.0) } else { 0.0 }
+
+    let rt = vdr_estimate_rt60(g, sr_hz, nyq_cap, hint)
+    let rt_low = 0.5 * (rt[0] + rt[1])
+    let rt_mid = (rt[2] + rt[3] + rt[4]) / 3.0
+    let dry_gate = smooth_gate(std.f64.max(rt_low, rt_mid).to_f32(), 0.09, 0.24).to_f64()
+    acc.rt_low_sum += rt_low; acc.rt_mid_sum += rt_mid; acc.segs += 1u32
+    acc.total_frames += nf.to_u32()
+    if dry_gate <= 1.0e-3 { return vs_copy_f32(seg) }
+
+    let red_db = clamp_f64(vdr_fin(spec.reduction_db, 0.0).to_f64(), 0.0, 24.0)
+    let g_min = clamp_f64(std.f64.pow(10.0, -red_db / 20.0), 0.05, 1.0)
+    let guard_ms = clamp_f64(vdr_fin(spec.guard_ms, 30.0).to_f64(), 12.0, 80.0)
+    let guard = std.num.max(2u64, std.f64.round(guard_ms / hop_ms).to_u64())
+
+    // Stage A: delayed multi-tap complex linear prediction (WPE-style).
+    let taps = std.num.min(spec.wpe_taps.to_u64(), VDR_MAX_TAPS)
+    let wpe_mix = clamp_f64(vdr_fin(spec.wpe_mix, 0.65).to_f64(), 0.0, 1.0) * dry_gate
+    if taps > 0 && wpe_mix > 0.01 && nf >= guard + taps + 24 {
+        let wmax = std.f64.min(clamp_f64(vdr_fin(spec.wpe_max_hz, 6000.0).to_f64(), 500.0, 12000.0), nyq_cap)
+        let k_lo = std.num.max(1u64, std.f64.floor(70.0 / bin_hz).to_u64())
+        let k_hi = std.num.min(bins - 1, std.f64.ceil(wmax / bin_hz).to_u64())
+        let yr: Vec<f64> = Vec.filled(nf, 0.0); let yi: Vec<f64> = Vec.filled(nf, 0.0)
+        let xr: Vec<f64> = Vec.filled(nf, 0.0); let xi: Vec<f64> = Vec.filled(nf, 0.0)
+        for k in k_lo..=k_hi {
+            let rtk = vdr_interp_band_rt60(k.to_f64() * bin_hz, rt)
+            let kmix = wpe_mix * smooth_gate(rtk.to_f32(), 0.09, 0.24).to_f64()
+            if kmix <= 0.01 { continue }
+            let wcfg = VdrWpeConfig { frames: nf, bins, delta: guard, taps, mix: kmix, g_min }
+            vdr_wpe_bin(wcfg, k, mut g.re, mut g.im, mut yr, mut yi, mut xr, mut xi)
+        }
+    }
+
+    // Stage B: multi-band late-reverb PSD + harmonic/sibilant-preserving Wiener mask.
+    let strength = clamp_f64(vdr_fin(spec.strength, 0.75).to_f64(), 0.0, 1.5)
+    let lm_w = clamp_f64(vdr_fin(spec.low_mid_weight, 1.20).to_f64(), 0.5, 2.0)
+    let alpha: Vec<f64> = Vec.filled(bins, 0.0)
+    let gdecay: Vec<f64> = Vec.filled(bins, 0.0)
+    for k in 0..bins {
+        let hz = k.to_f64() * bin_hz
+        if hz < 55.0 || hz > nyq_cap { continue }
+        let rtk = vdr_interp_band_rt60(hz, rt)
+        let ak = std.f64.exp(-VDR_LN_1E6 * hop_s / rtk)
+        let bw = if hz >= 120.0 && hz <= 550.0 { lm_w }
+            else if hz > 6000.0 { clamp_f64(1.0 - 0.35 * (hz - 6000.0) / 10000.0, 0.55, 1.0) }
+            else { 1.0 }
+        let b_gate = smooth_gate(rtk.to_f32(), 0.09, 0.24).to_f64()
+        alpha[k] = ak
+        gdecay[k] = std.f64.pow(ak, guard.to_f64()) * 0.88 * strength * bw * b_gate
+    }
+
+    let (s_lo, s_hi) = vx_build_smooth_ranges(bins, cfg.n_fft, sr_hz, VDR_SMOOTH_OCT)
+    let k_body_lo = std.num.max(1u64, std.f64.floor(150.0 / bin_hz).to_u64())
+    let k_body_hi = std.num.min(bins - 1, std.f64.ceil(2000.0 / bin_hz).to_u64())
+    let k_sib = std.num.min(bins - 1, std.f64.floor(3500.0 / bin_hz).to_u64())
+    let k_hf_hi = std.num.min(bins - 1, std.f64.ceil(std.f64.min(12000.0, nyq_cap) / bin_hz).to_u64())
+    let ring_len = guard + 1
+    let wcfg = VdrWienerConfig {
+        bins, guard, ring_len, k_sib,
+        log_g_min: std.f64.ln(g_min),
+        harm_keep: clamp_f64(vdr_fin(spec.harmonic_keep, 0.55).to_f64(), 0.0, 1.0),
+        sib_keep: clamp_f64(vdr_fin(spec.sibilant_keep, 0.65).to_f64(), 0.0, 1.0),
+    }
+
+    let ring: Vec<f64> = Vec.filled(ring_len * bins, 0.0)
+    let env: Vec<f64> = Vec.filled(bins, 0.0)
+    let pow_row: Vec<f64> = Vec.filled(bins, 0.0)
+    let raw_lg: Vec<f32> = Vec.filled(bins, 0.0)
+    let sm_lg: Vec<f32> = Vec.filled(bins, 0.0)
+    let prev_lg: Vec<f32> = Vec.filled(bins, 0.0)
+    let pref: Vec<f64> = Vec.filled(bins + 1, 0.0)
+    let a_rel = std.f64.exp(-hop_ms / 10.0).to_f32()
+    let a_att = std.f64.exp(-hop_ms / 24.0).to_f32()
+
+    for f in 0..nf {
+        let row = f * bins
+        let eb: f64 = 0.0; let eh: f64 = 0.0
+        for k in 0..bins {
+            let r = g.re[row + k].to_f64(); let m = g.im[row + k].to_f64()
+            let p = r * r + m * m
+            pow_row[k] = p
+            if k >= k_body_lo && k <= k_body_hi { eb += p }
+            if k >= k_sib && k <= k_hf_hi { eh += p }
+        }
+        let nb_body = (if k_body_hi >= k_body_lo { k_body_hi - k_body_lo + 1 } else { 1 }).to_f64()
+        let nb_hf = (if k_hf_hi >= k_sib { k_hf_hi - k_sib + 1 } else { 1 }).to_f64()
+        let ratio_db = (10.0 * std.f64.log10((eh / nb_hf + VDR_EPS) / (eb / nb_body + VDR_EPS))).to_f32()
+        let sib_gate = smooth_gate(ratio_db, 2.0, 10.0).to_f64()
+        let t_frac = vdr_wiener_frame(
+            wcfg, f, sib_gate, pow_row.view_of(), alpha.view_of(), gdecay.view_of(),
+            mut env, mut ring, mut raw_lg,
+        )
+        vx_smooth_log_gain(raw_lg.view_of(), s_lo.view_of(), s_hi.view_of(), mut pref, mut sm_lg)
+        for k in 0..bins {
+            let cur = sm_lg[k]; let pv = prev_lg[k]
+            let c = if cur > pv { a_rel } else { a_att }
+            let out_l = c * pv + (1.0 - c) * cur
+            prev_lg[k] = out_l
+            sm_lg[k] = out_l
+        }
+        let ei: f64 = 0.0; let eo: f64 = 0.0
+        let f_max = vdr_apply_gain_row(mut g.re, mut g.im, row, bins, sm_lg.view_of(), mut ei, mut eo)
+        if f_max > 0.25 {
+            acc.active_frames += 1u32
+            let f_cut = 10.0 * std.f64.log10((ei + VDR_EPS) / (eo + VDR_EPS))
+            if f_cut > 0.0 { acc.cut_sum_db += f_cut }
+            if f_max > acc.max_cut_db { acc.max_cut_db = f_max }
+        }
+        if t_frac > 0.45 && ei > 1.0e-10 {
+            acc.tail_in += ei; acc.tail_out += eo
+        }
+    }
+    stft_inverse(g)
+}
+
+/// Nyquist-capped entry point shared with `clean_voice`.
+priv fn vdr_dereverb_lim(
+    x: [f32], sr: SampleRate, spec: DialogueDereverbSpec, nyq_hz: f32,
+) -> (Vec<f32>, DialogueDereverbReport) {
+    if x.len() == 0 || !(spec.reduction_db > 0.0) || !std.f32.is_finite(spec.reduction_db) {
+        return (vs_copy_f32(x), DialogueDereverbReport {})
+    }
+    let sr_hz = sr.hz()
+    let cap = clamp_f32(nyq_hz * 0.94, 400.0, (0.47 * sr_hz).to_f32())
+    let clean_in = sanitize_mono(x)
+    let n_fft = fft_next_pow2((0.032 * sr_hz).to_u64())
+    let hop = n_fft / 4
+    let cfg = VdrSegConfig { sr_hz, n_fft, hop, nyq_cap_hz: cap }
+    let acc = VdrAccum {}
+    let cv = clean_in.view_of()
+    let out = vx_run_segmented_state(clean_in.len(), sr_hz, mut acc, { a, b, mut st =>
+        vdr_process_seg(cv[a..b], cfg, spec, mut st)
+    })
+    for i in 0..out.len() { out[i] = vdr_fin(out[i], 0.0) }
+    let segs = if acc.segs > 0u32 { acc.segs.to_f64() } else { 1.0 }
+    let rep = DialogueDereverbReport {
+        est_rt60_low_s: (acc.rt_low_sum / segs).to_f32(),
+        est_rt60_mid_s: (acc.rt_mid_sum / segs).to_f32(),
+        mean_cut_db: if acc.active_frames > 0u32 { (acc.cut_sum_db / acc.active_frames.to_f64()).to_f32() } else { 0.0 },
+        max_cut_db: acc.max_cut_db,
+        tail_reduction_db: if acc.tail_in > 1.0e-10 {
+            std.f64.max(0.0, 10.0 * std.f64.log10((acc.tail_in + VDR_EPS) / (acc.tail_out + VDR_EPS))).to_f32()
+        } else { 0.0 },
+        active_frames: acc.active_frames,
+        total_frames: acc.total_frames,
+    }
+    (out, rep)
+}
+
+/// Runs offline two-stage `dialogue_dereverb` on mono audio, returning `(clean, report)`.
+/// Bit-identical copy when `spec.reduction_db <= 0.0`.
+pub fn dialogue_dereverb_report(
+    x: [f32], sr: SampleRate, spec: DialogueDereverbSpec,
+) -> (Vec<f32>, DialogueDereverbReport) {
+    vdr_dereverb_lim(x, sr, spec, sr.hz_f32() * 0.5)
+}
+
+/// Runs offline two-stage `dialogue_dereverb` on mono audio.
+/// Bit-identical copy when `spec.reduction_db <= 0.0`.
+pub fn dialogue_dereverb(x: [f32], sr: SampleRate, spec: DialogueDereverbSpec) -> Vec<f32> {
+    vdr_dereverb_lim(x, sr, spec, sr.hz_f32() * 0.5).0
+}
+
+/// Runs `dialogue_dereverb` and returns `(clean, removed, report)` where `clean + removed`
+/// reconstructs the sanitized input (`removed` is the suppressed late-reverb residual).
+pub fn dialogue_dereverb_delta(
+    x: [f32], sr: SampleRate, spec: DialogueDereverbSpec,
+) -> (Vec<f32>, Vec<f32>, DialogueDereverbReport) {
+    let (clean, rep) = vdr_dereverb_lim(x, sr, spec, sr.hz_f32() * 0.5)
+    let delta: Vec<f32> = Vec.filled(clean.len(), 0.0)
+    for i in 0..clean.len() {
+        delta[i] = vdr_fin(x[i], 0.0) - clean[i]
+    }
+    (clean, delta, rep)
+}

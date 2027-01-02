@@ -1,0 +1,475 @@
+/// Seamless offline ambient room-tone extraction, non-looping spectral-envelope
+/// synthesis, and dead-silence edit-gap smoothing (`RoomToneSpec`,
+/// `RoomToneProfile`, `RoomToneReport`, `extract_room_tone`,
+/// `synthesize_room_tone`, `room_tone_fill`, `room_tone_fill_with`,
+/// `room_tone_fill_report`, `room_tone_fill_delta`).
+/// (`namespace sounds`, `caps: []`, `priv` prefix `vrf_` / `VRF_`).
+namespace sounds
+
+priv const VRF_EPS: f64 = 1.0e-18
+priv const VRF_SMOOTH_OCT: f32 = 0.167
+priv const VRF_TONAL_OCT: f32 = 0.35
+priv const VRF_SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+/// Settings for `room_tone_fill` and `extract_room_tone`.
+/// Off (bit-identical) at `amount <= 0.0`. Size: 48 bytes (`<= 64`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RoomToneSpec {
+    /// Blend amount of the synthesized ambient fill (`0.0..=1.0`). `<= 0.0` bypasses.
+    pub amount: f32 = 0.0
+    /// Target ambient bed RMS in dBFS (`>= 0.0` matches learned floor; `< 0.0` overrides in `-80..=-30`).
+    pub target_bed_db: f32 = 0.0
+    /// Safety ceiling on the learned ambient bed RMS in dBFS (`-70..=-28`).
+    pub max_bed_db: f32 = -42.0
+    /// Frames below this RMS (dBFS) count as dead digital silence and are excluded from learning.
+    pub dead_floor_db: f32 = -82.0
+    /// Begin filling smoothly when local RMS dips this many dB below the target bed.
+    pub gap_margin_db: f32 = 4.5
+    /// Ignore silence dips shorter than this duration (ms).
+    pub min_gap_ms: f32 = 25.0
+    /// Zero-phase crossfade width at gap boundaries (ms).
+    pub fade_ms: f32 = 28.0
+    /// Deterministic PRNG seed for non-looping random-phase room-tone synthesis.
+    pub seed: u64 = 0x524F_4F4D_544F_4E45u64
+    /// Attenuate narrow tonal spikes in the learned profile so mains hum is not cloned.
+    pub suppress_tonal: bool = true
+    /// Synthesize a gentle warm room floor when no natural ambience exists in the clip.
+    pub allow_synth_fallback: bool = false
+}
+
+/// Curated room-tone gap fill for edited or denoised dialogue and field recordings.
+pub fn RoomToneSpec.natural_dialogue() -> RoomToneSpec {
+    RoomToneSpec {
+        amount: 1.0,
+        target_bed_db: 0.0,
+        max_bed_db: -44.0,
+        dead_floor_db: -82.0,
+        gap_margin_db: 4.0,
+        min_gap_ms: 25.0,
+        fade_ms: 28.0,
+        suppress_tonal: true,
+        allow_synth_fallback: false,
+    }
+}
+
+/// Curated subtle ambient-floor smoothing for dry indoor dialogue.
+pub fn RoomToneSpec.subtle_bed() -> RoomToneSpec {
+    RoomToneSpec {
+        amount: 0.85,
+        target_bed_db: 0.0,
+        max_bed_db: -48.0,
+        dead_floor_db: -82.0,
+        gap_margin_db: 5.0,
+        min_gap_ms: 30.0,
+        fade_ms: 32.0,
+        suppress_tonal: true,
+        allow_synth_fallback: false,
+    }
+}
+
+/// Learned ambient room-tone spectral envelope (owns `mag`, so not `Copy`).
+@derive(Eq, Show)
+pub struct RoomToneProfile {
+    pub sample_rate: u32 = 48000u32
+    pub n_fft: u32 = 0u32
+    pub bed_rms_db: f32 = -120.0
+    pub source_frames: u32 = 0u32
+    pub has_profile: bool = false
+    pub is_fallback: bool = false
+    pub mag: Vec<f32> = []
+}
+
+/// Summary diagnostics returned by `room_tone_fill_report` (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RoomToneReport {
+    pub bed_rms_db: f32 = -120.0
+    pub filled_ms: f32 = 0.0
+    pub filled_ratio: f32 = 0.0
+    pub max_fill_db: f32 = -120.0
+    pub gaps_filled: u32 = 0u32
+    pub used_fallback: bool = false
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vrf_fin(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn vrf_fallback_profile(sr: SampleRate, n_fft: u64, spec: RoomToneSpec) -> RoomToneProfile {
+    let bins = n_fft / 2 + 1
+    let bin_hz = sr.hz() / n_fft.to_f64()
+    let mag: Vec<f32> = Vec.filled(bins, 0.0)
+    for k in 1..bins {
+        let hz = k.to_f64() * bin_hz
+        // Warm ~-3.5 dB/oct room-tone tilt with gentle 80 Hz HP and 9 kHz LP.
+        let tilt = std.f64.pow(std.f64.max(hz, 80.0) / 1000.0, -0.58)
+        let hp = hz / std.f64.sqrt(hz * hz + 80.0 * 80.0)
+        let lp = 9000.0 / std.f64.sqrt(hz * hz + 9000.0 * 9000.0)
+        mag[k] = (tilt * hp * hp * lp * lp).to_f32()
+    }
+    let max_b = clamp_f32(vrf_fin(spec.max_bed_db, -42.0), -70.0, -28.0)
+    let bed_db = if spec.target_bed_db < 0.0 {
+        clamp_f32(vrf_fin(spec.target_bed_db, -62.0), -80.0, max_b)
+    } else {
+        std.f32.min(-62.0, max_b)
+    }
+    RoomToneProfile {
+        sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32(),
+        bed_rms_db: bed_db, source_frames: 0u32,
+        has_profile: true, is_fallback: true, mag,
+    }
+}
+
+priv fn vrf_collect_candidates(
+    rms_db: [f32], hf_db: [f32], dead_db: f32, speech_th: f32,
+    pre_f: u64, post_f: u64, max_flux: f32,
+) -> Vec<u64> {
+    let nf = rms_db.len()
+    let blocked: Vec<bool> = Vec.filled(nf, false)
+    for f in 0..nf {
+        if rms_db[f] > speech_th {
+            let a = if f > pre_f { f - pre_f } else { 0 }
+            let b = std.num.min(nf, f + post_f + 1)
+            for j in a..b { blocked[j] = true }
+        }
+    }
+    let cands: Vec<u64> = []
+    for f in 0..nf {
+        if blocked[f] || rms_db[f] <= dead_db { continue }
+        let fp = if f > 0 { (rms_db[f] - rms_db[f - 1]).abs() } else { 0.0 }
+        let fn_ = if f + 1 < nf { (rms_db[f + 1] - rms_db[f]).abs() } else { 0.0 }
+        if fp > max_flux || fn_ > max_flux { continue }
+        if hf_db[f] > 6.0 { continue }
+        cands.push(f)
+    }
+    cands
+}
+
+/// Extracts a stationary, speech-free, click-free ambient room-tone profile from `x`.
+/// Excludes dead digital silence below `spec.dead_floor_db` and guards post-speech
+/// decaying `/s/` and reverb tails.
+pub fn extract_room_tone(x: [f32], sr: SampleRate, spec: RoomToneSpec) -> RoomToneProfile {
+    let sr_hz = sr.hz()
+    let n_fft = fft_next_pow2((0.032 * sr_hz).to_u64())
+    let hop = n_fft / 4
+    if x.len() < n_fft * 2 {
+        return if spec.allow_synth_fallback { vrf_fallback_profile(sr, n_fft, spec) }
+            else { RoomToneProfile { sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32() } }
+    }
+    // Cap analysis to the first 60 s for bounded memory on very long takes.
+    let take_n = std.num.min(x.len(), std.f64.round(60.0 * sr_hz).to_u64())
+    let clean = sanitize_mono(x[0..take_n])
+    let g = stft_forward(clean.view_of(), n_fft, hop)
+    let nf = g.frames; let bins = g.bins
+    if nf < 6 || bins < 16 {
+        return if spec.allow_synth_fallback { vrf_fallback_profile(sr, n_fft, spec) }
+            else { RoomToneProfile { sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32() } }
+    }
+    let dead_db = clamp_f32(vrf_fin(spec.dead_floor_db, -82.0), -110.0, -55.0)
+    let max_bed = clamp_f32(vrf_fin(spec.max_bed_db, -42.0), -70.0, -28.0)
+    let bin_hz = sr_hz / n_fft.to_f64()
+    let kb0 = std.num.max(1u64, std.f64.floor(100.0 / bin_hz).to_u64())
+    let kb1 = std.num.min(bins - 1, std.f64.ceil(2500.0 / bin_hz).to_u64())
+    let kh0 = std.num.min(bins - 1, std.f64.floor(4000.0 / bin_hz).to_u64())
+    let kh1 = std.num.min(bins - 1, std.f64.ceil(std.f64.min(12000.0, 0.46 * sr_hz) / bin_hz).to_u64())
+
+    let rms_db: Vec<f32> = Vec.filled(nf, -120.0)
+    let hf_db: Vec<f32> = Vec.filled(nf, -40.0)
+    let nz: Vec<f32> = []
+    for f in 0..nf {
+        let s0 = f * hop
+        let s1 = std.num.min(take_n, s0 + hop)
+        let sq: f64 = 0.0
+        for i in s0..s1 { let v = clean[i].to_f64(); sq += v * v }
+        let cnt = if s1 > s0 { (s1 - s0).to_f64() } else { 1.0 }
+        let db = (10.0 * std.f64.log10(sq / cnt + VRF_EPS)).to_f32()
+        rms_db[f] = db
+        if db > dead_db { nz.push(db) }
+        let row = f * bins
+        let eb: f64 = 0.0; let eh: f64 = 0.0
+        for k in kb0..=kb1 { let r = g.re[row + k].to_f64(); let m = g.im[row + k].to_f64(); eb += r * r + m * m }
+        for k in kh0..=kh1 { let r = g.re[row + k].to_f64(); let m = g.im[row + k].to_f64(); eh += r * r + m * m }
+        hf_db[f] = (10.0 * std.f64.log10((eh + VRF_EPS) / (eb + VRF_EPS))).to_f32()
+    }
+    if nz.len() < 4 {
+        return if spec.allow_synth_fallback { vrf_fallback_profile(sr, n_fft, spec) }
+            else { RoomToneProfile { sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32() } }
+    }
+    let p90 = percentile_f32(nz.view_of(), 90.0)
+    let p15 = percentile_f32(nz.view_of(), 15.0)
+    let speech_th = std.f32.max(dead_db + 12.0, std.f32.min(p90 - 20.0, p15 + 14.0))
+    let hop_ms = 1000.0 * hop.to_f64() / sr_hz
+    let pre_f = std.num.max(1u64, std.f64.round(40.0 / hop_ms).to_u64())
+    let post_f = std.num.max(2u64, std.f64.round(120.0 / hop_ms).to_u64())
+    let cands = vrf_collect_candidates(rms_db.view_of(), hf_db.view_of(), dead_db, speech_th, pre_f, post_f, 3.5)
+    if cands.len() < 4 {
+        let post_r = std.num.max(1u64, std.f64.round(40.0 / hop_ms).to_u64())
+        cands = vrf_collect_candidates(rms_db.view_of(), hf_db.view_of(), dead_db, std.f32.max(speech_th, p15 + 10.0), 1, post_r, 5.5)
+    }
+    if cands.len() < 4 {
+        return if spec.allow_synth_fallback { vrf_fallback_profile(sr, n_fft, spec) }
+            else { RoomToneProfile { sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32() } }
+    }
+
+    // Keep the quietest 65% of stationary candidates to exclude soft breaths.
+    let c_dbs: Vec<f32> = Vec.filled(cands.len(), 0.0)
+    for i in 0..cands.len() { c_dbs[i] = rms_db[cands[i]] }
+    let cut_db = percentile_f32(c_dbs.view_of(), 65.0)
+    let kept: Vec<u64> = []
+    let kept_db: Vec<f32> = []
+    for i in 0..cands.len() {
+        if c_dbs[i] <= cut_db + 0.5 && c_dbs[i] <= max_bed + 6.0 {
+            kept.push(cands[i]); kept_db.push(c_dbs[i])
+        }
+    }
+    if kept.len() < 3 {
+        return if spec.allow_synth_fallback { vrf_fallback_profile(sr, n_fft, spec) }
+            else { RoomToneProfile { sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32() } }
+    }
+    let bed_db = std.f32.min(percentile_f32(kept_db.view_of(), 50.0), max_bed)
+
+    // Geometric-mean (mean log-magnitude) spectrum across kept ambient frames.
+    let log_m: Vec<f32> = Vec.filled(bins, -20.0)
+    let inv_k = 1.0 / kept.len().to_f64()
+    for k in 1..bins {
+        let s: f64 = 0.0
+        for i in 0..kept.len() {
+            let idx = kept[i] * bins + k
+            let r = g.re[idx].to_f64(); let m = g.im[idx].to_f64()
+            s += 0.5 * std.f64.ln(r * r + m * m + VRF_EPS)
+        }
+        log_m[k] = (s * inv_k).to_f32()
+    }
+    let pref: Vec<f64> = Vec.filled(bins + 1, 0.0)
+    if spec.suppress_tonal {
+        let (t_lo, t_hi) = vx_build_smooth_ranges(bins, n_fft, sr_hz, VRF_TONAL_OCT)
+        let broad: Vec<f32> = Vec.filled(bins, 0.0)
+        vx_smooth_log_gain(log_m.view_of(), t_lo.view_of(), t_hi.view_of(), mut pref, mut broad)
+        let cap_ln: f32 = 0.69 // ~+6 dB
+        let clamp_ln: f32 = 0.35 // ~+3 dB
+        for k in 1..bins {
+            if log_m[k] > broad[k] + cap_ln { log_m[k] = broad[k] + clamp_ln }
+        }
+    }
+    let (s_lo, s_hi) = vx_build_smooth_ranges(bins, n_fft, sr_hz, VRF_SMOOTH_OCT)
+    let sm_ln: Vec<f32> = Vec.filled(bins, 0.0)
+    vx_smooth_log_gain(log_m.view_of(), s_lo.view_of(), s_hi.view_of(), mut pref, mut sm_ln)
+    let mag: Vec<f32> = Vec.filled(bins, 0.0)
+    for k in 1..bins { mag[k] = std.f64.exp(sm_ln[k].to_f64()).to_f32() }
+    RoomToneProfile {
+        sample_rate: sr.hz_u32(), n_fft: n_fft.to_u32(),
+        bed_rms_db: bed_db, source_frames: kept.len().to_u32(),
+        has_profile: true, is_fallback: false, mag,
+    }
+}
+
+priv fn vrf_synth_chunk(env: [f32], n_fft: u64, len: u64, sr_hz: f64, target_rms: f64, seed: u64) -> Vec<f32> {
+    let hop = n_fft / 4
+    let bins = n_fft / 2 + 1
+    let nf = (len + hop - 1) / hop + 1
+    let re: Vec<f32> = Vec.filled(nf * bins, 0.0)
+    let im: Vec<f32> = Vec.filled(nf * bins, 0.0)
+    let st = if seed == 0u64 { VRF_SEED_MIX } else { seed }
+    for f in 0..nf {
+        let row = f * bins
+        for k in 1..(bins - 1) {
+            let m = env[k].to_f64()
+            if m <= 0.0 { continue }
+            let ang = std.f64.PI * rng_bipolar(mut st).to_f64()
+            re[row + k] = (m * std.f64.cos(ang)).to_f32()
+            im[row + k] = (m * std.f64.sin(ang)).to_f32()
+        }
+    }
+    let g = StftGrid { n_fft, hop, bins, frames: nf, orig_len: len, re, im }
+    let y = stft_inverse(g)
+    let p1 = std.f64.PI * rng_bipolar(mut st).to_f64()
+    let p2 = std.f64.PI * rng_bipolar(mut st).to_f64()
+    let sq: f64 = 0.0
+    for i in 0..y.len() {
+        let t = i.to_f64() / sr_hz
+        let mod_g = 1.0 + 0.045 * std.f64.sin(std.f64.TAU * 0.23 * t + p1)
+            + 0.025 * std.f64.sin(std.f64.TAU * 0.41 * t + p2)
+        let v = y[i].to_f64() * mod_g
+        y[i] = v.to_f32()
+        sq += v * v
+    }
+    let cur_rms = std.f64.sqrt(sq / std.num.max(1u64, y.len()).to_f64())
+    if cur_rms > 1.0e-15 {
+        let sc = (target_rms / cur_rms).to_f32()
+        for i in 0..y.len() { y[i] *= sc }
+    }
+    y
+}
+
+/// Synthesizes `frames` samples of deterministic, non-looping room tone matching `profile`.
+/// Automatically resamples the spectral envelope when `sr` differs from `profile.sample_rate`.
+pub fn synthesize_room_tone(profile: RoomToneProfile, frames: u64, sr: SampleRate, seed: u64) -> Vec<f32> {
+    if frames == 0 || !profile.has_profile || profile.mag.len() < 4 || profile.n_fft < 64u32 {
+        return Vec.filled(frames, 0.0)
+    }
+    let sr_hz = sr.hz()
+    let n_fft = fft_next_pow2((0.032 * sr_hz).to_u64())
+    let bins = n_fft / 2 + 1
+    let env: Vec<f32> = Vec.filled(bins, 0.0)
+    let src_bin_hz = profile.sample_rate.to_f64() / profile.n_fft.to_f64()
+    let dst_bin_hz = sr_hz / n_fft.to_f64()
+    let src_last = profile.mag.len() - 1
+    for k in 1..bins {
+        let pos = k.to_f64() * dst_bin_hz / src_bin_hz
+        let i0 = std.f64.floor(pos).to_u64()
+        if i0 >= src_last {
+            env[k] = 0.0
+        } else {
+            let frac = (pos - i0.to_f64()).to_f32()
+            env[k] = profile.mag[i0] * (1.0 - frac) + profile.mag[i0 + 1] * frac
+        }
+    }
+    let target_rms = db_to_lin(clamp_f32(vrf_fin(profile.bed_rms_db, -62.0), -96.0, -24.0)).to_f64()
+    let ev = env.view_of()
+    let chunk_idx: u64 = 0
+    vx_run_segmented_state(frames, sr_hz, mut chunk_idx, { a, b, mut ci =>
+        let s = seed ^ (ci.wrapping_mul(VRF_SEED_MIX))
+        ci += 1
+        vrf_synth_chunk(ev, n_fft, b - a, sr_hz, target_rms, s)
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vrf_blend_bed(
+    x: [f32], bed: [f32], w_blk: [f32], hop: u64,
+    mut out: Vec<f32>, mut added: Vec<f32>,
+) -> f32 {
+    let n = x.len(); let nb = w_blk.len()
+    let inv_h = 1.0 / hop.to_f32()
+    let pk: f32 = 0.0
+    for i in 0..n {
+        let b = i / hop
+        let w = if b + 1 < nb {
+            let u = (i - b * hop).to_f32() * inv_h
+            w_blk[b] + u * (w_blk[b + 1] - w_blk[b])
+        } else {
+            w_blk[nb - 1]
+        }
+        let a = bed[i] * w
+        let y = x[i] + a
+        out[i] = y
+        added[i] = y - x[i]
+        if a.abs() > pk { pk = a.abs() }
+    }
+    pk
+}
+
+/// Fills dead-silence gaps in `x` using a pre-extracted `profile`, returning
+/// `(filled, added_bed, report)` where `filled - added_bed == sanitize_mono(x)`.
+pub fn room_tone_fill_with(
+    x: [f32], sr: SampleRate, profile: RoomToneProfile, spec: RoomToneSpec,
+) -> (Vec<f32>, Vec<f32>, RoomToneReport) {
+    let n = x.len()
+    let amt = clamp_f32(vrf_fin(spec.amount, 0.0), 0.0, 1.0)
+    if n == 0 || amt <= 0.0 {
+        return (vs_copy_f32(x), Vec.filled(n, 0.0), RoomToneReport {})
+    }
+    if !profile.has_profile {
+        return (sanitize_mono(x), Vec.filled(n, 0.0), RoomToneReport {})
+    }
+    let clean = sanitize_mono(x)
+    let sr_hz = sr.hz()
+    let max_b = clamp_f32(vrf_fin(spec.max_bed_db, -42.0), -70.0, -28.0)
+    let target_db = if spec.target_bed_db < 0.0 {
+        clamp_f32(vrf_fin(spec.target_bed_db, -60.0), -80.0, max_b)
+    } else {
+        std.f32.min(profile.bed_rms_db, max_b)
+    }
+    let margin = clamp_f32(vrf_fin(spec.gap_margin_db, 4.5), 1.0, 20.0)
+    let hop = std.num.max(16u64, std.f64.round(0.005 * sr_hz).to_u64())
+    let hop_ms = 1000.0 * hop.to_f64() / sr_hz
+    let rms_db = block_rms_db(clean.view_of(), hop, 1.2)
+    let nb = rms_db.len()
+    if nb == 0 { return (clean, Vec.filled(n, 0.0), RoomToneReport { bed_rms_db: target_db }) }
+
+    let target_lin = db_to_lin(target_db).to_f64()
+    let w: Vec<f32> = Vec.filled(nb, 0.0)
+    for b in 0..nb {
+        let dip = 1.0 - smooth_gate(rms_db[b], target_db - margin - 10.0, target_db - margin)
+        if dip > 0.0 {
+            let cur_lin = db_to_lin(rms_db[b]).to_f64()
+            let r = cur_lin / (target_lin + VRF_EPS)
+            let comp = if r >= 1.0 { 0.0 } else { std.f64.sqrt(1.0 - r * r) }
+            w[b] = (dip.to_f64() * comp).to_f32()
+        }
+    }
+
+    let min_blk = std.num.max(1u64, std.f64.round(clamp_f64(vrf_fin(spec.min_gap_ms, 25.0).to_f64(), 5.0, 500.0) / hop_ms).to_u64())
+    let gaps: u32 = 0u32; let filled_blk: u64 = 0
+    let i: u64 = 0
+    while i < nb {
+        if w[i] > 0.20 {
+            let j = i
+            while j < nb && w[j] > 0.20 { j += 1 }
+            if j - i < min_blk {
+                for k in i..j { w[k] = 0.0 }
+            } else {
+                gaps += 1u32
+                filled_blk += j - i
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    if gaps == 0u32 {
+        return (clean, Vec.filled(n, 0.0), RoomToneReport { bed_rms_db: target_db, used_fallback: profile.is_fallback })
+    }
+
+    let fade_ms = clamp_f64(vrf_fin(spec.fade_ms, 28.0).to_f64(), 4.0, 200.0)
+    let sigma = std.f64.max(0.8, fade_ms / (2.355 * hop_ms)).to_f32()
+    let w_sm = gaussian_1d(w.view_of(), sigma)
+    for b in 0..nb { w_sm[b] = clamp_f32(w_sm[b] * amt, 0.0, 1.0) }
+
+    let scaled_prof = RoomToneProfile {
+        sample_rate: profile.sample_rate, n_fft: profile.n_fft,
+        bed_rms_db: target_db, source_frames: profile.source_frames,
+        has_profile: true, is_fallback: profile.is_fallback,
+        mag: vs_copy_f32(profile.mag.view_of()),
+    }
+    let bed = synthesize_room_tone(scaled_prof, n, sr, spec.seed)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let added: Vec<f32> = Vec.filled(n, 0.0)
+    let pk = vrf_blend_bed(clean.view_of(), bed.view_of(), w_sm.view_of(), hop, mut out, mut added)
+    let rep = RoomToneReport {
+        bed_rms_db: target_db,
+        filled_ms: (filled_blk.to_f64() * hop_ms).to_f32(),
+        filled_ratio: (filled_blk.to_f64() / nb.to_f64()).to_f32(),
+        max_fill_db: if pk > 1.0e-6 { (20.0 * std.f64.log10(pk.to_f64())).to_f32() } else { -120.0 },
+        gaps_filled: gaps,
+        used_fallback: profile.is_fallback,
+    }
+    (out, added, rep)
+}
+
+/// Extracts room tone from `x` and seamlessly fills dead-silence gaps, returning
+/// `(filled, added_bed, report)`. Bit-identical copy when `spec.amount <= 0.0`.
+pub fn room_tone_fill_delta(
+    x: [f32], sr: SampleRate, spec: RoomToneSpec,
+) -> (Vec<f32>, Vec<f32>, RoomToneReport) {
+    if x.len() == 0 || !(spec.amount > 0.0) || !std.f32.is_finite(spec.amount) {
+        return (vs_copy_f32(x), Vec.filled(x.len(), 0.0), RoomToneReport {})
+    }
+    let prof = extract_room_tone(x, sr, spec)
+    room_tone_fill_with(x, sr, prof, spec)
+}
+
+/// Extracts room tone from `x` and fills dead-silence gaps, returning `(filled, report)`.
+pub fn room_tone_fill_report(
+    x: [f32], sr: SampleRate, spec: RoomToneSpec,
+) -> (Vec<f32>, RoomToneReport) {
+    let (out, _added, rep) = room_tone_fill_delta(x, sr, spec)
+    (out, rep)
+}
+
+/// Extracts room tone from `x` and fills dead-silence gaps.
+/// Bit-identical copy when `spec.amount <= 0.0`.
+pub fn room_tone_fill(x: [f32], sr: SampleRate, spec: RoomToneSpec) -> Vec<f32> {
+    room_tone_fill_delta(x, sr, spec).0
+}
