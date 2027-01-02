@@ -12,6 +12,15 @@ All notable changes to `blood-sound` are documented in this file.
   six cellos in all. In a MIDI file, CC92 (Tremolo Depth) and GM program 44 (0-based, Tremolo Strings)
   play it. Notes without tremolo sound as before.
 
+### Fixed
+
+- **Timpani, tidied up after their review (#240):** after `reset()` a `timpani` plays the same bytes again, also
+  after a hand-stop, and its high partials stop at the recipe's own speed from the first roll on
+  (`ArmSkin.rel_hf`). Opening it at 44.1, 48, 88.2 or 96 kHz no longer measures its takes, which was most of
+  the load time of `Blood Mallets`. `MalletEngineSpec.spot_db` is held to 0 to 18 dB, `push_timpani_roll` drops
+  a roll that starts before 0, an eleventh ringing drum no longer cuts one off, and a roll takes voices from
+  its own drum before it takes them from others. A plain roll on one drum is unchanged.
+
 ## [0.4.0] - 2027-01-02
 
 Targets Blood `0.0.30`. Expands the engine to 238 catalog instruments across 11 families (228

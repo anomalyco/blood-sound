@@ -1,0 +1,540 @@
+/// Two real-time, zero-latency, zero-allocation analog transient-character and
+/// song-layering processors: [[SlewShaper]] (rate-aware asymmetric rise/fall
+/// slew-rate limiter with soft-knee slope compression, gain-compensated drive,
+/// and optional LR4 high-band-only split) and [[TextureBed]] (deterministic,
+/// strictly envelope-gated stereo organic texture layerer with four selectable
+/// textures and transient-vs-sustain balance).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// SlewShaper: asymmetric rise/fall analog slew-rate limiter (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const SLH_IN_CLAMP: f32 = 32.0
+priv const SLH_TAU: f32 = 6.2831853
+priv const SLH_DC_HZ: f32 = 12.0
+priv const SLH_EPS: f32 = 1.0e-18
+
+/// Configuration for [[SlewShaper]] (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct SlewShaperSpec {
+    /// Full-power 0 dBFS sine slew bandwidth in Hz (`300..=18000`).
+    pub slew_hz: f32 = 4200.0
+    /// Rise-vs-fall slope asymmetry in `-0.8..=0.8` (adds even-order warmth).
+    pub asymmetry: f32 = 0.0
+    /// Slope-limit knee softness in `0..=1` (`0` = hard clamp, `1` = smooth tanh).
+    pub softness: f32 = 0.65
+    /// Gain-compensated input drive into the slew stage in dB (`-12..=24`).
+    pub drive_db: f32 = 6.0
+    /// Optional LR4 crossover in Hz (`0` = full-band, `40..=4000` = highs only).
+    pub split_hz: f32 = 0.0
+    /// Output trim gain in dB (`-18..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, removes DC offset produced by asymmetric slew limiting.
+    pub dc_block: bool = true
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Gently rounds brittle digital high-frequency spikes while keeping quiet detail.
+pub fn SlewShaperSpec.smooth_digital_edge() -> SlewShaperSpec {
+    SlewShaperSpec {
+        slew_hz: 6200.0, asymmetry: 0.1, softness: 0.8, drive_db: 6.0,
+        split_hz: 1200.0, output_db: 0.0, mix: 1.0, dc_block: true,
+    }
+}
+
+/// Warm asymmetric slew rounding for bright electric guitars and synths.
+pub fn SlewShaperSpec.warm_asym_guitar() -> SlewShaperSpec {
+    SlewShaperSpec {
+        slew_hz: 2600.0, asymmetry: 0.55, softness: 0.7, drive_db: 10.0,
+        split_hz: 280.0, output_db: 0.5, mix: 1.0, dc_block: true,
+    }
+}
+
+/// Softens spiky upper vocal transients without dulling body or low mids.
+pub fn SlewShaperSpec.velvet_vocal_tops() -> SlewShaperSpec {
+    SlewShaperSpec {
+        slew_hz: 5200.0, asymmetry: -0.2, softness: 0.9, drive_db: 8.0,
+        split_hz: 2200.0, output_db: 0.0, mix: 0.85, dc_block: true,
+    }
+}
+
+/// Bold full-band transient rounding for sharp drum overheads and percussion.
+pub fn SlewShaperSpec.round_drum_spikes() -> SlewShaperSpec {
+    SlewShaperSpec {
+        slew_hz: 1800.0, asymmetry: 0.25, softness: 0.35, drive_db: 12.0,
+        split_hz: 0.0, output_db: 1.0, mix: 0.9, dc_block: true,
+    }
+}
+
+/// Zero-latency asymmetric rise/fall slew-rate limiter (`Module` + `Effect`).
+pub struct SlewShaper {
+    priv spec: SlewShaperSpec
+    priv rate: SampleRate
+    priv xo_l: MbcLr4, priv xo_r: MbcLr4
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv y_l: f32, priv y_r: f32
+    priv rise_max: f32, priv fall_max: f32
+    priv soft: f32
+    priv drv: f32, priv inv_drv: f32, priv out_g: f32
+    priv use_split: bool
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slh_recalc(mut e: SlewShaper) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 8000.0)
+    let shz = peq_san_f32(s.slew_hz, 4200.0, 300.0, 18000.0)
+    let asym = peq_san_f32(s.asymmetry, 0.0, -0.8, 0.8)
+    let base = SLH_TAU * shz / sr
+    e.rise_max = std.f32.max(base * (1.0 + asym), 1.0e-5)
+    e.fall_max = std.f32.max(base * (1.0 - asym), 1.0e-5)
+    e.soft = peq_san_f32(s.softness, 0.65, 0.0, 1.0)
+    let ddb = peq_san_f32(s.drive_db, 6.0, -12.0, 24.0)
+    e.drv = db_to_lin(ddb)
+    e.inv_drv = 1.0 / std.f32.max(e.drv, 1.0e-4)
+    e.out_g = db_to_lin(peq_san_f32(s.output_db, 0.0, -18.0, 12.0))
+    let sp = peq_san_f32(s.split_hz, 0.0, 0.0, 4000.0)
+    e.use_split = sp >= 40.0
+    if e.use_split {
+        let fc = std.f32.min(sp, sr * 0.40)
+        mbc_lr4_set(mut e.xo_l, e.rate, fc)
+        mbc_lr4_set(mut e.xo_r, e.rate, fc)
+    }
+    e.dc_l.prepare(e.rate, SLH_DC_HZ); e.dc_r.prepare(e.rate, SLH_DC_HZ)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn slh_step(x: f32, prev: f32, rmax: f32, fmax: f32, soft: f32) -> f32 {
+    let d = x - prev
+    let lim = if d >= 0.0 { rmax } else { fmax }
+    let dh = clamp_f32(d, -lim, lim)
+    let ds = lim * tanh7(d / lim)
+    prev + dh + soft * (ds - dh)
+}
+
+/// Creates a new [[SlewShaper]]; call `prepare` before `process`.
+pub fn SlewShaper.new(spec: SlewShaperSpec) -> SlewShaper {
+    let e = SlewShaper {
+        spec, rate: SampleRate.studio(),
+        xo_l: mbc_lr4_new(), xo_r: mbc_lr4_new(),
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        y_l: 0.0, y_r: 0.0,
+        rise_max: 0.5, fall_max: 0.5, soft: 0.65,
+        drv: 2.0, inv_drv: 0.5, out_g: 1.0, use_split: false,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    slh_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[SlewShaper]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn SlewShaper.set_spec(mut e: SlewShaper, spec: SlewShaperSpec) {
+    e.spec = spec; slh_recalc(mut e)
+}
+
+/// Returns the current [[SlewShaperSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn SlewShaper.spec(e: SlewShaper) -> SlewShaperSpec { e.spec }
+
+impl Module for SlewShaper {
+    fn prepare(mut e: SlewShaper, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; slh_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: SlewShaper, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_l); mbc_lr4_reset(mut e.xo_r)
+        e.dc_l.reset(); e.dc_r.reset()
+        e.y_l = 0.0; e.y_r = 0.0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: SlewShaper, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "slew_hz", label: "Slew BW", lo: 300.0, hi: 18000.0, nominal: s.slew_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "asymmetry", label: "Asymmetry", lo: -0.8, hi: 0.8, nominal: s.asymmetry, role: .Mix })
+        rows.push(ParamDesc { key: "softness", label: "Softness", lo: 0.0, hi: 1.0, nominal: s.softness, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "drive_db", label: "Drive", lo: -12.0, hi: 24.0, nominal: s.drive_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "split_hz", label: "Split Freq", lo: 0.0, hi: 4000.0, nominal: s.split_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -18.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "dc_block", label: "DC Block", lo: 0.0, hi: 1.0, nominal: if s.dc_block { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: SlewShaper, v: [f32]) {
+        if v.len() < 9 { return }
+        let s = e.spec
+        s.slew_hz = v[0]; s.asymmetry = v[1]; s.softness = v[2]; s.drive_db = v[3]
+        s.split_hz = v[4]; s.output_db = v[5]; s.mix = v[6]
+        s.dc_block = v[7] >= 0.5; s.bypass = v[8] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for SlewShaper {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: SlewShaper, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            mbc_lr4_flush(mut e.xo_l); mbc_lr4_flush(mut e.xo_r)
+            e.dc_l.flush(); e.dc_r.flush()
+            if e.y_l.abs() < SLH_EPS { e.y_l = 0.0 }
+            if e.y_r.abs() < SLH_EPS { e.y_r = 0.0 }
+        }
+        let rm = e.rise_max; let fm = e.fall_max; let sf = e.soft
+        let drv = e.drv; let idrv = e.inv_drv; let og = e.out_g
+        let split = e.use_split; let use_dc = e.spec.dc_block
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -SLH_IN_CLAMP, SLH_IN_CLAMP)
+            let ir = clamp_f32(xr, -SLH_IN_CLAMP, SLH_IN_CLAMP)
+            let (ll, hl, lr, hr) = if split {
+                let (a, b) = mbc_lr4_step(mut e.xo_l, il.to_f64())
+                let (c, d) = mbc_lr4_step(mut e.xo_r, ir.to_f64())
+                (a.to_f32(), b.to_f32(), c.to_f32(), d.to_f32())
+            } else {
+                (0.0f32, il, 0.0f32, ir)
+            }
+            e.y_l = slh_step(hl * drv, e.y_l, rm, fm, sf)
+            e.y_r = slh_step(hr * drv, e.y_r, rm, fm, sf)
+            let sl0 = e.y_l * idrv; let sr0 = e.y_r * idrv
+            let sl = if use_dc { e.dc_l.step(sl0) } else { sl0 }
+            let sr_s = if use_dc { e.dc_r.step(sr0) } else { sr0 }
+            let wl = (ll + sl) * og
+            let wr = (lr + sr_s) * og
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: SlewShaper) -> u32 { 0u32 }
+    fn tail_s(_e: SlewShaper) -> f32 { 0.03 }
+}
+
+// ---------------------------------------------------------------------------
+// TextureBed: strictly signal-gated organic stereo texture layerer (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const TXB_IN_CLAMP: f32 = 32.0
+priv const TXB_EPS: f32 = 1.0e-18
+priv const TXB_SEED_L: u64 = 0x9e3779b97f4a7c15u64
+priv const TXB_SEED_R: u64 = 0xbf58476d1ce4e5b9u64
+
+/// Synthesized organic texture character for [[TextureBed]].
+@derive(Copy, Eq, Show)
+pub enum TextureKind {
+    /// Smooth pink-tilted warm stereo air bed.
+    WarmAir
+    /// Softly amplitude-fluttered papery brush noise.
+    PaperBrush
+    /// Rate-aware sparse bipolar velvet micro-grains.
+    VelvetGrain
+    /// Delicate sparse high-frequency resonant sparkle dust.
+    SparkleDust
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn txb_kind_to_f32(k: TextureKind) -> f32 {
+    match k { .WarmAir => 0.0, .PaperBrush => 1.0, .VelvetGrain => 2.0, .SparkleDust => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn txb_kind_from_f32(v: f32) -> TextureKind {
+    if v < 0.5 { .WarmAir }
+    else if v < 1.5 { .PaperBrush }
+    else if v < 2.5 { .VelvetGrain }
+    else { .SparkleDust }
+}
+
+/// Configuration for [[TextureBed]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TextureBedSpec {
+    /// Added texture-layer level relative to the tracked envelope (`0..=1.5`).
+    pub level: f32 = 0.35
+    /// Texture lowpass tone cutoff in Hz (`400..=14000`).
+    pub tone_hz: f32 = 6200.0
+    /// Texture highpass cutoff in Hz (`80..=3000`).
+    pub low_cut_hz: f32 = 380.0
+    /// Envelope focus in `-1..=1` (`-1` = sustain-only, `0` = full, `+1` = transient-only).
+    pub transient_bias: f32 = 0.0
+    /// Grain/flutter density in `0.05..=1.0`.
+    pub density: f32 = 0.5
+    /// Stereo width of the added texture layer in `0..=1`.
+    pub width: f32 = 0.85
+    /// Input silence-gate threshold in dBFS (`-72..=-18`; below yields exact silence).
+    pub gate_db: f32 = -52.0
+    /// Envelope-follower attack time in ms (`1..=150`).
+    pub attack_ms: f32 = 8.0
+    /// Envelope-follower release time in ms (`15..=800`).
+    pub release_ms: f32 = 160.0
+    /// Dry/wet mix in `0..=1` (`0` = dry only, `1` = dry + full texture layer).
+    pub mix: f32 = 1.0
+    /// Texture generator character.
+    pub kind: TextureKind = .WarmAir
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Soft warm stereo air glued underneath electric keys and clean guitars.
+pub fn TextureBedSpec.indie_keys_air() -> TextureBedSpec {
+    TextureBedSpec {
+        level: 0.32, tone_hz: 5400.0, low_cut_hz: 420.0, transient_bias: -0.35,
+        density: 0.5, width: 0.9, gate_db: -54.0, attack_ms: 18.0, release_ms: 240.0,
+        mix: 1.0, kind: .WarmAir,
+    }
+}
+
+/// Tactile transient-focused papery brush layer for acoustic strums and snares.
+pub fn TextureBedSpec.acoustic_brush_dust() -> TextureBedSpec {
+    TextureBedSpec {
+        level: 0.55, tone_hz: 7800.0, low_cut_hz: 900.0, transient_bias: 0.75,
+        density: 0.65, width: 0.75, gate_db: -48.0, attack_ms: 2.0, release_ms: 65.0,
+        mix: 1.0, kind: .PaperBrush,
+    }
+}
+
+/// Lush, slow-blooming sparse velvet grain beneath sustained pads and chords.
+pub fn TextureBedSpec.velvet_pad_grain() -> TextureBedSpec {
+    TextureBedSpec {
+        level: 0.45, tone_hz: 4200.0, low_cut_hz: 260.0, transient_bias: -0.65,
+        density: 0.42, width: 1.0, gate_db: -56.0, attack_ms: 35.0, release_ms: 380.0,
+        mix: 1.0, kind: .VelvetGrain,
+    }
+}
+
+/// Airy, delicate high-band sparkle dust trailing behind vocals and bells.
+pub fn TextureBedSpec.vocal_sparkle_tail() -> TextureBedSpec {
+    TextureBedSpec {
+        level: 0.48, tone_hz: 12000.0, low_cut_hz: 2200.0, transient_bias: -0.25,
+        density: 0.55, width: 0.95, gate_db: -50.0, attack_ms: 14.0, release_ms: 290.0,
+        mix: 1.0, kind: .SparkleDust,
+    }
+}
+
+/// Zero-latency, strictly signal-gated organic stereo texture layerer (`Module` + `Effect`).
+pub struct TextureBed {
+    priv spec: TextureBedSpec
+    priv rate: SampleRate
+    priv hp_l: RateBiquad, priv hp_r: RateBiquad
+    priv lp_l: RateBiquad, priv lp_r: RateBiquad
+    priv pink_l: RatePole, priv pink_r: RatePole
+    priv mod_l: RatePole, priv mod_r: RatePole
+    priv rng_l: u64, priv rng_r: u64
+    priv env_f: f32, priv env_s: f32, priv gate_cur: f32
+    priv fa: f32, priv fr: f32, priv sa: f32, priv sr_c: f32, priv ga: f32
+    priv level: f32, priv tbias: f32, priv width: f32, priv gate_lin: f32
+    priv grain_p: f32, priv grain_g: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn txb_recalc(mut e: TextureBed) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 8000.0)
+    let max_f = sr * 0.44
+    let lc = std.f32.min(peq_san_f32(s.low_cut_hz, 380.0, 80.0, 3000.0), max_f * 0.5)
+    let th = clamp_f32(peq_san_f32(s.tone_hz, 6200.0, 400.0, 14000.0), lc + 120.0, max_f)
+    let hp = RateBiquad.highpass(e.rate, lc, 0.707)
+    let lp_q = if s.kind is .SparkleDust { 1.35 } else { 0.707 }
+    let lp = RateBiquad.lowpass(e.rate, th, lp_q)
+    e.hp_l.set_coeffs(hp); e.hp_r.set_coeffs(hp)
+    e.lp_l.set_coeffs(lp); e.lp_r.set_coeffs(lp)
+    e.pink_l.set_lp(e.rate, 420.0); e.pink_r.set_lp(e.rate, 420.0)
+    let dens = peq_san_f32(s.density, 0.5, 0.05, 1.0)
+    let mod_hz = 16.0 + 78.0 * dens
+    e.mod_l.set_lp(e.rate, mod_hz); e.mod_r.set_lp(e.rate, mod_hz)
+    let rate_gps = if s.kind is .SparkleDust { 140.0 + 2200.0 * dens } else { 450.0 + 6200.0 * dens }
+    let p = clamp_f32(rate_gps / sr, 0.0005, 0.5)
+    e.grain_p = p
+    e.grain_g = clamp_f32(0.32 / std.f32.sqrt(p), 0.4, 4.5)
+
+    let att = peq_san_f32(s.attack_ms, 8.0, 1.0, 150.0)
+    let rel = peq_san_f32(s.release_ms, 160.0, 15.0, 800.0)
+    e.fa = e.rate.smooth_alpha(att, 1)
+    e.fr = e.rate.smooth_alpha(rel, 1)
+    e.sa = e.rate.smooth_alpha(std.f32.max(att * 4.5, 32.0), 1)
+    e.sr_c = e.rate.smooth_alpha(std.f32.max(rel * 2.2, 160.0), 1)
+    e.ga = e.rate.smooth_alpha(6.0, 1)
+
+    e.level = peq_san_f32(s.level, 0.35, 0.0, 1.5)
+    e.tbias = peq_san_f32(s.transient_bias, 0.0, -1.0, 1.0)
+    e.width = peq_san_f32(s.width, 0.85, 0.0, 1.0)
+    e.gate_lin = db_to_lin(peq_san_f32(s.gate_db, -52.0, -72.0, -18.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn txb_gen(kind: TextureKind, mut rng: u64, mut pink: RatePole, mut mp: RatePole, gp: f32, gg: f32) -> f32 {
+    let n = rng_bipolar(mut rng)
+    match kind {
+        .WarmAir => {
+            let lo = pink.step_lp(n)
+            0.32 * n + 1.45 * lo
+        }
+        .PaperBrush => {
+            let m = mp.step_lp(rng_bipolar(mut rng)).abs()
+            n * (0.28 + clamp_f32(m * 6.5, 0.0, 1.4)) * 0.55
+        }
+        .VelvetGrain => {
+            let u = rng_u01(mut rng)
+            let imp = if u < gp { if n >= 0.0 { gg } else { -gg } } else { 0.0 }
+            0.65 * imp + 0.35 * pink.step_lp(imp)
+        }
+        .SparkleDust => {
+            let u = rng_u01(mut rng)
+            let imp = if u < gp { n * gg * 1.15 } else { 0.0 }
+            pink.step_hp(imp)
+        }
+    }
+}
+
+/// Creates a new [[TextureBed]]; call `prepare` before `process`.
+pub fn TextureBed.new(spec: TextureBedSpec) -> TextureBed {
+    let id = RateBiquad.identity()
+    let e = TextureBed {
+        spec, rate: SampleRate.studio(),
+        hp_l: id, hp_r: id, lp_l: id, lp_r: id,
+        pink_l: RatePole.new(), pink_r: RatePole.new(),
+        mod_l: RatePole.new(), mod_r: RatePole.new(),
+        rng_l: TXB_SEED_L, rng_r: TXB_SEED_R,
+        env_f: 0.0, env_s: 0.0, gate_cur: 0.0,
+        fa: 0.003, fr: 0.0001, sa: 0.0006, sr_c: 0.00005, ga: 0.003,
+        level: 0.35, tbias: 0.0, width: 0.85, gate_lin: 0.0025,
+        grain_p: 0.05, grain_g: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    txb_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[TextureBed]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn TextureBed.set_spec(mut e: TextureBed, spec: TextureBedSpec) {
+    e.spec = spec; txb_recalc(mut e)
+}
+
+/// Returns the current [[TextureBedSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TextureBed.spec(e: TextureBed) -> TextureBedSpec { e.spec }
+
+impl Module for TextureBed {
+    fn prepare(mut e: TextureBed, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; txb_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: TextureBed, seed: u64) {
+        e.hp_l.reset(); e.hp_r.reset(); e.lp_l.reset(); e.lp_r.reset()
+        e.pink_l.reset(); e.pink_r.reset(); e.mod_l.reset(); e.mod_r.reset()
+        let st = seed ^ TXB_SEED_L
+        e.rng_l = splitmix64_next(mut st) | 1u64
+        let st2 = seed ^ TXB_SEED_R
+        e.rng_r = splitmix64_next(mut st2) | 1u64
+        e.env_f = 0.0; e.env_s = 0.0; e.gate_cur = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: TextureBed, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "level", label: "Level", lo: 0.0, hi: 1.5, nominal: s.level, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Tone", lo: 400.0, hi: 14000.0, nominal: s.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "low_cut_hz", label: "Low Cut", lo: 80.0, hi: 3000.0, nominal: s.low_cut_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "transient_bias", label: "Env Focus", lo: -1.0, hi: 1.0, nominal: s.transient_bias, role: .Mix })
+        rows.push(ParamDesc { key: "density", label: "Density", lo: 0.05, hi: 1.0, nominal: s.density, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 1.0, nominal: s.width, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "gate_db", label: "Gate", lo: -72.0, hi: -18.0, nominal: s.gate_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 1.0, hi: 150.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 15.0, hi: 800.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "kind", label: "Texture", lo: 0.0, hi: 3.0, nominal: txb_kind_to_f32(s.kind), scale: .Choice, choices: "WarmAir|PaperBrush|VelvetGrain|SparkleDust", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: TextureBed, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.level = v[0]; s.tone_hz = v[1]; s.low_cut_hz = v[2]; s.transient_bias = v[3]
+        s.density = v[4]; s.width = v[5]; s.gate_db = v[6]; s.attack_ms = v[7]
+        s.release_ms = v[8]; s.mix = v[9]; s.kind = txb_kind_from_f32(v[10])
+        s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for TextureBed {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: TextureBed, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.hp_l.flush(); e.hp_r.flush(); e.lp_l.flush(); e.lp_r.flush()
+            e.pink_l.flush(); e.pink_r.flush(); e.mod_l.flush(); e.mod_r.flush()
+            if e.env_f < TXB_EPS { e.env_f = 0.0 }
+            if e.env_s < TXB_EPS { e.env_s = 0.0 }
+            if e.gate_cur < TXB_EPS { e.gate_cur = 0.0 }
+        }
+        let kind = e.spec.kind; let gp = e.grain_p; let gg = e.grain_g
+        let fa = e.fa; let fr = e.fr; let sa = e.sa; let sr_c = e.sr_c; let ga = e.ga
+        let lvl = e.level; let tb = e.tbias; let wid = e.width; let gl = e.gate_lin
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -TXB_IN_CLAMP, TXB_IN_CLAMP)
+            let ir = clamp_f32(xr, -TXB_IN_CLAMP, TXB_IN_CLAMP)
+            let det = 0.5 * (il.abs() + ir.abs())
+            e.env_f = e.env_f + (if det > e.env_f { fa } else { fr }) * (det - e.env_f)
+            e.env_s = e.env_s + (if e.env_f > e.env_s { sa } else { sr_c }) * (e.env_f - e.env_s)
+            let gtgt = if e.env_f <= gl { 0.0 } else { clamp_f32((e.env_f - gl) / (gl * 3.0 + 1.0e-6), 0.0, 1.0) }
+            e.gate_cur = e.gate_cur + ga * (gtgt - e.gate_cur)
+            if gtgt <= 0.0 && e.gate_cur < 1.0e-12 { e.gate_cur = 0.0 }
+
+            let rl = txb_gen(kind, mut e.rng_l, mut e.pink_l, mut e.mod_l, gp, gg)
+            let rr = txb_gen(kind, mut e.rng_r, mut e.pink_r, mut e.mod_r, gp, gg)
+            let fl = e.lp_l.step(e.hp_l.step(rl))
+            let fr_t = e.lp_r.step(e.hp_r.step(rr))
+            let tm = 0.5 * (fl + fr_t); let ts = 0.5 * (fl - fr_t) * wid
+
+            let amp = if tb >= 0.0 {
+                let tr = std.f32.max(0.0, e.env_f - e.env_s) * 2.5
+                (1.0 - tb) * e.env_f + tb * tr
+            } else {
+                let su = std.f32.min(e.env_f, e.env_s)
+                (1.0 + tb) * e.env_f + (-tb) * su
+            }
+            let tg = amp * e.gate_cur * lvl
+            let wl = il + (tm + ts) * tg
+            let wr = ir + (tm - ts) * tg
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: TextureBed) -> u32 { 0u32 }
+    fn tail_s(e: TextureBed) -> f32 { peq_san_f32(e.spec.release_ms, 160.0, 15.0, 800.0) * 0.002 }
+}

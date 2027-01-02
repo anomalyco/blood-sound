@@ -1,0 +1,675 @@
+/// Pure-Blood WORLD analysis (YIN F0, CheapTrick spectral envelope, 5-band aperiodicity, MGC-40),
+/// copy-synthesis, parity check, objective metrics (MCD, F0 RMSE, V/UV, BAPD), and RT benchmark.
+///   speech_lab copy-synth <in.wav> <out.wav> [--order 40] [--disp 0.25] [--q8] [--rate 24000]
+///   speech_lab synth-bin <feat.bin> <out_sp.wav> <out_mgc.wav> [--order 40] [--disp 0.25] [--q8]
+///   speech_lab metrics <ref.wav> <syn.wav>
+///   speech_lab compare-bin <in.wav> <ref_feat.bin>
+namespace sounds_labs.speech_lab
+
+priv const SP6_SR: u32 = 24000u32
+priv const SP6_N: u64 = 1024u64
+priv const SP6_HALF: u64 = 512u64
+priv const SP6_BINS: u64 = 513u64
+priv const SP6_HOP: u64 = 120u64
+priv const SP6_MCD_K: f64 = 6.141851463713704 // 10 * sqrt(2) / ln(10)
+priv const SP6_BAND_EDGES: [f32; 6] = [80.0, 1250.0, 3000.0, 5250.0, 8000.0, 11800.0]
+
+priv fn sp6_out(s: str) needs { std.sys.Stdio } { sounds.stage.io.println(s) }
+priv fn sp6_err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+priv fn sp6_f(x: f64, d: u32) -> str { sounds.fmt_fixed(x.to_f32(), d) }
+
+priv struct Sp6Feat {
+    nf: u64
+    order: u64
+    f0: Vec<f32>
+    mgc: Vec<f32>
+    bap: Vec<f32>
+}
+
+priv fn sp6_to_mono_24k(buf: sounds.AudioBuffer) -> Vec<f32> {
+    let nf = buf.frames()
+    let mono: Vec<f32> = Vec.filled(nf, 0.0)
+    for i in 0..nf { mono[i] = 0.5 * (buf.samples[i * 2] + buf.samples[i * 2 + 1]) }
+    if buf.sample_rate == SP6_SR || nf == 0 { return mono }
+    let out_n = std.num.max(1u64, (nf.to_f64() * SP6_SR.to_f64() / buf.sample_rate.to_f64() + 0.5).to_u64())
+    let out: Vec<f32> = Vec.filled(out_n, 0.0)
+    let ratio = buf.sample_rate.to_f64() / SP6_SR.to_f64()
+    let cutoff = if ratio > 1.0 { 0.92 / ratio } else { 0.94 }
+    let sn_i = nf.to_i64()
+    for i in 0..out_n {
+        let pos = i.to_f64() * ratio
+        let base = std.f64.floor(pos).to_i64()
+        let acc: f64 = 0.0; let ws: f64 = 0.0
+        for k in 0..16 {
+            let idx = base - 7 + k.to_i64()
+            let dx = pos - idx.to_f64()
+            if dx.abs() < 8.0 {
+                let u = dx * cutoff
+                let sc = if u.abs() < 1.0e-7 { 1.0 } else { std.f64.sin(std.f64.PI * u) / (std.f64.PI * u) }
+                let wp = std.f64.PI * (dx + 8.0) / 16.0
+                let w = sc * (0.42 - 0.5 * std.f64.cos(2.0 * wp) + 0.08 * std.f64.cos(4.0 * wp)) * cutoff
+                ws += w
+                if idx >= 0 && idx < sn_i { acc += mono[idx.to_u64()].to_f64() * w }
+            }
+        }
+        out[i] = if ws.abs() > 1.0e-9 { (acc / ws).to_f32() } else { 0.0 }
+    }
+    out
+}
+
+@inline
+priv fn sp6_sample_cubic(x: [f32], pos: f64) -> f32 {
+    let n = x.len().to_i64()
+    let i1 = std.f64.floor(pos).to_i64()
+    let t = (pos - i1.to_f64()).to_f32()
+    let s0 = if i1 - 1 >= 0 && i1 - 1 < n { x[(i1 - 1).to_u64()] } else { 0.0 }
+    let s1 = if i1 >= 0 && i1 < n { x[i1.to_u64()] } else { 0.0 }
+    let s2 = if i1 + 1 >= 0 && i1 + 1 < n { x[(i1 + 1).to_u64()] } else { 0.0 }
+    let s3 = if i1 + 2 >= 0 && i1 + 2 < n { x[(i1 + 2).to_u64()] } else { 0.0 }
+    let a0 = -0.5 * s0 + 1.5 * s1 - 1.5 * s2 + 0.5 * s3
+    let a1 = s0 - 2.5 * s1 + 2.0 * s2 - 0.5 * s3
+    let a2 = -0.5 * s0 + 0.5 * s2
+    ((a0 * t + a1) * t + a2) * t + s1
+}
+
+/// FFT-accelerated YIN F0 estimator at 24 kHz (5 ms hop) with parabolic refinement and
+/// median/island cleanup.
+priv fn sp6_yin_f0(x: [f32], nf: u64, f0_min: f32, f0_max: f32, plan: sounds.FftPlan) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(nf, 0.0)
+    let xn = x.len()
+    if xn == 0 || nf == 0 { return out }
+    let lp: Vec<f32> = Vec.filled(xn, 0.0)
+    let y1: f32 = 0.0; let y2: f32 = 0.0
+    let pk: f32 = 0.0
+    for i in 0..xn {
+        y1 += 0.20 * (x[i] - y1)
+        y2 += 0.20 * (y1 - y2)
+        lp[i] = y2
+        let a = y2.abs(); if a > pk { pk = a }
+    }
+    let rms_gate = std.num.max(3.0e-5f32, pk * 0.003)
+    let w_len: u64 = 512u64
+    let tau_min = std.num.max(16u64, (SP6_SR.to_f32() / f0_max).to_u64())
+    let tau_max = std.num.min(440u64, (SP6_SR.to_f32() / f0_min).to_u64())
+    let r1: Vec<f32> = Vec.filled(SP6_N, 0.0)
+    let i1: Vec<f32> = Vec.filled(SP6_N, 0.0)
+    let r2: Vec<f32> = Vec.filled(SP6_N, 0.0)
+    let i2: Vec<f32> = Vec.filled(SP6_N, 0.0)
+    let cmnd: Vec<f32> = Vec.filled(tau_max + 2, 1.0)
+    let sq: Vec<f64> = Vec.filled(SP6_N + 1, 0.0)
+    let xn_i = xn.to_i64()
+    let prev_f0: f32 = 0.0
+
+    for fi in 0..nf {
+        let center = (fi * SP6_HOP).to_i64()
+        let start = center - ((w_len + tau_max / 2).to_i64() / 2)
+        let span = w_len + tau_max + 1
+        sq[0] = 0.0
+        for j in 0..SP6_N {
+            let v: f32 = if j < span {
+                let idx = start + j.to_i64()
+                if idx >= 0 && idx < xn_i { lp[idx.to_u64()] } else { 0.0 }
+            } else { 0.0 }
+            r1[j] = if j < w_len { v } else { 0.0 }
+            i1[j] = 0.0
+            r2[j] = v
+            i2[j] = 0.0
+            sq[j + 1] = sq[j] + v.to_f64() * v.to_f64()
+        }
+        let e0 = sq[w_len]
+        let rms = std.f64.sqrt(e0 / w_len.to_f64()).to_f32()
+        if rms < rms_gate { prev_f0 = 0.0; continue }
+        plan.exec(mut r1, mut i1)
+        plan.exec(mut r2, mut i2)
+        // Cross-correlation r(tau) = sum_{j=0}^{W-1} x[j] x[j+tau] = IFFT(R2 * conj(R1)).
+        for k in 0..SP6_N {
+            let a = r2[k]; let b = i2[k]; let c = r1[k]; let d = i1[k]
+            r1[k] = a * c + b * d
+            i1[k] = b * c - a * d
+        }
+        plan.exec_inv(mut r1, mut i1)
+        let run: f64 = 0.0
+        cmnd[0] = 1.0
+        for tau in 1..=tau_max {
+            let et = sq[tau + w_len] - sq[tau]
+            let dt = std.num.max(0.0, e0 + et - 2.0 * r1[tau].to_f64())
+            run += dt
+            cmnd[tau] = if run > 1.0e-12 { (dt * tau.to_f64() / run).to_f32() } else { 1.0 }
+        }
+        let best: u64 = 0
+        if prev_f0 > 0.0 {
+            let pt = (SP6_SR.to_f32() / prev_f0).to_u64()
+            let d = std.num.max(4u64, pt / 5)
+            let lo = std.num.max(tau_min, if pt > d { pt - d } else { tau_min })
+            let hi = std.num.min(tau_max, pt + d)
+            let mv: f32 = 0.58
+            for k in lo..=hi {
+                if cmnd[k] < mv && cmnd[k] <= cmnd[k - 1] && cmnd[k] <= cmnd[k + 1] {
+                    mv = cmnd[k]; best = k
+                }
+            }
+        }
+        if best == 0 {
+            let thresh: f32 = 0.28
+            let t = tau_min
+            while t < tau_max {
+                if cmnd[t] < thresh {
+                    while t + 1 <= tau_max && cmnd[t + 1] < cmnd[t] { t += 1 }
+                    best = t
+                    break
+                }
+                t += 1
+            }
+        }
+        if best == 0 {
+            let mv: f32 = 0.40
+            for k in tau_min..tau_max {
+                if cmnd[k] < mv && cmnd[k] <= cmnd[k - 1] && cmnd[k] <= cmnd[k + 1] {
+                    mv = cmnd[k]; best = k
+                }
+            }
+        }
+        // Guard against 2x-period (octave-down) subharmonic lock.
+        if best >= tau_min * 2 {
+            let h = best / 2
+            let h_lo = std.num.max(tau_min, h - 2)
+            let h_hi = std.num.min(tau_max - 1, h + 2)
+            let hb = h; let hv: f32 = 1.0
+            for k in h_lo..=h_hi { if cmnd[k] < hv { hv = cmnd[k]; hb = k } }
+            if hv < cmnd[best] + 0.08 && hv < 0.28 { best = hb }
+        }
+        if best >= tau_min && best < tau_max {
+            let y0 = cmnd[best - 1]; let y1 = cmnd[best]; let y2 = cmnd[best + 1]
+            let den = 2.0 * (y0 - 2.0 * y1 + y2)
+            let delta = if den.abs() > 1.0e-6 { sounds.clamp_f32((y0 - y2) / den, -0.5, 0.5) } else { 0.0 }
+            let hz = SP6_SR.to_f32() / (best.to_f32() + delta)
+            if hz >= f0_min && hz <= f0_max { out[fi] = hz; prev_f0 = hz } else { prev_f0 = 0.0 }
+        } else {
+            prev_f0 = 0.0
+        }
+    }
+    // Remove isolated 1-2 frame voiced glitches and apply 3-frame median on voiced runs.
+    let clean = out.clone()
+    for i in 1..(if nf > 1 { nf - 1 } else { 1 }) {
+        if out[i] > 0.0 && out[i - 1] == 0.0 && out[i + 1] == 0.0 {
+            clean[i] = 0.0
+        } else if out[i] > 0.0 && out[i - 1] > 0.0 && out[i + 1] > 0.0 {
+            let a = out[i - 1]; let b = out[i]; let c = out[i + 1]
+            let med = if a <= b {
+                if b <= c { b } else if a <= c { c } else { a }
+            } else {
+                if a <= c { a } else if b <= c { c } else { b }
+            }
+            clean[i] = med
+        }
+    }
+    for i in 1..(if nf > 2 { nf - 2 } else { 1 }) {
+        if clean[i] == 0.0 && clean[i - 1] > 0.0 && clean[i + 1] > 0.0 {
+            let r = clean[i + 1] / clean[i - 1]
+            if r > 0.75 && r < 1.33 { clean[i] = 0.5 * (clean[i - 1] + clean[i + 1]) }
+        } else if clean[i] == 0.0 && clean[i + 1] == 0.0 && clean[i - 1] > 0.0 && i + 2 < nf && clean[i + 2] > 0.0 {
+            let r = clean[i + 2] / clean[i - 1]
+            if r > 0.75 && r < 1.33 {
+                clean[i] = clean[i - 1] * 0.67 + clean[i + 2] * 0.33
+                clean[i + 1] = clean[i - 1] * 0.33 + clean[i + 2] * 0.67
+            }
+        }
+    }
+    clean
+}
+
+/// Exact CheapTrick pitch-adaptive spectral envelope (Morise 2015, `q1 = -0.15`) -> `log_amp[513]`.
+priv fn sp6_cheaptrick_frame(
+    x: [f32], center: u64, f0_hz: f32, plan: sounds.FftPlan,
+    mut re: Vec<f32>, mut im: Vec<f32>, mut pwr: Vec<f64>, mut pfx: Vec<f64>, mut log_amp: [f32],
+) {
+    let f0 = if f0_hz > 71.0 { f0_hz.to_f64() } else { 500.0 }
+    let fs = SP6_SR.to_f64()
+    let hw = std.num.min(510u64, std.num.max(8u64, (1.5 * fs / f0 + 0.5).to_u64()))
+    let wlen = hw * 2 + 1
+    let xn_i = x.len().to_i64()
+    let c_i = center.to_i64()
+    let w2_sum: f64 = 0.0
+    let w_sum: f64 = 0.0
+    let xw_sum: f64 = 0.0
+    for i in 0..wlen {
+        let off = i.to_i64() - hw.to_i64()
+        let pos = off.to_f64() / (1.5 * fs)
+        let w = 0.5 * std.f64.cos(std.f64.PI * pos * f0) + 0.5
+        im[i] = w.to_f32()
+        w2_sum += w * w
+    }
+    let inv_wn = 1.0 / std.f64.sqrt(std.num.max(1.0e-18, w2_sum))
+    for i in 0..wlen {
+        let off = i.to_i64() - hw.to_i64()
+        let idx = std.num.max(0i64, std.num.min(xn_i - 1, c_i + off)).to_u64()
+        let w = im[i].to_f64() * inv_wn
+        let v = x[idx].to_f64() * w
+        re[i] = v.to_f32()
+        im[i] = w.to_f32()
+        xw_sum += v
+        w_sum += w
+    }
+    let dc_c = if w_sum > 1.0e-12 { (xw_sum / w_sum).to_f32() } else { 0.0 }
+    for i in 0..wlen { re[i] -= im[i] * dc_c; im[i] = 0.0 }
+    for i in wlen..SP6_N { re[i] = 0.0; im[i] = 0.0 }
+    plan.exec(mut re, mut im)
+    for k in 0..SP6_BINS {
+        let a = re[k].to_f64(); let b = im[k].to_f64()
+        pwr[k] = a * a + b * b + 1.0e-16
+    }
+    // DC correction below f0 (mirror lower-half energy so log(P[0]) stays smooth).
+    let f0_bin = std.num.min(SP6_HALF, std.num.max(1u64, (f0 * SP6_N.to_f64() / fs + 0.5).to_u64()))
+    for k in 0..f0_bin {
+        let mk = f0_bin - k
+        if mk < SP6_BINS { pwr[k] = 0.5 * (pwr[k] + pwr[mk]) }
+    }
+    // Linear rectangular smoothing of width (2/3) * f0 with mirrored boundaries.
+    let width = f0 * (2.0 / 3.0)
+    let df = fs / SP6_N.to_f64()
+    let bnd = std.num.min(SP6_HALF - 1, std.num.max(1u64, (width / (2.0 * df) + 0.5).to_u64()))
+    let ext_n = SP6_BINS + 2 * bnd
+    pfx[0] = 0.0
+    for i in 0..ext_n {
+        let k: u64 = if i < bnd { bnd - i }
+            else if i < bnd + SP6_BINS { i - bnd }
+            else {
+                let d = i - (bnd + SP6_BINS) + 1
+                if SP6_HALF > d { SP6_HALF - d } else { 0 }
+            }
+        pfx[i + 1] = pfx[i] + pwr[k]
+    }
+    let inv_w = 1.0 / (2 * bnd + 1).to_f64()
+    for k in 0..SP6_BINS {
+        let sm = std.num.max(1.0e-16, (pfx[k + 2 * bnd + 1] - pfx[k]) * inv_w)
+        let lv = std.f64.ln(sm).to_f32()
+        re[k] = lv; im[k] = 0.0
+        if k > 0 && k < SP6_HALF { re[SP6_N - k] = lv; im[SP6_N - k] = 0.0 }
+    }
+    // Quefrency-domain smoothing & spectral recovery lifter (q1 = -0.15).
+    plan.exec_inv(mut re, mut im)
+    let q1: f64 = -0.15
+    let q0: f64 = 1.0 - 2.0 * q1
+    im[0] = 0.0
+    for q in 1..=SP6_HALF {
+        let arg = std.f64.PI * f0 * q.to_f64() / fs
+        let ls = std.f64.sin(arg) / arg
+        let lq = q0 + 2.0 * q1 * std.f64.cos(2.0 * arg)
+        let lf = (ls * lq).to_f32()
+        re[q] *= lf; im[q] = 0.0
+        if q < SP6_HALF { re[SP6_N - q] *= lf; im[SP6_N - q] = 0.0 }
+    }
+    plan.exec(mut re, mut im)
+    for k in 0..SP6_BINS {
+        log_amp[k] = sounds.clamp_f32(0.5 * re[k], -18.0, 6.0)
+    }
+}
+
+/// 5-band aperiodicity via pitch-lag cross-spectral coherence with fractional-lag refinement.
+priv fn sp6_bap_frame(
+    x: [f32], center: u64, f0_hz: f32, plan: sounds.FftPlan,
+    mut r1: Vec<f32>, mut i1: Vec<f32>, mut r2: Vec<f32>, mut i2: Vec<f32>,
+    mut bap: [f32],
+) {
+    if f0_hz < 50.0 {
+        for b in 0..5 { bap[b] = 0.999 }
+        return
+    }
+    let fs = SP6_SR.to_f64()
+    let t0 = fs / f0_hz.to_f64()
+    let wlen = std.num.min(SP6_N, std.num.max(64u64, (2.5 * t0 + 0.5).to_u64()))
+    let half_w = 0.5 * (wlen - 1).to_f64()
+    let c1 = center.to_f64() - 0.5 * t0 - half_w
+    let c2 = center.to_f64() + 0.5 * t0 - half_w
+    let inv_w = std.f64.TAU / wlen.to_f64()
+    for j in 0..wlen {
+        let w = (0.5 - 0.5 * std.f64.cos(j.to_f64() * inv_w)).to_f32()
+        let jf = j.to_f64()
+        r1[j] = sp6_sample_cubic(x, c1 + jf) * w; i1[j] = 0.0
+        r2[j] = sp6_sample_cubic(x, c2 + jf) * w; i2[j] = 0.0
+    }
+    for j in wlen..SP6_N { r1[j] = 0.0; i1[j] = 0.0; r2[j] = 0.0; i2[j] = 0.0 }
+    plan.exec(mut r1, mut i1)
+    plan.exec(mut r2, mut i2)
+    let df = SP6_SR.to_f32() / SP6_N.to_f32()
+    let lags: [f64; 7] = [-3.0, -1.8, -0.8, 0.0, 0.8, 1.8, 3.0]
+    for b in 0..5 {
+        let k0 = std.num.max(1u64, (SP6_BAND_EDGES[b] / df).to_u64())
+        let k1 = std.num.min(SP6_HALF, (SP6_BAND_EDGES[b + 1] / df).to_u64())
+        let e1: f64 = 0.0; let e2: f64 = 0.0
+        for k in k0..k1 {
+            let a = r1[k].to_f64(); let c = i1[k].to_f64()
+            let d = r2[k].to_f64(); let e = i2[k].to_f64()
+            e1 += a * a + c * c
+            e2 += d * d + e * e
+        }
+        let den = std.f64.sqrt(e1 * e2)
+        if den < 1.0e-12 { bap[b] = 0.99; continue }
+        let best_r: f64 = 0.0
+        for li in 0..7 {
+            let coef = -std.f64.TAU * lags[li] / SP6_N.to_f64()
+            let cr: f64 = 0.0; let ci: f64 = 0.0
+            for k in k0..k1 {
+                let a = r1[k].to_f64(); let c = i1[k].to_f64()
+                let d = r2[k].to_f64(); let e = i2[k].to_f64()
+                let xr = a * d + c * e
+                let xi = c * d - a * e
+                let ang = coef * k.to_f64()
+                let cs = std.f64.cos(ang); let sn = std.f64.sin(ang)
+                cr += xr * cs - xi * sn
+                ci += xr * sn + xi * cs
+            }
+            let mag = std.f64.sqrt(cr * cr + ci * ci) / den
+            if mag > best_r { best_r = mag }
+        }
+        let raw_ap = std.f64.sqrt(std.num.max(0.000001, 1.0 - std.num.min(0.999999, best_r)))
+        // Calibrate 1-period coherence to D4C's aperiodicity scale (avoids F0-glide hiss in F1/F2).
+        let ap = if b == 0 {
+            std.f64.pow(raw_ap, 3.2) * 0.65
+        } else if b == 1 {
+            std.f64.pow(raw_ap, 2.6) * 0.75
+        } else if b == 2 {
+            std.f64.pow(raw_ap, 1.25)
+        } else {
+            raw_ap * 0.92
+        }
+        bap[b] = sounds.clamp_f32(ap.to_f32(), 0.001, 0.999)
+    }
+}
+
+priv fn sp6_analyze(x: [f32], order: u64, f0_min: f32, f0_max: f32) -> Sp6Feat {
+    let nf = x.len() / SP6_HOP + 1
+    let plan = sounds.FftPlan.new(SP6_N)
+    let f0 = sp6_yin_f0(x, nf, f0_min, f0_max, plan)
+    let mgc: Vec<f32> = Vec.filled(nf * order, 0.0)
+    let bap: Vec<f32> = Vec.filled(nf * 5, 0.999)
+    let re: Vec<f32> = Vec.filled(SP6_N, 0.0)
+    let im: Vec<f32> = Vec.filled(SP6_N, 0.0)
+    let r2: Vec<f32> = Vec.filled(SP6_N, 0.0)
+    let i2: Vec<f32> = Vec.filled(SP6_N, 0.0)
+    let pwr: Vec<f64> = Vec.filled(SP6_BINS, 0.0)
+    let pfx: Vec<f64> = Vec.filled(SP6_BINS + SP6_N + 4, 0.0)
+    let la: Vec<f32> = Vec.filled(SP6_BINS, -18.0)
+    let fm: Vec<f32> = Vec.filled(order, 0.0)
+    let fb: [f32; 5] = [0.999; 5]
+    for fi in 0..nf {
+        let c = fi * SP6_HOP
+        sp6_cheaptrick_frame(x, c, f0[fi], plan, mut re, mut im, mut pwr, mut pfx, mut la)
+        sounds.world_log_amp_to_mgc(la.view_of(), sounds.WORLD_ALPHA_24K, order, mut fm)
+        let mo = fi * order
+        for m in 0..order { mgc[mo + m] = fm[m] }
+        sp6_bap_frame(x, c, f0[fi], plan, mut re, mut im, mut r2, mut i2, mut fb)
+        let bo = fi * 5
+        for b in 0..5 { bap[bo + b] = fb[b] }
+    }
+    Sp6Feat { nf, order, f0, mgc, bap }
+}
+
+/// Uniform per-dimension u8 round-trip quantization for MGC + log-BAP (to measure quant MCD).
+priv fn sp6_quant_u8(mut mgc: Vec<f32>, mut bap: Vec<f32>, nf: u64, order: u64) {
+    if nf == 0 { return }
+    for m in 0..order {
+        let lo: f32 = 1.0e9; let hi: f32 = -1.0e9
+        for i in 0..nf {
+            let v = mgc[i * order + m]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let span = std.num.max(1.0e-5f32, hi - lo)
+        for i in 0..nf {
+            let q = sounds.clamp_f32(((mgc[i * order + m] - lo) / span) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            mgc[i * order + m] = lo + (q.to_f32() / 255.0) * span
+        }
+    }
+    for i in 0..(nf * 5) {
+        let lv = sounds.clamp_f32(std.f32.ln(sounds.clamp_f32(bap[i], 0.001, 0.9999)), -6.9, 0.0)
+        let q = sounds.clamp_f32(((lv + 6.9) / 6.9) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+        bap[i] = std.f32.exp(-6.9 + (q.to_f32() / 255.0) * 6.9)
+    }
+}
+
+priv fn sp6_print_metrics(tag: str, a: Sp6Feat, b: Sp6Feat) needs { std.sys.Stdio } {
+    let nf = std.num.min(a.nf, b.nf)
+    let ord = std.num.min(a.order, b.order)
+    let mcd_all: f64 = 0.0; let mcd_v: f64 = 0.0; let nv: u64 = 0
+    let f0_sq: f64 = 0.0; let vuv_err: u64 = 0; let bap_sq: f64 = 0.0; let n_act: u64 = 0
+    let max_c0: f32 = -100.0
+    for i in 0..nf { if a.mgc[i * a.order] > max_c0 { max_c0 = a.mgc[i * a.order] } }
+    for i in 0..nf {
+        let va = a.f0[i] > 50.0; let vb = b.f0[i] > 50.0
+        if va != vb { vuv_err += 1 }
+        let d2: f64 = 0.0
+        for m in 1..ord {
+            let d = (a.mgc[i * a.order + m] - b.mgc[i * b.order + m]).to_f64()
+            d2 += d * d
+        }
+        let mcd = SP6_MCD_K * std.f64.sqrt(d2)
+        if a.mgc[i * a.order] > max_c0 - 4.5 { mcd_all += mcd; n_act += 1 }
+        if va && vb {
+            mcd_v += mcd
+            let df = (a.f0[i] - b.f0[i]).to_f64()
+            f0_sq += df * df
+            for k in 0..5 {
+                let da = 20.0 * std.f64.log10(std.num.max(0.001, a.bap[i * 5 + k].to_f64()))
+                let db = 20.0 * std.f64.log10(std.num.max(0.001, b.bap[i * 5 + k].to_f64()))
+                bap_sq += (da - db) * (da - db)
+            }
+            nv += 1
+        }
+    }
+    let ma = if n_act > 0 { mcd_all / n_act.to_f64() } else { 0.0 }
+    let mv = if nv > 0 { mcd_v / nv.to_f64() } else { 0.0 }
+    let fr = if nv > 0 { std.f64.sqrt(f0_sq / nv.to_f64()) } else { 0.0 }
+    let bd = if nv > 0 { std.f64.sqrt(bap_sq / (nv * 5).to_f64()) } else { 0.0 }
+    let ve = if nf > 0 { 100.0 * vuv_err.to_f64() / nf.to_f64() } else { 0.0 }
+    sp6_out("${tag}: MCD_act=${sp6_f(ma, 2u32)} dB  MCD_v=${sp6_f(mv, 2u32)} dB  F0_RMSE=${sp6_f(fr, 2u32)} Hz  VUV_err=${sp6_f(ve, 1u32)}%  BAPD=${sp6_f(bd, 2u32)} dB  (nf=${nf}, nv=${nv})")
+}
+
+priv fn sp6_write_mono(path: str, x: [f32], sr: u32) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let s: Vec<f32> = Vec.filled(x.len() * 2, 0.0)
+    for i in 0..x.len() { s[i * 2] = x[i]; s[i * 2 + 1] = x[i] }
+    let buf = sounds.AudioBuffer { sample_rate: sr, samples: s }
+    sounds.io.write_wav_mono(path, buf) catch { e => { std.sys.Stdio.eprintln("cannot write ${path}: ${e}"); return false } }
+    true
+}
+
+@inline
+priv fn sp6_u32_le(b: [u8], o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1].to_u32() << 8) | (b[o + 2].to_u32() << 16) | (b[o + 3].to_u32() << 24)
+}
+
+@inline
+priv fn sp6_f32_le(b: [u8], o: u64) -> f32 { std.f32.from_bits(sp6_u32_le(b, o)) }
+
+priv fn sp6_read_bin(path: str, order: u64) -> Option<(u64, Vec<f32>, Vec<f32>, Vec<f32>, Sp6Feat)> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read ${path}"); return .None } }
+    if raw.len() < 12 { return .None }
+    let bv = raw.view_of()
+    let nf = sp6_u32_le(bv, 0).to_u64()
+    let bins = sp6_u32_le(bv, 4).to_u64()
+    let ns = sp6_u32_le(bv, 8).to_u64()
+    let need = 12 + 4 * (nf + 2 * nf * bins)
+    if bins != SP6_BINS || raw.len() < need { sp6_err("bad bin ${path}"); return .None }
+    let f0: Vec<f32> = Vec.filled(nf, 0.0)
+    let la: Vec<f32> = Vec.filled(nf * bins, -18.0)
+    let ap: Vec<f32> = Vec.filled(nf * bins, 1.0)
+    let o: u64 = 12
+    for i in 0..nf { f0[i] = sp6_f32_le(bv, o); o += 4 }
+    for i in 0..(nf * bins) { la[i] = sp6_f32_le(bv, o); o += 4 }
+    for i in 0..(nf * bins) { ap[i] = sp6_f32_le(bv, o); o += 4 }
+    let mgc: Vec<f32> = Vec.filled(nf * order, 0.0)
+    let bap: Vec<f32> = Vec.filled(nf * 5, 0.999)
+    let fm: Vec<f32> = Vec.filled(order, 0.0)
+    let df = SP6_SR.to_f32() / SP6_N.to_f32()
+    for i in 0..nf {
+        let sl = la.view_of()[(i * bins)..((i + 1) * bins)]
+        sounds.world_log_amp_to_mgc(sl, sounds.WORLD_ALPHA_24K, order, mut fm)
+        for m in 0..order { mgc[i * order + m] = fm[m] }
+        for b in 0..5 {
+            let k = std.num.min(SP6_HALF, (sounds.WORLD_BAP_HZ[b] / df + 0.5).to_u64())
+            bap[i * 5 + b] = sounds.clamp_f32(ap[i * bins + k], 0.0005, 0.9999)
+        }
+    }
+    let f0_v = f0.clone()
+    for i in 0..nf { if bap[i * 5] > 0.90 { f0_v[i] = 0.0 } }
+    let feat = Sp6Feat { nf, order, f0: f0_v, mgc, bap }
+    .Some((ns, f0, la, ap, feat))
+}
+
+priv fn sp6_flag_f32(args: [str], key: str, def: f32) -> f32 {
+    for i in 0..args.len() {
+        if args[i] == key && i + 1 < args.len() {
+            return (std.num.parse_f64(args[i + 1]) ?? def.to_f64()).to_f32()
+        }
+    }
+    def
+}
+
+priv fn sp6_has(args: [str], key: str) -> bool {
+    for i in 0..args.len() { if args[i] == key { return true } }
+    false
+}
+
+priv fn sp6_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() { sp6_err("usage: speech_lab <copy-synth|synth-bin|metrics|compare-bin> ..."); return 2u8 }
+    let cmd = args[0]
+    let order = std.num.max(8u64, std.num.min(60u64, sp6_flag_f32(args, "--order", 40.0).to_u64()))
+    let disp = sp6_flag_f32(args, "--disp", 0.25)
+    let pml = sp6_flag_f32(args, "--pml", 0.0)
+    let q8 = sp6_has(args, "--q8")
+    let out_sr = sp6_flag_f32(args, "--rate", 24000.0).to_u32()
+    let f0_min = sp6_flag_f32(args, "--f0-min", 65.0)
+    let f0_max = sp6_flag_f32(args, "--f0-max", 420.0)
+    if cmd == "copy-synth" && args.len() >= 3 {
+        let buf = sounds.io.read_wav(args[1]) catch { e => { std.sys.Stdio.eprintln("cannot read ${args[1]}: ${e}"); return 1u8 } }
+        let x = sp6_to_mono_24k(buf)
+        let ta0 = std.perf.now_ns()
+        let ft = sp6_analyze(x.view_of(), order, f0_min, f0_max)
+        let ta_ms = (std.perf.now_ns() - ta0).to_f64() / 1.0e6
+        let mgc = ft.mgc.clone(); let bap = ft.bap.clone()
+        if q8 { sp6_quant_u8(mut mgc, mut bap, ft.nf, order) }
+        let voc = sounds.WorldVocoder.new()
+        let cfg = sounds.WorldSynthConfig { phase_disp: disp, pml_mix: pml, seed: 42u64 }
+        let y24: Vec<f32> = Vec.filled(x.len(), 0.0)
+        let a0 = std.perf.heap_allocs()
+        let ts0 = std.perf.now_ns()
+        voc.synth_mgc_24k(ft.f0.view_of(), mgc.view_of(), order, bap.view_of(), cfg, mut y24)
+        let ts_ms = (std.perf.now_ns() - ts0).to_f64() / 1.0e6
+        let allocs = std.perf.heap_allocs() - a0
+        let dur_s = x.len().to_f64() / SP6_SR.to_f64()
+        let rtf = if ts_ms > 0.001 { dur_s * 1000.0 / ts_ms } else { 0.0 }
+        let ft_y = sp6_analyze(y24.view_of(), order, f0_min, f0_max)
+        sp6_print_metrics("copy(ord=${order},q8=${q8},disp=${sp6_f(disp.to_f64(), 2u32)})", ft, ft_y)
+        sp6_out("  dur=${sp6_f(dur_s, 2u32)}s  ana=${sp6_f(ta_ms, 1u32)}ms  syn=${sp6_f(ts_ms, 1u32)}ms  speed=${sp6_f(rtf, 1u32)}xRT  allocs=${allocs}")
+        if out_sr == SP6_SR {
+            if !sp6_write_mono(args[2], y24.view_of(), SP6_SR) { return 1u8 }
+        } else {
+            let on = (x.len().to_f64() * out_sr.to_f64() / SP6_SR.to_f64() + 0.5).to_u64()
+            let yo: Vec<f32> = Vec.filled(on, 0.0)
+            sounds.world_resample_24k(y24.view_of(), out_sr, mut yo)
+            if !sp6_write_mono(args[2], yo.view_of(), out_sr) { return 1u8 }
+        }
+        return 0u8
+    }
+    if cmd == "synth-bin" && args.len() >= 4 {
+        let .Some((ns, f0, la, ap, ft)) = sp6_read_bin(args[1], order) else { return 1u8 }
+        let voc = sounds.WorldVocoder.new()
+        let cfg = sounds.WorldSynthConfig { phase_disp: disp, pml_mix: pml, seed: 42u64 }
+        let y_sp: Vec<f32> = Vec.filled(ns, 0.0)
+        let y_mgc: Vec<f32> = Vec.filled(ns, 0.0)
+        let t0 = std.perf.now_ns()
+        voc.synth_sp_24k(f0.view_of(), la.view_of(), ap.view_of(), cfg, mut y_sp)
+        let t1 = std.perf.now_ns()
+        let mgc = ft.mgc.clone(); let bap = ft.bap.clone()
+        if q8 { sp6_quant_u8(mut mgc, mut bap, ft.nf, order) }
+        voc.synth_mgc_24k(f0.view_of(), mgc.view_of(), order, bap.view_of(), cfg, mut y_mgc)
+        let t2 = std.perf.now_ns()
+        let dur_s = ns.to_f64() / SP6_SR.to_f64()
+        let ms_sp = (t1 - t0).to_f64() / 1.0e6
+        let ms_mgc = (t2 - t1).to_f64() / 1.0e6
+        // Measure MGC reconstruction LSD (dB) directly against raw 513-bin CheapTrick log_amp.
+        let rec: Vec<f32> = Vec.filled(SP6_BINS, 0.0)
+        let lsd_sum: f64 = 0.0
+        for i in 0..ft.nf {
+            sounds.world_mgc_to_log_amp(mgc.view_of()[(i * order)..((i + 1) * order)], order, sounds.WORLD_ALPHA_24K, mut rec)
+            let s2: f64 = 0.0
+            for k in 0..SP6_BINS {
+                let d = (la[i * SP6_BINS + k] - rec[k]).to_f64() * 8.685889638
+                s2 += d * d
+            }
+            lsd_sum += std.f64.sqrt(s2 / SP6_BINS.to_f64())
+        }
+        sp6_out("synth-bin: dur=${sp6_f(dur_s, 2u32)}s  sp=${sp6_f(dur_s*1000.0/ms_sp, 1u32)}xRT  mgc=${sp6_f(dur_s*1000.0/ms_mgc, 1u32)}xRT  MGC_LSD=${sp6_f(lsd_sum/ft.nf.to_f64(), 2u32)} dB")
+        if args[2] != "-" && !sp6_write_mono(args[2], y_sp.view_of(), SP6_SR) { return 1u8 }
+        if args[3] != "-" && !sp6_write_mono(args[3], y_mgc.view_of(), SP6_SR) { return 1u8 }
+        return 0u8
+    }
+    if cmd == "metrics" && args.len() >= 3 {
+        let ba = sounds.io.read_wav(args[1]) catch { e => { std.sys.Stdio.eprintln("bad ${args[1]}: ${e}"); return 1u8 } }
+        let bb = sounds.io.read_wav(args[2]) catch { e => { std.sys.Stdio.eprintln("bad ${args[2]}: ${e}"); return 1u8 } }
+        let fa = sp6_analyze(sp6_to_mono_24k(ba).view_of(), order, 65.0, 450.0)
+        let fb = sp6_analyze(sp6_to_mono_24k(bb).view_of(), order, 65.0, 450.0)
+        sp6_print_metrics("metrics", fa, fb)
+        return 0u8
+    }
+    if cmd == "compare-bin" && args.len() >= 3 {
+        let ba = sounds.io.read_wav(args[1]) catch { e => { std.sys.Stdio.eprintln("bad ${args[1]}: ${e}"); return 1u8 } }
+        let .Some((_, _, _, _, fref)) = sp6_read_bin(args[2], order) else { return 1u8 }
+        let fa = sp6_analyze(sp6_to_mono_24k(ba).view_of(), order, 65.0, 450.0)
+        sp6_print_metrics("blood_vs_world_cpp", fref, fa)
+        return 0u8
+    }
+    if cmd == "extract" && args.len() >= 3 {
+        let shard = sp6_flag_f32(args, "--shard", 0.0).to_u64()
+        let nsh = sp6_flag_f32(args, "--shards", 1.0).to_u64()
+        return sp6_cmd_extract(args[1], args[2], f0_min, f0_max, shard, nsh)
+    }
+    if cmd == "fit-diphones" && args.len() >= 5 {
+        let k = std.num.max(6u64, std.num.min(18u64, sp6_flag_f32(args, "--k", 14.0).to_u64()))
+        let st = std.num.min(14u64, sp6_flag_f32(args, "--stages", 0.0).to_u64())
+        let tr = std.num.max(1u64, std.num.min(64u64, sp6_flag_f32(args, "--trim", 16.0).to_u64()))
+        let note = if args.len() >= 6 && !args[5].starts_with("--") { args[5].clone() } else { "CMU ARCTIC (BSD-like permissive), train split" }
+        return sp6_cmd_fit(Sp6FitSpec { manifest: args[1].clone(), feat_dir: args[2].clone(), out_blood: args[3].clone(), const_name: args[4].clone(), speaker_note: note, k, mgc_stages: st, trim: tr })
+    }
+    if cmd == "g2p-dump" && args.len() >= 3 {
+        return sp7l_cmd_g2p_dump(args[1], args[2])
+    }
+    if cmd == "fit-cart" && args.len() >= 5 {
+        let ml = std.num.max(205u64, std.num.min(6000u64, sp6_flag_f32(args, "--leaves", 3200.0).to_u64()))
+        let dl = std.num.max(41u64, std.num.min(1500u64, sp6_flag_f32(args, "--dur-leaves", 600.0).to_u64()))
+        let fl = std.num.max(41u64, std.num.min(1200u64, sp6_flag_f32(args, "--f0-leaves", 400.0).to_u64()))
+        let mc = std.num.max(3u64, std.num.min(100u64, sp6_flag_f32(args, "--min-cnt", 12.0).to_u64()))
+        let mg = sp6_flag_f32(args, "--min-gain", 18.0).to_f64()
+        let note = if args.len() >= 6 && !args[5].starts_with("--") { args[5].clone() } else { "train split" }
+        return sp7l_cmd_fit_cart(Sp7lFitSpec { manifest: args[1].clone(), feat_dir: args[2].clone(), out_blood: args[3].clone(), const_name: args[4].clone(), note, max_leaves: ml, dur_leaves: dl, f0_leaves: fl, min_cnt: mc, min_gain: mg })
+    }
+    if cmd == "speak" && args.len() >= 4 {
+        let .Some(per) = sounds.VoicePersona.from_name(args[1]) else { sp6_err("bad persona"); return 2u8 }
+        let sp = sounds.TalkSpec.for_persona(per)
+        let buf = sounds.speak_text(args[2], sp, sounds.SampleRate.studio())
+        sounds.io.write_wav(args[3], buf) catch { e => { std.sys.Stdio.eprintln("cannot write ${args[3]}: ${e}"); return 1u8 } }
+        return 0u8
+    }
+    if cmd == "sing" && args.len() >= 3 {
+        let notes: [sounds.LyricNote; 6] = [
+            sounds.LyricNote { midi: 60.0, dur_s: 0.48, vel: 0.82, vibrato_st: 0.28 },
+            sounds.LyricNote { midi: 64.0, dur_s: 0.48, vel: 0.84, vibrato_st: 0.30 },
+            sounds.LyricNote { midi: 67.0, dur_s: 0.56, vel: 0.88, vibrato_st: 0.34 },
+            sounds.LyricNote { midi: 65.0, dur_s: 0.48, vel: 0.82, vibrato_st: 0.30 },
+            sounds.LyricNote { midi: 62.0, dur_s: 0.52, vel: 0.80, vibrato_st: 0.30 },
+            sounds.LyricNote { midi: 60.0, dur_s: 0.90, vel: 0.78, vibrato_st: 0.36 },
+        ]
+        let buf = sounds.sing_text(args[1], notes, sounds.TalkSpec.for_persona(.Alto), sounds.SampleRate.studio())
+        sounds.io.write_wav(args[2], buf) catch { e => { std.sys.Stdio.eprintln("cannot write ${args[2]}: ${e}"); return 1u8 } }
+        return 0u8
+    }
+    sp6_err("unknown command or missing args: ${cmd}")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        sp6_run(args.view_of())
+    }
+}
