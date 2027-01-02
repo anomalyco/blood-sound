@@ -1,0 +1,620 @@
+/// Two-anchor (Male + Female) corpus-fitted parametric MGC+BAP diphone speech synthesizer
+/// driving [[WorldVocoder]] (zero raw PCM, zero neural weights). Features un-stretched stop/
+/// affricate burst+VOT anchoring, cosine midpoint concatenation, Global Variance (GV) / formant
+/// enhancement postfilter, natural syllable energy & prosodic F0 smoothing, bilinear MGC VTLN
+/// and spectral-tilt/BAP mapping for all 16 [[VoicePersona]]s, and real parametric inhale breath
+/// (`priv` prefix `dph_` / `DPH_`).
+namespace sounds
+
+priv const DPH_HOP_MS: f32 = 5.0
+priv const DPH_SIL_C0: f32 = -13.5
+
+/// Selects the Female anchor when `spec` sits in the higher-pitch / shorter-tract region
+/// (`Soprano`, `Alto`, `Goblin`, or custom high/short-tract `TalkSpec`).
+@inline
+priv fn dph_use_female(base_hz: f32, tscale: f32) -> bool {
+    tscale <= 0.92 || (base_hz >= 172.0 && tscale <= 0.98)
+}
+
+/// Unpacks a full `K`-frame diphone `(p1, p2)` into flat `mgc[K*40]`, `bap[K*5]`, `vuv[K]`.
+/// Falls back to stitched monophone halves with smooth cosine boundary blend when unseen.
+priv fn dph_fetch_unit(
+    t: DphTable, p1: u8, p2: u8, ph1: Phoneme, ph2: Phoneme,
+    mut u_mgc: Vec<f32>, mut u_bap: Vec<f32>, mut u_vuv: Vec<bool>,
+) -> DphEntry {
+    let k = t.k_frames
+    let ord = t.order
+    let fm: [f32; 40] = [0.0; 40]
+    let fb: [f32; 5] = [0.999; 5]
+    if dph_lookup(t, p1, p2) is .Some(ent) {
+        for i in 0..k {
+            dph_unpack_frame(t, ent.data_off + i * t.frame_bytes, mut fm, mut fb)
+            let mo = i * ord
+            for m in 0..ord { u_mgc[mo + m] = fm[m] }
+            let bo = i * 5
+            for b in 0..5 { u_bap[bo + b] = fb[b] }
+            u_vuv[i] = ((ent.vuv_mask.to_u64() >> i) & 1u64) != 0u64
+        }
+        return ent
+    }
+    // Unseen diphone fallback: second half of mono(p1) + first half of mono(p2), blended.
+    let half = k / 2
+    let nm = std.num.max(1u64, t.n_mono)
+    let m1: [f32; 40] = [0.0; 40]; let b1: [f32; 5] = [0.999; 5]
+    let m2: [f32; 40] = [0.0; 40]; let b2: [f32; 5] = [0.999; 5]
+    for i in 0..k {
+        if i < half {
+            let u = i.to_f32() / std.num.max(1u64, half - 1).to_f32()
+            let fi = std.num.min(nm - 1, ((0.5 + 0.5 * u) * (nm - 1).to_f32() + 0.5).to_u64())
+            dph_unpack_mono(t, p1, fi, mut fm, mut fb)
+            u_vuv[i] = ph1.is_voiced() && p1 != DPH_SIL
+        } else {
+            let u = (i - half).to_f32() / std.num.max(1u64, k - half - 1).to_f32()
+            let fi = std.num.min(nm - 1, (0.5 * u * (nm - 1).to_f32() + 0.5).to_u64())
+            dph_unpack_mono(t, p2, fi, mut fm, mut fb)
+            u_vuv[i] = ph2.is_voiced() && p2 != DPH_SIL
+        }
+        let mo = i * ord
+        for m in 0..ord { u_mgc[mo + m] = fm[m] }
+        let bo = i * 5
+        for b in 0..5 { u_bap[bo + b] = fb[b] }
+    }
+    // Gentle 2-frame cross-blend at the boundary for continuants (keep stop boundaries crisp).
+    if half >= 2 && !dph_is_stop_or_aff(ph1) && !dph_is_stop_or_aff(ph2) && p1 != DPH_SIL && p2 != DPH_SIL {
+        for m in 0..ord { m1[m] = u_mgc[(half - 1) * ord + m]; m2[m] = u_mgc[half * ord + m] }
+        for b in 0..5 { b1[b] = u_bap[(half - 1) * 5 + b]; b2[b] = u_bap[half * 5 + b] }
+        for m in 0..ord {
+            u_mgc[(half - 1) * ord + m] = 0.68 * m1[m] + 0.32 * m2[m]
+            u_mgc[half * ord + m] = 0.32 * m1[m] + 0.68 * m2[m]
+        }
+        for b in 0..5 {
+            u_bap[(half - 1) * 5 + b] = 0.68 * b1[b] + 0.32 * b2[b]
+            u_bap[half * 5 + b] = 0.32 * b1[b] + 0.68 * b2[b]
+        }
+    }
+    let raw = t.raw.view_of()
+    let d1 = std.num.max(2u8, raw[t.mono_dur_off + p1.to_u64()] / 2u8)
+    let d2 = std.num.max(2u8, raw[t.mono_dur_off + p2.to_u64()] / 2u8)
+    let bi: u8 = if dph_is_stop_or_aff(ph1) { (half / 2).to_u8() } else { 255u8 }
+    DphEntry { dur1_5ms: d1, dur2_5ms: d2, burst_idx: bi, count_q: 0u8, vuv_mask: 0u16, data_off: 0u64 }
+}
+
+/// Linearly samples a fractional index `pos` in `[0, k-1]` from an unpacked unit.
+@inline
+priv fn dph_sample_unit(
+    u_mgc: [f32], u_bap: [f32], u_vuv: [bool], k: u64, ord: u64, pos: f32,
+    mut out_m: [f32], mut out_b: [f32],
+) -> bool {
+    let pc = clamp_f32(pos, 0.0, (k - 1).to_f32())
+    let i0 = pc.to_u64()
+    let i1 = std.num.min(k - 1, i0 + 1)
+    let f = pc - i0.to_f32()
+    let o0 = i0 * ord; let o1 = i1 * ord
+    for m in 0..ord { out_m[m] = u_mgc[o0 + m] + (u_mgc[o1 + m] - u_mgc[o0 + m]) * f }
+    let b0 = i0 * 5; let b1 = i1 * 5
+    for b in 0..5 {
+        let la = std.f32.ln(clamp_f32(u_bap[b0 + b], 0.0005, 0.9999))
+        let lb = std.f32.ln(clamp_f32(u_bap[b1 + b], 0.0005, 0.9999))
+        out_b[b] = std.f32.exp(la + (lb - la) * f)
+    }
+    if f < 0.5 { u_vuv[i0] } else { u_vuv[i1] }
+}
+
+/// Smooths a midpoint join at frame `mid` across `+-rad` frames using a raised-cosine
+/// discontinuity-removal ramp (preserves interior transitions and never blurs stop bursts).
+priv fn dph_smooth_join(
+    mut mgc: Vec<f32>, mut bap: Vec<f32>, nf: u64, ord: u64, mid: u64, rad: u64,
+    lo_lim: u64, hi_lim: u64,
+) {
+    if mid == 0 || mid >= nf || rad == 0 { return }
+    if mid <= lo_lim || mid >= hi_lim { return }
+    let r = std.num.min(rad, std.num.min(mid - lo_lim, hi_lim - mid))
+    if r == 0 { return }
+    let il = mid - 1
+    let ir = mid
+    let rf = r.to_f32() + 0.5
+    for m in 0..ord {
+        let diff = mgc[ir * ord + m] - mgc[il * ord + m]
+        let half_d = 0.5 * diff
+        for j in 0..r {
+            let u = (j.to_f32() + 0.5) / rf
+            let w = 0.5 * (1.0 + std.f32.cos(std.f32.PI * u))
+            mgc[(il - j) * ord + m] += half_d * w
+            mgc[(ir + j) * ord + m] -= half_d * w
+        }
+    }
+    for b in 0..5 {
+        let la = std.f32.ln(clamp_f32(bap[il * 5 + b], 0.0005, 0.9999))
+        let lb = std.f32.ln(clamp_f32(bap[ir * 5 + b], 0.0005, 0.9999))
+        let half_d = 0.5 * (lb - la)
+        for j in 0..r {
+            let u = (j.to_f32() + 0.5) / rf
+            let w = 0.5 * (1.0 + std.f32.cos(std.f32.PI * u))
+            let nl = std.f32.ln(clamp_f32(bap[(il - j) * 5 + b], 0.0005, 0.9999)) + half_d * w
+            let nr = std.f32.ln(clamp_f32(bap[(ir + j) * 5 + b], 0.0005, 0.9999)) - half_d * w
+            bap[(il - j) * 5 + b] = clamp_f32(std.f32.exp(nl), 0.0005, 0.9999)
+            bap[(ir + j) * 5 + b] = clamp_f32(std.f32.exp(nr), 0.0005, 0.9999)
+        }
+    }
+}
+
+/// Applies gentle affine Global Variance (GV) restoration + mild formant-enhancement
+/// postfilter on active voiced frames (keeps spectral peaks crisp after RVQ & blending).
+priv fn dph_apply_gv(
+    mut mgc: Vec<f32>, vuv: [bool], nf: u64, ord: u64,
+    gv_std: [f32], gv_weight: f32, pf_beta: f32,
+) {
+    if nf < 12 || gv_weight <= 0.001 && pf_beta <= 0.001 { return }
+    let nv: u64 = 0
+    for i in 0..nf { if vuv[i] && mgc[i * ord] > DPH_SIL_C0 + 2.5 { nv += 1 } }
+    if nv >= 16 && gv_weight > 0.001 {
+        let inv_n = 1.0 / nv.to_f64()
+        for m in 1..ord {
+            let sum: f64 = 0.0
+            for i in 0..nf {
+                if vuv[i] && mgc[i * ord] > DPH_SIL_C0 + 2.5 { sum += mgc[i * ord + m].to_f64() }
+            }
+            let mu = sum * inv_n
+            let vs: f64 = 0.0
+            for i in 0..nf {
+                if vuv[i] && mgc[i * ord] > DPH_SIL_C0 + 2.5 {
+                    let d = mgc[i * ord + m].to_f64() - mu
+                    vs += d * d
+                }
+            }
+            let sd = std.f64.sqrt(vs * inv_n).to_f32()
+            if sd > 1.0e-3 {
+                let ratio = clamp_f32(gv_std[m] / sd, 0.80, 2.20)
+                let sc_full = 1.0 + gv_weight * (ratio - 1.0)
+                let sc_edge = 1.0 + 0.55 * (sc_full - 1.0)
+                let mu_f = mu.to_f32()
+                for i in 0..nf {
+                    if vuv[i] && mgc[i * ord] > DPH_SIL_C0 + 2.5 {
+                        let edge = (i > 0 && !vuv[i - 1]) || (i + 1 < nf && !vuv[i + 1])
+                        let sc = if edge { sc_edge } else { sc_full }
+                        let v = mgc[i * ord + m]
+                        mgc[i * ord + m] = mu_f + (v - mu_f) * sc
+                    }
+                }
+            }
+        }
+    }
+    // Mild cepstral formant-enhancement (Yoshimura/HTS postfilter on m >= 2).
+    if pf_beta > 0.001 {
+        let sc = 1.0 + pf_beta
+        for i in 0..nf {
+            if vuv[i] && mgc[i * ord] > DPH_SIL_C0 + 2.5 {
+                let o = i * ord
+                for m in 2..std.num.min(ord, 24u64) { mgc[o + m] *= sc }
+            }
+        }
+    }
+}
+
+/// Builds a smooth, continuous 5 ms F0 contour (Hz, `0.0` where unvoiced) with intrinsic vowel F0,
+/// post-voiceless-obstruent perturbation, stress arch, subtle organic flutter, and vibrato.
+priv fn dph_build_f0(
+    segs: [VtlSeg], f_start: [u64], f_end: [u64], vuv: [bool], nf: u64,
+    base_hz: f32, prange: f32, wob: f32, is_whisper: bool, seed: u64,
+) -> Vec<f32> {
+    let f0: Vec<f32> = Vec.filled(nf, 0.0)
+    if is_whisper || nf == 0 || segs.is_empty() { return f0 }
+    let st: Vec<f32> = Vec.filled(nf, 0.0)
+    let vib_arr: Vec<f32> = Vec.filled(nf, 0.0)
+    let last_st: f32 = sp5_finite(segs[0].ev.pitch_st, 0.0, -24.0, 24.0)
+    for si in 0..segs.len() {
+        let seg = segs[si]
+        let a = f_start[si]; let b = f_end[si]
+        if b <= a { continue }
+        let ph = seg.ev.phoneme
+        let is_sil = ph is .Sil || ph is .Breath || ph is .Gasp || ph is .GlottalStop
+        let p0 = if is_sil { last_st } else { sp5_finite(seg.ev.pitch_st, last_st, -24.0, 24.0) }
+        let p1 = if is_sil { last_st } else { sp5_finite(seg.ev.pitch_end_st, p0, -24.0, 24.0) }
+        if !is_sil { last_st = p1 }
+        let prev_ph = if si > 0 { segs[si - 1].ev.phoneme } else { Phoneme.Sil }
+        let post_uv_on = ph.is_vowel() && (prev_ph is .P || prev_ph is .T || prev_ph is .K
+            || prev_ph is .CH || prev_ph is .S || prev_ph is .SH || prev_ph is .F || prev_ph is .TH)
+        let intr = if ph.is_vowel() { vtl_intrinsic_f0_st(ph) * 0.85 } else { 0.0 }
+        let len_f = std.num.max(1u64, b - a).to_f32()
+        for fi in a..b {
+            let u = (fi - a).to_f32() / len_f
+            let loc_ms = (fi - a).to_f32() * DPH_HOP_MS
+            let post_uv = if post_uv_on && loc_ms < 40.0 { 0.65 * (1.0 - loc_ms / 40.0) } else { 0.0 }
+            let arch = if ph.is_vowel() && seg.ev.stress >= 1u8 {
+                let amp: f32 = if seg.ev.stress >= 2u8 { 1.45 } else { 0.85 }
+                amp * fast_sin01(0.5 * u)
+            } else { 0.0 }
+            st[fi] = (p0 + (p1 - p0) * u + intr + post_uv + arch) * prange
+            let venv = clamp_f32((u - 0.15) / 0.30, 0.0, 1.0)
+            vib_arr[fi] = seg.vib_st * (if ph.is_vowel() { 0.25 + 0.75 * venv } else { 0.10 })
+        }
+    }
+    // Fill lead/tail with edge semitone values before smoothing.
+    let fs0 = f_start[0]; let fe_last = f_end[segs.len() - 1]
+    if fs0 < nf { for i in 0..fs0 { st[i] = st[fs0] } }
+    if fe_last > 0 && fe_last < nf { for i in fe_last..nf { st[i] = st[fe_last - 1] } }
+
+    // Two-pass symmetric 5-tap (25 ms) smoothing removes phoneme-boundary F0 sawtooth jumps.
+    let tmp: Vec<f32> = Vec.filled(nf, 0.0)
+    for _ in 0..3 {
+        for i in 0..nf {
+            let i0 = if i >= 2 { i - 2 } else { 0 }
+            let i1 = if i >= 1 { i - 1 } else { 0 }
+            let i3 = std.num.min(nf - 1, i + 1)
+            let i4 = std.num.min(nf - 1, i + 2)
+            tmp[i] = 0.10 * st[i0] + 0.22 * st[i1] + 0.36 * st[i] + 0.22 * st[i3] + 0.10 * st[i4]
+        }
+        for i in 0..nf { st[i] = tmp[i] }
+    }
+
+    let ph_off = ((seed & 0xFFFFu64).to_f32()) / 65536.0
+    let vib_hz = 5.3 + 0.4 * wob
+    for i in 0..nf {
+        if !vuv[i] { continue }
+        let ts = i.to_f32() * 0.005
+        // Klatt & Klatt (1990) subtle 3-sine organic F0 flutter + persona wobble + vibrato.
+        let fl = (0.045 + 0.14 * wob) * (
+            fast_sin01(wrap01(ts * 12.7 + ph_off))
+            + fast_sin01(wrap01(ts * 7.1 + ph_off * 1.7))
+            + fast_sin01(wrap01(ts * 4.7 + ph_off * 2.3))
+        ) * 0.33
+        let wb = wob * 0.45 * fast_sin01(wrap01(ts * 2.9 + 0.2))
+        let vb = vib_arr[i] * fast_sin01(wrap01(ts * vib_hz + 0.1))
+        let hz = base_hz * fast_exp2((st[i] + fl + wb + vb) / 12.0)
+        f0[i] = clamp_f32(hz, 40.0, 900.0)
+    }
+    f0
+}
+
+/// Renders `segs` using the 2-anchor `SP6D` parametric diphone engine + [[WorldVocoder]].
+/// Returns `.None` only if the embedded table fails validation (caller falls back to legacy).
+priv fn dph_render_segs(
+    segs: [VtlSeg], total_frames: u64, spec: TalkSpec, rate: SampleRate,
+) -> Option<AudioBuffer> {
+    let sr_u32 = rate.hz_u32()
+    if total_frames == 0 || segs.is_empty() { return .Some(AudioBuffer.silent(sr_u32, 0)) }
+    let base_hz = sp5_finite(spec.base_hz, 122.0, 38.0, 900.0)
+    let prange = sp5_finite(spec.pitch_range, 1.0, 0.0, 2.8)
+    let tscale = sp5_finite(spec.tract_scale, 1.0, 0.55, 1.65)
+    let tense = sp5_finite(spec.tenseness, 0.70, 0.05, 0.98)
+    let vmix = sp5_finite(spec.voiced, 1.0, 0.0, 1.0)
+    let is_whisper = vmix < 0.12
+    let nas = sp5_finite(spec.nasality, 0.0, 0.0, 0.85)
+    let wob = sp5_finite(spec.wobble, 0.02, 0.0, 1.0)
+    let sub = sp5_finite(spec.subharmonic, 0.0, 0.0, 1.0)
+
+    let female = dph_use_female(base_hz, tscale)
+    let .Some(tbl) = (if female { dph_load_table(SP6_F_DATA) } else { dph_load_table(SP6_M_DATA) }) else {
+        return .None
+    }
+    let ord = tbl.order
+    let k = tbl.k_frames
+    let half = k / 2
+    let sr = rate.hz()
+    let dur_ms = total_frames.to_f64() * 1000.0 / sr
+    let nf = std.num.max(4u64, (dur_ms / DPH_HOP_MS.to_f64() + 0.5).to_u64() + 1)
+
+    let ns = segs.len()
+    let f_start: Vec<u64> = Vec.filled(ns, 0)
+    let f_end: Vec<u64> = Vec.filled(ns, 0)
+    let f_mid: Vec<u64> = Vec.filled(ns, 0)
+    let pids: Vec<u8> = Vec.filled(ns, DPH_SIL)
+    let ms_per_samp = 1000.0 / sr
+    for i in 0..ns {
+        let a = std.num.min(nf - 1, (segs[i].start.to_f64() * ms_per_samp / 5.0 + 0.5).to_u64())
+        let b = std.num.min(nf, ((segs[i].start + segs[i].len).to_f64() * ms_per_samp / 5.0 + 0.5).to_u64())
+        let b2 = std.num.max(a + 1, std.num.min(nf, b))
+        let a2 = if i > 0 { std.num.max(f_end[i - 1], a) } else { a }
+        let b3 = std.num.min(nf, std.num.max(a2, b2))
+        f_start[i] = a2; f_end[i] = b3
+        let ln = b3 - a2
+        let ph = segs[i].ev.phoneme
+        let split = if dph_is_stop_or_aff(ph) {
+            std.num.max(if ln > 1 { 1u64 } else { 0u64 }, (ln.to_f32() * 0.35 + 0.5).to_u64())
+        } else { ln / 2 }
+        f_mid[i] = std.num.min(b3, a2 + split)
+        pids[i] = dph_phone_id(ph, segs[i].ev.stress)
+    }
+
+    let mgc: Vec<f32> = Vec.filled(nf * ord, 0.0)
+    let bap: Vec<f32> = Vec.filled(nf * 5, 0.999)
+    let vuv: Vec<bool> = Vec.filled(nf, false)
+    let is_son: Vec<bool> = Vec.filled(nf, false)
+    for i in 0..nf { mgc[i * ord] = DPH_SIL_C0 }
+
+    let u_mgc: Vec<f32> = Vec.filled(k * ord, 0.0)
+    let u_bap: Vec<f32> = Vec.filled(k * 5, 0.999)
+    let u_vuv: Vec<bool> = Vec.filled(k, false)
+    let fm: [f32; 40] = [0.0; 40]
+    let fb: [f32; 5] = [0.999; 5]
+    let cls_cap = tbl.gv_mean[0] - 4.4
+
+    // Stitch ns + 1 diphones: (Sil, s[0]), (s[0], s[1]), ..., (s[ns-1], Sil).
+    for di in 0..=ns {
+        let p1 = if di == 0 { DPH_SIL } else { pids[di - 1] }
+        let p2 = if di == ns { DPH_SIL } else { pids[di] }
+        let ph1 = if di == 0 { Phoneme.Sil } else { segs[di - 1].ev.phoneme }
+        let ph2 = if di == ns { Phoneme.Sil } else { segs[di].ev.phoneme }
+        let m1 = if di == 0 { 0u64 } else { f_mid[di - 1] }
+        let bnd = if di == 0 { f_start[0] } else if di == ns { f_end[ns - 1] } else { f_start[di] }
+        let m2 = if di == ns { nf } else { f_mid[di] }
+        if p1 == DPH_SIL && p2 == DPH_SIL { continue }
+
+        let ent = dph_fetch_unit(tbl, p1, p2, ph1, ph2, mut u_mgc, mut u_bap, mut u_vuv)
+        // Left half: [m1, bnd) -> unit frames [0, half - 1].
+        if bnd > m1 && p1 != DPH_SIL {
+            let n1 = bnd - m1
+            let is_st = dph_is_stop_or_aff(ph1)
+            let is_uv_st = dph_is_unvoiced_stop(ph1)
+            let bi_u = if is_st && ent.burst_idx.to_u64() < half { ent.burst_idx.to_u64() } else { half }
+            let has_burst = is_st && bi_u > 0 && bi_u < half
+            let nat_b: u64 = if has_burst {
+                let frac = (half - bi_u).to_f32() / half.to_f32()
+                let raw_b = (ent.dur1_5ms.to_f32() * frac + 0.5).to_u64()
+                let cap = if ph1 is .CH || ph1 is .JH { 11u64 } else { 8u64 }
+                let max_b = if n1 >= 6 { n1 - 2 } else { n1 }
+                std.num.min(max_b, std.num.max(if is_uv_st { 4u64 } else { 2u64 }, std.num.min(cap, raw_b)))
+            } else { 0u64 }
+            let cls_n = if has_burst && n1 > nat_b { n1 - nat_b } else { 0u64 }
+            for j in 0..n1 {
+                let pos: f32 = if has_burst && cls_n > 0 {
+                    if j < cls_n {
+                        let u = if cls_n > 1 { j.to_f32() / (cls_n - 1).to_f32() } else { 0.0 }
+                        u * (bi_u - 1).to_f32()
+                    } else {
+                        let bj = j - cls_n
+                        let u = if nat_b > 1 { bj.to_f32() / (nat_b - 1).to_f32() } else { 0.0 }
+                        bi_u.to_f32() + u * (half - 1 - bi_u).to_f32()
+                    }
+                } else {
+                    let u = if n1 > 1 { j.to_f32() / (n1 - 1).to_f32() } else { 0.5 }
+                    u * (half - 1).to_f32()
+                }
+                let vv = dph_sample_unit(u_mgc.view_of(), u_bap.view_of(), u_vuv.view_of(), k, ord, pos, mut fm, mut fb)
+                let fi = m1 + j
+                let in_cls = is_uv_st && ((has_burst && j < cls_n) || (!has_burst && j + 2 < n1))
+                if in_cls {
+                    fm[0] = std.num.min(fm[0], cls_cap)
+                    for b in 0..5 { fb[b] = 0.999 }
+                } else if is_whisper && has_burst && j >= cls_n {
+                    fm[0] += 0.30
+                }
+                for m in 0..ord { mgc[fi * ord + m] = fm[m] }
+                for b in 0..5 { bap[fi * 5 + b] = fb[b] }
+                vuv[fi] = if in_cls || !ph1.is_voiced() { false }
+                    else if dph_is_sonorant(ph1) { true } else { vv }
+                is_son[fi] = dph_is_sonorant(ph1)
+            }
+        }
+        // Right half: [bnd, m2) -> unit frames [half, k - 1].
+        if m2 > bnd && p2 != DPH_SIL {
+            let n2 = m2 - bnd
+            let is_uv_st2 = dph_is_unvoiced_stop(ph2)
+            let prev_uv_st = dph_is_unvoiced_stop(ph1)
+            for j in 0..n2 {
+                let u = if n2 > 1 { j.to_f32() / (n2 - 1).to_f32() } else { 0.5 }
+                let pos = half.to_f32() + u * (k - 1 - half).to_f32()
+                let vv = dph_sample_unit(u_mgc.view_of(), u_bap.view_of(), u_vuv.view_of(), k, ord, pos, mut fm, mut fb)
+                let fi = bnd + j
+                let in_cls2 = is_uv_st2 && j >= 2
+                if in_cls2 {
+                    fm[0] = std.num.min(fm[0], cls_cap)
+                    for b in 0..5 { fb[b] = 0.999 }
+                }
+                for m in 0..ord { mgc[fi * ord + m] = fm[m] }
+                for b in 0..5 { bap[fi * 5 + b] = fb[b] }
+                // Preserve real VOT (first few unvoiced frames of vowel after P/T/K/CH).
+                vuv[fi] = if in_cls2 || !ph2.is_voiced() { false }
+                    else if prev_uv_st && j < 2 { false }
+                    else if prev_uv_st && j < 5 { vv }
+                    else if dph_is_sonorant(ph2) { true } else { vv }
+                is_son[fi] = dph_is_sonorant(ph2) && vuv[fi]
+            }
+        }
+    }
+
+    // Cosine midpoint concatenation smoothing (never crosses phone boundaries or stop bursts).
+    for i in 0..ns {
+        let ph = segs[i].ev.phoneme
+        if pids[i] == DPH_SIL { continue }
+        let rad: u64 = if ph.is_vowel() { 8u64 }
+            else if dph_is_sonorant(ph) { 5u64 }
+            else if dph_is_stop_or_aff(ph) { 1u64 }
+            else { 4u64 }
+        let hi_lim = if dph_is_stop_or_aff(ph) { std.num.min(f_end[i], f_mid[i] + 2) } else { f_end[i] }
+        dph_smooth_join(mut mgc, mut bap, nf, ord, f_mid[i], rad, f_start[i], hi_lim)
+    }
+
+    // Clamp stray unvoiced-glitch low-band BAP inside voiced sonorants (prevents F1/F2 static).
+    for i in 0..nf {
+        if vuv[i] && is_son[i] {
+            bap[i * 5] = std.num.min(bap[i * 5], 0.025)
+            bap[i * 5 + 1] = std.num.min(bap[i * 5 + 1], 0.18)
+            bap[i * 5 + 2] = std.num.min(bap[i * 5 + 2], 0.68)
+        }
+    }
+
+    // Out-of-place symmetric 5-tap smoothing inside voiced sonorant runs (kills RVQ jitter & join clicks).
+    let mgc_cp = mgc.clone()
+    for i in 2..(if nf > 2 { nf - 2 } else { 2 }) {
+        if is_son[i - 1] && is_son[i] && is_son[i + 1] {
+            for m in 0..ord {
+                mgc[i * ord + m] = 0.18 * mgc_cp[(i - 1) * ord + m]
+                    + 0.64 * mgc_cp[i * ord + m]
+                    + 0.18 * mgc_cp[(i + 1) * ord + m]
+            }
+        }
+    }
+
+    // Real parametric inhale breath for .Breath / .Gasp + syllable energy/gain/stress contour.
+    for i in 0..ns {
+        let seg = segs[i]
+        let ph = seg.ev.phoneme
+        let a = f_start[i]; let b = f_end[i]
+        if b <= a { continue }
+        let ln_f = (b - a).to_f32()
+        if ph is .Breath || ph is .Gasp {
+            let boost: f32 = if ph is .Gasp { -1.1 } else { -2.2 }
+            let nb = std.num.max(1u64, tbl.n_breath)
+            for fi in a..b {
+                let u = (fi - a).to_f32() / ln_f
+                let bi = std.num.min(nb - 1, (u * (nb - 1).to_f32() + 0.5).to_u64())
+                dph_unpack_breath(tbl, bi, mut fm, mut fb)
+                let env = std.f32.sin(std.f32.PI * clamp_f32(u, 0.02, 0.98))
+                fm[0] = tbl.gv_mean[0] + boost + std.f32.ln(std.num.max(0.05f32, env))
+                for m in 0..ord { mgc[fi * ord + m] = fm[m] }
+                for k2 in 0..5 { bap[fi * 5 + k2] = 0.999 }
+                vuv[fi] = false
+            }
+            continue
+        }
+        if pids[i] == DPH_SIL { continue }
+        let g = sp5_finite(seg.ev.gain, 1.0, 0.05, 1.5)
+        let g_ln = std.f32.ln(g)
+        let st_ln: f32 = if ph.is_vowel() {
+            if seg.ev.stress == 0u8 { -0.16 } else if seg.ev.stress >= 2u8 { 0.24 } else { 0.08 }
+        } else { 0.0 }
+        let next_pause = i + 1 == ns || (pids[i + 1] == DPH_SIL && (f_end[i + 1] - f_start[i + 1]) >= 18)
+        for fi in a..b {
+            let u = (fi - a).to_f32() / ln_f
+            let end_d = if next_pause && u > 0.45 { -0.35 * ((u - 0.45) / 0.55) } else { 0.0 }
+            let laugh_d = if ph is .Laugh { std.f32.ln(0.25 + 0.75 * fast_sin01(wrap01(u * 3.0)).abs()) } else { 0.0 }
+            mgc[fi * ord] = clamp_f32(mgc[fi * ord] + g_ln + st_ln + end_d + laugh_d, DPH_SIL_C0, 4.0)
+        }
+    }
+
+    // Feather 1-frame silence boundaries to prevent abrupt 5 ms onset/offset pops.
+    for i in 1..(if nf > 1 { nf - 1 } else { 1 }) {
+        if mgc[i * ord] <= DPH_SIL_C0 + 0.1 {
+            if mgc[(i + 1) * ord] > DPH_SIL_C0 + 3.0 {
+                for m in 1..ord { mgc[i * ord + m] = mgc[(i + 1) * ord + m] }
+                mgc[i * ord] = mgc[(i + 1) * ord] - 2.6
+            } else if mgc[(i - 1) * ord] > DPH_SIL_C0 + 3.0 {
+                for m in 1..ord { mgc[i * ord + m] = mgc[(i - 1) * ord + m] }
+                mgc[i * ord] = mgc[(i - 1) * ord] - 2.6
+            }
+        }
+    }
+
+    // Global Variance (GV) restoration + mild formant enhancement postfilter.
+    dph_apply_gv(mut mgc, vuv.view_of(), nf, ord, tbl.gv_std, 1.0, 0.0)
+
+    // Persona voice-quality mapping: spectral tilt, nasality, breathiness / whisper.
+    let dt = tense - 0.70
+    let ap_boost = clamp_f32((1.0 - vmix) * 0.65 + std.num.max(0.0f32, 0.68 - tense) * 0.50, 0.0, 1.0)
+    let band_w: [f32; 5] = [0.35, 0.65, 0.90, 1.0, 1.0]
+    for i in 0..nf {
+        if mgc[i * ord] <= DPH_SIL_C0 + 0.5 { continue }
+        let o = i * ord
+        if is_whisper {
+            mgc[o + 1] -= 0.42
+            mgc[o + 2] += 0.08
+            for m in 3..std.num.min(ord, 18u64) { mgc[o + m] *= 0.88 }
+            for b in 0..5 { bap[i * 5 + b] = 0.999 }
+            vuv[i] = false
+        } else {
+            mgc[o + 1] += -0.45 * dt + 0.16 * nas
+            mgc[o + 2] += 0.10 * dt
+            if nas > 0.01 && ord > 3 { mgc[o + 3] -= 0.14 * nas }
+            if ap_boost > 0.005 {
+                for b in 0..5 {
+                    let cur = bap[i * 5 + b]
+                    bap[i * 5 + b] = clamp_f32(cur + (1.0 - cur) * ap_boost * band_w[b], 0.0005, 0.9999)
+                }
+            }
+        }
+    }
+
+    let f0 = dph_build_f0(segs, f_start.view_of(), f_end.view_of(), vuv.view_of(), nf, base_hz, prange, wob, is_whisper, spec.seed)
+
+    // Bilinear MGC VTLN: higher alpha shifts formants down (longer tract), lower shifts up.
+    let ref_tscale: f32 = if female { 0.87 } else { 1.00 }
+    let rel = clamp_f32(tscale / ref_tscale, 0.65, 1.50)
+    let alpha_eff = clamp_f32(tbl.alpha + 0.36 * std.f32.ln(rel), 0.20, 0.68)
+
+    let voc = WorldVocoder.new()
+    let cfg = WorldSynthConfig {
+        hop_ms: DPH_HOP_MS,
+        alpha: alpha_eff,
+        phase_disp: if is_whisper { 0.0 } else { 0.22 },
+        subharmonic: sub,
+        jitter: 0.0008 + 0.005 * wob,
+        shimmer: 0.006 + 0.015 * wob,
+        f0_floor: 38.0,
+        seed: spec.seed ^ 0x506D_0001u64,
+    }
+    let mono = voc.render_mgc(f0.view_of(), mgc.view_of(), ord, bap.view_of(), cfg, rate, total_frames)
+
+    // Clean DRY finish: DC/rumble HPF + gentle anti-image LP + 8 ms fades + RMS/peak leveling.
+    let dc = RateDc.new()
+    dc.prepare(rate, if is_whisper { 165.0 } else { 42.0 })
+    let use_lp = sr_u32 != 48000u32 && sr_u32 != WORLD_SR
+    let lp = RateBiquad.lowpass(rate, std.num.min(11600.0, 0.44 * rate.hz_f32()), 0.707)
+    let samples: Vec<f32> = Vec.filled(total_frames * 2, 0.0)
+    for i in 0..total_frames {
+        let d = dc.step(mono[i])
+        let y = if use_lp { lp.step(d) } else { d }
+        let s = if std.f32.is_finite(y) { y } else { 0.0 }
+        samples[i * 2] = s
+        samples[i * 2 + 1] = s
+        if (i & 63u64) == 0u64 { dc.flush(); lp.flush() }
+    }
+    let fade = std.num.min(total_frames / 2, std.num.max(1u64, (0.008 * sr).to_u64()))
+    for i in 0..fade {
+        let g = i.to_f32() / fade.to_f32()
+        samples[i * 2] *= g; samples[i * 2 + 1] *= g
+        let j = total_frames - 1 - i
+        samples[j * 2] *= g; samples[j * 2 + 1] *= g
+    }
+    let pk: f32 = 0.0
+    let e_sum: f64 = 0.0
+    for i in 0..total_frames {
+        let s = samples[i * 2]
+        let a = s.abs()
+        if a > pk { pk = a }
+        e_sum += s.to_f64() * s.to_f64()
+    }
+    if pk > 1.0e-5 {
+        let rms = std.f64.sqrt(e_sum / total_frames.to_f64()).to_f32()
+        let want_rms: f32 = if is_whisper { 0.085 } else { 0.125 }
+        let g_rms = if rms > 1.0e-5 { clamp_f32(want_rms / rms, 0.10, 12.0) } else { 1.0 }
+        let g_pk = 0.72 / pk
+        let g = std.num.min(g_rms, g_pk)
+        for i in 0..samples.len() { samples[i] *= g }
+    }
+    .Some(AudioBuffer { sample_rate: sr_u32, samples })
+}
+
+/// Shapes `text_to_phonemes` durations toward natural connected-English rhythm (shorter unstressed
+/// schwas/vowels and consonant clusters, fuller stressed nuclei, crisp phrase-final lengthening)
+/// for the WORLD diphone engine. `speak_phonemes` keeps exact caller-supplied `dur_ms`.
+priv fn dph_shape_text_durs(mut evs: Vec<PhonemeEvent>) {
+    let n = evs.len()
+    for i in 0..n {
+        let ev = evs[i]
+        let ph = ev.phoneme
+        if ph is .Sil || ph is .Breath || ph is .Gasp || ph is .GlottalStop {
+            // Trim tiny 18 ms hiatus/nasal-stop silences; keep real punctuation pauses crisp.
+            if (ph is .Sil) && ev.dur_ms < 25.0 { evs[i].dur_ms = 12.0 }
+            continue
+        }
+        let prev_c = i > 0 && !evs[i - 1].phoneme.is_vowel() && !(evs[i - 1].phoneme is .Sil)
+        let next_c = i + 1 < n && !evs[i + 1].phoneme.is_vowel() && !(evs[i + 1].phoneme is .Sil)
+        let next_pause = i + 1 == n || ((evs[i + 1].phoneme is .Sil) && evs[i + 1].dur_ms >= 90.0)
+        let pre_pause = next_pause || (i + 2 < n && (evs[i + 2].phoneme is .Sil) && evs[i + 2].dur_ms >= 90.0)
+        let sc: f32 = if ph.is_vowel() {
+            if ev.stress == 0u8 {
+                if ev.dur_ms <= 52.0 { 1.0 }
+                else if ph is .AH || ph is .IH { 0.62 } else { 0.72 }
+            } else if ev.stress >= 2u8 { 1.08 } else { 0.96 }
+        } else if dph_is_stop_or_aff(ph) {
+            if ev.dur_ms <= 54.0 { 1.0 }
+            else if prev_c || next_c { 0.68 } else { 0.78 }
+        } else {
+            if ev.dur_ms <= 48.0 { 1.0 }
+            else if prev_c && next_c { 0.68 } else if prev_c || next_c { 0.76 } else { 0.84 }
+        }
+        let fin: f32 = if pre_pause && ph.is_vowel() { 1.18 } else if next_pause { 1.12 } else { 1.0 }
+        evs[i].dur_ms = clamp_f32(ev.dur_ms * sc * fin, 28.0, 4000.0)
+    }
+}
