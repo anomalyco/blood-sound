@@ -1,0 +1,508 @@
+/// Per-quantum control, dynamic IFFT ping-pong cycle synthesis, and zero-allocation
+/// sub-block bit-identical sample renderer for [[StudioChoir]].
+namespace sounds
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_dyn_amp(effort: f32) -> f32 {
+    let e = clamp_f32(effort, 0.0, 1.0)
+    0.032 + 0.968 * e * e * (0.42 + 0.58 * e)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_breath_dip(age_s: f32, off_s: f32, period_s: f32, allow: bool) -> f32 {
+    if !allow || age_s <= off_s || period_s <= 1.0 { return 1.0 }
+    let ph = (age_s - off_s) % period_s
+    if ph >= 0.36 { return 1.0 }
+    let u = ph * (1.0 / 0.36)
+    0.12 + 0.88 * (0.5 + 0.5 * std.f32.cos(TAU_F32 * u))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_chair_lag_vowel(mut cur: VchVowelState, tgt: VchVowelState, lag_ms: f32, dt_s: f32) {
+    if !tgt.touched { cur = tgt; return }
+    if lag_ms <= 1.0 || !cur.touched { cur = tgt; return }
+    let a = 1.0 - fast_exp(-dt_s / (lag_ms * 0.001))
+    if tgt.direct {
+        cur.from_pos = tgt.from_pos; cur.to_pos = tgt.to_pos
+        cur.direct = true; cur.touched = true
+        cur.u = cur.u + (tgt.u - cur.u) * a
+        cur.cur_pos = if cur.u >= 0.5 { cur.to_pos } else { cur.from_pos }
+    } else if (tgt.cur_pos - cur.cur_pos).abs() >= 0.30 {
+        // Direct jump: never lag along the 1D axis through Ee!
+        cur = tgt
+    } else {
+        cur.direct = false; cur.touched = true
+        cur.cur_pos = cur.cur_pos + (tgt.cur_pos - cur.cur_pos) * a
+        cur.from_pos = cur.cur_pos; cur.to_pos = tgt.to_pos; cur.u = 1.0
+    }
+}
+
+/// Updates one chair's instantaneous pitch, 5D morphed frame (cached when steady),
+/// and optionally rebuilds its next ping-pong IFFT cycle (`init_both` fills both halves).
+@budget(max_heap_allocs: 0)
+priv fn vch_chair_update(mut c: StudioChoir, ci: u64, dt_s: f32, mode: u8) {
+    // mode: 0 = pitch only, 1 = pitch + flip IFFT, 2 = init both IFFT halves (no OU step).
+    let st = c.seats[ci]
+    let sec = st.section.to_u64()
+    let ni = c.chairs[ci].note_idx
+    let is_rel = c.chairs[ci].state == VCH_ST_REL || c.chairs[ci].state == VCH_ST_STEAL
+    if !is_rel && ni != VCH_NO_NOTE {
+        let niu = ni.to_u64()
+        if c.notes[niu].active && c.notes[niu].gen == c.chairs[ci].note_gen {
+            let eff = if c.notes[niu].has_press { c.notes[niu].press.val } else { c.notes[niu].vel }
+            let ec = clamp_f32(eff, 0.0, 1.0)
+            c.chairs[ci].effort = if mode == 2u8 { ec } else { c.chairs[ci].effort + (ec - c.chairs[ci].effort) * 0.25 }
+            c.chairs[ci].bright = c.notes[niu].bright.val
+            c.chairs[ci].speed = c.notes[niu].speed.val
+            c.chairs[ci].bend_st = c.notes[niu].bend.val
+            if mode == 2u8 {
+                c.chairs[ci].vowel_cur = c.notes[niu].vowel
+            } else {
+                vch_chair_lag_vowel(mut c.chairs[ci].vowel_cur, c.notes[niu].vowel, st.vowel_lag_ms, dt_s)
+            }
+        }
+    }
+    let det_m = clamp_f32(c.spec.detune, 0.0, 2.0)
+    let fl_c = if mode == 2u8 {
+        0.0
+    } else {
+        let shim = 0.45 + 0.35 * c.chairs[ci].frame.life_shim
+        vch_flutter_step(mut c.chairs[ci].fl, mut c.chairs[ci].rng, dt_s, st.fl_rms_c * det_m, st.wow_rms_c * det_m * 0.80, shim)
+    }
+    let shared_c = c.sec_wow[sec] * det_m * 0.25
+    let age = c.chairs[ci].age_s
+    let vramp = vch_smoothstep((age - st.vib_delay_s) / 0.28)
+    let vib_m = clamp_f32(c.spec.vibrato, 0.0, 2.0) * (0.45 + 1.35 * c.chairs[ci].speed)
+    let vib_c = st.vib_cents * vib_m * vramp * (1.0 + c.chairs[ci].fl.vib_e) * std.f32.sin(c.chairs[ci].vib_ph)
+    if mode != 2u8 {
+        c.chairs[ci].vib_ph += TAU_F32 * st.vib_hz * (1.0 + c.chairs[ci].fl.vib_r) * dt_s
+        if c.chairs[ci].vib_ph >= TAU_F32 { c.chairs[ci].vib_ph -= TAU_F32 }
+    }
+    let scoop_c = if age < 0.075 {
+        let su = 1.0 - age * (1.0 / 0.075)
+        st.scoop_c * su * su * (0.5 + 0.5 * det_m)
+    } else { 0.0 }
+    let sag_c = if c.chairs[ci].state == VCH_ST_REL {
+        clamp_f32(c.chairs[ci].frame.rel_sag_c, -10.0, 2.0) * clamp_f32(c.chairs[ci].rel_s / 0.35, 0.0, 1.0) * 0.5
+    } else { 0.0 }
+    let midi_f = c.chairs[ci].key.to_f32() + c.chairs[ci].bend_st
+    let f_base = midi_to_hz(midi_f).to_f64() * c.pitch
+    let total_c = st.detune_c * det_m + fl_c + shared_c + vib_c + scoop_c + sag_c
+    let f0 = clamp_f64(f_base * vch_cents_to_ratio(total_c), 24.0, 3200.0)
+    c.chairs[ci].f0_hz = f0
+    c.chairs[ci].dphi_tgt = f0 * c.inv_sr.to_f64()
+    if mode == 2u8 { c.chairs[ci].dphi_cur = c.chairs[ci].dphi_tgt }
+    if mode == 0u8 { return }
+
+    // Onset articulation (direct Mm->target, soft liquid F1/F2 glide, or breathy H).
+    let hum_w: f32 = 0.0; let of1: f32 = 1.0; let of2: f32 = 1.0; let h_add: f32 = 0.0
+    match c.spec.attack_kind {
+        .HumM => {
+            if age < 0.064 { hum_w = 0.82 * (1.0 - vch_smoothstep(age * (1.0 / 0.064))) }
+        }
+        .SoftN => {
+            if age < 0.044 { hum_w = 0.55 * (1.0 - vch_smoothstep(age * (1.0 / 0.044))) }
+        }
+        .SoftL => {
+            if age < 0.048 {
+                let w = 1.0 - vch_smoothstep(age * (1.0 / 0.048))
+                of1 = 1.0 - 0.26 * w; of2 = 1.0 + 0.12 * w
+            }
+        }
+        .BreathH => {
+            if age < 0.052 { h_add = 0.08 * (1.0 - vch_smoothstep(age * (1.0 / 0.052))) }
+        }
+        .Pure => {}
+    }
+    let vw = c.chairs[ci].vowel_cur
+    let eff = c.chairs[ci].effort
+    let dirty = !c.chairs[ci].frame_valid
+        || (midi_f - c.chairs[ci].c_midi).abs() > 0.04
+        || (eff - c.chairs[ci].c_eff).abs() > 0.028
+        || (vw.cur_pos - c.chairs[ci].c_vpos).abs() > 0.008
+        || (vw.u - c.chairs[ci].c_vu).abs() > 0.012
+        || (hum_w - c.chairs[ci].c_hum).abs() > 0.008
+        || vw.touched != c.chairs[ci].c_vtouched
+    if dirty {
+        let q = VchMorphQuery {
+            singer_a: st.singer_a, singer_b: st.singer_b, singer_mix: st.singer_mix,
+            midi: midi_f, effort: eff, breathy: 0.0,
+            default_oh: c.spec.default_oh, hum_w, vowel: vw,
+        }
+        vch_morph_frame(c.banks[sec], q, mut c.scratch, mut c.chairs[ci].frame)
+        c.chairs[ci].frame_valid = true
+        c.chairs[ci].c_midi = midi_f; c.chairs[ci].c_eff = eff
+        c.chairs[ci].c_vpos = vw.cur_pos; c.chairs[ci].c_vu = vw.u
+        c.chairs[ci].c_hum = hum_w; c.chairs[ci].c_vtouched = vw.touched
+        let p1 = clamp_f32(c.chairs[ci].frame.psync1, 0.0, 0.65)
+        let p2 = clamp_f32(c.chairs[ci].frame.psync2, 0.0, 0.35)
+        c.chairs[ci].ps1 = p1; c.chairs[ci].ps2 = p2
+        c.chairs[ci].ps_norm = 1.0 / std.f32.sqrt(1.0 + 0.5 * p1 * p1 + 0.5 * p2 * p2)
+    }
+    // Harmonic-density compensation only when playing outside the bank's fitted MIDI knots.
+    let nk = c.banks[sec].n_knots
+    let dens: f32 = if nk > 0 {
+        let mk = clamp_f32(midi_f, c.banks[sec].knots[0], c.banks[sec].knots[nk - 1])
+        if (mk - midi_f).abs() > 0.25 {
+            clamp_f32((f_base / midi_to_hz(mk).to_f64()).to_f32(), 0.25, 2.0)
+        } else { 1.0 }
+    } else { 1.0 }
+    let br = clamp_f32(c.chairs[ci].bright, 0.0, 1.0)
+    let b_knob = clamp_f32(c.spec.breath, 0.0, 1.0)
+    let sh = VchShapeConfig {
+        vtl_mul: st.vtl_mul, df1: st.df1, df2: st.df2,
+        sf_hz: st.sf_hz,
+        sf_db: c.spec.sf_db + (br - 0.55) * 2.2 + (eff - 0.55) * 1.4,
+        tilt_db_oct: (br - 0.55) * 3.4 + st.tilt_db * 0.45,
+        air_lp_hz: if sec == 0 { 7600.0 } else if sec == 1 { 8000.0 } else { 8400.0 },
+        breath_scale: 0.18 + 0.92 * b_knob,
+        breath_add: h_add + std.num.max(0.0, b_knob - 0.40) * 0.30,
+        r1_track: if sec <= 1 { 0.90 } else { 0.45 },
+        onset_f1_mul: of1, onset_f2_mul: of2,
+    }
+    let tn = c.chairs[ci].tbl_n
+    let atk_w = if age < 0.065 { 1.0 - age * (1.0 / 0.065) } else { 0.0 }
+    let rel_w = if c.chairs[ci].state == VCH_ST_REL { clamp_f32(c.chairs[ci].rel_s / std.num.max(0.05, c.chairs[ci].rel_dur_s), 0.0, 1.0) } else { 0.0 }
+    let hc = VchHarmContext {
+        f0_hz: f0, sr: c.sr.to_f64(), age_ms: age * 1000.0,
+        atk_w, rel_w, dt_s: if mode == 2u8 { 0.0 } else { dt_s * 8.0 },
+        amp: 1.0, dens_comp: dens, ou_scale: if mode == 2u8 { 0.0 } else { 1.0 },
+        max_h: (tn / 2 - 1).to_u32(), am: c.chairs[ci].fl.am,
+    }
+    let ob = ci * 256
+    let np: [f32; 24] = [0.0; 24]
+    let kh = vch_eval_harmonics(
+        c.chairs[ci].frame, sh, hc, c.ng,
+        mut c.ph_ou.items.slice_mut(ob, ob + 256), mut c.chairs[ci].rng,
+        mut c.rc_buf.items.slice_mut(0, 256), mut c.rs_buf.items.slice_mut(0, 256),
+        mut np,
+    )
+    // Gentle chest-resonance fundamental warmth on standalone tenor choir below C4 (260 Hz).
+    if c.spec.kind is .Tenor && kh > 0 && f0 < 260.0 {
+        let wb = 1.0 + 2.60 * clamp_f32(((260.0 - f0) * (1.0 / 55.0)).to_f32(), 0.0, 1.0)
+        c.rc_buf[0] *= wb; c.rs_buf[0] *= wb
+    }
+    c.chairs[ci].n_pow = np
+    let cb = ci * 2 * VCH_CYCLE_MAX
+    if mode == 2u8 {
+        if tn == 512 {
+            vch_build_cycle_ifft(c.plan512, 512, kh, c.rc_buf.view_of(), c.rs_buf.view_of(), mut c.fft_re, mut c.fft_im, mut c.cycles.items.slice_mut(cb, cb + 512))
+        } else {
+            vch_build_cycle_ifft(c.plan256, 256, kh, c.rc_buf.view_of(), c.rs_buf.view_of(), mut c.fft_re, mut c.fft_im, mut c.cycles.items.slice_mut(cb, cb + 256))
+        }
+        for k in 0..tn { c.cycles[cb + VCH_CYCLE_MAX + k] = c.cycles[cb + k] }
+        c.chairs[ci].tbl_flip = false
+        c.chairs[ci].need_init = false
+    } else {
+        let next_flip = !c.chairs[ci].tbl_flip
+        let dst_off = cb + (if next_flip { VCH_CYCLE_MAX } else { 0 })
+        if tn == 512 {
+            vch_build_cycle_ifft(c.plan512, 512, kh, c.rc_buf.view_of(), c.rs_buf.view_of(), mut c.fft_re, mut c.fft_im, mut c.cycles.items.slice_mut(dst_off, dst_off + 512))
+        } else {
+            vch_build_cycle_ifft(c.plan256, 256, kh, c.rc_buf.view_of(), c.rs_buf.view_of(), mut c.fft_re, mut c.fft_im, mut c.cycles.items.slice_mut(dst_off, dst_off + 256))
+        }
+        c.chairs[ci].tbl_flip = next_flip
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_choir_quantum(mut c: StudioChoir) {
+    if c.touched {
+        let ch = c.table.step_quantum()
+        if ch || c.pending_sync { vch_choir_sync_params(mut c) }
+    }
+    vch_arc_flush(mut c.arc)
+    c.dc_l.flush(); c.dc_r.flush(); c.hp_l.flush(); c.hp_r.flush()
+    let dt_s = QUANTUM.to_f32() * c.inv_sr
+    let aw = fast_exp(-TAU_F32 * 0.45 * dt_s)
+    for s in 0..VCH_SECTIONS {
+        c.sec_wow[s] = vch_ou_step(c.sec_wow[s], aw, 3.6, mut c.sec_rng)
+    }
+    let nc = c.chairs.len()
+    let allow_bd = nc >= 4
+    let pl: [f32; 24] = [0.0; 24]
+    let pr: [f32; 24] = [0.0; 24]
+    let any_held = for ni in 0..c.notes.len() {
+        if c.notes[ni].active && (c.notes[ni].held || c.notes[ni].sustained) { break true }
+    } else { false }
+    if !any_held { c.last_note_off_s = std.num.min(10.0, c.last_note_off_s + dt_s) }
+    let nb_cnt = c.breaths.breath.len()
+    let cv_cnt = c.breaths.cv.len()
+    let drain_max = (c.arc.seat_cap + 64).to_u32()
+    for ci in 0..nc {
+        let st_code = c.chairs[ci].state
+        if st_code == VCH_ST_IDLE { continue }
+        c.chairs[ci].idle_drain = drain_max
+        let was_init = c.chairs[ci].need_init
+        if was_init {
+            vch_chair_update(mut c, ci, dt_s, 2u8)
+            c.chairs[ci].q_phase = (ci & 7u64).to_u8()
+        } else {
+            let np = (c.chairs[ci].q_phase + 1u8) & 7u8
+            c.chairs[ci].q_phase = np
+            let mode: u8 = if np == 0u8 { 1u8 } else { 0u8 }
+            vch_chair_update(mut c, ci, dt_s, mode)
+        }
+        // Smooth 1/sqrt(count) divisi gain and compute per-quantum target dynamic gain (ramped per sample).
+        c.chairs[ci].norm_gain += (c.chairs[ci].norm_tgt - c.chairs[ci].norm_gain) * 0.08
+        let st = c.seats[ci]
+        let bd = vch_breath_dip(c.chairs[ci].age_s, st.breath_off_s, st.breath_period_s, allow_bd)
+        let dtgt = vch_dyn_amp(c.chairs[ci].effort) * c.chairs[ci].norm_gain * bd
+        c.chairs[ci].dyn_tgt = dtgt
+        if was_init { c.chairs[ci].dyn_cur = dtgt }
+        let ga = c.chairs[ci].env * dtgt
+        let gl2 = (ga * st.pan_l) * (ga * st.pan_l)
+        let gr2 = (ga * st.pan_r) * (ga * st.pan_r)
+        if gl2 + gr2 > 1.0e-12 {
+            for b in 0..VOC_NOISE_N {
+                let p = c.chairs[ci].n_pow[b]
+                pl[b] += p * gl2
+                pr[b] += p * gr2
+            }
+        }
+        // Subtle async onset breath/CV puff from fitted `VocBank.Throat` profiles.
+        if st_code == VCH_ST_SING && c.chairs[ci].puff_s < c.chairs[ci].puff_dur_s && c.chairs[ci].puff_amp > 1.0e-4 {
+            let pu = c.chairs[ci].puff_s / c.chairs[ci].puff_dur_s
+            let pe = std.f32.sin(PI_F32 * pu) * c.chairs[ci].puff_amp * c.chairs[ci].norm_gain
+            let pgl2 = (pe * st.pan_l) * (pe * st.pan_l)
+            let pgr2 = (pe * st.pan_r) * (pe * st.pan_r)
+            let use_cv = (c.spec.attack_kind is .SoftL || c.spec.attack_kind is .SoftN) && cv_cnt > 0
+            let f0_cut = 0.75 * c.chairs[ci].f0_hz
+            let b_raw = c.chairs[ci].breath_idx.to_u64()
+            if use_cv {
+                let bi = b_raw % cv_cnt
+                for b in 0..VOC_NOISE_N {
+                    if c.ng.hi_hz[b] < f0_cut { continue }
+                    let bp = c.breaths.cv[bi][b]
+                    pl[b] += bp * pgl2; pr[b] += bp * pgr2
+                }
+            } else if nb_cnt > 0 {
+                let bi = b_raw % nb_cnt
+                for b in 0..VOC_NOISE_N {
+                    if c.ng.hi_hz[b] < f0_cut { continue }
+                    let bp = c.breaths.breath[bi][b]
+                    pl[b] += bp * pgl2; pr[b] += bp * pgr2
+                }
+            }
+        }
+    }
+    let al: [f32; 24] = [0.0; 24]; let ar: [f32; 24] = [0.0; 24]
+    for b in 0..VOC_NOISE_N {
+        al[b] = if pl[b] > 1.0e-12 { std.f32.sqrt(pl[b]) } else { 0.0 }
+        ar[b] = if pr[b] > 1.0e-12 { std.f32.sqrt(pr[b]) } else { 0.0 }
+    }
+    vch_nb_aim(mut c.nb_l, al)
+    vch_nb_aim(mut c.nb_r, ar)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vch_choir_render(mut c: StudioChoir, ctx: ProcessContext, mut out: StereoBlock) {
+    let hi = std.num.min(ctx.hi, QUANTUM)
+    if ctx.lo >= hi { return }
+    if ctx.lo == 0 { vch_choir_quantum(mut c) }
+    let nc = c.chairs.len()
+    let nn = c.notes.len()
+    let inv_sr = c.inv_sr
+    let steal_step = inv_sr * (1.0 / 0.018)
+    let seat_cap = c.arc.seat_cap
+    let seat_mask = c.arc.seat_mask
+    let sh0 = c.arc.seat_head
+    let use_er = !c.spec.dry
+    let use_room = c.has_room && !c.spec.dry && c.spec.hall_mix > 1.0e-4
+    let wet = StereoBlock {}
+
+    // Step global and active note ramps per sample for exact sub-block bit-identity.
+    for _ in ctx.lo..hi {
+        let _ = rd_ramp_step(mut c.press)
+        let _ = rd_ramp_step(mut c.bright)
+        let _ = rd_ramp_step(mut c.speed)
+        vch_vowel_step(mut c.vowel)
+        for ni in 0..nn {
+            if !c.notes[ni].active { continue }
+            let _ = rd_ramp_step(mut c.notes[ni].press)
+            let _ = rd_ramp_step(mut c.notes[ni].bright)
+            let _ = rd_ramp_step(mut c.notes[ni].speed)
+            let _ = rd_ramp_step(mut c.notes[ni].bend)
+            vch_vowel_step(mut c.notes[ni].vowel)
+        }
+    }
+
+    let dl_b: [f32; 64] = [0.0; 64]
+    let dr_b: [f32; 64] = [0.0; 64]
+    let sl_b: [f32; 64] = [0.0; 64]
+    let sr_b: [f32; 64] = [0.0; 64]
+    let sec_b: [[f32; 64]; 4] = [[0.0; 64]; 4]
+    let g_num: [f32; 64] = [0.0; 64]
+    let g_den: [f32; 64] = [0.0; 64]
+
+    // Chair-outer, sample-inner loop for L1D cache locality; fixed chair order keeps sub-block bit-identity.
+    for ci in 0..nc {
+        if c.chairs[ci].state == VCH_ST_IDLE && c.chairs[ci].idle_drain == 0u32 { continue }
+        let sb = ci * seat_cap
+        let sec = c.seats[ci].section.to_u64()
+        let del_l = c.seats[ci].del_l; let del_r = c.seats[ci].del_r
+        let pan_l = c.seats[ci].pan_l; let pan_r = c.seats[ci].pan_r
+        let sg = c.seats[ci].send_gain
+        let cb = ci * 2 * VCH_CYCLE_MAX
+        let do_ps = nc <= 4 || (ci & 3u64) == 0
+        let d_cur = c.chairs[ci].dyn_cur
+        let d_span = c.chairs[ci].dyn_tgt - d_cur
+        let dp_cur = c.chairs[ci].dphi_cur
+        let dp_span = c.chairs[ci].dphi_tgt - dp_cur
+        let qp_base = c.chairs[ci].q_phase.to_f32() * 64.0
+        let ps_tc = c.chairs[ci].ps_tc; let ps_ts = c.chairs[ci].ps_ts
+        let ps1 = c.chairs[ci].ps1; let ps2 = c.chairs[ci].ps2; let ps_norm = c.chairs[ci].ps_norm
+        let sh = sh0
+        for i in ctx.lo..hi {
+            let st_code = c.chairs[ci].state
+            let mono: f32 = 0.0
+            if st_code != VCH_ST_IDLE && !c.chairs[ci].need_init {
+                if st_code == VCH_ST_WAIT_ON {
+                    if c.chairs[ci].wait_frames > 0u32 { c.chairs[ci].wait_frames -= 1u32 }
+                    else { c.chairs[ci].state = VCH_ST_SING }
+                } else if st_code == VCH_ST_SING {
+                    let age = c.chairs[ci].age_s + inv_sr
+                    c.chairs[ci].age_s = age
+                    c.chairs[ci].puff_s += inv_sr
+                    let atk = c.chairs[ci].atk_s
+                    c.chairs[ci].env = if age < atk { vch_smoothstep(age / atk) } else { 1.0 }
+                } else if st_code == VCH_ST_WAIT_REL {
+                    let age = c.chairs[ci].age_s + inv_sr
+                    c.chairs[ci].age_s = age
+                    let atk = c.chairs[ci].atk_s
+                    if age < atk { c.chairs[ci].env = vch_smoothstep(age / atk) }
+                    if c.chairs[ci].wait_frames > 0u32 { c.chairs[ci].wait_frames -= 1u32 }
+                    else {
+                        c.chairs[ci].state = VCH_ST_REL
+                        c.chairs[ci].rel_s = 0.0
+                        c.chairs[ci].env_rel_start = c.chairs[ci].env
+                    }
+                } else if st_code == VCH_ST_REL {
+                    c.chairs[ci].age_s += inv_sr
+                    let rs = c.chairs[ci].rel_s + inv_sr
+                    c.chairs[ci].rel_s = rs
+                    let rd = c.chairs[ci].rel_dur_s
+                    if rs >= rd {
+                        c.chairs[ci].env = 0.0
+                        c.chairs[ci].state = VCH_ST_IDLE
+                        c.chairs[ci].note_idx = VCH_NO_NOTE
+                    } else {
+                        c.chairs[ci].env = c.chairs[ci].env_rel_start * vch_smoothstep(1.0 - rs / rd)
+                    }
+                } else if st_code == VCH_ST_STEAL {
+                    let ne = c.chairs[ci].env - steal_step
+                    if ne <= 0.0 {
+                        c.chairs[ci].env = 0.0
+                        let pn = c.chairs[ci].pending_note
+                        if pn != VCH_NO_NOTE && c.notes[pn.to_u64()].active {
+                            vch_chair_begin(mut c, ci, pn.to_u64())
+                            let cnt = std.num.max(1u64, c.notes[pn.to_u64()].chair_count.to_u64())
+                            let tg = c.seats[ci].gain_lin / std.f32.sqrt(cnt.to_f32())
+                            c.chairs[ci].norm_tgt = tg; c.chairs[ci].norm_gain = tg
+                        } else {
+                            c.chairs[ci].state = VCH_ST_IDLE
+                            c.chairs[ci].note_idx = VCH_NO_NOTE
+                            c.chairs[ci].pending_note = VCH_NO_NOTE
+                        }
+                    } else { c.chairs[ci].env = ne }
+                }
+                let env = c.chairs[ci].env
+                if env > 1.0e-6 && !c.chairs[ci].need_init {
+                    let t_idx = (i + 1).to_f32()
+                    let q_uf = t_idx * VCH_INV_Q
+                    let tn = c.chairs[ci].tbl_n
+                    let mask = tn - 1
+                    let phi = c.chairs[ci].phi
+                    let phi_f = phi.to_f32()
+                    let pos = phi_f * tn.to_f32()
+                    let flip = c.chairs[ci].tbl_flip
+                    let new_off = cb + (if flip { VCH_CYCLE_MAX } else { 0 })
+                    let old_off = cb + (if flip { 0 } else { VCH_CYCLE_MAX })
+                    let xu = (qp_base + t_idx) * VCH_INV_XFADE
+                    let y = vch_hermite_xfade(c.cycles.view_of(), old_off, new_off, mask, pos, xu)
+                    let ga = env * (d_cur + d_span * q_uf)
+                    mono = c.arc.air_lp[ci].step_lp(y * ga)
+                    if do_ps {
+                        let w2 = ga * ga
+                        if w2 > 1.0e-10 {
+                            let s1 = fast_sin01(phi_f)
+                            let c1 = fast_sin01(wrap01(phi_f + 0.25))
+                            let gp = vch_psync_gate(c1, s1, ps_tc, ps_ts, ps1, ps2, ps_norm)
+                            g_num[i] += w2 * gp
+                            g_den[i] += w2
+                        }
+                    }
+                    let nphi = phi + dp_cur + dp_span * q_uf.to_f64()
+                    c.chairs[ci].phi = if nphi >= 1.0 { nphi - 1.0 } else { nphi }
+                } else {
+                    let _ = c.arc.air_lp[ci].step_lp(0.0)
+                }
+            } else {
+                if st_code == VCH_ST_IDLE {
+                    if c.chairs[ci].idle_drain == 0u32 { break }
+                    c.chairs[ci].idle_drain -= 1u32
+                }
+                let _ = c.arc.air_lp[ci].step_lp(0.0)
+            }
+            c.arc.seat_mem[sb + sh] = mono
+            let yl = c.arc.seat_mem[sb + ((sh - del_l) & seat_mask)] * pan_l
+            let yr = c.arc.seat_mem[sb + ((sh - del_r) & seat_mask)] * pan_r
+            dl_b[i] += yl; dr_b[i] += yr
+            if use_room { sl_b[i] += yl * sg; sr_b[i] += yr * sg }
+            if use_er { sec_b[sec][i] += mono }
+            sh = (sh + 1) & seat_mask
+        }
+    }
+    c.arc.seat_head = (sh0 + (hi - ctx.lo)) & seat_mask
+
+    // Single stereo-decorrelated 24-band SIMD aperiodic noise bank + subtle ER + LF mono + HP/DC.
+    for i in ctx.lo..hi {
+        let t_idx = (i + 1).to_f32()
+        let dl = dl_b[i]; let dr = dr_b[i]
+        let sl = sl_b[i]; let sr_v = sr_b[i]
+        let gate = if g_den[i] > 1.0e-10 { g_num[i] / g_den[i] } else { 1.0 }
+        let nl = vch_nb_step(mut c.nb_l, t_idx, gate)
+        let nr = vch_nb_step(mut c.nb_r, t_idx, gate)
+        dl += 0.84 * nl + 0.16 * nr; dr += 0.84 * nr + 0.16 * nl
+        sl += nl * 0.92; sr_v += nr * 0.92
+        if use_er {
+            let nm = 0.125 * (nl + nr)
+            let si: [f32; 4] = [sec_b[0][i] + nm, sec_b[1][i] + nm, sec_b[2][i] + nm, sec_b[3][i] + nm]
+            let (el, er) = vch_arc_step_er(mut c.arc, si)
+            dl += el * 0.12; dr += er * 0.12
+            sl += el * 0.16; sr_v += er * 0.16
+        }
+        let (ml, mr) = vch_arc_lf_mono(mut c.arc, dl, dr)
+        out.l[i] = c.hp_l.step(c.dc_l.step(ml))
+        out.r[i] = c.hp_r.step(c.dc_r.step(mr))
+        if use_room { wet.l[i] = sl; wet.r[i] = sr_v }
+    }
+
+    if use_room {
+        let quiet = StereoBlock {}; let m = Meter {}
+        c.room.process(ctx, quiet, mut wet, mut m)
+        let hm = clamp_f32(c.spec.hall_mix, 0.0, 0.65)
+        let dry_k = 1.0 - 0.38 * hm
+        for i in ctx.lo..hi {
+            out.l[i] = out.l[i] * dry_k + wet.l[i] * hm
+            out.r[i] = out.r[i] * dry_k + wet.r[i] * hm
+        }
+    }
+    let gain = db_to_lin(c.spec.gain_db)
+    for i in ctx.lo..hi {
+        out.l[i] = vch_soft_limit(out.l[i] * gain)
+        out.r[i] = vch_soft_limit(out.r[i] * gain)
+    }
+    if hi == QUANTUM {
+        for ci in 0..nc {
+            c.chairs[ci].dphi_cur = c.chairs[ci].dphi_tgt
+            c.chairs[ci].dyn_cur = c.chairs[ci].dyn_tgt
+        }
+        vch_nb_commit(mut c.nb_l)
+        vch_nb_commit(mut c.nb_r)
+        c.q_idx += 1
+    }
+}
