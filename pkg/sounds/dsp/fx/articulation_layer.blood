@@ -1,0 +1,668 @@
+/// Two real-time, zero-allocation, zero-latency processors:
+/// [[ConsonantShaper]] (3-band LR4 vocal articulation designer with sibilance
+/// guard) and [[TransitionWash]] (coupled SVF sweep, ping-pong echo, and
+/// 4-line modulated Hadamard reverb wash). (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// ConsonantShaper: zero-latency vocal articulation & intelligibility designer
+// ---------------------------------------------------------------------------
+
+priv const CSH_IN_CLAMP: f32 = 32.0
+priv const CSH_LOG2_TO_DB: f32 = 6.02059991
+priv const CSH_DB_TO_LOG2: f32 = 0.16609640
+priv const CSH_GUARD_HZ: f32 = 5800.0
+priv const CSH_ZCR_MAX_HZ: f32 = 4500.0
+priv const CSH_ZCR_EPS: f32 = 1.0e-7
+
+/// Configuration for [[ConsonantShaper]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ConsonantShaperSpec {
+    /// Gain applied to detected consonants in dB (`-12..=12`).
+    pub consonant_db: f32 = 4.0
+    /// Gain applied to voiced vowel segments in dB (`-12..=12`).
+    pub vowel_db: f32 = 0.0
+    /// Low/articulation LR4 crossover frequency in Hz (`700..=3500`).
+    pub split_hz: f32 = 1600.0
+    /// Reduces positive consonant boost above the sibilance split (`0..=1`).
+    pub sibilance_guard: f32 = 0.65
+    /// Consonant detector sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.6
+    /// Consonant probability smoothing attack in ms (`0.3..=15`).
+    pub attack_ms: f32 = 1.5
+    /// Consonant probability smoothing release in ms (`15..=200`).
+    pub release_ms: f32 = 45.0
+    /// Detector noise-floor gate in dBFS (`-72..=-24`).
+    pub floor_db: f32 = -54.0
+    /// Parallel dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, outputs only the articulation delta signal scaled by mix.
+    pub audition_delta: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Clear, forward vocal diction without harsh sibilance.
+pub fn ConsonantShaperSpec.crisp_vocal_diction() -> ConsonantShaperSpec {
+    ConsonantShaperSpec { consonant_db: 4.5, vowel_db: -0.5, split_hz: 1650.0, sibilance_guard: 0.72, sensitivity: 0.65, attack_ms: 1.2, release_ms: 42.0, floor_db: -54.0, mix: 1.0 }
+}
+
+/// Gentle, close-mic vocal softening that tames sharp edges.
+pub fn ConsonantShaperSpec.soft_intimate_whisper() -> ConsonantShaperSpec {
+    ConsonantShaperSpec { consonant_db: -4.5, vowel_db: 1.5, split_hz: 1400.0, sibilance_guard: 0.85, sensitivity: 0.7, attack_ms: 0.8, release_ms: 65.0, floor_db: -60.0, mix: 1.0 }
+}
+
+/// Assertive consonant lift for dense arrangements.
+pub fn ConsonantShaperSpec.cut_through_mix() -> ConsonantShaperSpec {
+    ConsonantShaperSpec { consonant_db: 7.5, vowel_db: -1.5, split_hz: 1850.0, sibilance_guard: 0.6, sensitivity: 0.78, attack_ms: 0.9, release_ms: 35.0, floor_db: -50.0, mix: 1.0 }
+}
+
+/// Controlled reduction of overly snappy spoken-word stops.
+pub fn ConsonantShaperSpec.smooth_plucky_speech() -> ConsonantShaperSpec {
+    ConsonantShaperSpec { consonant_db: -3.0, vowel_db: 0.5, split_hz: 1500.0, sibilance_guard: 0.5, sensitivity: 0.55, attack_ms: 0.6, release_ms: 55.0, floor_db: -52.0, mix: 0.9 }
+}
+
+/// Zero-latency 3-band vocal articulation shaper (`Module` + `Effect`).
+pub struct ConsonantShaper {
+    priv spec: ConsonantShaperSpec
+    priv rate: SampleRate
+    priv xo_lo_l: MbcLr4
+    priv xo_lo_r: MbcLr4
+    priv xo_hi_l: MbcLr4
+    priv xo_hi_r: MbcLr4
+    priv xo_ap_l: MbcLr4
+    priv xo_ap_r: MbcLr4
+    priv cons_db: f32
+    priv vow_db: f32
+    priv sib_guard: f32
+    priv sens: f32
+    priv floor_db: f32
+    priv hf_fa: f32
+    priv hf_fr: f32
+    priv hf_sa: f32
+    priv hf_sr: f32
+    priv lo_a: f32
+    priv lo_r: f32
+    priv tot_a: f32
+    priv tot_r: f32
+    priv zcr_a: f32
+    priv zcr_scale: f32
+    priv c_att: f32
+    priv c_rel: f32
+    priv hf_fast: f32
+    priv hf_slow: f32
+    priv lo_env: f32
+    priv tot_env: f32
+    priv zcr_env: f32
+    priv c_env: f32
+    priv prev_mono: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn csh_lin_to_db(x: f32) -> f32 { if x <= 1.0e-6 { -120.0 } else { fast_log2(x) * CSH_LOG2_TO_DB } }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn csh_db_to_gain(db: f32) -> f32 { if db.abs() <= 1.0e-5 { 1.0 } else { fast_exp2(db * CSH_DB_TO_LOG2) } }
+
+@budget(max_heap_allocs: 0)
+priv fn csh_recalc(mut e: ConsonantShaper) {
+    let s = e.spec; let sr = e.rate.hz_f32()
+    e.cons_db = peq_san_f32(s.consonant_db, 4.0, -12.0, 12.0)
+    e.vow_db = peq_san_f32(s.vowel_db, 0.0, -12.0, 12.0)
+    e.sib_guard = peq_san_f32(s.sibilance_guard, 0.65, 0.0, 1.0)
+    e.sens = peq_san_f32(s.sensitivity, 0.6, 0.0, 1.0)
+    let att = peq_san_f32(s.attack_ms, 1.5, 0.3, 15.0)
+    let rel = peq_san_f32(s.release_ms, 45.0, 15.0, 200.0)
+    e.floor_db = peq_san_f32(s.floor_db, -54.0, -72.0, -24.0)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    let nyq_cap = std.f32.max(sr * 0.44, 400.0)
+    let raw_split = peq_san_f32(s.split_hz, 1600.0, 700.0, 3500.0)
+    let sp_hz = std.f32.min(raw_split, std.f32.max(nyq_cap / 1.4, 200.0))
+    let gd_hz = std.f32.min(std.f32.max(std.f32.min(CSH_GUARD_HZ, 0.38 * sr), sp_hz * 1.4), nyq_cap)
+    mbc_lr4_set(mut e.xo_lo_l, e.rate, sp_hz); mbc_lr4_set(mut e.xo_lo_r, e.rate, sp_hz)
+    mbc_lr4_set(mut e.xo_hi_l, e.rate, gd_hz); mbc_lr4_set(mut e.xo_hi_r, e.rate, gd_hz)
+    mbc_lr4_set(mut e.xo_ap_l, e.rate, gd_hz); mbc_lr4_set(mut e.xo_ap_r, e.rate, gd_hz)
+    e.hf_fa = e.rate.smooth_alpha(1.5, 1); e.hf_fr = e.rate.smooth_alpha(18.0, 1)
+    e.hf_sa = e.rate.smooth_alpha(25.0, 1); e.hf_sr = e.rate.smooth_alpha(120.0, 1)
+    e.lo_a = e.rate.smooth_alpha(3.0, 1); e.lo_r = e.rate.smooth_alpha(25.0, 1)
+    e.tot_a = e.rate.smooth_alpha(1.5, 1); e.tot_r = e.rate.smooth_alpha(40.0, 1)
+    e.zcr_a = e.rate.smooth_alpha(6.0, 1)
+    // Two zero crossings per cycle: f_est = 0.5 * sr * zcr_env.
+    e.zcr_scale = (0.5 * sr) / CSH_ZCR_MAX_HZ
+    e.c_att = e.rate.smooth_alpha(att, 1); e.c_rel = e.rate.smooth_alpha(rel, 1)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[ConsonantShaper]]; call `prepare` before `process`.
+pub fn ConsonantShaper.new(spec: ConsonantShaperSpec) -> ConsonantShaper {
+    let e = ConsonantShaper {
+        spec, rate: SampleRate.studio(),
+        xo_lo_l: mbc_lr4_new(), xo_lo_r: mbc_lr4_new(),
+        xo_hi_l: mbc_lr4_new(), xo_hi_r: mbc_lr4_new(),
+        xo_ap_l: mbc_lr4_new(), xo_ap_r: mbc_lr4_new(),
+        cons_db: 4.0, vow_db: 0.0, sib_guard: 0.65, sens: 0.6, floor_db: -54.0,
+        hf_fa: 0.01, hf_fr: 0.001, hf_sa: 0.0008, hf_sr: 0.00017,
+        lo_a: 0.007, lo_r: 0.0008, tot_a: 0.01, tot_r: 0.0005,
+        zcr_a: 0.003, zcr_scale: 5.333333, c_att: 0.01, c_rel: 0.00046,
+        hf_fast: 0.0, hf_slow: 0.0, lo_env: 0.0, tot_env: 0.0,
+        zcr_env: 0.0, c_env: 0.0, prev_mono: 0.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    csh_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates consonant shaper parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn ConsonantShaper.set_spec(mut e: ConsonantShaper, spec: ConsonantShaperSpec) { e.spec = spec; csh_recalc(mut e) }
+
+/// Returns the current [[ConsonantShaperSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn ConsonantShaper.spec(e: ConsonantShaper) -> ConsonantShaperSpec { e.spec }
+
+impl Module for ConsonantShaper {
+    fn prepare(mut e: ConsonantShaper, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; csh_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: ConsonantShaper, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_lo_l); mbc_lr4_reset(mut e.xo_lo_r)
+        mbc_lr4_reset(mut e.xo_hi_l); mbc_lr4_reset(mut e.xo_hi_r)
+        mbc_lr4_reset(mut e.xo_ap_l); mbc_lr4_reset(mut e.xo_ap_r)
+        e.hf_fast = 0.0; e.hf_slow = 0.0; e.lo_env = 0.0; e.tot_env = 0.0
+        e.zcr_env = 0.0; e.c_env = 0.0; e.prev_mono = 0.0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: ConsonantShaper, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "consonant_db", label: "Consonant", lo: -12.0, hi: 12.0, nominal: s.consonant_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "vowel_db", label: "Vowel", lo: -12.0, hi: 12.0, nominal: s.vowel_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "split_hz", label: "Split", lo: 700.0, hi: 3500.0, nominal: s.split_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "sibilance_guard", label: "Sib Guard", lo: 0.0, hi: 1.0, nominal: s.sibilance_guard, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "attack_ms", label: "Attack", lo: 0.3, hi: 15.0, nominal: s.attack_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 15.0, hi: 200.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "floor_db", label: "Floor", lo: -72.0, hi: -24.0, nominal: s.floor_db, scale: .Db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "audition_delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.audition_delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: ConsonantShaper, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.consonant_db = v[0]; s.vowel_db = v[1]; s.split_hz = v[2]; s.sibilance_guard = v[3]
+        s.sensitivity = v[4]; s.attack_ms = v[5]; s.release_ms = v[6]; s.floor_db = v[7]
+        s.mix = v[8]; s.audition_delta = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for ConsonantShaper {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: ConsonantShaper, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            mbc_lr4_flush(mut e.xo_lo_l); mbc_lr4_flush(mut e.xo_lo_r)
+            mbc_lr4_flush(mut e.xo_hi_l); mbc_lr4_flush(mut e.xo_hi_r)
+            mbc_lr4_flush(mut e.xo_ap_l); mbc_lr4_flush(mut e.xo_ap_r)
+            e.hf_fast = denorm_guard(e.hf_fast); e.hf_slow = denorm_guard(e.hf_slow)
+            e.lo_env = denorm_guard(e.lo_env); e.tot_env = denorm_guard(e.tot_env)
+            e.zcr_env = denorm_guard(e.zcr_env); e.c_env = denorm_guard(e.c_env)
+            e.prev_mono = denorm_guard(e.prev_mono)
+        }
+        let cons_db = e.cons_db; let vow_db = e.vow_db
+        let sib_cons = if cons_db > 0.0 { cons_db * (1.0 - e.sib_guard) } else { cons_db }
+        let sens_g = 0.5 + e.sens; let floor_db = e.floor_db
+        let hf_fa = e.hf_fa; let hf_fr = e.hf_fr; let hf_sa = e.hf_sa; let hf_sr = e.hf_sr
+        let lo_a = e.lo_a; let lo_r = e.lo_r; let tot_a = e.tot_a; let tot_r = e.tot_r
+        let zcr_a = e.zcr_a; let zcr_sc = e.zcr_scale; let c_att = e.c_att; let c_rel = e.c_rel
+        let delta = e.spec.audition_delta; let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -CSH_IN_CLAMP, CSH_IN_CLAMP)
+            let ir = clamp_f32(xr, -CSH_IN_CLAMP, CSH_IN_CLAMP)
+            // Phase-coherent 3-band LR4 split with lo aligned via guard_hz allpass.
+            let (l_lo0, l_hi0) = mbc_lr4_step(mut e.xo_lo_l, il.to_f64())
+            let (l_apa, l_apb) = mbc_lr4_step(mut e.xo_ap_l, l_lo0)
+            let (l_mid0, l_sib0) = mbc_lr4_step(mut e.xo_hi_l, l_hi0)
+            let (r_lo0, r_hi0) = mbc_lr4_step(mut e.xo_lo_r, ir.to_f64())
+            let (r_apa, r_apb) = mbc_lr4_step(mut e.xo_ap_r, r_lo0)
+            let (r_mid0, r_sib0) = mbc_lr4_step(mut e.xo_hi_r, r_hi0)
+            let lo_l = (l_apa + l_apb).to_f32(); let lo_r_s = (r_apa + r_apb).to_f32()
+            let mid_l = l_mid0.to_f32(); let mid_r = r_mid0.to_f32()
+            let sib_l = l_sib0.to_f32(); let sib_r = r_sib0.to_f32()
+            // Mono-linked consonant probability: transient onset + HF/LF ratio + ZCR.
+            let hf_m = 0.5 * ((mid_l + sib_l).abs() + (mid_r + sib_r).abs())
+            let lo_m = 0.5 * (lo_l.abs() + lo_r_s.abs())
+            let tot_m = 0.5 * (il.abs() + ir.abs())
+            e.hf_fast = e.hf_fast + (if hf_m > e.hf_fast { hf_fa } else { hf_fr }) * (hf_m - e.hf_fast)
+            e.hf_slow = e.hf_slow + (if hf_m > e.hf_slow { hf_sa } else { hf_sr }) * (hf_m - e.hf_slow)
+            e.lo_env = e.lo_env + (if lo_m > e.lo_env { lo_a } else { lo_r }) * (lo_m - e.lo_env)
+            e.tot_env = e.tot_env + (if tot_m > e.tot_env { tot_a } else { tot_r }) * (tot_m - e.tot_env)
+            let mono = 0.5 * (il + ir)
+            let zc = if mono.abs() > CSH_ZCR_EPS && ((mono > 0.0 && e.prev_mono < 0.0) || (mono < 0.0 && e.prev_mono > 0.0)) { 1.0 } else { 0.0 }
+            if mono.abs() > CSH_ZCR_EPS { e.prev_mono = mono }
+            e.zcr_env = e.zcr_env + zcr_a * (zc - e.zcr_env)
+            let raw_c = if csh_lin_to_db(e.tot_env) < floor_db { 0.0 } else {
+                let fast_db = csh_lin_to_db(e.hf_fast)
+                let t_score = clamp_f32((fast_db - csh_lin_to_db(e.hf_slow) - 1.5) * 0.08333333, 0.0, 1.0)
+                let u_score = clamp_f32((fast_db - csh_lin_to_db(e.lo_env) + 6.0) * 0.0625, 0.0, 1.0)
+                let z_score = clamp_f32(e.zcr_env * zcr_sc, 0.0, 1.0)
+                clamp_f32((0.55 * t_score + 0.55 * u_score + 0.25 * z_score) * sens_g, 0.0, 1.0)
+            }
+            e.c_env = e.c_env + (if raw_c > e.c_env { c_att } else { c_rel }) * (raw_c - e.c_env)
+            let c = e.c_env; let vw = 1.0 - c
+            let lo_db_g = vw * vow_db + c * (cons_db * 0.25)
+            let mid_db_g = c * cons_db + vw * vow_db
+            let sib_db_g = c * sib_cons + vw * vow_db
+            let g_lo = csh_db_to_gain(lo_db_g); let g_mid = csh_db_to_gain(mid_db_g); let g_sib = csh_db_to_gain(sib_db_g)
+            let yl = lo_l * g_lo + mid_l * g_mid + sib_l * g_sib
+            let yr = lo_r_s * g_lo + mid_r * g_mid + sib_r * g_sib
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur
+                if delta {
+                    io.l[i] = arr_flush_out((yl - (lo_l + mid_l + sib_l)) * mx)
+                    io.r[i] = arr_flush_out((yr - (lo_r_s + mid_r + sib_r)) * mx)
+                } else {
+                    let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + yl * mx)
+                    io.r[i] = arr_flush_out(xr * dg + yr * mx)
+                }
+                let min_db = std.f32.min(lo_db_g, std.f32.min(mid_db_g, sib_db_g))
+                if min_db < -0.01 { m.record(i, -min_db * mx) }
+            }
+        }
+    }
+    fn latency(_e: ConsonantShaper) -> u32 { 0u32 }
+    fn tail_s(_e: ConsonantShaper) -> f32 { 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// TransitionWash: zero-latency section-transition wash-out processor
+// ---------------------------------------------------------------------------
+
+priv const TRW_IN_CLAMP: f32 = 32.0
+priv const TRW_ECHO_MAX_S: f64 = 0.96
+priv const TRW_FDN_MAX_S: f64 = 0.095
+priv const TRW_AP_MAX_S: f64 = 0.02
+priv const TRW_AP_G: f32 = 0.62
+priv const TRW_ECHO_DAMP_HZ: f32 = 6500.0
+priv const TRW_FDN_DAMP_HZ: f32 = 5500.0
+priv const TRW_LFO_HZ: f32 = 0.43
+priv const TRW_MOD_S: f32 = 0.00055
+priv const TRW_LN1000: f32 = 6.9077553
+priv const TRW_FDN_S: [f32; 4] = [0.0371, 0.0493, 0.0617, 0.0793]
+
+/// Filter sweep direction for [[TransitionWash]].
+@derive(Copy, Eq, Show)
+pub enum WashDir {
+    /// Sweeps a resonant highpass upward from 25 Hz to `sweep_hz`.
+    HighPass
+    /// Sweeps a resonant lowpass downward from the top end to `sweep_hz`.
+    LowPass
+    /// Blends from full-band into a resonant bandpass sweeping 320 Hz to `sweep_hz`.
+    BandPass
+}
+
+/// Configuration for [[TransitionWash]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TransitionWashSpec {
+    /// Macro wash-out amount in `0..=1` (`0` is transparent dry pass-through).
+    pub amount: f32 = 0.0
+    /// Target filter cutoff at full wash in Hz (`200..=12000`).
+    pub sweep_hz: f32 = 2400.0
+    /// Filter resonance in `0..=0.85`.
+    pub resonance: f32 = 0.35
+    /// Stereo ping-pong echo delay time in ms (`80..=900`).
+    pub echo_ms: f32 = 280.0
+    /// Maximum ping-pong echo feedback at full wash (`0..=0.9`).
+    pub echo_fb: f32 = 0.62
+    /// Diffused reverb wash RT60 decay time in seconds (`0.5..=10.0`).
+    pub decay_s: f32 = 3.2
+    /// Stereo M/S width of the wet wash at full amount (`0..=1.5`).
+    pub width: f32 = 1.25
+    /// Linear ramp duration for `auto_rise` in ms (`100..=4000`).
+    pub sweep_ms: f32 = 800.0
+    /// Outer dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Coupled SVF sweep direction.
+    pub dir: WashDir = .HighPass
+    /// When true, ramps wash amount linearly from 0 toward `max(amount, 0.85)`.
+    pub auto_rise: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Uplifting highpass riser wash into a chorus.
+pub fn TransitionWashSpec.chorus_riser_wash() -> TransitionWashSpec {
+    TransitionWashSpec { amount: 0.72, sweep_hz: 3200.0, resonance: 0.42, echo_ms: 260.0, echo_fb: 0.66, decay_s: 3.6, width: 1.35, sweep_ms: 1200.0, mix: 1.0, dir: .HighPass }
+}
+
+/// Submerged lowpass wash for breakdowns and drops.
+pub fn TransitionWashSpec.underwater_drop() -> TransitionWashSpec {
+    TransitionWashSpec { amount: 0.78, sweep_hz: 380.0, resonance: 0.48, echo_ms: 360.0, echo_fb: 0.58, decay_s: 2.8, width: 1.1, sweep_ms: 900.0, mix: 1.0, dir: .LowPass }
+}
+
+/// Focused narrow-band bridge transition sweep.
+pub fn TransitionWashSpec.radio_bridge_sweep() -> TransitionWashSpec {
+    TransitionWashSpec { amount: 0.62, sweep_hz: 1650.0, resonance: 0.62, echo_ms: 190.0, echo_fb: 0.52, decay_s: 1.8, width: 0.85, sweep_ms: 650.0, mix: 1.0, dir: .BandPass }
+}
+
+/// Wide, lingering highpass echo and reverb outro dissolve.
+pub fn TransitionWashSpec.dreamy_outro_fade() -> TransitionWashSpec {
+    TransitionWashSpec { amount: 0.85, sweep_hz: 1800.0, resonance: 0.25, echo_ms: 480.0, echo_fb: 0.78, decay_s: 6.5, width: 1.45, sweep_ms: 2400.0, mix: 1.0, dir: .HighPass }
+}
+
+/// Zero-latency song-layering and section-transition wash (`Module` + `Effect`).
+pub struct TransitionWash {
+    priv spec: TransitionWashSpec
+    priv rate: SampleRate
+    priv svf_l: RateSvf
+    priv svf_r: RateSvf
+    priv echo_l: RateDelay
+    priv echo_r: RateDelay
+    priv echo_damp_l: RatePole
+    priv echo_damp_r: RatePole
+    priv ap_l0: RateDelay
+    priv ap_l1: RateDelay
+    priv ap_r0: RateDelay
+    priv ap_r1: RateDelay
+    priv fdn: [RateDelay; 4]
+    priv fdn_damp: [RatePole; 4]
+    priv fdn_len: [f32; 4]
+    priv fdn_g: [f32; 4]
+    priv ap_len_l0: u64
+    priv ap_len_l1: u64
+    priv ap_len_r0: u64
+    priv ap_len_r1: u64
+    priv fdn_max: f32
+    priv echo_samp: f32
+    priv echo_fb: f32
+    priv decay_s: f32
+    priv sweep_hz: f32
+    priv res: f32
+    priv width: f32
+    priv amt_tgt: f32
+    priv amt_cur: f32
+    priv amt_a: f32
+    priv rise_step: f32
+    priv rise_cap: f32
+    priv lfo_ph: f32
+    priv lfo_inc: f32
+    priv mod_depth: f32
+    priv tail_env: f32
+    priv tail_dec: f32
+    priv mix_tgt: f32
+    priv mix_cur: f32
+    priv mix_a: f32
+    priv ready: bool
+}
+
+@inline
+priv fn trw_dir_to_f32(d: WashDir) -> f32 {
+    match d {
+        .HighPass => 0.0
+        .LowPass => 1.0
+        .BandPass => 2.0
+    }
+}
+
+@inline
+priv fn trw_dir_from_f32(x: f32) -> WashDir {
+    if !std.f32.is_finite(x) || x < 0.5 { .HighPass } else if x < 1.5 { .LowPass } else { .BandPass }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn trw_max_delay(d: RateDelay) -> f32 {
+    let cap = d.cap()
+    if cap <= 4u64 { 1.0 } else { (cap - 2u64).to_f32() }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn trw_ap_len(d: RateDelay, sr: f64, sec: f64) -> u64 {
+    let cap = d.cap()
+    if cap <= 3u64 { return 1u64 }
+    let n = std.f64.round(std.f64.max(1.0, sec * sr)).to_u64()
+    std.num.min(std.num.max(n, 1u64), cap - 2u64)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn trw_ap_step(mut d: RateDelay, len: u64, x: f32) -> f32 {
+    let buf = d.read_int(len)
+    let v = cl_flush_f32(x - TRW_AP_G * buf)
+    d.write(v); buf + TRW_AP_G * v
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn trw_exp_lerp(a: f32, b: f32, t: f32) -> f32 { a * fast_exp2(t * fast_log2(b / a)) }
+
+@budget(max_heap_allocs: 0)
+priv fn trw_update_svf(mut e: TransitionWash, amt: f32) {
+    let hi_cap = std.f32.max(std.f32.min(18000.0, 0.44 * e.rate.hz_f32()), 220.0)
+    let sw = clamp_f32(e.sweep_hz, 200.0, hi_cap); let t = clamp_f32(amt, 0.0, 1.0)
+    let raw_fc = match e.spec.dir {
+        .HighPass => trw_exp_lerp(25.0, sw, t)
+        .LowPass => trw_exp_lerp(hi_cap, sw, t)
+        .BandPass => trw_exp_lerp(std.f32.min(320.0, hi_cap), sw, t)
+    }
+    let fc = clamp_f32(raw_fc, 20.0, hi_cap); let q = 0.707 + e.res * 3.5
+    e.svf_l.set(e.rate, fc, q); e.svf_r.set(e.rate, fc, q)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trw_recalc(mut e: TransitionWash) {
+    let s = e.spec; let sr = e.rate.hz_f32(); let sr64 = e.rate.hz()
+    let nyq_cap = std.f32.max(0.44 * sr, 200.0)
+    e.amt_tgt = peq_san_f32(s.amount, 0.0, 0.0, 1.0)
+    e.sweep_hz = peq_san_f32(s.sweep_hz, 2400.0, 200.0, 12000.0)
+    e.res = peq_san_f32(s.resonance, 0.35, 0.0, 0.85)
+    let echo_ms = peq_san_f32(s.echo_ms, 280.0, 80.0, 900.0)
+    e.echo_fb = peq_san_f32(s.echo_fb, 0.62, 0.0, 0.9)
+    e.decay_s = peq_san_f32(s.decay_s, 3.2, 0.5, 10.0)
+    e.width = peq_san_f32(s.width, 1.25, 0.0, 1.5)
+    let sw_ms = peq_san_f32(s.sweep_ms, 800.0, 100.0, 4000.0)
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.amt_a = e.rate.smooth_alpha(15.0, 1); e.mix_a = e.rate.smooth_alpha(5.0, 1)
+    e.rise_step = 1.0 / (sw_ms * 0.001 * sr); e.rise_cap = std.f32.max(e.amt_tgt, 0.85)
+    e.lfo_inc = TRW_LFO_HZ / sr; e.mod_depth = TRW_MOD_S * sr
+    e.tail_dec = 1.0 - e.rate.smooth_alpha(50.0, 1)
+    e.echo_samp = clamp_f32(echo_ms * 0.001 * sr, 1.0, trw_max_delay(e.echo_l))
+    let ed_hz = std.f32.min(TRW_ECHO_DAMP_HZ, nyq_cap)
+    e.echo_damp_l.set_lp(e.rate, ed_hz); e.echo_damp_r.set_lp(e.rate, ed_hz)
+    e.ap_len_l0 = trw_ap_len(e.ap_l0, sr64, 0.0047); e.ap_len_l1 = trw_ap_len(e.ap_l1, sr64, 0.0113)
+    e.ap_len_r0 = trw_ap_len(e.ap_r0, sr64, 0.0059); e.ap_len_r1 = trw_ap_len(e.ap_r1, sr64, 0.0131)
+    e.fdn_max = trw_max_delay(e.fdn[0])
+    let fd_hz = std.f32.min(TRW_FDN_DAMP_HZ, nyq_cap)
+    e.fdn_damp[0].set_lp(e.rate, fd_hz); e.fdn_damp[1].set_lp(e.rate, fd_hz)
+    e.fdn_damp[2].set_lp(e.rate, fd_hz); e.fdn_damp[3].set_lp(e.rate, fd_hz)
+    for k in 0..4 {
+        e.fdn_len[k] = clamp_f32(TRW_FDN_S[k] * sr, 1.0, e.fdn_max)
+        e.fdn_g[k] = clamp_f32(fast_exp(-TRW_LN1000 * TRW_FDN_S[k] / e.decay_s), 0.0, 0.985)
+    }
+    trw_update_svf(mut e, e.amt_cur)
+}
+
+/// Creates a new [[TransitionWash]]; call `prepare` before `process`.
+pub fn TransitionWash.new(spec: TransitionWashSpec) -> TransitionWash {
+    let e = TransitionWash {
+        spec, rate: SampleRate.studio(),
+        svf_l: RateSvf.new(), svf_r: RateSvf.new(),
+        echo_l: RateDelay.new(), echo_r: RateDelay.new(),
+        echo_damp_l: RatePole.new(), echo_damp_r: RatePole.new(),
+        ap_l0: RateDelay.new(), ap_l1: RateDelay.new(), ap_r0: RateDelay.new(), ap_r1: RateDelay.new(),
+        fdn: [RateDelay.new(), RateDelay.new(), RateDelay.new(), RateDelay.new()],
+        fdn_damp: [RatePole.new(), RatePole.new(), RatePole.new(), RatePole.new()],
+        fdn_len: [1.0, 1.0, 1.0, 1.0], fdn_g: [0.5, 0.5, 0.5, 0.5],
+        ap_len_l0: 1u64, ap_len_l1: 1u64, ap_len_r0: 1u64, ap_len_r1: 1u64,
+        fdn_max: 1.0, echo_samp: 1.0, echo_fb: 0.62, decay_s: 3.2, sweep_hz: 2400.0, res: 0.35, width: 1.25,
+        amt_tgt: 0.0, amt_cur: 0.0, amt_a: 0.0014, rise_step: 0.000026, rise_cap: 0.85,
+        lfo_ph: 0.0, lfo_inc: 0.000009, mod_depth: 26.0, tail_env: 0.0, tail_dec: 0.9996,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    trw_recalc(mut e)
+    e.amt_cur = if e.spec.auto_rise { 0.0 } else { e.amt_tgt }; e.mix_cur = e.mix_tgt
+    trw_update_svf(mut e, e.amt_cur); e
+}
+
+/// Updates transition wash parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn TransitionWash.set_spec(mut e: TransitionWash, spec: TransitionWashSpec) { e.spec = spec; trw_recalc(mut e) }
+
+/// Returns the current [[TransitionWashSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn TransitionWash.spec(e: TransitionWash) -> TransitionWashSpec { e.spec }
+
+impl Module for TransitionWash {
+    fn prepare(mut e: TransitionWash, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.echo_l.prepare(spec.rate, TRW_ECHO_MAX_S); e.echo_r.prepare(spec.rate, TRW_ECHO_MAX_S)
+        e.ap_l0.prepare(spec.rate, TRW_AP_MAX_S); e.ap_l1.prepare(spec.rate, TRW_AP_MAX_S)
+        e.ap_r0.prepare(spec.rate, TRW_AP_MAX_S); e.ap_r1.prepare(spec.rate, TRW_AP_MAX_S)
+        e.fdn[0].prepare(spec.rate, TRW_FDN_MAX_S); e.fdn[1].prepare(spec.rate, TRW_FDN_MAX_S)
+        e.fdn[2].prepare(spec.rate, TRW_FDN_MAX_S); e.fdn[3].prepare(spec.rate, TRW_FDN_MAX_S)
+        e.ready = true; trw_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: TransitionWash, _seed: u64) {
+        e.svf_l.reset(); e.svf_r.reset(); e.echo_l.reset(); e.echo_r.reset()
+        e.echo_damp_l.reset(); e.echo_damp_r.reset()
+        e.ap_l0.reset(); e.ap_l1.reset(); e.ap_r0.reset(); e.ap_r1.reset()
+        e.fdn[0].reset(); e.fdn[1].reset(); e.fdn[2].reset(); e.fdn[3].reset()
+        e.fdn_damp[0].reset(); e.fdn_damp[1].reset(); e.fdn_damp[2].reset(); e.fdn_damp[3].reset()
+        e.lfo_ph = 0.0; e.tail_env = 0.0; e.mix_cur = e.mix_tgt
+        e.amt_cur = if e.spec.auto_rise { 0.0 } else { e.amt_tgt }
+        trw_update_svf(mut e, e.amt_cur)
+    }
+    fn describe(e: TransitionWash, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "amount", label: "Amount", lo: 0.0, hi: 1.0, nominal: s.amount, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sweep_hz", label: "Sweep", lo: 200.0, hi: 12000.0, nominal: s.sweep_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "resonance", label: "Resonance", lo: 0.0, hi: 0.85, nominal: s.resonance, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "echo_ms", label: "Echo Time", lo: 80.0, hi: 900.0, nominal: s.echo_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "echo_fb", label: "Echo FB", lo: 0.0, hi: 0.9, nominal: s.echo_fb, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "decay_s", label: "Decay", lo: 0.5, hi: 10.0, nominal: s.decay_s, scale: .Log, unit: .Sec, role: .Mix })
+        rows.push(ParamDesc { key: "width", label: "Width", lo: 0.0, hi: 1.5, nominal: s.width, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "sweep_ms", label: "Rise Time", lo: 100.0, hi: 4000.0, nominal: s.sweep_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "dir", label: "Direction", lo: 0.0, hi: 2.0, nominal: trw_dir_to_f32(s.dir), scale: .Choice, choices: "HighPass|LowPass|BandPass", role: .Mix })
+        rows.push(ParamDesc { key: "auto_rise", label: "Auto Rise", lo: 0.0, hi: 1.0, nominal: if s.auto_rise { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    fn configure(mut e: TransitionWash, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.amount = v[0]; s.sweep_hz = v[1]; s.resonance = v[2]; s.echo_ms = v[3]
+        s.echo_fb = v[4]; s.decay_s = v[5]; s.width = v[6]; s.sweep_ms = v[7]
+        s.mix = v[8]; s.dir = trw_dir_from_f32(v[9]); s.auto_rise = v[10] >= 0.5; s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for TransitionWash {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: TransitionWash, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.svf_l.flush(); e.svf_r.flush(); e.echo_damp_l.flush(); e.echo_damp_r.flush()
+            e.fdn_damp[0].flush(); e.fdn_damp[1].flush(); e.fdn_damp[2].flush(); e.fdn_damp[3].flush()
+            e.amt_cur = denorm_guard(e.amt_cur); e.tail_env = denorm_guard(e.tail_env)
+            if e.amt_tgt > 0.0 || e.spec.auto_rise || e.amt_cur >= 1.0e-6 || e.tail_env >= 1.0e-10 {
+                trw_update_svf(mut e, e.amt_cur)
+            }
+        }
+        let dir = e.spec.dir; let auto_rise = e.spec.auto_rise; let bypass = e.spec.bypass
+        let amt_tgt = e.amt_tgt; let amt_a = e.amt_a; let rise_step = e.rise_step; let rise_cap = e.rise_cap
+        let echo_d = e.echo_samp; let echo_fb = e.echo_fb; let width = e.width
+        let fdn_max = e.fdn_max; let lfo_inc = e.lfo_inc; let tail_dec = e.tail_dec
+        let al0 = e.ap_len_l0; let al1 = e.ap_len_l1; let ar0 = e.ap_len_r0; let ar1 = e.ap_len_r1
+        let fl0 = e.fdn_len[0]; let fl1 = e.fdn_len[1]; let fl2 = e.fdn_len[2]; let fl3 = e.fdn_len[3]
+        let fg0 = e.fdn_g[0]; let fg1 = e.fdn_g[1]; let fg2 = e.fdn_g[2]; let fg3 = e.fdn_g[3]
+        let qoff = std.simd.f32x4.from_array([0.0, 0.25, 0.5, 0.75])
+        let depth4 = std.simd.f32x4.splat(e.mod_depth)
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            if auto_rise {
+                e.amt_cur = clamp_f32(e.amt_cur + rise_step, 0.0, rise_cap)
+            } else {
+                e.amt_cur = e.amt_cur + amt_a * (amt_tgt - e.amt_cur)
+                if amt_tgt <= 0.0 && e.amt_cur < 1.0e-7 { e.amt_cur = 0.0 }
+            }
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            let amt = e.amt_cur
+            if amt_tgt <= 0.0 && !auto_rise && amt < 1.0e-6 && e.tail_env < 1.0e-10 {
+                e.amt_cur = 0.0; e.tail_env = 0.0
+                if mtgt <= 0.0 && e.mix_cur < 1.0e-7 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let il = clamp_f32(xl, -TRW_IN_CLAMP, TRW_IN_CLAMP)
+                let ir = clamp_f32(xr, -TRW_IN_CLAMP, TRW_IN_CLAMP)
+                let (fl, fr) = match dir {
+                    .HighPass => (e.svf_l.step_hp(il), e.svf_r.step_hp(ir))
+                    .LowPass => (e.svf_l.step_lp(il), e.svf_r.step_lp(ir))
+                    .BandPass => {
+                        let bl = e.svf_l.step_bp(il); let br = e.svf_r.step_bp(ir)
+                        (il + amt * (bl - il), ir + amt * (br - ir))
+                    }
+                }
+                // Swelling stereo ping-pong feedback echo with damped tanh7 loop.
+                let el = e.echo_l.read_lin(echo_d); let er = e.echo_r.read_lin(echo_d)
+                let fb = echo_fb * amt; let esend = amt * amt
+                let ew_l = cl_flush_f32(tanh7(fl * esend + e.echo_damp_l.step_lp(er) * fb))
+                let ew_r = cl_flush_f32(tanh7(fr * esend * 0.5 + e.echo_damp_r.step_lp(el) * fb))
+                e.echo_l.write(ew_l); e.echo_r.write(ew_r)
+                // 2-stage allpass input diffusion into 4-line modulated Hadamard FDN.
+                let dl0 = trw_ap_step(mut e.ap_l0, al0, (fl + 0.2 * el) * amt); let diff_l = trw_ap_step(mut e.ap_l1, al1, dl0)
+                let dr0 = trw_ap_step(mut e.ap_r0, ar0, (fr + 0.2 * er) * amt); let diff_r = trw_ap_step(mut e.ap_r1, ar1, dr0)
+                let mv = std.simd.f32x4.to_array(fast_sin01_x4(std.simd.f32x4.splat(e.lfo_ph) + qoff) * depth4)
+                e.lfo_ph = e.lfo_ph + lfo_inc
+                if e.lfo_ph >= 1.0 { e.lfo_ph = e.lfo_ph - 1.0 }
+                let t0 = e.fdn[0].read_lin(clamp_f32(fl0 + mv[0], 1.0, fdn_max)); let r0 = e.fdn_damp[0].step_lp(t0) * fg0
+                let t1 = e.fdn[1].read_lin(clamp_f32(fl1 + mv[1], 1.0, fdn_max)); let r1 = e.fdn_damp[1].step_lp(t1) * fg1
+                let t2 = e.fdn[2].read_lin(clamp_f32(fl2 + mv[2], 1.0, fdn_max)); let r2 = e.fdn_damp[2].step_lp(t2) * fg2
+                let t3 = e.fdn[3].read_lin(clamp_f32(fl3 + mv[3], 1.0, fdn_max)); let r3 = e.fdn_damp[3].step_lp(t3) * fg3
+                let a0 = r0 + r1; let a1 = r0 - r1; let a2 = r2 + r3; let a3 = r2 - r3
+                e.fdn[0].write(cl_flush_f32(0.5 * (a0 + a2) + 0.5 * diff_l))
+                e.fdn[1].write(cl_flush_f32(0.5 * (a1 + a3) + 0.5 * diff_r))
+                e.fdn[2].write(cl_flush_f32(0.5 * (a0 - a2) - 0.5 * diff_l))
+                e.fdn[3].write(cl_flush_f32(0.5 * (a1 - a3) - 0.5 * diff_r))
+                let wl0 = 0.55 * el + 0.5 * (r0 - r2) + 0.25 * (r1 + r3)
+                let wr0 = 0.55 * er + 0.5 * (r1 - r3) + 0.25 * (r0 + r2)
+                let mid = 0.5 * (wl0 + wr0); let side = 0.5 * (wl0 - wr0) * (1.0 + (width - 1.0) * amt)
+                let wash_l = mid + side; let wash_r = mid - side
+                let tank_pk = std.f32.max(std.f32.max(r0.abs() + r1.abs(), r2.abs() + r3.abs()), std.f32.max(ew_l.abs(), ew_r.abs()))
+                let wp = std.f32.max(std.f32.max(wash_l.abs(), wash_r.abs()), tank_pk)
+                e.tail_env = if wp > e.tail_env { wp } else { e.tail_env * tail_dec }
+                if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                    if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                    io.l[i] = xl; io.r[i] = xr
+                } else if amt_tgt <= 0.0 && !auto_rise && amt < 1.0e-6 {
+                    io.l[i] = xl; io.r[i] = xr
+                } else {
+                    let dry_g = 1.0 - 0.65 * amt * amt; let wash_g = 0.85 * amt
+                    let mx = e.mix_cur; let dg = 1.0 - mx
+                    io.l[i] = arr_flush_out(xl * dg + (fl * dry_g + wash_l * wash_g) * mx)
+                    io.r[i] = arr_flush_out(xr * dg + (fr * dry_g + wash_r * wash_g) * mx)
+                }
+            }
+        }
+    }
+    fn latency(_e: TransitionWash) -> u32 { 0u32 }
+    fn tail_s(e: TransitionWash) -> f32 { if e.spec.bypass { 0.0 } else { e.decay_s } }
+}

@@ -1,0 +1,339 @@
+/// Cascade all-pole vocal-tract, LF-like glottal source, and close-room early-reflection DSP
+/// for `BodyFoley` (`Cough`, `Hiccup`, `Sigh`).
+///
+/// Untouched sibling presets bypass this file completely.
+namespace sounds
+
+priv const BDFT_DENORM: f32 = 1.0e-18
+priv const BDFT_MAX_ER_S: f64 = 0.048
+
+/// Two-pole Klatt all-pole formant resonator (unity DC gain, rate-invariant bandwidth in Hz).
+@derive(Copy)
+priv struct BdftRes {
+    priv a: f32 = 1.0
+    priv b: f32 = 0.0
+    priv c: f32 = 0.0
+    priv y1: f32 = 0.0
+    priv y2: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdft_res_set(mut r: BdftRes, rate: SampleRate, hz: f32, bw: f32) {
+    let sr = rate.hz()
+    let f = clamp_f64(hz.to_f64(), 60.0, 0.44 * sr)
+    let b_hz = clamp_f64(bw.to_f64(), 25.0, 0.35 * sr)
+    let rad = std.f64.exp(-std.f64.PI * b_hz / sr)
+    let c = -(rad * rad)
+    let b = 2.0 * rad * std.f64.cos(std.f64.TAU * f / sr)
+    let a = 1.0 - b - c
+    r.a = a.to_f32(); r.b = b.to_f32(); r.c = c.to_f32()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bdft_res_step(mut r: BdftRes, x: f32) -> f32 {
+    let y = r.a * x + r.b * r.y1 + r.c * r.y2 + BDFT_DENORM
+    r.y2 = r.y1; r.y1 = y
+    y
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdft_res_reset(mut r: BdftRes) { r.y1 = 0.0; r.y2 = 0.0 }
+
+@budget(max_heap_allocs: 0)
+priv fn bdft_res_flush(mut r: BdftRes) { r.y1 = denorm_guard(r.y1); r.y2 = denorm_guard(r.y2) }
+
+/// Auxiliary vocal-tract state owned by `BodyFoley` (allocated once in `prepare`, zero-alloc in DSP).
+priv struct BdftState {
+    priv r0: BdftRes, priv r1: BdftRes, priv r2: BdftRes, priv r3: BdftRes, priv r4: BdftRes
+    priv chest: BdftRes
+    priv tilt_lp: RatePole, priv asp_lp1: RatePole, priv asp_lp2: RatePole
+    priv rad_lp: RatePole, priv er_lp: RatePole
+    priv er: RateDelay
+    priv sub_ph: f32, priv sub_amp: f32, priv pop_env: f32, priv pop_dec: f32
+    priv cyc_jit: f32, priv cyc_shim: f32
+}
+
+priv fn bdft_new() -> BdftState {
+    BdftState {
+        r0: BdftRes {}, r1: BdftRes {}, r2: BdftRes {}, r3: BdftRes {}, r4: BdftRes {},
+        chest: BdftRes {},
+        tilt_lp: RatePole.new(), asp_lp1: RatePole.new(), asp_lp2: RatePole.new(),
+        rad_lp: RatePole.new(), er_lp: RatePole.new(),
+        er: RateDelay.new(),
+        sub_ph: 0.0, sub_amp: 1.0, pop_env: 0.0, pop_dec: 0.99,
+        cyc_jit: 1.0, cyc_shim: 1.0,
+    }
+}
+
+priv fn bdft_prepare(mut s: BdftState, rate: SampleRate) {
+    let nyq = 0.44 * rate.hz_f32()
+    s.tilt_lp.set_lp(rate, clamp_f32(1400.0, 200.0, nyq))
+    s.asp_lp1.set_lp(rate, clamp_f32(420.0, 100.0, nyq))
+    s.asp_lp2.set_lp(rate, clamp_f32(2100.0, 300.0, nyq))
+    s.rad_lp.set_lp(rate, clamp_f32(650.0, 150.0, nyq))
+    s.er_lp.set_lp(rate, clamp_f32(3400.0, 400.0, nyq))
+    s.er.prepare(rate, BDFT_MAX_ER_S)
+    s.pop_dec = fast_exp(-1.0 / (0.0009 * rate.hz_f32()))
+    bdft_reset(mut s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdft_reset(mut s: BdftState) {
+    bdft_res_reset(mut s.r0); bdft_res_reset(mut s.r1); bdft_res_reset(mut s.r2)
+    bdft_res_reset(mut s.r3); bdft_res_reset(mut s.r4); bdft_res_reset(mut s.chest)
+    s.tilt_lp.reset(); s.asp_lp1.reset(); s.asp_lp2.reset(); s.rad_lp.reset(); s.er_lp.reset()
+    s.er.reset()
+    s.sub_ph = 0.0; s.sub_amp = 1.0; s.pop_env = 0.0
+    s.cyc_jit = 1.0; s.cyc_shim = 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdft_flush(mut s: BdftState) {
+    bdft_res_flush(mut s.r0); bdft_res_flush(mut s.r1); bdft_res_flush(mut s.r2)
+    bdft_res_flush(mut s.r3); bdft_res_flush(mut s.r4); bdft_res_flush(mut s.chest)
+    s.tilt_lp.flush(); s.asp_lp1.flush(); s.asp_lp2.flush(); s.rad_lp.flush(); s.er_lp.flush()
+    s.pop_env = denorm_guard(s.pop_env)
+}
+
+/// LF-inspired glottal flow derivative returning `(deriv, open_flow)` for phase `ph` in `[0, 1)`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bdft_lf_glottal(ph: f32, oq: f32, ret_w: f32) -> (f32, f32) {
+    let te = clamp_f32(oq, 0.35, 0.88)
+    let tp = te * 0.68
+    if ph < tp {
+        let u = ph / tp
+        let flow = 0.5 * (1.0 - fast_sin01(0.25 + 0.5 * u))
+        let d = fast_sin01(0.5 * u) * (0.45 + 0.45 * u)
+        (d * 0.62, flow)
+    } else if ph < te {
+        let u = (ph - tp) / (te - tp)
+        let flow = 0.5 * (1.0 + fast_sin01(0.25 + 0.5 * u))
+        let d = -fast_sin01(0.25 * u) * (0.55 + 0.70 * u)
+        (d, flow)
+    } else {
+        let u = (ph - te) / clamp_f32(ret_w, 0.015, 0.18)
+        let d = if u < 6.0 { -1.25 * fast_exp(-u) } else { 0.0 }
+        (d, 0.0)
+    }
+}
+
+/// Sets the 5-formant cascade frequencies and bandwidths (scaled by `sc`).
+@budget(max_heap_allocs: 0)
+priv fn bdft_set_tract(mut s: BdftState, rate: SampleRate, sc: f32, hz: [f32; 5], bw: [f32; 5]) {
+    let nyq = 0.42 * rate.hz_f32()
+    bdft_res_set(mut s.r0, rate, clamp_f32(hz[0] * sc, 180.0, nyq), bw[0])
+    bdft_res_set(mut s.r1, rate, clamp_f32(hz[1] * sc, 500.0, nyq), bw[1])
+    bdft_res_set(mut s.r2, rate, clamp_f32(hz[2] * sc, 1200.0, nyq), bw[2])
+    bdft_res_set(mut s.r3, rate, clamp_f32(hz[3] * sc, 1800.0, nyq), bw[3])
+    bdft_res_set(mut s.r4, rate, clamp_f32(hz[4] * sc, 2400.0, nyq), bw[4])
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bdft_step_cascade(mut s: BdftState, x: f32) -> f32 {
+    let y0 = bdft_res_step(mut s.r0, x)
+    let y1 = bdft_res_step(mut s.r1, y0)
+    let y2 = bdft_res_step(mut s.r2, y1)
+    let y3 = bdft_res_step(mut s.r3, y2)
+    bdft_res_step(mut s.r4, y3)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bdft_step_er(mut s: BdftState, rate: SampleRate, x: f32, wet: f32) -> f32 {
+    let sr = rate.hz_f32()
+    let md = (BDFT_MAX_ER_S.to_f32() - 0.002) * sr
+    let e = s.er.read_lin(clamp_f32(0.0073 * sr, 2.0, md)) * 0.42
+        - s.er.read_lin(clamp_f32(0.0149 * sr, 3.0, md)) * 0.34
+        + s.er.read_lin(clamp_f32(0.0257 * sr, 4.0, md)) * 0.25
+        - s.er.read_lin(clamp_f32(0.0389 * sr, 5.0, md)) * 0.17
+    let ef = s.er_lp.step_lp(e + BDFT_DENORM)
+    s.er.write(x + ef * 0.18)
+    x + ef * wet
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdft_step_cough(mut m: BodyFoley, u: f32, t: f32, dt: f32, update: bool, wn: f32, jit: f32, slow: f32) -> f32 {
+    let rate = m.rate; let sc = m.scale
+    if u >= 1.0 {
+        let tail = bdft_step_cascade(mut m.tract, BDFT_DENORM)
+        return m.hp.step_hp(bdft_step_er(mut m.tract, rate, tail * 0.18, 0.16))
+    }
+    // Two distinct 3-phase coughs: (1) explosive subglottal release, (2) rough turbulent blast,
+    // (3) husky voiced glottal reclosure. Quiet gap stays in 0.29..0.39 s.
+    let p1 = bdf_burst(t, 0.022, 0.0022, 0.015) * 1.20 + bdf_burst(t, 0.404, 0.0024, 0.013) * 0.90
+    let c1 = bdf_burst(t, 0.026, 0.010, 0.128) * bdf_smooth((0.242 - t) / 0.042)
+    let c2 = bdf_burst(t, 0.408, 0.010, 0.108) * bdf_smooth((0.598 - t) / 0.042) * 0.80
+    let v1 = bdf_burst(t, 0.165, 0.012, 0.038) * bdf_smooth((0.268 - t) / 0.028) * 0.85
+    let v2 = bdf_burst(t, 0.525, 0.012, 0.034) * bdf_smooth((0.625 - t) / 0.028) * 0.65
+    let body = c1 + c2; let close = v1 + v2
+    let lu = if t < 0.34 { clamp_f32((t - 0.022) / 0.245, 0.0, 1.0) } else { clamp_f32((t - 0.404) / 0.220, 0.0, 1.0) }
+    let open = bdf_smooth(lu / 0.14) * (1.0 - 0.55 * bdf_smooth((lu - 0.48) / 0.45))
+
+    if update {
+        // Open-throat /uh/ -> /ah/ -> /schwa/ cough trajectory with realistic wide glottal-open bandwidths.
+        let f1 = 470.0 + 175.0 * open - 55.0 * lu + 18.0 * slow
+        let f2 = 1120.0 + 145.0 * open + 60.0 * lu + 28.0 * jit
+        let f3 = 2380.0 - 90.0 * lu + 36.0 * jit
+        let bw_mul = 1.0 + 0.35 * clamp_f32(body, 0.0, 1.0)
+        bdft_set_tract(mut m.tract, rate, sc,
+            [f1, f2, f3, 3450.0, 4500.0], [82.0 * bw_mul, 145.0 * bw_mul, 200.0 * bw_mul, 290.0, 390.0])
+        bdft_res_set(mut m.tract.chest, rate, clamp_f32(195.0 * sc, 110.0, 340.0), 78.0)
+        m.tract.tilt_lp.set_lp(rate, clamp_f32(2400.0 + 1800.0 * p1, 600.0, 0.42 * rate.hz_f32()))
+        m.f2.set(rate, clamp_f32((3100.0 + 320.0 * open) * sc, 1400.0, 0.42 * rate.hz_f32()), 1.6)
+        m.f3.set(rate, clamp_f32((5100.0 + 450.0 * open) * sc, 2200.0, 0.42 * rate.hz_f32()), 1.3)
+    }
+
+    // Rough, diplophonic vocal-fold + false-fold flutter (irregular jitter, shimmer, 0.5x subharmonic).
+    let f0 = clamp_f32((134.0 - 34.0 * lu) * sc * m.tract.cyc_jit * (1.0 + 0.05 * slow), 72.0, 220.0)
+    m.ph1 += f0 * dt
+    if m.ph1 >= 1.0 {
+        m.ph1 -= 1.0
+        let j_amt = 0.05 + 0.16 * clamp_f32(body + p1, 0.0, 1.0)
+        let s_amt = 0.12 + 0.34 * clamp_f32(body + p1, 0.0, 1.0)
+        m.tract.cyc_jit = clamp_f32(1.0 + j_amt * rng_bipolar(mut m.rng), 0.72, 1.35)
+        m.tract.cyc_shim = clamp_f32(1.0 + s_amt * rng_bipolar(mut m.rng), 0.35, 1.65)
+        m.tract.sub_ph = if m.tract.sub_ph < 0.5 { 1.0 } else { 0.0 }
+        m.tract.sub_amp = if m.tract.sub_ph > 0.5 { 1.0 } else { 0.72 + 0.22 * rng_u01(mut m.rng) }
+    }
+    let (gd, gflow) = bdft_lf_glottal(m.ph1, 0.54 + 0.16 * clamp_f32(body, 0.0, 1.0), 0.032)
+    let rough = m.tract.cyc_shim * m.tract.sub_amp
+
+    // Tilted glottal turbulence + sparse tissue/mucus micro-crackle.
+    let n_lo = m.tract.asp_lp1.step_lp(wn) * 2.2
+    let n_mid = m.tract.asp_lp2.step_lp(wn) * 1.15
+    let turb = 0.38 * n_lo + 0.58 * n_mid + 0.24 * wn
+    if body > 0.12 && rng_u01(mut m.rng) < 38.0 * body * dt {
+        m.tract.pop_env = (0.25 + 0.55 * rng_u01(mut m.rng)) * body
+    }
+    let mpop = wn * m.tract.pop_env
+    m.tract.pop_env *= m.tract.pop_dec
+
+    let mod_air = 0.28 + 0.92 * gflow * rough
+    let voiced = gd * rough * (0.20 * p1 + 0.30 * body + 0.68 * close)
+    let burst_imp = (0.38 * gd + 1.15 * turb) * p1
+    let air = turb * (mod_air * (1.35 * body + 0.48 * close)) + mpop * 0.38
+    let exc = m.tract.tilt_lp.step_lp(voiced + burst_imp + air + BDFT_DENORM)
+    let tract_y = bdft_step_cascade(mut m.tract, exc)
+    let chest_y = bdft_res_step(mut m.tract.chest, (voiced * 0.45 + p1 * (0.55 + 0.45 * n_lo)) * 0.38)
+    let f_in = wn * (0.42 * p1 + 0.32 * body * mod_air + 0.10 * close)
+    let fric = m.f2.step_bp(f_in) * 0.055 + m.f3.step_bp(f_in) * 0.036
+    let rad = tract_y - 0.62 * m.tract.rad_lp.step_lp(tract_y)
+    let dry = rad * 0.20 + chest_y * 0.18 + fric
+    m.hp.step_hp(bdft_step_er(mut m.tract, rate, tanh7(dry * 1.35), 0.16)) * 1.25
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdft_step_hiccup(mut m: BodyFoley, u: f32, t: f32, dt: f32, update: bool, wn: f32, jit: f32, slow: f32) -> f32 {
+    let rate = m.rate; let sc = m.scale
+    if u >= 1.0 {
+        let tail = bdft_step_cascade(mut m.tract, BDFT_DENORM)
+        return m.hp.step_hp(bdft_step_er(mut m.tract, rate, tail * 0.18, 0.14))
+    }
+    // (1) Brief inspiratory spasm -> (2) abrupt ingressive voiced "hi-" with upward pitch break ->
+    // (3) instantaneous glottal-stop snap closure + click -> (4) soft post-closure "-up" release.
+    let gasp = bdf_burst(t, 0.008, 0.006, 0.016) * 0.55
+    let hic_on = bdf_smooth((t - 0.032) / 0.006)
+    let hic_off = 1.0 - bdf_smooth((t - 0.094) / 0.0018)
+    let hic = hic_on * hic_off
+    let snap = bdf_burst(t, 0.0945, 0.0008, 0.0036) * 0.58
+    let rel = bdf_burst(t, 0.148, 0.004, 0.024) * 0.34
+    let rise = clamp_f32((t - 0.032) / 0.062, 0.0, 1.0)
+    let brk = bdf_smooth((rise - 0.38) / 0.34)
+    let in_rel = t > 0.135
+
+    if update {
+        if in_rel {
+            bdft_set_tract(mut m.tract, rate, sc,
+                [460.0, 1260.0, 2380.0, 3400.0, 4300.0], [95.0, 130.0, 180.0, 260.0, 360.0])
+        } else {
+            let f1 = 410.0 + 135.0 * fast_sin01(0.5 * rise) - 70.0 * brk
+            let f2 = 1720.0 + 380.0 * rise + 40.0 * jit
+            let f3 = 2680.0 + 140.0 * rise
+            bdft_set_tract(mut m.tract, rate, sc,
+                [f1, f2, f3, 3550.0, 4450.0], [78.0, 112.0, 175.0, 260.0, 360.0])
+        }
+        let nyq = 0.42 * rate.hz_f32()
+        m.f1.set(rate, clamp_f32((if in_rel { 1280.0 } else { 1580.0 + 480.0 * rise }) * sc, 600.0, nyq), 6.5)
+        m.f2.set(rate, clamp_f32((if in_rel { 2350.0 } else { 2680.0 + 280.0 * rise }) * sc, 1200.0, nyq), 5.5)
+        m.f3.set(rate, clamp_f32(3850.0 * sc, 1800.0, nyq), 2.2)
+        m.tract.tilt_lp.set_lp(rate, clamp_f32(5200.0, 800.0, nyq))
+        m.tract.rad_lp.set_lp(rate, clamp_f32(1350.0, 300.0, nyq))
+    }
+
+    let f0 = if in_rel {
+        (165.0 - 22.0 * clamp_f32((t - 0.148) / 0.06, 0.0, 1.0)) * sc
+    } else {
+        (215.0 + 95.0 * rise + 165.0 * brk) * sc * (1.0 + 0.025 * jit + 0.02 * slow)
+    }
+    m.ph0 = wrap01(m.ph0 + clamp_f32(f0, 100.0, 680.0) * dt)
+    let (gd, gflow) = bdft_lf_glottal(m.ph0, 0.52 - 0.10 * brk, 0.026)
+    let n_mid = m.tract.asp_lp2.step_lp(wn) * 1.15
+    let turb = 0.45 * n_mid + 0.55 * wn
+    let exc = gd * (hic * 1.05 + rel * 0.36)
+        + turb * (gasp * 0.95 + hic * (0.16 + 0.30 * gflow) + rel * 0.65)
+        + (0.65 + 0.75 * wn) * snap
+    let flt = m.tract.tilt_lp.step_lp(exc + BDFT_DENORM)
+    let tract_y = bdft_step_cascade(mut m.tract, flt)
+    let rad = tract_y - 0.88 * m.tract.rad_lp.step_lp(tract_y)
+    let hi_f = m.f1.step_bp(flt) * 0.22 + m.f2.step_bp(flt) * 0.085 + m.f3.step_bp(wn * (gasp * 0.28 + snap * 0.35 + rel * 0.16)) * 0.065
+    let dry = rad * 0.25 + hi_f
+    m.hp.step_hp(bdft_step_er(mut m.tract, rate, tanh7(dry * 0.95), 0.12)) * 1.40
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdft_step_sigh(mut m: BodyFoley, u: f32, dt: f32, update: bool, wn: f32, jit: f32, slow: f32) -> f32 {
+    let rate = m.rate; let sc = m.scale
+    if u >= 1.0 {
+        let tail = bdft_step_cascade(mut m.tract, BDFT_DENORM)
+        return m.hp.step_hp(bdft_step_er(mut m.tract, rate, tail * 0.16, 0.12))
+    }
+    // Relaxed, warm, breathy voiced "hh-aaaah-hh" through a 5-formant cascade (no raw-sine bypass).
+    let eu = clamp_f32((u - 0.03) / 0.97, 0.0, 1.0)
+    let exh = if u > 0.03 {
+        bdf_smooth(eu / 0.16) * fast_exp(-2.05 * eu) * bdf_smooth((1.0 - eu) / 0.18)
+    } else { 0.0 }
+    let v_gate = if u > 0.03 {
+        bdf_smooth((eu - 0.03) / 0.14) * bdf_smooth((0.78 - eu) / 0.36)
+    } else { 0.0 }
+    let fry = bdf_smooth((eu - 0.50) / 0.26)
+
+    if update {
+        // Open relaxed /ah/ -> neutral /schwa/ with wider breathy bandwidths.
+        let f1 = 650.0 - 165.0 * eu + 14.0 * slow
+        let f2 = 1180.0 + 130.0 * eu + 24.0 * jit
+        let f3 = 2420.0 - 80.0 * eu
+        bdft_set_tract(mut m.tract, rate, sc,
+            [f1, f2, f3, 3380.0, 4300.0], [105.0 + 40.0 * eu, 130.0 + 45.0 * eu, 195.0, 280.0, 380.0])
+        bdft_res_set(mut m.tract.chest, rate, clamp_f32(230.0 * sc, 120.0, 380.0), 95.0)
+        m.tract.tilt_lp.set_lp(rate, clamp_f32(2150.0 - 620.0 * eu, 450.0, 0.42 * rate.hz_f32()))
+    }
+
+    // Gentle pitch arch then relaxed fall (148 -> 160 -> 96 Hz) with subtle late creak.
+    let arch = fast_sin01(0.5 * clamp_f32(eu / 0.22, 0.0, 1.0)) * (1.0 - eu)
+    let f0 = clamp_f32((148.0 + 16.0 * arch - 54.0 * eu) * sc * m.tract.cyc_jit * (1.0 + 0.018 * slow + 0.008 * jit), 68.0, 280.0)
+    m.ph0 += f0 * dt
+    if m.ph0 >= 1.0 {
+        m.ph0 -= 1.0
+        let ja = 0.008 + 0.055 * fry
+        let sa = 0.03 + 0.22 * fry
+        m.tract.cyc_jit = clamp_f32(1.0 + ja * rng_bipolar(mut m.rng), 0.82, 1.22)
+        m.tract.cyc_shim = clamp_f32(1.0 + sa * rng_bipolar(mut m.rng), 0.50, 1.45)
+        m.tract.sub_ph = if m.tract.sub_ph < 0.5 { 1.0 } else { 0.0 }
+        m.tract.sub_amp = if m.tract.sub_ph > 0.5 { 1.0 } else { 1.0 - 0.22 * fry }
+    }
+    let (gd, gflow) = bdft_lf_glottal(m.ph0, 0.72 + 0.12 * eu, 0.085 + 0.045 * eu)
+    let n_lo = m.tract.asp_lp1.step_lp(wn) * 2.1
+    let n_mid = m.tract.asp_lp2.step_lp(wn) * 1.15
+    let asp_n = 0.42 * n_lo + 0.52 * n_mid + 0.18 * wn
+    let am = (1.0 - 0.45 * v_gate) + 0.72 * gflow * v_gate
+    let breath = asp_n * exh * 0.82 * am * (1.0 + 0.10 * slow)
+    let voice = m.tract.tilt_lp.step_lp(gd * m.tract.cyc_shim * m.tract.sub_amp) * exh * v_gate * 0.78
+    let tract_y = bdft_step_cascade(mut m.tract, voice + breath + BDFT_DENORM)
+    let chest_y = bdft_res_step(mut m.tract.chest, voice * 0.30)
+    let rad = tract_y - 0.62 * m.tract.rad_lp.step_lp(tract_y)
+    let dry = rad * 0.18 + chest_y * 0.14
+    m.hp.step_hp(bdft_step_er(mut m.tract, rate, tanh7(dry * 0.85), 0.14)) * 1.55
+}

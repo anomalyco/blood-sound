@@ -15,7 +15,7 @@ The only embedded acoustic filter or impulse-response data in `pkg/sounds` are:
 
 1. One 2-layer, 512-tap (10.7 ms at 48 kHz) minimum-phase Harmon stem-out mute transfer FIR pair in
    `pkg/sounds/synth/data/horn_harmon.blood`.
-2. Four short, direct-stripped measured stereo room and chamber impulse responses (0.60 to 1.60 s
+2. Eight short, direct-stripped measured stereo room and chamber impulse responses (0.60 to 1.60 s
    at 48 kHz, packed as 128-frame block-floating-point `i16` stereo) in `pkg/sounds/dsp/data/ir_*.blood`.
 3. Three short, 2048-tap (42.7 ms at 48 kHz) minimum-phase unit-RMS mono speaker-cabinet impulse
    responses in `pkg/sounds/dsp/data/cab_irs.blood` (two 4x12 guitar cabinets and one physically
@@ -172,6 +172,100 @@ MIS); no NC, SA, GPL, or CC Sampling Plus material is used.
 | [University of Iowa MIS](https://theremin.music.uiowa.edu/MIS.html) | `pkg/sounds/synth/data/hn_{trumpet,alto}.blood`, `pkg/sounds/synth/data/st_{violin,viola,cello,pizz_violin,pizz_viola,pizz_cello}.blood` | University of Iowa Electronic Music Studios (Lawrence Fritts). `train` splits only; reduced to parametric tables (zero raw PCM retained). | Unrestricted |
 | [ferrosintesis mandolin-src](https://github.com/0x4D44/ferrosintesis/blob/3a928e5af71259a9aaa672280f3867e039bb15c3/crates/ferrosintesis-samples-mandolin/PROVENANCE.md) | `pkg/sounds/synth/data/plk_mandolin.blood` | Owner-recorded; path-local `LICENSE-CC0` at commit `3a928e5`. 28 `train`-split takes, reduced to parametric plucked-string tables (zero raw PCM retained). | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
 
+### 1.3.1 Parametric Speech Tables and WORLD Vocoder
+
+Only compact parametric spectral-envelope (MGC-40), band-aperiodicity (BAP-5), energy, and duration
+tables are stored; no sampled audio, raw PCM, or waveform residuals are retained. The WORLD vocoder
+in `pkg/sounds/synth/vocal/world_vocoder.blood` and `labs/speech_lab.blood` is a clean-room
+pure-Blood implementation of the published algorithm (no C++ code vendored).
+
+| Component / Dataset | Source / Citation | Scope & Modifications | License |
+| --- | --- | --- | --- |
+| WORLD vocoder (algorithm) | M. Morise, F. Yokomori, and K. Ozawa, "WORLD: A Vocoder-Based High-Quality Speech Synthesis System Design," *IEICE Trans. Inf. & Syst.*, E99-D(7):1877-1884, 2016; [mmorise/World](https://github.com/mmorise/World) (Copyright (c) 2010 M. Morise) | Clean-room pure-Blood implementation in `pkg/sounds/synth/vocal/world_vocoder.blood` and `labs/speech_lab.blood` (no C++ code vendored) | Modified BSD (3-Clause) |
+| CMU ARCTIC `cmu_us_bdl_arctic` 0.95 & `WAVEGG` | J. Kominek and A. W. Black, "The CMU Arctic Speech Databases," *SSW5*, 2004 (CMU-LTI-03-177); [festvox.org/cmu_arctic](http://www.festvox.org/cmu_arctic/) (Copyright (c) 2003 Carnegie Mellon University) | Offline parametric fitting of `pkg/sounds/synth/data/sp_voice_m.blood` on `a0001..b0500` `train` split (1,091 utterances). Modifications: 32 kHz ch0 speech resampled to 24 kHz and reduced to quantized MGC-40 + BAP-5 diphone tables (1,338 diphones); no audio retained | CMU BSD-like permissive (`COPYING`) |
+| CMU ARCTIC `cmu_us_slt_arctic` 0.95 & `WAVEGG` | J. Kominek and A. W. Black, "The CMU Arctic Speech Databases," *SSW5*, 2004 (CMU-LTI-03-177); [festvox.org/cmu_arctic](http://www.festvox.org/cmu_arctic/) (Copyright (c) 2003 Carnegie Mellon University) | Offline parametric fitting of `pkg/sounds/synth/data/sp_voice_f.blood` on `a0001..b0500` `train` split (1,093 utterances). Modifications: 32 kHz ch0 speech resampled to 24 kHz and reduced to quantized MGC-40 + BAP-5 diphone tables (1,324 diphones); no audio retained | CMU BSD-like permissive (`COPYING`) |
+
+#### CMU ARCTIC `COPYING` (`cmu_us_bdl_arctic` and `cmu_us_slt_arctic` 0.95)
+
+```text
+
+This voice is free for use for any purpose (commercial or otherwise)
+subject to the pretty light restrictions detailed below.
+
+############################################################################
+###                                                                       ##
+###                     Carnegie Mellon University                        ##
+###                         Copyright (c) 2003                            ##
+###                        All Rights Reserved.                           ##
+###                                                                       ##
+###  Permission to use, copy, modify,  and licence this software and its  ##
+###  documentation for any purpose, is hereby granted without fee,        ##
+###  subject to the following conditions:                                 ##
+###   1. The code must retain the above copyright notice, this list of    ##
+###      conditions and the following disclaimer.                         ##
+###   2. Any modifications must be clearly marked as such.                ##
+###   3. Original authors' names are not deleted.                         ##
+###                                                                       ##
+###  THE AUTHORS OF THIS WORK DISCLAIM ALL WARRANTIES WITH REGARD TO      ##
+###  THIS SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY   ##
+###  AND FITNESS, IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY         ##
+###  SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES            ##
+###  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN   ##
+###  AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,          ##
+###  ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF       ##
+###  THIS SOFTWARE.                                                       ##
+###                                                                       ##
+############################################################################
+###                                                                       ##
+###  See http://www.festvox.org/cmu_arctic/ for more details              ##
+###                                                                       ##
+############################################################################
+```
+
+#### WORLD `LICENSE.txt` (`mmorise/World`, reference notice)
+
+```text
+/* ----------------------------------------------------------------- */
+/*           WORLD: High-quality speech analysis,                    */
+/*           manipulation and synthesis system                       */
+/*           developed by M. Morise                                  */
+/*           http://www.kisc.meiji.ac.jp/~mmorise/world/english/     */
+/* ----------------------------------------------------------------- */
+/*                                                                   */
+/*  Copyright (c) 2010  M. Morise                                    */
+/*                                                                   */
+/* All rights reserved.                                              */
+/*                                                                   */
+/* Redistribution and use in source and binary forms, with or        */
+/* without modification, are permitted provided that the following   */
+/* conditions are met:                                               */
+/*                                                                   */
+/* - Redistributions of source code must retain the above copyright  */
+/*   notice, this list of conditions and the following disclaimer.   */
+/* - Redistributions in binary form must reproduce the above         */
+/*   copyright notice, this list of conditions and the following     */
+/*   disclaimer in the documentation and/or other materials provided */
+/*   with the distribution.                                          */
+/* - Neither the name of the M. Morise nor the names of its          */
+/*   contributors may be used to endorse or promote products derived */
+/*   from this software without specific prior written permission.   */
+/*                                                                   */
+/* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND            */
+/* CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,       */
+/* INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF          */
+/* MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE          */
+/* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS */
+/* BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,          */
+/* EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED   */
+/* TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,     */
+/* DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON */
+/* ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,   */
+/* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY    */
+/* OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE           */
+/* POSSIBILITY OF SUCH DAMAGE.                                       */
+/* ----------------------------------------------------------------- */
+```
+
 ### 1.4 Offline Parametric Tuning References (Freesound CC0 1.0)
 
 Scalar acoustic parameters (formant centers and bandwidths, spectral rolloffs, envelope contours,
@@ -291,7 +385,7 @@ Only compact parametric rows (576 bytes/row, base64-encoded) are stored; no samp
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
-All four IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
+All eight IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
 short `sin^2` fade-in, trimmed with a `cos^2` tail fade to exact `0.0`, and stored as 128-frame
 block-floating-point `i16` stereo at 48 kHz.
 
@@ -301,6 +395,10 @@ block-floating-point `i16` stereo at 48 kHz.
 | `st_margarets` | `pkg/sounds/dsp/data/ir_st_margarets.blood` | St. Margaret's Church (NCEM), York (1.56 s, pos 3, native stereo Rode NT1 room pair, resampled from 44.1 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Jack Hallybone (`page_id=702`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `guildhall` | `pkg/sounds/dsp/data/ir_guildhall.blood` | York Guildhall Council Chamber (1.08 s, `s1r1`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York (`page_id=790`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `heslington` | `pkg/sounds/dsp/data/ir_heslington.blood` | Heslington Church, York (1.60 s, VAA Group 2 impulse `003`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Marc Ciufo Green, Michael Lovedee-Turner, and Yuchen Gong (`page_id=508`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `york_minster` | `pkg/sounds/dsp/data/ir_york_minster.blood` | York Minster, York (1.44 s early+mid-field, 500 ms `cos^2` taper, `minster1_000_ortf_48k.wav`, 23.69 m nave, native stereo Neumann KM 140 ORTF pair, 48 kHz / 24-bit; full-space T30 ~7.38 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/york-minster/) (www.openairlib.net), AudioLab, University of York; measurement by Damian T. Murphy (`page_id=797`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `lady_chapel` | `pkg/sounds/dsp/data/ir_lady_chapel.blood` | Lady Chapel, St Albans Cathedral (1.44 s, `stalbans_a_ortf.wav`, pos A, native stereo Neumann KM 140 ORTF pair, resampled from 44.1 kHz / 24-bit to 48 kHz; full-space T30 ~2.09 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/lady-chapel-st-albans-cathedral/) (www.openairlib.net), AudioLab, University of York; measurement by Marcin Gorzel, Gavin Kearney, Aglaia Foteinou, Sorrel Hoare, and Simon Shelley (`page_id=595`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `dixon_studio` | `pkg/sounds/dsp/data/ir_dixon_studio.blood` | The Dixon Studio Theatre, University of York (1.04 s, `r1_rir_bformat.wav`, 6.4 m, Soundfield SPS422B FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz / 16-bit to 48 kHz; full-space T30 ~1.07 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/dixon-studio-theatre-university-york/) (www.openairlib.net), University of York; measurement by Ben Lavin, Darren Robinson, and Ya-Hsin Chou (`page_id=452`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `hamilton_mausoleum` | `pkg/sounds/dsp/data/ir_hamilton_mausoleum.blood` | Hamilton Mausoleum, Scotland (1.28 s early+mid-field, 500 ms `cos^2` taper, `hm2_000_ortf_48k.wav`, 4.79 m, native stereo Neumann KM 140 ORTF pair, 48 kHz / 24-bit; full-space T30 ~13.84 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/hamilton-mausoleum/) (www.openairlib.net), AudioLab, University of York; measurement by Damian T. Murphy (`page_id=502`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 ### Speaker Cabinet Impulse Responses (`pkg/sounds/dsp/data/cab_irs.blood`, `cab_4x12_blend.blood`, `cab_4x12_tight.blood`)
 
@@ -484,4 +582,71 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## 7. Optional Voice-Pack Runtime Reference (MIT, No Weights Bundled)
+
+The optional `BSVP` v1 inference runtime (`pkg/sounds/synth/vocal/voice_pack*.blood`) and offline
+converter (`labs/voice_pack_{lab,fmt}.blood`) are a clean pure-Blood reimplementation of the
+architecture and inference math listed below. **Zero model weights, tokenizers, voice embeddings,
+audio, or voice-cloning encoder code are bundled in this repository.** Any external `.bsvp` pack
+supplied or converted by a user is governed separately by that pack's own upstream license and terms.
+
+| Component | Source / Upstream | Scope | License |
+| --- | --- | --- | --- |
+| Pocket TTS (CALM / FlowLM / Mimi / SEANet architecture and inference reference) | [kyutai-labs/pocket-tts](https://github.com/kyutai-labs/pocket-tts) (commit `04646ed`) | Clean pure-Blood reimplementation of the optional `BSVP` v1 inference runtime and offline converter; no weights, tokenizers, voice embeddings, or voice-cloning encoder bundled | MIT |
+| `SimpleMLPAdaLN` (`diffloss.py` reference) | [LTH14/mar](https://github.com/LTH14/mar) (Copyright (c) 2024 Tianhong Li) | Conditioning MLP block adapted via Pocket TTS into the pure-Blood `BSVP` v1 flow head | MIT |
+
+### Pocket TTS `LICENSE` (`kyutai-labs/pocket-tts`, commit `04646ed`)
+
+```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+### MAR `LICENSE` (`LTH14/mar`)
+
+```text
+MIT License
+
+Copyright (c) 2024 Tianhong Li
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

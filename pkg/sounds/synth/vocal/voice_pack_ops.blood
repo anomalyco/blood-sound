@@ -1,0 +1,529 @@
+/// Pure-Blood SIMD (`simd<f32, 4>` + `ft_mul_add4`) tensor kernels, IEEE-754 binary16 and
+/// symmetric per-row `int8` weight-only dequantization, norms, activations, RoPE, and
+/// deterministic seeded Gaussian RNG for [[VoicePack]].
+namespace sounds
+
+priv const VPK_DT_F32: u8 = 0u8
+priv const VPK_DT_F16: u8 = 1u8
+priv const VPK_DT_I8: u8 = 2u8
+priv const VPK_SQRT_2_OVER_PI: f32 = 0.79788456
+
+/// Descriptor for a validated tensor slice inside a `BSVP` payload buffer.
+@derive(Copy, Eq)
+priv struct VpkTensor {
+    dtype: u8 = 0u8
+    ndim: u8 = 0u8
+    d0: u32 = 0u32
+    d1: u32 = 0u32
+    d2: u32 = 0u32
+    d3: u32 = 0u32
+    rows: u64 = 0
+    cols: u64 = 0
+    off: u64 = 0
+    len: u64 = 0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_u64_le(b: [u8], off: u64) -> u64 {
+    vpk_u32_le(b, off).to_u64() | (vpk_u32_le(b, off + 4).to_u64() << 32)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(vpk_u32_le(b, off))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_i8_f32(b: u8) -> f32 {
+    if b >= 128u8 { (b.to_i32() - 256i32).to_f32() } else { b.to_f32() }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_f16_is_finite(h: u16) -> bool {
+    (h & 0x7C00u16) != 0x7C00u16
+}
+
+/// Converts an IEEE-754 binary16 bit pattern to `f32`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_f16_to_f32(h: u16) -> f32 {
+    let hu = h.to_u32()
+    let sign = (hu & 0x8000u32) << 16
+    let exp = (hu >> 10) & 0x1Fu32
+    let mant = hu & 0x03FFu32
+    if exp == 0u32 {
+        if mant == 0u32 { return std.f32.from_bits(sign) }
+        let m = mant
+        let e: i32 = -14
+        while (m & 0x0400u32) == 0u32 {
+            m = m << 1
+            e -= 1
+        }
+        let m_norm = (m & 0x03FFu32) << 13
+        let e_bits = (e + 127).to_u32() << 23
+        return std.f32.from_bits(sign | e_bits | m_norm)
+    }
+    if exp == 0x1Fu32 {
+        return std.f32.from_bits(sign | 0x7F800000u32 | (mant << 13))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23) | (mant << 13))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_exp_f32(x: f32) -> f32 {
+    std.f64.exp(x.to_f64()).to_f32()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_tanh_f32(x: f32) -> f32 {
+    let xd = x.to_f64()
+    if xd > 20.0 { return 1.0 }
+    if xd < -20.0 { return -1.0 }
+    let e = std.f64.exp(2.0 * xd)
+    ((e - 1.0) / (e + 1.0)).to_f32()
+}
+
+/// Horizontal sum of a `simd<f32, 4>` register.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_hsum4(v: simd<f32, 4>) -> f32 {
+    let a = std.simd.f32x4.to_array(v)
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+/// Exact `f32x4` dot product of `a[ao..ao+n]` and `b[bo..bo+n]`.
+@budget(max_heap_allocs: 0)
+priv fn vpk_dot_f32(a: [f32], ao: u64, b: [f32], bo: u64, n: u64) -> f32 {
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a0 = std.simd.f32x4.load_slice(a, ao + i)
+        let b0 = std.simd.f32x4.load_slice(b, bo + i)
+        acc0 = ft_mul_add4(a0, b0, acc0)
+        let a1 = std.simd.f32x4.load_slice(a, ao + i + 4)
+        let b1 = std.simd.f32x4.load_slice(b, bo + i + 4)
+        acc1 = ft_mul_add4(a1, b1, acc1)
+        i += 8
+    }
+    while i + 4 <= n {
+        let a0 = std.simd.f32x4.load_slice(a, ao + i)
+        let b0 = std.simd.f32x4.load_slice(b, bo + i)
+        acc0 = ft_mul_add4(a0, b0, acc0)
+        i += 4
+    }
+    let s = vpk_hsum4(acc0 + acc1)
+    while i < n {
+        s += a[ao + i] * b[bo + i]
+        i += 1
+    }
+    s
+}
+
+/// `dst[doff..doff+n] += alpha * src[soff..soff+n]` using `f32x4` + `ft_mul_add4`.
+@budget(max_heap_allocs: 0)
+priv fn vpk_axpy_f32(mut dst: Vec<f32>, doff: u64, src: [f32], soff: u64, n: u64, alpha: f32) {
+    if alpha == 0.0 { return }
+    let va = std.simd.f32x4.splat(alpha)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let d = std.simd.f32x4.load_slice(dst, doff + i)
+        let s = std.simd.f32x4.load_slice(src, soff + i)
+        std.simd.f32x4.store_slice(ft_mul_add4(s, va, d), mut dst, doff + i)
+        i += 4
+    }
+    while i < n {
+        dst[doff + i] += alpha * src[soff + i]
+        i += 1
+    }
+}
+
+/// Dequantizes row `row` (`t.cols` elements) of `t` into `dst[doff..doff+t.cols]`.
+@budget(max_heap_allocs: 0)
+priv fn vpk_dequant_row(data: [u8], t: VpkTensor, row: u64, mut dst: Vec<f32>, doff: u64) {
+    let cols = t.cols
+    if t.dtype == VPK_DT_F32 {
+        let base = t.off + row * cols * 4
+        for c in 0..cols {
+            dst[doff + c] = vpk_f32_le(data, base + c * 4)
+        }
+    } else if t.dtype == VPK_DT_F16 {
+        let base = t.off + row * cols * 2
+        for c in 0..cols {
+            dst[doff + c] = vpk_f16_to_f32(vpk_u16_le(data, base + c * 2))
+        }
+    } else {
+        let sc = vpk_f32_le(data, t.off + row * 4)
+        let base = t.off + t.rows * 4 + row * cols
+        for c in 0..cols {
+            dst[doff + c] = vpk_i8_f32(data[base + c]) * sc
+        }
+    }
+}
+
+/// Reads a single element `(row, col)` from `t` without allocating.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vpk_at(data: [u8], t: VpkTensor, row: u64, col: u64) -> f32 {
+    if t.dtype == VPK_DT_F32 {
+        vpk_f32_le(data, t.off + (row * t.cols + col) * 4)
+    } else if t.dtype == VPK_DT_F16 {
+        vpk_f16_to_f32(vpk_u16_le(data, t.off + (row * t.cols + col) * 2))
+    } else {
+        let sc = vpk_f32_le(data, t.off + row * 4)
+        vpk_i8_f32(data[t.off + t.rows * 4 + row * t.cols + col]) * sc
+    }
+}
+
+/// Reads an entire 1D (or flat) tensor into a fresh `Vec<f32>`.
+priv fn vpk_load_f32_vec(data: [u8], t: VpkTensor) -> Vec<f32> {
+    let n = t.rows * t.cols
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for r in 0..t.rows {
+        vpk_dequant_row(data, t, r, mut out, r * t.cols)
+    }
+    out
+}
+
+/// Computes `y[yo..yo+rows] = W * x[xo..xo+cols] + bias` with on-the-fly `f32x4` dequantization.
+/// Pass an empty `bias` slice when there is no bias.
+@budget(max_heap_allocs: 0)
+priv fn vpk_matvec(
+    data: [u8],
+    w: VpkTensor,
+    bias: [f32],
+    x: [f32],
+    xo: u64,
+    mut y: Vec<f32>,
+    yo: u64,
+) {
+    let rows = w.rows
+    let cols = w.cols
+    let has_b = !bias.is_empty()
+    if w.dtype == VPK_DT_I8 {
+        let qbase = w.off + rows * 4
+        for r in 0..rows {
+            let sc = vpk_f32_le(data, w.off + r * 4)
+            let rb = qbase + r * cols
+            let acc = std.simd.f32x4.splat(0.0)
+            let c: u64 = 0
+            while c + 4 <= cols {
+                let wv = std.simd.f32x4.from_array([
+                    vpk_i8_f32(data[rb + c]),
+                    vpk_i8_f32(data[rb + c + 1]),
+                    vpk_i8_f32(data[rb + c + 2]),
+                    vpk_i8_f32(data[rb + c + 3]),
+                ])
+                let xv = std.simd.f32x4.load_slice(x, xo + c)
+                acc = ft_mul_add4(wv, xv, acc)
+                c += 4
+            }
+            let s = vpk_hsum4(acc)
+            while c < cols {
+                s += vpk_i8_f32(data[rb + c]) * x[xo + c]
+                c += 1
+            }
+            let bv = if has_b { bias[r] } else { 0.0 }
+            y[yo + r] = s * sc + bv
+        }
+    } else if w.dtype == VPK_DT_F16 {
+        for r in 0..rows {
+            let rb = w.off + r * cols * 2
+            let acc = std.simd.f32x4.splat(0.0)
+            let c: u64 = 0
+            while c + 4 <= cols {
+                let wv = std.simd.f32x4.from_array([
+                    vpk_f16_to_f32(vpk_u16_le(data, rb + c * 2)),
+                    vpk_f16_to_f32(vpk_u16_le(data, rb + (c + 1) * 2)),
+                    vpk_f16_to_f32(vpk_u16_le(data, rb + (c + 2) * 2)),
+                    vpk_f16_to_f32(vpk_u16_le(data, rb + (c + 3) * 2)),
+                ])
+                let xv = std.simd.f32x4.load_slice(x, xo + c)
+                acc = ft_mul_add4(wv, xv, acc)
+                c += 4
+            }
+            let s = vpk_hsum4(acc)
+            while c < cols {
+                s += vpk_f16_to_f32(vpk_u16_le(data, rb + c * 2)) * x[xo + c]
+                c += 1
+            }
+            let bv = if has_b { bias[r] } else { 0.0 }
+            y[yo + r] = s + bv
+        }
+    } else {
+        for r in 0..rows {
+            let rb = w.off + r * cols * 4
+            let acc = std.simd.f32x4.splat(0.0)
+            let c: u64 = 0
+            while c + 4 <= cols {
+                let wv = std.simd.f32x4.from_array([
+                    vpk_f32_le(data, rb + c * 4),
+                    vpk_f32_le(data, rb + (c + 1) * 4),
+                    vpk_f32_le(data, rb + (c + 2) * 4),
+                    vpk_f32_le(data, rb + (c + 3) * 4),
+                ])
+                let xv = std.simd.f32x4.load_slice(x, xo + c)
+                acc = ft_mul_add4(wv, xv, acc)
+                c += 4
+            }
+            let s = vpk_hsum4(acc)
+            while c < cols {
+                s += vpk_f32_le(data, rb + c * 4) * x[xo + c]
+                c += 1
+            }
+            let bv = if has_b { bias[r] } else { 0.0 }
+            y[yo + r] = s + bv
+        }
+    }
+}
+
+/// Batched `Y[t, r] = dot(X[t, :], W[r, :])` for `X` `[steps, K]`, `W` `[N, K]`, `Y` `[steps, N]`.
+/// Dequantizes 4 rows of `W` at a time into `wbuf` (len `>= 4 * K`) to amortize unpacking.
+@budget(max_heap_allocs: 0)
+priv fn vpk_matmul_t(
+    data: [u8],
+    w: VpkTensor,
+    x: [f32],
+    steps: u64,
+    mut y: Vec<f32>,
+    mut wbuf: Vec<f32>,
+) {
+    let n = w.rows
+    let k = w.cols
+    let r: u64 = 0
+    while r + 4 <= n {
+        vpk_dequant_row(data, w, r, mut wbuf, 0)
+        vpk_dequant_row(data, w, r + 1, mut wbuf, k)
+        vpk_dequant_row(data, w, r + 2, mut wbuf, 2 * k)
+        vpk_dequant_row(data, w, r + 3, mut wbuf, 3 * k)
+        let wv = wbuf.view_of()
+        for t in 0..steps {
+            let xo = t * k
+            let yo = t * n + r
+            y[yo] = vpk_dot_f32(x, xo, wv, 0, k)
+            y[yo + 1] = vpk_dot_f32(x, xo, wv, k, k)
+            y[yo + 2] = vpk_dot_f32(x, xo, wv, 2 * k, k)
+            y[yo + 3] = vpk_dot_f32(x, xo, wv, 3 * k, k)
+        }
+        r += 4
+    }
+    while r < n {
+        vpk_dequant_row(data, w, r, mut wbuf, 0)
+        let wv = wbuf.view_of()
+        for t in 0..steps {
+            y[t * n + r] = vpk_dot_f32(x, t * k, wv, 0, k)
+        }
+        r += 1
+    }
+}
+
+/// LayerNorm with optional affine `w`/`b` (pass empty slices for non-affine).
+@budget(max_heap_allocs: 0)
+priv fn vpk_layer_norm(
+    x: [f32],
+    xo: u64,
+    n: u64,
+    w: [f32],
+    b: [f32],
+    eps: f32,
+    mut y: Vec<f32>,
+    yo: u64,
+) {
+    let sum: f64 = 0.0
+    for i in 0..n { sum += x[xo + i].to_f64() }
+    let mean = (sum / n.to_f64()).to_f32()
+    let sq: f64 = 0.0
+    for i in 0..n {
+        let d = (x[xo + i] - mean).to_f64()
+        sq += d * d
+    }
+    let inv = (1.0 / std.f64.sqrt(sq / n.to_f64() + eps.to_f64())).to_f32()
+    if !w.is_empty() {
+        for i in 0..n {
+            y[yo + i] = (x[xo + i] - mean) * inv * w[i] + b[i]
+        }
+    } else {
+        for i in 0..n {
+            y[yo + i] = (x[xo + i] - mean) * inv
+        }
+    }
+}
+
+/// RMSNorm matching `pocket-tts` `modules/mlp.py` (`x.var(dim=-1)` unbiased, mean-centered).
+@budget(max_heap_allocs: 0)
+priv fn vpk_rms_norm_inplace(mut x: Vec<f32>, n: u64, alpha: [f32], eps: f32) {
+    let sum: f64 = 0.0
+    for i in 0..n { sum += x[i].to_f64() }
+    let mean = sum / n.to_f64()
+    let sq: f64 = 0.0
+    for i in 0..n {
+        let d = x[i].to_f64() - mean
+        sq += d * d
+    }
+    let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
+    let inv = (1.0 / std.f64.sqrt(eps.to_f64() + sq / denom)).to_f32()
+    for i in 0..n {
+        x[i] = x[i] * (alpha[i] * inv)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vpk_silu_inplace(mut x: Vec<f32>, n: u64) {
+    for i in 0..n {
+        let v = x[i]
+        x[i] = v / (1.0 + vpk_exp_f32(-v))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vpk_gelu_tanh_inplace(mut x: Vec<f32>, n: u64) {
+    for i in 0..n {
+        let v = x[i]
+        let inner = VPK_SQRT_2_OVER_PI * (v + 0.044715 * v * v * v)
+        x[i] = 0.5 * v * (1.0 + vpk_tanh_f32(inner))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vpk_elu_inplace(mut x: Vec<f32>, n: u64) {
+    for i in 0..n {
+        let v = x[i]
+        if v < 0.0 {
+            x[i] = vpk_exp_f32(v) - 1.0
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vpk_softmax_inplace(mut x: Vec<f32>, n: u64) {
+    if n == 0 { return }
+    let mx = x[0]
+    for i in 1..n {
+        if x[i] > mx { mx = x[i] }
+    }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let e = vpk_exp_f32(x[i] - mx)
+        x[i] = e
+        sum += e.to_f64()
+    }
+    let inv = if sum > 0.0 { (1.0 / sum).to_f32() } else { 0.0 }
+    for i in 0..n { x[i] *= inv }
+}
+
+/// Precomputes RoPE inverse frequencies `exp(j * (-ln(max_period) * 2 / head_dim))`.
+priv fn vpk_rope_freqs(head_dim: u64, max_period: f32) -> Vec<f32> {
+    let half = head_dim / 2
+    let out: Vec<f32> = Vec.with_capacity(half)
+    let scale = -std.f64.ln(max_period.to_f64()) * 2.0 / head_dim.to_f64()
+    for j in 0..half {
+        out.push(std.f64.exp(j.to_f64() * scale).to_f32())
+    }
+    out
+}
+
+/// Applies interleaved-pair RoPE in place to `heads` contiguous vectors of width `head_dim`.
+@budget(max_heap_allocs: 0)
+priv fn vpk_rope_apply(
+    mut buf: Vec<f32>,
+    base: u64,
+    heads: u64,
+    head_dim: u64,
+    pos: u64,
+    freqs: [f32],
+) {
+    let half = head_dim / 2
+    let pf = pos.to_f32()
+    for j in 0..half {
+        let ang = freqs[j] * pf
+        let c = std.f32.cos(ang)
+        let s = std.f32.sin(ang)
+        for h in 0..heads {
+            let idx = base + h * head_dim + j * 2
+            let vr = buf[idx]
+            let vi = buf[idx + 1]
+            buf[idx] = vr * c - vi * s
+            buf[idx + 1] = vr * s + vi * c
+        }
+    }
+}
+
+/// Deterministic per-call SplitMix64 + Box-Muller Gaussian PRNG (zero global state).
+@derive(Copy)
+priv struct VpkRng {
+    state: u64 = 0
+    has_spare: bool = false
+    spare: f32 = 0.0
+}
+
+priv fn vpk_rng_new(seed: u64) -> VpkRng {
+    VpkRng { state: seed ^ 0x9E3779B97F4A7C15u64, has_spare: false, spare: 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vpk_rng_u64(mut rng: VpkRng) -> u64 {
+    splitmix64_next(mut rng.state)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vpk_rng_unit(mut rng: VpkRng) -> f64 {
+    let u = (vpk_rng_u64(mut rng) >> 11).to_f64() * (1.0 / 9007199254740992.0)
+    if u < 1.0e-12 { 1.0e-12 } else { u }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vpk_rng_normal(mut rng: VpkRng) -> f32 {
+    if rng.has_spare {
+        rng.has_spare = false
+        return rng.spare
+    }
+    let u1 = vpk_rng_unit(mut rng)
+    let u2 = vpk_rng_unit(mut rng)
+    let r = std.f64.sqrt(-2.0 * std.f64.ln(u1))
+    let th = std.f64.TAU * u2
+    rng.spare = (r * std.f64.sin(th)).to_f32()
+    rng.has_spare = true
+    (r * std.f64.cos(th)).to_f32()
+}
+
+/// Fills `dst[0..n]` with `N(0, std_dev^2)` samples, optionally clamped by rejection to `[-lim, lim]`.
+@budget(max_heap_allocs: 0)
+priv fn vpk_rng_fill_normal(mut rng: VpkRng, mut dst: Vec<f32>, n: u64, std_dev: f32, lim: f32) {
+    if !(std_dev > 0.0) {
+        for i in 0..n { dst[i] = 0.0 }
+        return
+    }
+    for i in 0..n {
+        let v = vpk_rng_normal(mut rng) * std_dev
+        if lim > 0.0 {
+            let tries: u32 = 0u32
+            while (v < -lim || v > lim) && tries < 16u32 {
+                v = vpk_rng_normal(mut rng) * std_dev
+                tries += 1u32
+            }
+            v = clamp_f32(v, -lim, lim)
+        }
+        dst[i] = v
+    }
+}
