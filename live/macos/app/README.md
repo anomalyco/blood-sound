@@ -1,6 +1,6 @@
 # Blood Piano.app
 
-A small native Mac window around the `sounds.live` piano engine: seven pianos, nine presets, six rooms,
+A small native Mac window around the `sounds.live` piano engine: seven pianos, nine presets, ten rooms,
 sixteen voicing knobs, three pedals, and an 88-key keyboard you can play with a MIDI controller, the
 mouse, or the Mac's own keys. It is AppKit and C11 over the same `DspHost` as the `blood-piano`
 command-line host, with no Xcode project and no dependencies.

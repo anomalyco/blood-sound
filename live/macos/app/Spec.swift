@@ -21,6 +21,8 @@ let instruments = [
 let rooms: [(key: String, name: String)] = [
     ("dry", "Dry"), ("builtin", "Built-in"), ("maida_vale", "Maida Vale 5"),
     ("st_margarets", "St. Margaret’s"), ("guildhall", "Guildhall"), ("heslington", "Heslington"),
+    ("york_minster", "York Minster"), ("lady_chapel", "Lady Chapel"),
+    ("dixon_studio", "Dixon Studio"), ("hamilton_mausoleum", "Hamilton Mausoleum"),
 ]
 let dryRoom = 0, builtInRoom = 1
 let measuredRoomMix: Float = 0.18 // the engine's own send level for a measured room

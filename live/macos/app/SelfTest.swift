@@ -72,7 +72,7 @@ final class SelfTest {
         check(bs_piano_model_count() == 7 && bs_piano_knob_count() == 16, "engine reports 7 pianos and 16 knobs")
         check(names(k_models, Int32(MODEL_COUNT)) == instruments.map(\.key) && names(k_presets, Int32(PRESET_COUNT)) == presets.map(\.key) &&
               names(k_rooms, Int32(ROOM_COUNT)) == rooms.map(\.key) && names(k_knobs, Int32(KNOB_COUNT)) == knobSpecs.map(\.key),
-              "7 pianos, 9 presets, 6 rooms, 16 knobs match the host's tables by name and order")
+              "7 pianos, 9 presets, 10 rooms, 16 knobs match the host's tables by name and order")
         var trip: Float = 0
         for s in knobSpecs + [gainSpec] {
             for i in 0...40 {
@@ -173,7 +173,7 @@ final class SelfTest {
             check(swapped && s.ok && s.peak > 0.02 && s.peak < 0.945 && p.model == m, String(format: "%@ swaps in and plays (peak %.3f)", instruments[m].key, s.peak))
         }
         var roomsOK = true
-        for r in [0, 2, 3, 4, 5, 1] {
+        for r in [0, 2, 3, 4, 5, 6, 7, 8, 9, 1] {
             let swaps = p.snap.swaps
             p.choose(room: r)
             roomsOK = wait(p) { p.snap.swaps != swaps } && roomsOK
@@ -183,7 +183,7 @@ final class SelfTest {
             p.release(48)
             roomsOK = roomsOK && s.ok && s.peak > 0.02
         }
-        check(roomsOK, "all 6 rooms swap in and play")
+        check(roomsOK, "all 10 rooms swap in and play")
 
         var presetsOK = true
         for i in presets.indices {

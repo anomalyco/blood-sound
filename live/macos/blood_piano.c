@@ -485,7 +485,7 @@ static int run_live(Config *cfg) {
             float pk = 0.0f;
             memcpy(&pk, &pb, sizeof(pk));
             double pk_db = (pk > 1e-5f) ? (20.0 * log10((double)pk)) : -99.9;
-            printf("\r  %-15s room=%-12s gain=%+5.1fdB C%d cpu=%5.1f%% max=%5.0fus xrun=%llu udr=%llu drop=%llu pk=%6.1fdB  ",
+            printf("\r  %-15s room=%-18s gain=%+5.1fdB C%d cpu=%5.1f%% max=%5.0fus xrun=%llu udr=%llu drop=%llu pk=%6.1fdB  ",
                    k_models[cfg->model], k_rooms[cfg->room], cfg->gain_db, octave,
                    100.0 * last_us / budget_us, max_us,
                    (unsigned long long)xruns, (unsigned long long)udr,

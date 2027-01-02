@@ -18,6 +18,7 @@ const char *const k_presets[PRESET_COUNT] = {
 
 const char *const k_rooms[ROOM_COUNT] = {
     "dry", "builtin", "maida_vale", "st_margarets", "guildhall", "heslington",
+    "york_minster", "lady_chapel", "dixon_studio", "hamilton_mausoleum",
 };
 
 const char *const k_knobs[KNOB_COUNT] = {
