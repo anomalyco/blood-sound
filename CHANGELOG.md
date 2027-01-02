@@ -4,86 +4,221 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-02
+
+Targets Blood `0.0.30`. Expands the engine to 238 catalog instruments across 11 families (228
+playable in `Piece` and `catalog_render`, plus 10 `Score` synths), 292 procedural SFX presets
+across 36 categories (264 rate-aware across 34 foley engines plus 18 `tactile` and 10 `whoosh`),
+22 drum kit styles (41 pieces), 170 `Chain` effects (159 compact 64-byte `Fx` variants plus 11
+`FxExt`-only variants) with 24 curated `FxRackPreset`s and the offline `fx` CLI, 185 DAW plugins
+(36 instruments and 149 stereo audio effects in CLAP, VST3, AUv2, and LV2), 45 `band` charts,
+13 `CleanPreset`s and 16 `ModPreset`s, a 36,000-word English speech G2P frontend with 16
+`VoicePersona` presets, 7 fitted parametric vocal banks (2,880 rows), and `CueSheet` FX, bus
+mixing, sidechain ducking, and `speak` cues, with no sampled notes.
+
 ### Added
 
-- **Tanpura catalog wiring and expression (#164, thanks `@nrynss`, closes #77):** wired `tanpura`
-  (four-string drone with a physically modeled flat jawari bridge and cotton thread) into the main
-  catalog (209 to 210 instruments, 200 playable in `Piece`) with a stage seat and an original
-  two-round solo phrase. Replaced the single-pole 16 kHz rolloff with a fourth-order 15 kHz lowpass
-  ahead of the body split, split the per-string model into `pkg/sounds/synth/tanpura_string.blood`,
-  added `Bright`, `Pressure` (palm mute), and `Bend` (up to 2 semitones of tension glide) plus six
-  automatable `tanpura.*` parameters (`sa_key`, `first`, `jawari`, `pluck_at`, `body`, `gain_db`),
-  and tightened CLI argument validation in `labs/tanpura_lab.blood`.
-- **Bowed double bass:** `bowed_bass` plays from C1 up on `SoloString` (`BowedKind.Bass`), fitted from CC0 1.0
-  recordings (237 to 238 instruments), with a stage seat and a solo phrase. Every stroke opens and closes like one
-  of a bassist, and no two on a key are alike in color, start and grip (`BowedStringSpec.hand`, `aim_c`).
-  `Speed` above 0.7 plays a bow tremolo (`trem_from`). Every seed is another player (`player_var`), so several
-  can share a note without phasing. All of it is off for the other strings. General MIDI program 44,
-  "Contrabass", now plays `bowed_bass` instead of the plucked `upright_bass`, which stays as it was.
-  A slur to another string begins with the weight of the note before it wherever it falls, here and on `solo_violin`.
-- **Slurs under one bow:** with `BowStrokeSpec.carry` a slurred note on the solo strings keeps the color, hair and
-  weight that is sounding, also on the next string. `ease_off_s` lets the bow take its weight off at the end of a
-  note. Both are off by default and on for `bowed_bass`.
-- **Concert bass drum and a wooden stick on it:** `ConcertBass`, which is also the `Kick` of the
-  `orchestral` kit, is refitted from seven recorded strengths, so its deep notes ring on longer, closer
-  to the real drum. A `zone` above 0.55 strikes it with a wooden snare stick instead of the soft beater: a hard
-  click on the head, then the same drum.
-- **Orchestral pizzicato:** `pizzicato_strings` is a section now. Three to five players take every note, and each
-  one plucks a measured string of their own, at their own moment and with their own touch, so a repeated note is never
-  the same pluck again. The groups of a chord start a little apart, violas and violins let single fingers go just before
-  the others, and the hands come down one by one. Real double basses play from E1 up to the cellos, and violas have a
-  range of their own between cellos and violins. By default the pitch decides who plays; `note.channel` 1 to 4 asks for
-  double basses, cellos, violas or violins. The beat falls 28 ms after the note (`PizzicatoSpec.beat_ms`), 16 ms in the
-  `Blood Strings` plugin. The solo phrase is new, for all four groups. `upright_bass` is unchanged.
-- **Concert snare drum and closed rolls:** `Snare`, `SnareGhost` and `Rimshot` of the `orchestral` kit
-  now play a concert snare with its wires on, fitted from CC0 recordings, instead of the field drum
-  `RopeSnare`, which keeps its own piece. `DrumPartBuilder.roll` and `push_closed_roll` play a closed
-  roll that swells, and a held note 25 (the General MIDI 2 "Snare Roll") does in a MIDI file, with
-  aftertouch for its strength. All Notes Off and All Sound Off stop it, and a note of no length is a
-  single stroke.
+- **DAW plugin suite: 185 plugins (#173, #183, #218, #237):** expanded `plugins/` (`sounds.plugins`,
+  `caps: []`, zero `unsafe`, `--rt-prefix bs_plug_rt`) from 130 to 185 plugins (36 instruments and
+  149 stereo audio effects) across CLAP, VST3, AUv2 (macOS arm64), and LV2 (Linux, optional macOS),
+  strictly append-only with `BSP1` state compatibility and all prior plugin indices, IDs, and AU
+  subtypes preserved. Added `Blood Horizon` (7 presets), `Blood Solstice` (6), `Blood Meridian` (6),
+  `Blood Tanpura` (6), and `Blood Equinox` (7); appended Five-String Banjo to `Blood Guitar`, Bass
+  Clarinet and Contrabassoon to `Blood Winds`, and Hurdy-Gurdy to `Blood World`; synced
+  `Blood Bass` fingered and fuzz bass voicings; grew `Blood Drums` from 16 to 22 kits and
+  `Blood SFX` from 24 banks (212 presets) to 33 banks (264 presets); and wrapped 50 new stereo
+  audio effects (4 factory presets each, accurate PDC across 44.1/48/96 kHz, and default-silent
+  `-160 dBFS` noise floors on tape/delay/codec effects).
+- **170 `Chain` effects, 24 FX racks, and `fx` CLI (#154, #163, #165, #170, #176, #179, #184, #203, #223):**
+  added and wired 40 new real-time, zero-allocation, sample-rate-aware stereo effects into `Chain`
+  and `fx_kind_catalog()` (130 to 170 total: 159 compact `Fx` variants keeping
+  `size_of<Fx>() == 64`, plus 11 `FxExt`-only variants across `chain_wave3.blood`..`chain_wave14.blood`):
+  `BassEnhancer`, `CassetteDeck`, `EarlyReflections`, `OctaveFuzz`, `PolyOctaver`,
+  `SpectralContrast`, `MidSideLimiter`, `LiveDeBleed`, `Barberpole`, `FormantShifter`,
+  `SpectralDuck`, `SpectralMorph`, `MatchEq`, `TonalNoiseSplit`, `VocalEnsemble`, `MidSideDelay`,
+  `DrumBus`, `AirBandEq`, `LiveDeSqueak`, `LiveDeWow`, `FetComp`, `OptoComp`, `VariMuComp`,
+  `BbdDelay`, `DiffusionDelay`, `DrumEcho`, `StringResonator`, `RadioCodec`, `ResonanceTamer`,
+  `LiveDeDropout`, `DiodeBridgeComp`, `MultibandClipper`, `AnalogLadder`, `FixedFilterBank`,
+  `ShelfToneEq`, `StereoDetuner`, `AiryDouble`, `ReversePitchDelay`, `DistancePanner`, and
+  `BandwidthRestore`. Added latency-compensated offline `apply_chain` / `apply_chain_mix`,
+  `chain_push_by_name`, `parse_fx_chain`, 24 gain-staged `FxRackPreset`s across 6 categories, and
+  `./scripts/sounds fx` (and split `tools/sounds_ctl/help.blood` out of `main.blood`).
+- **Horizon, solstice, meridian, equinox, and nocturne instruments (#155, #158, #159, #188, #210, #236):**
+  added five 8-instrument acoustic, historical, and world families (40 engines total), wired 26 of
+  them plus `banjo` (and mapped GM program 105 to `banjo`) into the main catalog with 3D stage
+  routing, seats, and original solo audition phrases:
+  - `horizon/` (7 of 8 wired): `balalaika`, `charango`, `guqin`, `cimbalom`, `balafon`,
+    `talking_drum`, `udu_drum` (`musical_saw` remains standalone).
+  - `solstice/` (6 of 8 wired): `celtic_harp`, `chorded_zither`, `prepared_piano`, `pump_organ`,
+    `sarod`, `bass_flute` (`jaw_harp` and `berimbau` remain standalone).
+  - `meridian/` (6 of 8 wired): `santoor`, `uilleann_pipes`, `morin_khuur`, `cornet`, `mbira`,
+    `timbales` (`angklung` and `cuica` remain standalone).
+  - `equinox/` (7 of 8 wired): `viola_da_gamba`, `theorbo`, `hardanger_fiddle`, `saz_baglama`,
+    `qanun`, `kantele`, `dizi` (`ney` remains standalone).
+  - `nocturne/` (8 standalone, ready for a future wiring pass): `sarangi`, `appalachian_dulcimer`,
+    `fortepiano`, `carillon`, `handbells` (held for a second voicing pass), `tongue_drum`,
+    `alphorn`, and `quena` via `nocturne_catalog_entries()` and `render_nocturne`.
+- **Blackwater, FAULT, SHEAR, and Chassis (#186, thanks `@gsimone`):** added three standalone
+  playable percussion engines (`Blackwater`, `Fault`, and `Shear`) and a shared eight-mode
+  sympathetic resonator effect (`Chassis`) under `pkg/sounds/synth/percussion/`, along with
+  `docs/blackwater.md` and `examples/scores/blackwater.blood`.
+- **Tanpura catalog wiring and expression (#164, #168, thanks `@nrynss`, closes #77):** wired
+  `tanpura` (four-string drone with a physically modeled flat jawari bridge and cotton thread) into
+  the main catalog with a stage seat and an original two-round solo phrase. Replaced the
+  single-pole 16 kHz rolloff with a fourth-order 15 kHz lowpass ahead of the body split, split the
+  per-string model into `pkg/sounds/synth/tanpura_string.blood`, added `Bright`, `Pressure` (palm
+  mute), and `Bend` (up to 2 semitones of tension glide) plus six automatable `tanpura.*`
+  parameters (`sa_key`, `first`, `jawari`, `pluck_at`, `body`, `gain_db`), and tightened CLI
+  argument validation in `labs/tanpura_lab.blood`.
+- **Bowed double bass and slurs under one bow (#231, thanks `@santissimoo`):** `bowed_bass` plays
+  from C1 up on `SoloString` (`BowedKind.Bass`), fitted from CC0 1.0 recordings, with a stage seat
+  and a solo phrase. Every stroke opens and closes naturally with per-stroke variation in color,
+  start, and grip (`BowedStringSpec.hand`, `aim_c`), `Speed` above 0.7 plays a bow tremolo
+  (`trem_from`), and every seed is another player (`player_var`). General MIDI program 44
+  ("Contrabass") now plays `bowed_bass` instead of plucked `upright_bass`, which stays unchanged.
+  Added `BowStrokeSpec.carry` (keeping sounding color, hair, and weight across slurs, including
+  string crossings) and `ease_off_s` (lifting bow weight at note end), both off by default and on
+  for `bowed_bass`.
+- **Orchestral pizzicato section (#216, thanks `@santissimoo`):** `pizzicato_strings` is now a
+  section where three to five players take every note, each plucking a measured string of their own
+  with independent timing and touch. Double basses play from E1 up to the cellos, and violas have
+  their own range between cellos and violins; pitch picks the group by default, or `note.channel` 1
+  to 4 selects double basses, cellos, violas, or violins. The beat falls 28 ms after the note
+  (`PizzicatoSpec.beat_ms`), or 16 ms in the `Blood Strings` plugin, with a new solo phrase for all
+  four groups. `upright_bass` is
+  unchanged.
+- **Concert snare drum and closed rolls (#180, #221, thanks `@santissimoo`):** `Snare`,
+  `SnareGhost`, and `Rimshot` in the `orchestral` kit now play a concert snare with wires on,
+  fitted from CC0 recordings, instead of the field drum `RopeSnare` (which keeps its own piece).
+  `DrumPartBuilder.roll` and `push_closed_roll` play a swelling closed roll, and held MIDI note 25
+  (General MIDI 2 "Snare Roll") does the same in a MIDI file with aftertouch for strength. All
+  Notes Off and All Sound Off stop it, and a zero-length note plays a single stroke.
+- **Concert bass drum and wooden stick stroke (#181, thanks `@santissimoo`):** refitted
+  `ConcertBass` (and `Kick` in the `orchestral` kit) from seven CC0 velocity layers so deep notes
+  ring longer, and added an opt-in wooden snare stick stroke when `DrumHit.zone` is above 0.55.
+- **22 drum kit styles (#173, #210):** added 6 new `DrumKitStyle` voicings (`boom_bap`, `sub_trap`,
+  `neo_soul`, `synthwave`, `garage_rock`, `bossa_brush`) covering all 41 pieces across `DrumKit`,
+  `StyleDrums`, 3D stage routing, `lab drums`, and `Blood Drums` (16 to 22 styles).
+- **292 procedural SFX presets (#153, #166, #202, #210, #229):** added 9 new rate-aware foley
+  engines (`RetroTechFoley`, `TransitFoley`, `PyroFoley`, `MedievalFoley`, `WinterIceFoley`,
+  `WildlifeFoley`, `KitchenFoley`, `OceanFoley`, `CreatureFoley`) and wired 52 new presets
+  (including refined `engine_idle`) into `sfx_catalog()` and `render_sfx_by_id()` (240 to 292
+  across 36 categories: 264 rate-aware across 34 engines plus 18 `tactile` and 10 `whoosh`, with 5
+  new seamless loopable presets including `underwater_bed`).
+- **Speech G2P (36,000 words), prosody, and 4 new personas (#201, #233):** added a dedicated
+  speech-only glottal source, balanced consonant bursts, two-stage damped formant transitions,
+  non-uniform tract scaling, and 4 new `VoicePersona` presets (`narrator`, `alto`, `elder`,
+  `announcer`; 16 total). Expanded the English frontend to a packed 36,000-word CMUdict lexicon
+  (BSD 2-Clause, zero-allocation binary search) with a 26-letter CART letter-to-sound fallback,
+  text normalization (numbers, ordinals, years, currency, percentages, times, abbreviations, units,
+  acronyms), 76 context-aware homographs, weak forms, alveolar flaps, Klatt syllable durations, and
+  continuous Fujisaki/ToBI pitch contours.
+- **Parametric vocal table codec, offline fitter, and 7 fitted banks (#235):** added
+  `pkg/sounds/synth/vocal/voc_table.blood` (576-byte `VocRow` codec, 128-bin hybrid envelope grid,
+  formant-warped blending), offline `sounds.verify` fitters (`vocal_env.blood`, `vocal_sms.blood`),
+  `labs/vocal_lab.blood`, and 7 `train`-only fitted parametric banks (`voc_soprano`, `voc_alto`,
+  `voc_tenor`, `voc_bass`, `voc_solo_f`, `voc_solo_m`, `voc_throat`; 2,880 rows total, no sampled
+  audio, credited in `THIRD-PARTY-NOTICES.md` section 1.6).
+- **Offline voice repair and vocal layering v3 (#169):** added 9 latency-compensated offline
+  wrappers, 2 new `CleanPreset`s (`archival_tape`, `live_stage_mic`; 11 to 13 total), wow and
+  squeak detection in `voice-clean --diagnose` / `--auto`, 8 new `voice-clean` flags (`--debleed`,
+  `--bleed-key`, `--desqueak` with `squeaks.wav` under `--removed`, `--dewow`, `--match-eq`,
+  `--tonal-db`, `--noise-db`, `--air-db`), 6 new `ModPreset`s (`choir_stack`, `formant_dark`,
+  `formant_bright`, `cassette_demo`, `octave_shimmer`, `intimate_air`; 10 to 16 total), and
+  `voice-mod --list [--json]`.
+- **`CueSheet` FX, bus mixing, sidechain ducking, and `speak` cues (#197):** added optional
+  per-cue, bus, and master FX racks/chains (lag-0 latency-compensated), `speed` touch lane,
+  raised-cosine fades, `kind: "speak"` cues, bus `gain_db`/`pan`/`mute`/`solo` and rate-aware
+  sidechain ducking, `SyncReport.stems` metrics, and `render-cues` flags `--lufs`, `--master-fx`,
+  `--stems-pre-fx`, and `--json`, keeping version-1 cue sheets bit-identical when omitted.
+- **11 new `band` charts (#160, #232):** added `cinder_fandango`, `black_tarmac`,
+  `obsidian_monolith`, `amber_caravan`, `jade_harbor`, `sunken_vault`, `tallow_tombeau`,
+  `velvet_cistern`, `slate_archive`, `ochre_meridian`, and `thorn_causeway` (34 to 45 charts total,
+  preserving all prior chart IDs and pinned reference hashes).
 
 ### Changed
-- **One breath over slurs and trills:** on `concert_flute`, `clarinet`, `oboe`, and `piccolo`, a
-  slurred note now takes over the color and breath noise that are sounding and relaxes to its own in
-  about 0.3 s (`WindProfile.breath_carry`, `breath_carry_s`), keeps the attack curve running, and
-  lets the pressure follow a new velocity in 0.12 s (`breath_lag_s`). Trills no longer alternate
-  between two tone colors, and no two turns are alike. Separated notes are unchanged, and so are
-  the instruments built on `woodwind_profile`, which can opt in.
-- **Timpani that roll:** a stroke on a `timpani` that still rings now adds to it (`ArmSkin`) instead of
-  damping what came before. Two hands take turns, and every stroke is mixed from two measured takes and as
-  bright as its strength asks for, so no two are alike and a growing roll brightens evenly. Rolls that swell
-  come from `PartBuilder.timpani_roll`, `push_timpani_roll`, or aftertouch on a held note in a MIDI file. A
-  release velocity above 0.75 stops the drum with the hand. Loud strokes on the lowest drum, 16 to 26 dB too
-  dull above 300 Hz because its table ends at half strength, borrow from the next drum up. The world charts
-  roll this way too. All other instruments and kits render as before.
-- **Concert cymbals in the `orchestral` kit:** `Crash` is now a pair of clash cymbals, `Ride` a
-  large suspended cymbal struck with a stick, and `Splash` the same cymbal with soft mallets, fitted
-  from CC0 recordings. They ring on two persistent `CyPlate`s instead of one voice per hit, so a
-  mallet roll swells from nothing and gets brighter as the metal moves more. The highs of a clash
-  arrive 20 to 60 ms after the contact and leave first, and no two clashes are alike. The pair can
-  be choked (`decay` below 0.6, or GM 52, where the note length says how long it rings): two hands
-  close at their own moment and firmness, the highs stop first, and a little of the metal rings on.
-  `CyPlate` gained a build-up per frequency (`CyBloom`) and those hands. `drum-jazz-lab fit-cym`
-  gained a `:clash` and `:mallet` build-up, `--cut-floor`, and `--ring`, which leaves the late decay
-  to the partials. All other kits render bit for bit as before.
-- **Livelier `piccolo` held notes:** a breath vibrato whose depth wanders within a note, a fuller
-  swell, and a softer release (52 to 85 ms).
-- **`solo_violin` from close up:** it slurs under one bow (`BowStrokeSpec.carry`). The vibrato opens, quickens,
-  wanders, and relaxes with the bow (`vib_hand`). At the end of a note the bow takes its weight off
-  before it leaves the string (`ease_off_s`), and a note that fades to nothing frays (`fade_at`). A
-  single strong partial no longer lifts a whole note out of the line (`level_hold`), the hair grips
-  unevenly (`friction_db`), and slow strokes open differently (`open_var`).
-- **Concert harp rings like an open harp:** `concert_harp` adds the 64 tones that the recorded harp adds
-  to every note (its free strings and string ends, `plk_harp_halo.blood`, parameters only) in place of 32
-  invented C major strings, lets the played pitch pulse at a speed of its own per string, and varies
-  strength, tone and knock from pluck to pluck as much as two recorded plucks of one string differ, most
-  on the short strings, which also fade another way each time. High strings are softer, as recorded,
-  plucks take 10 ms to speak instead of 2.4, the top is lifted less, and the finger is heard more on the
-  string, without the hiss of the recordings. Up to 48 strings ring at once (before: 16), so a slow
-  glissando keeps its low end, and a look-ahead limiter holds hard chords at -2.5 dBFS. Full `Pressure` on
-  a ringing string is a finger that lands on it: it stops at once, with a faint knock. New `PluckedSpec`
-  fields `hand`, `halo`, `pulse`, `high_db`, `grain_db`, `finger`, `strings` and `peak_db` are off by
-  default, and `PluckedSpec.open_harp` turns them on. All other instruments render as before.
+
+- **One breath over slurs and trills (#178, thanks `@santissimoo`):** on `concert_flute`,
+  `clarinet`, `oboe`, and `piccolo`, a slurred note now takes over the sounding color and breath
+  noise and relaxes to its own in about 0.3 s (`WindProfile.breath_carry`, `breath_carry_s`), keeps
+  the attack curve running, and lets pressure follow a new velocity in 0.12 s (`breath_lag_s`).
+  Trills no longer alternate between two tone colors, and no two turns are alike. Separated notes
+  are unchanged on `concert_flute`, `clarinet`, and `oboe` (while `piccolo` held and separated
+  notes changed as noted below), and instruments built on `woodwind_profile` stay unchanged unless
+  they opt in.
+- **Livelier `piccolo` held notes (#178, thanks `@santissimoo`):** added a breath vibrato whose
+  depth wanders within a note, a fuller swell, and a softer release (52 to 85 ms).
+- **Timpani that roll (#240, thanks `@santissimoo`):** a stroke on a ringing `timpani` now adds to
+  it (`ArmSkin`) instead of damping what came before, with two alternating hands, two-take mixing,
+  and even brightening on crescendos. Swelling rolls work via `PartBuilder.timpani_roll`,
+  `push_timpani_roll`, or aftertouch on a held MIDI note; release velocity above 0.75 stops the
+  drum with the hand; loud strokes on the lowest drum borrow upper energy from the next drum up;
+  and MIDI roll handling is split into `pkg/sounds/score/midi_roll.blood`.
+- **`solo_violin` from close up (#241, thanks `@santissimoo`):** enabled slurs under one bow
+  (`BowStrokeSpec.carry`), vibrato that opens, quickens, wanders, and relaxes with the bow
+  (`vib_hand`), bow-weight release before leaving the string (`ease_off_s`), fraying quiet endings
+  (`fade_at`), single-partial level balance (`level_hold`), uneven hair grip (`friction_db`), and
+  varied slow-stroke openings (`open_var`).
+- **Concert cymbals in the `orchestral` kit (#189, thanks `@santissimoo`):** `Crash` is now a pair
+  of clash cymbals (chokeable with `decay` below 0.6 or GM 52 note length), `Ride` is a large
+  suspended cymbal struck with a stick, and `Splash` is the same cymbal with soft mallets, fitted
+  from CC0 recordings and ringing on two persistent `CyPlate`s with `CyBloom` and two-hand choking.
+  `drum-jazz-lab fit-cym` gained `:clash`/`:mallet`, `--cut-floor`, and `--ring`. All other kits
+  stay bit-identical.
+- **Concert harp open ring and finger damping (#177, #213, thanks `@santissimoo`):** `concert_harp`
+  now uses a 64-mode fitted parametric halo (`plk_harp_halo.blood`), per-string fundamental
+  pulsing, pluck-to-pluck variation (strongest on short strings), softer high strings, a 10 ms
+  attack with more finger contact, up to 48 ringing strings (up from 16), a `-2.5 dBFS` look-ahead
+  limiter, and immediate finger damping with a faint knock at full `Pressure`. Exposed via opt-in
+  `PluckedSpec` fields and `PluckedSpec.open_harp`; all other instruments render as before.
+- **Instrument, drum, vocal, and SFX voicing refinements (#161, #167, #172, #174, #175, #182, #187, #191, #192, #193, #217, #222, #232):**
+  upgraded `banjo`, `sitar`, `electric_bass`, `picked_bass`, `high_gain_guitar`, `tuba`,
+  `harmonica`, `oboe`, `accordion`, `choir_soprano`, `choir_bass`, `vocal_tract`, 8 procedural SFX
+  presets, 8 world/orchestral/folk instruments, electric pianos and studio basses,
+  `doom_fuzz_guitar`, `bridge_crunch`, `single_coil_quack`, `octave_bass_guitar`, `fuzz_bass`,
+  `jazz_guitar`, string-machine presets, `modal_bowed_plate`, `brushed_bronze`, 4 drum kits
+  (`breakbeat`, `studio_tight`, `hyper_tight`, `cinematic`), 6 atlas/heritage instruments
+  (`bass_trombone`, `bandoneon`, `bansuri`, `tam_tam`, `gamelan`, `glass_armonica`),
+  `felt_upright`, `bass_clarinet`, `bassoon`, `contrabassoon`, `harmonium`, `melodica`,
+  `soprano_sax`, `brass_section`, `singing_bowl`, `combo_organ`, and `hurdy_gurdy`. Trimmed
+  `cold_telemetry` `capture_lufs` by 1.0 dB (`-16.2` to `-17.2`) for `-2.09 dBTP` headroom.
+
+### Performance
+
+- **Lossless engine-wide speedups (#152, #162, #171, #190):** reduced CPU with bit-identical audio
+  output across plucked strings, choirs, vocal tract, FFT, spectral effects, convolver, 3D/hybrid
+  rooms, stage capture, FDN and spring reverbs, acoustic luthier guitars, waveguide pianos,
+  sympathetic strings, electric guitars, amps, linear-phase EQ, mic preamp, analog tape, 4x
+  true-peak metering/limiting, and fractional delay.
+
+### Fixed
+
+- **Pizzicato and bowed-string follow-ups (#243, #254, thanks `@santissimoo`):** gave pizzicato
+  double bass its own fingerboard-buzz scale and cello body curve, canceled delayed pizzicato
+  players on `AllNotesOff`, replaced non-finite `PizzicatoSpec` fields with defaults and clamped
+  timing/tuning bounds, and tightened live `Blood Strings` pizzicato timing (`beat_ms = 16`,
+  `group_ms = 10`) without changing offline renders or plugin state; fixed mid-block cross-string
+  slurs and same-frame `Pressure` touches on `bowed_bass` and `solo_violin` so every slur carries
+  the preceding note's weight regardless of block offset, isolated `hardanger_fiddle` via
+  `ars_plain_violin_spec()`, clamped `ease_off_s`, `trem_hz`, `aim_c`, and fray bounds, and reset
+  vibrato hand state cleanly.
+- **MIDI rendering accuracy (#207, #208, #214, #221, #230, thanks `@mohak34` and `@santissimoo`):**
+  applied MIDI automation through the render tail, kept same-tick program changes in note order,
+  honored the soft pedal before the first note, stopped MIDI snare rolls on All Notes Off / All
+  Sound Off and zero-length notes, and rendered held MIDI notes through the final channel stop.
+- **`Blood Piano` plugin MIDI controllers (#200, #209, thanks `@mohak34`):** kept CC7 volume and
+  CC11 expression independent, and released restruck piano keys when sostenuto lifts.
+- **CLI overwrite safety and validation (#198, #199, #215, #220, #228, thanks `@mohak34`):**
+  prevented `voice-clean` residuals from overwriting recordings, rejected `voice-clean` output
+  paths used as the residual directory, kept stem exports from overwriting the mix, prevented
+  render reports from overwriting source files and mixes, and rejected unsupported sample rates in
+  `voice-mod` studio effects.
+- **Studio recording recovery (#227, thanks `@mohak34`):** stopped Studio from silently saving
+  incomplete recovered recordings.
+- **Blackwater timing and tail (#234, thanks `@gsimone`):** scaled frame pickup timing by sample
+  rate and accounted for long `Blackwater` tails.
+- **`breakbeat` true-peak headroom (#192):** eliminated `breakbeat` true-peak overshoot so it stays
+  below `-1.0 dBTP` across sample rates and seeds.
 
 ## [0.3.0] - 2027-01-01
 
