@@ -372,6 +372,8 @@ synthesized output).
 | [Freesound 677538](https://freesound.org/s/677538/) ("morin khuur.wav") | Qleq | `morin_khuur` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 232410](https://freesound.org/s/232410/) ("Mongolian Welcoming Song") | RTB45 | `morin_khuur` (`pkg/sounds/synth/meridian/`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | [Freesound 376532](https://freesound.org/people/womb_affliction/sounds/376532/) | womb_affliction | `concert_flute` slur/trill offline comparison only (`pkg/sounds/synth/wind/`, no tables fitted) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 115398](https://freesound.org/people/xserra/sounds/115398/) | xserra | `ney` (`pkg/sounds/synth/equinox/equinox_ney.blood`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [Freesound 328569](https://freesound.org/people/Parking%20Sun/sounds/328569/) | Parking Sun | `angklung` (`pkg/sounds/synth/meridian/meridian_angklung.blood`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 
 ### 1.6 Parametric Singing-Voice and Throat-Singing Tables
