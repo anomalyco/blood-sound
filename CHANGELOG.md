@@ -20,6 +20,7 @@ All notable changes to `blood-sound` are documented in this file.
   `Speed` above 0.7 plays a bow tremolo (`trem_from`). Every seed is another player (`player_var`), so several
   can share a note without phasing. All of it is off for the other strings. General MIDI program 44,
   "Contrabass", now plays `bowed_bass` instead of the plucked `upright_bass`, which stays as it was.
+  A slur to another string begins with the weight of the note before it wherever it falls, here and on `solo_violin`.
 - **Slurs under one bow:** with `BowStrokeSpec.carry` a slurred note on the solo strings keeps the color, hair and
   weight that is sounding, also on the next string. `ease_off_s` lets the bow take its weight off at the end of a
   note. Both are off by default and on for `bowed_bass`.
