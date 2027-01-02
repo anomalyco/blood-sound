@@ -35,6 +35,12 @@ variants plus 11 `FxExt`-only variants), and `plugins/` packages 130 DAW plugins
 Organ channels: on `pipe_organ`, channel 0 is Great, 1 is Swell and 2 is Pedal. On `accordion`, channel
 1 is the bass side. On `bagpipe`, channel 1 holds the drones, and so do keys below C4 on any channel.
 
+`timpani` rings on under new strokes, and two hands take turns when they come fast. Roll with
+`PartBuilder.timpani_roll` in a `Piece`, `push_timpani_roll` on a `Timeline`, or aftertouch on a held note in
+a MIDI file (the harder the key is pressed, the louder the roll). The roll stops right before its end, so put a
+stroke there. A note ends with a hand on the skin if its release velocity is above 0.75, `Pressure` rests a hand
+there at any time, and `Bend` is the pedal.
+
 `tanpura` has four open strings and no frets. Channels 1 to 4 pluck the first string (Pa), the two Sa
 strings and the low Sa. On any other channel a key plucks the string nearest to it. Set the pitch of Sa
 with the `tanpura.sa_key` parameter, and write the usual pattern with `tanpura_drone`.
