@@ -6,6 +6,9 @@ All notable changes to `blood-sound` are documented in this file.
 
 ### Added
 
+- **Long high violins:** `chamber_strings` plays notes on channel 4 with its eleven violins alone. They divide
+  into the notes of a chord, and each turns the bow and comes forward in their own time, so a chord between C5
+  and G6 can be held for a minute. They lift one after the other. All other channels sound as before.
 - **String section tremolo:** `Speed` above 0.6 turns a held note of `chamber_strings` into bow tremolo
   (full at 1), so a `Piece` can move from one into the other. Every player has a speed of their own, and
   every stroke starts the string anew. While it lasts, back desks join in: eleven violins, seven violas, and
