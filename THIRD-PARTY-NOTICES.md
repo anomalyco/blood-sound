@@ -15,7 +15,7 @@ The only embedded acoustic filter or impulse-response data in `pkg/sounds` are:
 
 1. One 2-layer, 512-tap (10.7 ms at 48 kHz) minimum-phase Harmon stem-out mute transfer FIR pair in
    `pkg/sounds/synth/data/horn_harmon.blood`.
-2. Four short, direct-stripped measured stereo room and chamber impulse responses (0.60 to 1.60 s
+2. Eight short, direct-stripped measured stereo room and chamber impulse responses (0.60 to 1.60 s
    at 48 kHz, packed as 128-frame block-floating-point `i16` stereo) in `pkg/sounds/dsp/data/ir_*.blood`.
 3. Three short, 2048-tap (42.7 ms at 48 kHz) minimum-phase unit-RMS mono speaker-cabinet impulse
    responses in `pkg/sounds/dsp/data/cab_irs.blood` (two 4x12 guitar cabinets and one physically
@@ -385,7 +385,7 @@ Only compact parametric rows (576 bytes/row, base64-encoded) are stored; no samp
 
 ## 2. Embedded Measured Room and Chamber Impulse Responses
 
-All four IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
+All eight IRs are DC-removed, high-pass filtered at 30 Hz, stripped of their direct arrival with a
 short `sin^2` fade-in, trimmed with a `cos^2` tail fade to exact `0.0`, and stored as 128-frame
 block-floating-point `i16` stereo at 48 kHz.
 
@@ -395,6 +395,10 @@ block-floating-point `i16` stereo at 48 kHz.
 | `st_margarets` | `pkg/sounds/dsp/data/ir_st_margarets.blood` | St. Margaret's Church (NCEM), York (1.56 s, pos 3, native stereo Rode NT1 room pair, resampled from 44.1 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Jack Hallybone (`page_id=702`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `guildhall` | `pkg/sounds/dsp/data/ir_guildhall.blood` | York Guildhall Council Chamber (1.08 s, `s1r1`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York (`page_id=790`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 | `heslington` | `pkg/sounds/dsp/data/ir_heslington.blood` | Heslington Church, York (1.60 s, VAA Group 2 impulse `003`, FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz to 48 kHz) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/) (www.openairlib.net), AudioLab, University of York; measurement by Marc Ciufo Green, Michael Lovedee-Turner, and Yuchen Gong (`page_id=508`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `york_minster` | `pkg/sounds/dsp/data/ir_york_minster.blood` | York Minster, York (1.44 s early+mid-field, 500 ms `cos^2` taper, `minster1_000_ortf_48k.wav`, 23.69 m nave, native stereo Neumann KM 140 ORTF pair, 48 kHz / 24-bit; full-space T30 ~7.38 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/york-minster/) (www.openairlib.net), AudioLab, University of York; measurement by Damian T. Murphy (`page_id=797`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `lady_chapel` | `pkg/sounds/dsp/data/ir_lady_chapel.blood` | Lady Chapel, St Albans Cathedral (1.44 s, `stalbans_a_ortf.wav`, pos A, native stereo Neumann KM 140 ORTF pair, resampled from 44.1 kHz / 24-bit to 48 kHz; full-space T30 ~2.09 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/lady-chapel-st-albans-cathedral/) (www.openairlib.net), AudioLab, University of York; measurement by Marcin Gorzel, Gavin Kearney, Aglaia Foteinou, Sorrel Hoare, and Simon Shelley (`page_id=595`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `dixon_studio` | `pkg/sounds/dsp/data/ir_dixon_studio.blood` | The Dixon Studio Theatre, University of York (1.04 s, `r1_rir_bformat.wav`, 6.4 m, Soundfield SPS422B FuMa B-format decoded to XY-90 cardioid, resampled from 96 kHz / 16-bit to 48 kHz; full-space T30 ~1.07 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/dixon-studio-theatre-university-york/) (www.openairlib.net), University of York; measurement by Ben Lavin, Darren Robinson, and Ya-Hsin Chou (`page_id=452`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `hamilton_mausoleum` | `pkg/sounds/dsp/data/ir_hamilton_mausoleum.blood` | Hamilton Mausoleum, Scotland (1.28 s early+mid-field, 500 ms `cos^2` taper, `hm2_000_ortf_48k.wav`, 4.79 m, native stereo Neumann KM 140 ORTF pair, 48 kHz / 24-bit; full-space T30 ~13.84 s) | [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/hamilton-mausoleum/) (www.openairlib.net), AudioLab, University of York; measurement by Damian T. Murphy (`page_id=502`) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 ### Speaker Cabinet Impulse Responses (`pkg/sounds/dsp/data/cab_irs.blood`, `cab_4x12_blend.blood`, `cab_4x12_tight.blood`)
 
