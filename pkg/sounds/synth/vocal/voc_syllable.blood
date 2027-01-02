@@ -1,0 +1,745 @@
+/// Zero-allocation real-time MIDI syllable sequencer and parametric CV/VC consonant
+/// wrapper ([[SyllableChoir]]) over [[StudioChoir]].
+///
+/// Provides 35 ms chord-group coalescing, [[SyllableStepMode]] (`PerChord`, `PerNote`,
+/// `LegatoSlur`), 8 built-in dark non-saccharine [[SyllablePreset]] sequences (plus
+/// custom `set_sequence`), and stereo-decorrelated 24-band `VchNoiseBank` CV/VC
+/// consonants unpacked in `prepare()` from fitted `VocBank.Throat` breath/CV profiles
+/// shaped by place-of-articulation envelopes. Strictly zero heap allocations in
+/// `send` and `run`, gated on `ctx.lo == 0` and `ctx.hi == QUANTUM` for exact
+/// sub-block bit-identity. Private prefix: `vsq_` / `VSQ_` / `Vsq*`.
+namespace sounds
+
+priv const VSQ_CONS_N: u64 = 17
+priv const VSQ_MAX_SEQ: u64 = 16
+priv const VSQ_MAX_HELD: u64 = 16
+priv const VSQ_INV_Q: f32 = 1.0 / 64.0
+priv const VSQ_LEGATO_GAP_S: f32 = 0.035
+
+/// Parametric consonant identity for [[ChoirSyllable]] onset and coda slots.
+@derive(Copy, Eq, Show)
+pub enum ChoirConsonant {
+    Open, H, S, Sh, F, T, K, P, D, G, B, M, N, Ng, L, R, V
+}
+
+/// One compact parametric singing syllable (`16` bytes, `Copy`).
+/// `vowel` and optional `vowel_end` (`< 0.0` = steady) use the `StudioChoir` axis:
+/// `0.0` Ah, `0.2` Eh, `0.4` Ee, `0.6` Oh, `0.8` Oo, `1.0` Mm.
+@derive(Copy, Eq, Show)
+pub struct ChoirSyllable {
+    pub onset: ChoirConsonant = .Open
+    pub onset2: ChoirConsonant = .Open
+    pub coda: ChoirConsonant = .Open
+    pub coda2: ChoirConsonant = .Open
+    pub vowel: f32 = 0.0
+    pub vowel_end: f32 = -1.0
+    pub weight: f32 = 1.0
+}
+
+/// How incoming MIDI `NoteOn` gestures advance [[SyllableChoir]].
+@derive(Copy, Eq, Show)
+pub enum SyllableStepMode {
+    /// Notes arriving within `coalesce_ms` (default 35 ms) share one syllable.
+    PerChord
+    /// Every `NoteOn` advances to the next syllable.
+    PerNote
+    /// Advances per chord group; overlapping notes or gaps `<= 35 ms` suppress hard
+    /// consonant re-attacks and glide pitch/vowel continuously.
+    LegatoSlur
+}
+
+/// Returns the [[SyllableStepMode]] for `idx` (`0..=2`, clamped).
+@budget(max_heap_allocs: 0)
+pub fn SyllableStepMode.from_index(idx: u32) -> SyllableStepMode {
+    match idx { 0u32 => .PerChord, 1u32 => .PerNote, _ => .LegatoSlur }
+}
+
+/// Built-in dark, non-saccharine choral syllable sequences for [[SyllableChoir]].
+@derive(Copy, Eq, Show)
+pub enum SyllablePreset {
+    Off, AhOhOoMm, Kyrie, Tenebrae, LuxAeterna, Amen, Noctis, CinisUmbra
+}
+
+/// Returns all 8 built-in [[SyllablePreset]] variants in index order (`0..=7`).
+pub fn SyllablePreset.all() -> [SyllablePreset; 8] {
+    [.Off, .AhOhOoMm, .Kyrie, .Tenebrae, .LuxAeterna, .Amen, .Noctis, .CinisUmbra]
+}
+
+/// Returns the [[SyllablePreset]] for `idx` (`0..=7`, clamped).
+@budget(max_heap_allocs: 0)
+pub fn SyllablePreset.from_index(idx: u32) -> SyllablePreset {
+    match idx {
+        0u32 => .Off, 1u32 => .AhOhOoMm, 2u32 => .Kyrie, 3u32 => .Tenebrae,
+        4u32 => .LuxAeterna, 5u32 => .Amen, 6u32 => .Noctis, _ => .CinisUmbra,
+    }
+}
+
+/// Returns the short display label for `p`.
+pub fn SyllablePreset.label(p: SyllablePreset) -> str {
+    match p {
+        .Off => "Off (Manual)", .AhOhOoMm => "Ah-Oh-Oo-Mm",
+        .Kyrie => "Ky-ri-e", .Tenebrae => "Te-ne-brae",
+        .LuxAeterna => "Lux Ae-ter-na", .Amen => "A-men",
+        .Noctis => "No-ctis", .CinisUmbra => "Ci-nis Um-bra",
+    }
+}
+
+/// Declarative configuration for [[SyllableChoir]] (`20` bytes, `Copy`, `<= 64` B).
+@derive(Copy, Eq, Show)
+pub struct SyllableSeqSpec {
+    pub preset: SyllablePreset = .Off
+    pub step_mode: SyllableStepMode = .PerChord
+    pub unison_scale: bool = false
+    pub consonants: f32 = 0.65
+    pub coalesce_ms: f32 = 35.0
+    pub glide_ms: f32 = 42.0
+    pub vowel_morph_ms: f32 = 38.0
+}
+
+/// Returns the 3 live automatable syllable-sequencer [[ParamDesc]] rows mounted by [[SyllableChoir]].
+pub fn syllable_param_descs(seq: SyllableSeqSpec) -> Vec<ParamDesc> {
+    let p_idx: f32 = match seq.preset {
+        .Off => 0.0, .AhOhOoMm => 1.0, .Kyrie => 2.0, .Tenebrae => 3.0,
+        .LuxAeterna => 4.0, .Amen => 5.0, .Noctis => 6.0, .CinisUmbra => 7.0,
+    }
+    let m_idx: f32 = match seq.step_mode { .PerChord => 0.0, .PerNote => 1.0, .LegatoSlur => 2.0 }
+    [
+        ParamDesc { key: "choir.syllable_seq", label: "Syllable Seq", lo: 0.0, hi: 7.0, nominal: p_idx, role: .Macro, smooth_ms: 0.0 },
+        ParamDesc { key: "choir.step_mode", label: "Step Mode", lo: 0.0, hi: 2.0, nominal: m_idx, role: .Macro, smooth_ms: 0.0 },
+        ParamDesc { key: "choir.consonants", label: "Consonants", lo: 0.0, hi: 1.0, nominal: clamp_f32(seq.consonants, 0.0, 1.0), role: .Macro, smooth_ms: 10.0 },
+    ]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn vsq_cons_idx(c: ChoirConsonant) -> u64 {
+    match c {
+        .Open => 0, .H => 1, .S => 2, .Sh => 3, .F => 4, .T => 5, .K => 6, .P => 7,
+        .D => 8, .G => 9, .B => 10, .M => 11, .N => 12, .Ng => 13, .L => 14, .R => 15, .V => 16,
+    }
+}
+
+@derive(Copy)
+priv struct VsqConsMeta {
+    dur_s: f32 = 0.0
+    burst_s: f32 = 0.0
+    noise_amp: f32 = 0.0
+    asp_amp: f32 = 0.0
+    duck_floor: f32 = 1.0
+    duck_s: f32 = 0.0
+    locus_vowel: f32 = -1.0
+    locus_s: f32 = 0.0
+    is_tap: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_cons_meta(c: ChoirConsonant, is_coda: bool) -> VsqConsMeta {
+    let cs: f32 = if is_coda { 0.72 } else { 1.0 }
+    match c {
+        .Open => VsqConsMeta {}
+        .H => VsqConsMeta { dur_s: 0.074, noise_amp: 0.19 * cs, duck_floor: 0.80, duck_s: 0.038 }
+        .S => VsqConsMeta { dur_s: if is_coda { 0.094 } else { 0.084 }, noise_amp: 0.21 * cs, duck_floor: 0.46, duck_s: 0.058 }
+        .Sh => VsqConsMeta { dur_s: if is_coda { 0.098 } else { 0.088 }, noise_amp: 0.22 * cs, duck_floor: 0.44, duck_s: 0.060 }
+        .F => VsqConsMeta { dur_s: 0.074, noise_amp: 0.15 * cs, duck_floor: 0.58, duck_s: 0.046 }
+        .V => VsqConsMeta { dur_s: 0.060, noise_amp: 0.11 * cs, duck_floor: 0.74, duck_s: 0.038 }
+        .T => VsqConsMeta { dur_s: 0.074, burst_s: 0.032, noise_amp: 0.19 * cs, asp_amp: 0.12 * cs, duck_floor: 0.34, duck_s: 0.050, locus_vowel: 0.28, locus_s: 0.026 }
+        .K => VsqConsMeta { dur_s: 0.078, burst_s: 0.034, noise_amp: 0.19 * cs, asp_amp: 0.13 * cs, duck_floor: 0.34, duck_s: 0.052, locus_vowel: 0.34, locus_s: 0.028 }
+        .P => VsqConsMeta { dur_s: 0.066, burst_s: 0.026, noise_amp: 0.15 * cs, asp_amp: 0.09 * cs, duck_floor: 0.36, duck_s: 0.044, locus_vowel: 0.78, locus_s: 0.024 }
+        .D => VsqConsMeta { dur_s: 0.046, burst_s: 0.018, noise_amp: 0.18 * cs, asp_amp: 0.06 * cs, duck_floor: 0.48, duck_s: 0.032, locus_vowel: 0.28, locus_s: 0.022 }
+        .G => VsqConsMeta { dur_s: 0.048, burst_s: 0.020, noise_amp: 0.17 * cs, asp_amp: 0.06 * cs, duck_floor: 0.50, duck_s: 0.034, locus_vowel: 0.34, locus_s: 0.022 }
+        .B => VsqConsMeta { dur_s: 0.044, burst_s: 0.018, noise_amp: 0.14 * cs, asp_amp: 0.05 * cs, duck_floor: 0.50, duck_s: 0.030, locus_vowel: 0.80, locus_s: 0.024 }
+        .M => VsqConsMeta { dur_s: 0.058, noise_amp: 0.05 * cs, duck_floor: 0.76, duck_s: 0.046, locus_vowel: 1.0, locus_s: 0.052 }
+        .N => VsqConsMeta { dur_s: 0.052, noise_amp: 0.06 * cs, duck_floor: 0.78, duck_s: 0.040, locus_vowel: 0.96, locus_s: 0.044 }
+        .Ng => VsqConsMeta { dur_s: 0.056, noise_amp: 0.05 * cs, duck_floor: 0.76, duck_s: 0.044, locus_vowel: 0.98, locus_s: 0.048 }
+        .L => VsqConsMeta { dur_s: 0.048, noise_amp: 0.07 * cs, duck_floor: 0.74, duck_s: 0.034, locus_vowel: 0.52, locus_s: 0.030 }
+        .R => VsqConsMeta { dur_s: 0.056, noise_amp: 0.10 * cs, duck_floor: 0.52, duck_s: 0.048, locus_vowel: 0.62, locus_s: 0.028, is_tap: true }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_attack_for(c: ChoirConsonant) -> ChoirAttack {
+    match c {
+        .M | .Ng => .HumM
+        .N => .SoftN
+        .L | .R => .SoftL
+        .H | .S | .Sh | .F | .T | .K | .P => .BreathH
+        _ => .Pure
+    }
+}
+
+priv fn vsq_gauss(f: f32, fc: f32, bw: f32) -> f32 {
+    let x = (f - fc) / std.num.max(60.0, bw)
+    if x.abs() > 4.0 { 0.0 } else { fast_exp(-0.5 * x * x) }
+}
+
+/// Unpacks 17 unit-RMS 24-band consonant spectral profiles from fitted `VocBank.Throat`
+/// breath/CV rows shaped by place-of-articulation formant envelopes (called in `prepare()`).
+priv fn vsq_build_profiles(breaths: VchBreathBank, sr: f32) -> [[f32; 24]; 17] {
+    let out: [[f32; 24]; 17] = [[0.0; 24]; 17]
+    let br_avg: [f32; 24] = [0.0; 24]
+    let cv_avg: [f32; 24] = [0.0; 24]
+    let nb = breaths.breath.len()
+    let nc = breaths.cv.len()
+    if nb > 0 {
+        let inv = 1.0 / nb.to_f32()
+        for i in 0..nb { for b in 0..VOC_NOISE_N { br_avg[b] += breaths.breath[i][b] * inv } }
+    } else { for b in 0..VOC_NOISE_N { br_avg[b] = 1.0 / 24.0 } }
+    if nc > 0 {
+        let inv = 1.0 / nc.to_f32()
+        for i in 0..nc { for b in 0..VOC_NOISE_N { cv_avg[b] += breaths.cv[i][b] * inv } }
+    } else { for b in 0..VOC_NOISE_N { cv_avg[b] = br_avg[b] } }
+    let fc: [f32; 24] = [0.0; 24]
+    for b in 0..VOC_NOISE_N { fc[b] = voc_noise_hz(b).to_f32() }
+    let nyq_lim = 0.42 * sr
+    for ci in 1..VSQ_CONS_N {
+        let sum2: f32 = 0.0
+        for b in 0..VOC_NOISE_N {
+            let f = fc[b]
+            if f >= nyq_lim { out[ci][b] = 0.0; continue }
+            // Gentle choral-distance air rolloff above 8.8 kHz prevents harsh hiss.
+            let air = if f > 8800.0 { fast_exp(-(f - 8800.0) * (1.0 / 3200.0)) } else { 1.0 }
+            let br_a = std.f32.sqrt(std.num.max(0.0, br_avg[b]))
+            let cv_a = std.f32.sqrt(std.num.max(0.0, cv_avg[b]))
+            let w: f32 = match ci {
+                1 => br_a * (0.55 + 0.65 * vsq_gauss(f, 1100.0, 750.0) + 0.45 * vsq_gauss(f, 2600.0, 1100.0))
+                2 => (0.85 * vsq_gauss(f, 5800.0, 1450.0) + 0.50 * vsq_gauss(f, 7800.0, 1700.0) + 0.14 * vsq_gauss(f, 3800.0, 800.0)) * (0.72 + 0.65 * br_a)
+                3 => (0.95 * vsq_gauss(f, 2750.0, 780.0) + 0.62 * vsq_gauss(f, 4100.0, 1100.0) + 0.22 * vsq_gauss(f, 5800.0, 1300.0)) * (0.72 + 0.65 * br_a)
+                4 => (0.45 * vsq_gauss(f, 2200.0, 1300.0) + 0.68 * vsq_gauss(f, 4800.0, 2100.0) + 0.35 * vsq_gauss(f, 7200.0, 2000.0)) * (0.70 + 0.65 * br_a)
+                5 => (0.38 * vsq_gauss(f, 1900.0, 620.0) + 0.92 * vsq_gauss(f, 3850.0, 1050.0) + 0.52 * vsq_gauss(f, 6100.0, 1500.0)) * (0.68 + 0.70 * cv_a)
+                6 => (0.96 * vsq_gauss(f, 1650.0, 480.0) + 0.62 * vsq_gauss(f, 2900.0, 820.0) + 0.28 * vsq_gauss(f, 4600.0, 1200.0)) * (0.68 + 0.70 * cv_a)
+                7 => (0.90 * vsq_gauss(f, 680.0, 360.0) + 0.55 * vsq_gauss(f, 1450.0, 680.0) + 0.22 * vsq_gauss(f, 2900.0, 1100.0)) * (0.68 + 0.70 * cv_a)
+                8 => (0.65 * vsq_gauss(f, 480.0, 240.0) + 0.75 * vsq_gauss(f, 2800.0, 900.0) + 0.38 * vsq_gauss(f, 4600.0, 1200.0)) * (0.65 + 0.75 * cv_a)
+                9 => (0.65 * vsq_gauss(f, 420.0, 220.0) + 0.88 * vsq_gauss(f, 1550.0, 480.0) + 0.40 * vsq_gauss(f, 2700.0, 780.0)) * (0.65 + 0.75 * cv_a)
+                10 => (0.92 * vsq_gauss(f, 520.0, 280.0) + 0.48 * vsq_gauss(f, 1250.0, 520.0)) * (0.65 + 0.75 * cv_a)
+                11 | 12 | 13 => cv_a * (0.90 * vsq_gauss(f, 320.0, 180.0) + 0.42 * vsq_gauss(f, 1150.0, 420.0) + 0.18 * vsq_gauss(f, 2200.0, 600.0))
+                14 => cv_a * (0.75 * vsq_gauss(f, 460.0, 220.0) + 0.65 * vsq_gauss(f, 1450.0, 480.0) + 0.30 * vsq_gauss(f, 2650.0, 650.0))
+                15 => cv_a * (0.70 * vsq_gauss(f, 540.0, 260.0) + 0.85 * vsq_gauss(f, 1380.0, 420.0) + 0.45 * vsq_gauss(f, 2150.0, 520.0))
+                _ => (0.55 * vsq_gauss(f, 950.0, 520.0) + 0.62 * vsq_gauss(f, 2800.0, 1200.0) + 0.30 * vsq_gauss(f, 5200.0, 1600.0)) * (0.68 + 0.70 * cv_a)
+            }
+            let hp = if f < 160.0 { f * (1.0 / 160.0) } else { 1.0 }
+            let a = std.num.max(0.0, w * air * hp)
+            out[ci][b] = a; sum2 += a * a
+        }
+        if sum2 > 1.0e-12 {
+            let inv_rms = 1.0 / std.f32.sqrt(sum2)
+            for b in 0..VOC_NOISE_N { out[ci][b] *= inv_rms }
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_fill_preset(p: SyllablePreset, mut dst: [ChoirSyllable; 16]) -> u64 {
+    match p {
+        .Off => 0
+        .AhOhOoMm => {
+            dst[0] = ChoirSyllable { onset: .H, vowel: 0.0, weight: 0.65 }
+            dst[1] = ChoirSyllable { vowel: 0.60, weight: 0.75 }
+            dst[2] = ChoirSyllable { vowel: 0.80, weight: 0.70 }
+            dst[3] = ChoirSyllable { onset: .M, vowel: 1.0, weight: 0.80 }
+            4
+        }
+        .Kyrie => {
+            dst[0] = ChoirSyllable { onset: .K, vowel: 0.40, weight: 1.00 }
+            dst[1] = ChoirSyllable { onset: .R, vowel: 0.34, weight: 0.90 }
+            dst[2] = ChoirSyllable { vowel: 0.18, weight: 0.85 }
+            3
+        }
+        .Tenebrae => {
+            dst[0] = ChoirSyllable { onset: .T, vowel: 0.20, weight: 1.00 }
+            dst[1] = ChoirSyllable { onset: .N, vowel: 0.26, weight: 0.90 }
+            dst[2] = ChoirSyllable { onset: .B, onset2: .R, vowel: 0.06, vowel_end: 0.20, weight: 1.00 }
+            3
+        }
+        .LuxAeterna => {
+            dst[0] = ChoirSyllable { onset: .L, coda: .K, coda2: .S, vowel: 0.80, weight: 1.05 }
+            dst[1] = ChoirSyllable { vowel: 0.20, weight: 0.85 }
+            dst[2] = ChoirSyllable { onset: .T, coda: .R, vowel: 0.20, weight: 1.05 }
+            dst[3] = ChoirSyllable { onset: .N, vowel: 0.0, weight: 0.95 }
+            4
+        }
+        .Amen => {
+            dst[0] = ChoirSyllable { onset: .H, vowel: 0.0, weight: 0.65 }
+            dst[1] = ChoirSyllable { onset: .M, coda: .N, vowel: 0.20, weight: 1.00 }
+            2
+        }
+        .Noctis => {
+            dst[0] = ChoirSyllable { onset: .N, coda: .K, vowel: 0.60, weight: 1.00 }
+            dst[1] = ChoirSyllable { onset: .T, coda: .S, vowel: 0.40, weight: 1.05 }
+            2
+        }
+        .CinisUmbra => {
+            dst[0] = ChoirSyllable { onset: .T, onset2: .Sh, vowel: 0.40, weight: 1.00 }
+            dst[1] = ChoirSyllable { onset: .N, coda: .S, vowel: 0.38, weight: 0.92 }
+            dst[2] = ChoirSyllable { coda: .M, vowel: 0.80, weight: 0.95 }
+            dst[3] = ChoirSyllable { onset: .B, onset2: .R, vowel: 0.0, weight: 1.05 }
+            4
+        }
+    }
+}
+
+@derive(Copy)
+priv struct VsqConsEvent {
+    active: bool = false
+    is_coda: bool = false
+    c1: ChoirConsonant = .Open
+    c2: ChoirConsonant = .Open
+    age_s: f32 = 0.0
+    d1_s: f32 = 0.0
+    d2_s: f32 = 0.0
+    scale: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_eval_single_cons(c: ChoirConsonant, is_coda: bool, t: f32, dur: f32) -> (f32, f32, f32) {
+    if c is .Open || dur <= 1.0e-4 || t < 0.0 || t >= dur { return (0.0, 0.0, 1.0) }
+    let m = vsq_cons_meta(c, is_coda)
+    let n_env: f32 = if m.burst_s > 1.0e-4 {
+        let tb = if is_coda { t } else { t - 0.010 }
+        if tb > 0.0 && tb < m.burst_s { let s = std.f32.sin(PI_F32 * (tb / m.burst_s)); s * s * m.noise_amp } else { 0.0 }
+    } else {
+        let s = std.f32.sin(PI_F32 * (t / dur))
+        s * s * m.noise_amp
+    }
+    let a_env: f32 = if m.burst_s > 1.0e-4 && m.asp_amp > 1.0e-4 && t >= m.burst_s * 0.45 {
+        let t0 = m.burst_s * 0.45
+        let u = clamp_f32((t - t0) / std.num.max(0.004, dur - t0), 0.0, 1.0)
+        vch_smoothstep(u * 4.0) * (1.0 - u) * (1.0 - u) * m.asp_amp
+    } else { 0.0 }
+    let duck: f32 = if !is_coda && m.duck_s > 1.0e-4 && t < m.duck_s {
+        let u = t / m.duck_s
+        if m.is_tap {
+            let w1 = std.f32.sin(PI_F32 * clamp_f32(u * 1.45, 0.0, 1.0))
+            let w2 = if u > 0.52 { 0.42 * std.f32.sin(PI_F32 * clamp_f32((u - 0.52) / 0.48, 0.0, 1.0)) } else { 0.0 }
+            1.0 - (1.0 - m.duck_floor) * clamp_f32(w1 * w1 + w2 * w2, 0.0, 1.0)
+        } else {
+            let w = std.f32.sin(PI_F32 * u)
+            1.0 - (1.0 - m.duck_floor) * w * w
+        }
+    } else { 1.0 }
+    (n_env, a_env, duck)
+}
+
+/// Zero-allocation real-time MIDI syllable-sequencing choir (`impl Module`, `impl Playable`).
+pub struct SyllableChoir {
+    priv choir: StudioChoir
+    priv base_attack: ChoirAttack = .BreathH
+    priv spec: SyllableSeqSpec
+    priv sr: f32 = 48000.0
+    priv inv_sr: f32 = 0.000020833333
+    priv seed: u64 = 1
+    priv seq: [ChoirSyllable; 16] = [ChoirSyllable {}; 16]
+    priv seq_len: u64 = 0
+    priv has_custom: bool = false
+    priv step_idx: u64 = 0
+    priv has_stepped: bool = false
+    priv cur_syl: ChoirSyllable = ChoirSyllable {}
+    priv group_frame: u64 = 0
+    priv group_open: bool = false
+    priv last_off_frame: u64 = 0
+    priv has_off: bool = false
+    priv sustain: bool = false
+    priv held: [NoteRef; 16] = [NoteRef { key: 0u8 }; 16]
+    priv held_on: [bool; 16] = [false; 16]
+    priv held_sus: [bool; 16] = [false; 16]
+    priv held_cnt: u64 = 0
+    priv last_vel: f32 = 0.7
+    priv profiles: [[f32; 24]; 17] = [[0.0; 24]; 17]
+    priv nb_l: VchNoiseBank = VchNoiseBank {}
+    priv nb_r: VchNoiseBank = VchNoiseBank {}
+    priv ev_on: VsqConsEvent = VsqConsEvent {}
+    priv ev_off: VsqConsEvent = VsqConsEvent {}
+    priv duck_cur: f32 = 1.0
+    priv duck_tgt: f32 = 1.0
+    priv pending_vowel: f32 = -1.0
+    priv pending_vowel_s: f32 = 0.0
+    priv pending_morph_ms: f32 = 38.0
+    priv diph_vowel: f32 = -1.0
+    priv diph_s: f32 = 0.0
+    priv manual_vowel_norm: Norm = Norm.zero()
+    priv has_manual_vowel: bool = false
+    priv id_vowel: ParamId
+    priv id_seq: ParamId
+    priv id_mode: ParamId
+    priv id_cons: ParamId
+}
+
+/// Creates a new [[SyllableChoir]] wrapping a [[StudioChoir]] configured by `choir_spec`.
+pub fn SyllableChoir.new(choir_spec: StudioChoirSpec, seq_spec: SyllableSeqSpec = SyllableSeqSpec {}) -> SyllableChoir {
+    let choir = StudioChoir.new(choir_spec)
+    choir.set_unison_scale(seq_spec.unison_scale)
+    choir.set_legato_glide(seq_spec.step_mode is .LegatoSlur, seq_spec.glide_ms)
+    let seq: [ChoirSyllable; 16] = [ChoirSyllable {}; 16]
+    let seq_len = vsq_fill_preset(seq_spec.preset, mut seq)
+    SyllableChoir {
+        choir: move choir, base_attack: choir_spec.attack_kind, spec: seq_spec, seq, seq_len,
+        manual_vowel_norm: Norm.of(clamp_f32(choir_spec.vowel, 0.0, 1.0)),
+        id_vowel: ParamId.of("choir.vowel"), id_seq: ParamId.of("choir.syllable_seq"),
+        id_mode: ParamId.of("choir.step_mode"), id_cons: ParamId.of("choir.consonants"),
+    }
+}
+
+/// Sets the global tuning multiplier (`1.0` = A440).
+pub fn SyllableChoir.set_pitch(mut s: SyllableChoir, ratio: f64) { s.choir.set_pitch(ratio) }
+
+/// Pre-decodes register and breath banks before `prepare()` so sibling engines can reuse them.
+pub fn SyllableChoir.preload_banks(mut s: SyllableChoir) { vch_choir_preload_banks(mut s.choir) }
+
+/// Copies already-decoded register and breath banks from `src` to avoid redundant `prepare()` decoding.
+pub fn SyllableChoir.seed_banks_from(mut s: SyllableChoir, src: SyllableChoir) { vch_choir_seed_banks(mut s.choir, src.choir) }
+
+/// Installs a custom syllable sequence (up to 16 syllables; empty reverts to `spec.preset`).
+/// Call before `run()` (zero-allocation).
+@budget(max_heap_allocs: 0)
+pub fn SyllableChoir.set_sequence(mut s: SyllableChoir, seq: [ChoirSyllable]) {
+    let n = std.num.min(seq.len(), VSQ_MAX_SEQ)
+    if n == 0 {
+        s.has_custom = false
+        s.seq_len = vsq_fill_preset(s.spec.preset, mut s.seq)
+    } else {
+        for i in 0..n {
+            let sy = seq[i]
+            sy.vowel = clamp_f32(if std.f32.is_finite(sy.vowel) { sy.vowel } else { 0.0 }, 0.0, 1.0)
+            sy.vowel_end = if std.f32.is_finite(sy.vowel_end) && sy.vowel_end >= 0.0 { clamp_f32(sy.vowel_end, 0.0, 1.0) } else { -1.0 }
+            sy.weight = clamp_f32(if std.f32.is_finite(sy.weight) { sy.weight } else { 1.0 }, 0.0, 1.5)
+            s.seq[i] = sy
+        }
+        s.seq_len = n; s.has_custom = true
+    }
+    s.step_idx = 0; s.has_stepped = false; s.group_open = false
+    if s.seq_len == 0 { vch_choir_set_attack_kind(mut s.choir, s.base_attack) }
+}
+
+/// Selects one of the 8 built-in [[SyllablePreset]] sequences (clears any custom sequence).
+@budget(max_heap_allocs: 0)
+pub fn SyllableChoir.set_preset(mut s: SyllableChoir, preset: SyllablePreset) {
+    if !s.has_custom && s.spec.preset == preset { return }
+    let was_on = s.seq_len > 0
+    s.spec.preset = preset; s.has_custom = false
+    s.seq_len = vsq_fill_preset(preset, mut s.seq)
+    s.step_idx = 0; s.has_stepped = false; s.group_open = false
+    s.pending_vowel = -1.0; s.diph_vowel = -1.0
+    if s.seq_len == 0 {
+        vch_choir_set_attack_kind(mut s.choir, s.base_attack)
+        s.ev_on.active = false; s.ev_off.active = false
+        if was_on && s.has_manual_vowel {
+            s.choir.send(.SetParam { id: s.id_vowel, to: s.manual_vowel_norm }, 0)
+        }
+    }
+}
+
+/// Updates the [[SyllableStepMode]] and syncs [[StudioChoir]] legato glide.
+@budget(max_heap_allocs: 0)
+pub fn SyllableChoir.set_step_mode(mut s: SyllableChoir, mode: SyllableStepMode) {
+    s.spec.step_mode = mode
+    s.choir.set_legato_glide(mode is .LegatoSlur, s.spec.glide_ms)
+}
+
+/// Sets the parametric consonant prominence (`0.0..1.0`).
+@budget(max_heap_allocs: 0)
+pub fn SyllableChoir.set_consonants(mut s: SyllableChoir, amount: f32) {
+    s.spec.consonants = clamp_f32(if std.f32.is_finite(amount) { amount } else { 0.65 }, 0.0, 1.0)
+}
+
+/// Enables or disables opt-in standalone-section unison scaling (up to 12 chairs on `n_notes == 1`).
+@budget(max_heap_allocs: 0)
+pub fn SyllableChoir.set_unison_scale(mut s: SyllableChoir, enabled: bool) {
+    s.spec.unison_scale = enabled; s.choir.set_unison_scale(enabled)
+}
+
+/// Returns the index of the most recently triggered syllable (`0` before the first step).
+@budget(max_heap_allocs: 0)
+pub fn SyllableChoir.current_step(s: SyllableChoir) -> u64 { s.step_idx }
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_held_add(mut s: SyllableChoir, note: NoteRef) {
+    for i in 0..VSQ_MAX_HELD {
+        if (s.held_on[i] || s.held_sus[i]) && s.held[i] == note {
+            s.held_on[i] = true; s.held_sus[i] = false; return
+        }
+    }
+    for i in 0..VSQ_MAX_HELD {
+        if !s.held_on[i] && !s.held_sus[i] {
+            s.held[i] = note; s.held_on[i] = true; s.held_sus[i] = false; s.held_cnt += 1; return
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_held_remove(mut s: SyllableChoir, note: NoteRef) -> bool {
+    let before = s.held_cnt
+    for i in 0..VSQ_MAX_HELD {
+        if s.held_on[i] && s.held[i] == note {
+            s.held_on[i] = false
+            if s.sustain { s.held_sus[i] = true } else if s.held_cnt > 0 { s.held_cnt -= 1 }
+            break
+        }
+    }
+    before > 0 && s.held_cnt == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_trigger_cons(mut dst: VsqConsEvent, c1: ChoirConsonant, c2: ChoirConsonant, is_coda: bool, scale: f32) {
+    if (c1 is .Open && c2 is .Open) || scale <= 1.0e-4 { return }
+    let a = if c1 is .Open { c2 } else { c1 }
+    let b: ChoirConsonant = if c1 is .Open { .Open } else { c2 }
+    let m1 = vsq_cons_meta(a, is_coda); let m2 = vsq_cons_meta(b, is_coda)
+    let d1 = if b is .Open { m1.dur_s } else { m1.dur_s * 0.72 }
+    let d2 = if b is .Open { 0.0 } else { m2.dur_s * 0.85 }
+    dst = VsqConsEvent { active: true, is_coda, c1: a, c2: b, age_s: 0.0, d1_s: d1, d2_s: d2, scale }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_trigger_coda(mut s: SyllableChoir, frame: u64) {
+    if s.seq_len == 0 || !s.has_stepped { return }
+    let sy = s.cur_syl
+    if sy.coda is .Open && sy.coda2 is .Open { return }
+    let sc = clamp_f32(s.spec.consonants, 0.0, 1.0) * sy.weight * (0.42 + 0.58 * s.last_vel)
+    vsq_trigger_cons(mut s.ev_off, sy.coda, sy.coda2, true, sc)
+    if sy.coda is .M || sy.coda is .N || sy.coda is .Ng {
+        s.choir.send(.Touch { note: .None, axis: .Place, to: Norm.of(0.98), over_ms: 42.0 }, frame)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_on_note_on(mut s: SyllableChoir, note: NoteRef, vel: f32, frame: u64) {
+    let was_held = s.held_cnt > 0
+    let gap_frames = if s.has_off && frame >= s.last_off_frame { frame - s.last_off_frame } else { 0xFFFF_FFFFu64 }
+    let is_legato = was_held || (s.has_off && gap_frames <= std.f32.round(VSQ_LEGATO_GAP_S * s.sr).to_u64())
+    let coal_ms = clamp_f32(if std.f32.is_finite(s.spec.coalesce_ms) { s.spec.coalesce_ms } else { 35.0 }, 5.0, 120.0)
+    let same_group = s.group_open && frame >= s.group_frame && (frame - s.group_frame) <= std.f32.round(coal_ms * 0.001 * s.sr).to_u64()
+    let advance = match s.spec.step_mode { .PerNote => true, .PerChord | .LegatoSlur => !same_group }
+    vsq_held_add(mut s, note)
+    let vc = clamp_f32(vel, 0.05, 1.0)
+    if !same_group || vc > s.last_vel { s.last_vel = vc }
+    if s.seq_len == 0 || !advance { return }
+    let slur = (s.spec.step_mode is .LegatoSlur) && is_legato && s.has_stepped
+    if !slur && s.has_stepped && was_held { vsq_trigger_coda(mut s, frame) }
+    if s.has_stepped {
+        let next = s.step_idx + 1
+        s.step_idx = if next >= s.seq_len { 0 } else { next }
+    } else {
+        s.step_idx = 0; s.has_stepped = true
+    }
+    s.group_frame = frame; s.group_open = true
+    let sy = s.seq[s.step_idx]; s.cur_syl = sy
+    let morph_ms = clamp_f32(if std.f32.is_finite(s.spec.vowel_morph_ms) { s.spec.vowel_morph_ms } else { 38.0 }, 8.0, 160.0)
+    s.diph_vowel = sy.vowel_end; s.diph_s = if sy.vowel_end >= 0.0 { 0.14 } else { 0.0 }
+    if slur {
+        s.ev_off.active = false; s.pending_vowel = -1.0
+        vch_choir_set_attack_kind(mut s.choir, .Pure)
+        let gm = clamp_f32(s.spec.glide_ms, 12.0, 180.0)
+        s.choir.send(.Touch { note: .None, axis: .Place, to: Norm.of(sy.vowel), over_ms: std.num.max(morph_ms, gm) }, frame)
+        return
+    }
+    let amt = clamp_f32(s.spec.consonants, 0.0, 1.0)
+    let m1 = vsq_cons_meta(sy.onset, false)
+    vch_choir_set_attack_kind(mut s.choir, if amt > 0.05 { vsq_attack_for(sy.onset) } else { .Pure })
+    if amt > 0.08 && m1.locus_vowel >= 0.0 && m1.locus_s > 0.004 {
+        let lv = sy.vowel + (m1.locus_vowel - sy.vowel) * clamp_f32(amt * 1.15, 0.0, 1.0)
+        s.choir.send(.Touch { note: .None, axis: .Place, to: Norm.of(lv), over_ms: 0.0 }, frame)
+        s.pending_vowel = sy.vowel; s.pending_vowel_s = m1.locus_s; s.pending_morph_ms = morph_ms
+    } else {
+        s.pending_vowel = -1.0
+        s.choir.send(.Touch { note: .None, axis: .Place, to: Norm.of(sy.vowel), over_ms: if was_held { morph_ms } else { 0.0 } }, frame)
+    }
+    let n_sc = 1.0 / std.f32.sqrt(std.f32.sqrt(std.num.max(1u64, s.held_cnt).to_f32()))
+    vsq_trigger_cons(mut s.ev_on, sy.onset, sy.onset2, false, amt * sy.weight * (0.42 + 0.58 * vc) * n_sc)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_accum_event(s: SyllableChoir, ev: VsqConsEvent, mut pow: [f32; 24], mut duck: f32) {
+    let t = ev.age_s
+    let (n1, a1, dk1) = vsq_eval_single_cons(ev.c1, ev.is_coda, t, ev.d1_s)
+    let (n2, a2, dk2): (f32, f32, f32) = if ev.d2_s > 1.0e-4 {
+        vsq_eval_single_cons(ev.c2, ev.is_coda, t - ev.d1_s * 0.78, ev.d2_s)
+    } else { (0.0, 0.0, 1.0) }
+    let sc = ev.scale
+    if n1 > 1.0e-6 {
+        let i1 = vsq_cons_idx(ev.c1); let g = n1 * sc; let g2 = g * g
+        for b in 0..VOC_NOISE_N { let p = s.profiles[i1][b]; pow[b] += p * p * g2 }
+    }
+    if n2 > 1.0e-6 {
+        let i2 = vsq_cons_idx(ev.c2); let g = n2 * sc; let g2 = g * g
+        for b in 0..VOC_NOISE_N { let p = s.profiles[i2][b]; pow[b] += p * p * g2 }
+    }
+    let asp = (a1 + a2) * sc
+    if asp > 1.0e-6 {
+        let a2p = asp * asp
+        for b in 0..VOC_NOISE_N { let p = s.profiles[1][b]; pow[b] += p * p * a2p }
+    }
+    let dk = 1.0 - (1.0 - std.num.min(dk1, dk2)) * clamp_f32(s.spec.consonants, 0.0, 1.0)
+    if dk < duck { duck = dk }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_quantum(mut s: SyllableChoir, frame: u64) {
+    let dt_s = QUANTUM.to_f32() * s.inv_sr
+    if s.pending_vowel >= 0.0 {
+        s.pending_vowel_s -= dt_s
+        if s.pending_vowel_s <= 0.0 {
+            let tv = s.pending_vowel; let mm = s.pending_morph_ms; s.pending_vowel = -1.0
+            s.choir.send(.Touch { note: .None, axis: .Place, to: Norm.of(tv), over_ms: mm }, frame)
+        }
+    }
+    if s.diph_vowel >= 0.0 && s.held_cnt > 0 {
+        s.diph_s -= dt_s
+        if s.diph_s <= 0.0 {
+            let dv = s.diph_vowel; s.diph_vowel = -1.0
+            s.choir.send(.Touch { note: .None, axis: .Place, to: Norm.of(dv), over_ms: 95.0 }, frame)
+        }
+    }
+    let pow: [f32; 24] = [0.0; 24]
+    let duck: f32 = 1.0
+    if s.ev_on.active { vsq_accum_event(s, s.ev_on, mut pow, mut duck) }
+    if s.ev_off.active { vsq_accum_event(s, s.ev_off, mut pow, mut duck) }
+    let gain = db_to_lin(s.choir.spec.gain_db)
+    let amps: [f32; 24] = [0.0; 24]
+    for b in 0..VOC_NOISE_N { amps[b] = if pow[b] > 1.0e-12 { std.f32.sqrt(pow[b]) * gain } else { 0.0 } }
+    vch_nb_aim(mut s.nb_l, amps); vch_nb_aim(mut s.nb_r, amps)
+    s.duck_tgt = clamp_f32(duck, 0.15, 1.0)
+}
+
+priv fn vsq_reset_state(mut s: SyllableChoir, seed: u64) {
+    s.seed = if seed == 0 { 1 } else { seed }
+    s.step_idx = 0; s.has_stepped = false; s.cur_syl = ChoirSyllable {}
+    s.group_frame = 0; s.group_open = false; s.last_off_frame = 0; s.has_off = false
+    s.sustain = false; s.held_cnt = 0; s.last_vel = 0.7
+    for i in 0..VSQ_MAX_HELD { s.held_on[i] = false; s.held_sus[i] = false }
+    s.ev_on = VsqConsEvent {}; s.ev_off = VsqConsEvent {}
+    s.duck_cur = 1.0; s.duck_tgt = 1.0
+    s.pending_vowel = -1.0; s.pending_vowel_s = 0.0; s.diph_vowel = -1.0; s.diph_s = 0.0
+    vch_nb_reset(mut s.nb_l, hash_event_seed(s.seed, 0x51A1u32, 0u32))
+    vch_nb_reset(mut s.nb_r, hash_event_seed(s.seed, 0x51A2u32, 1u32))
+    vch_choir_set_attack_kind(mut s.choir, s.base_attack)
+}
+
+priv fn vsq_prepare(mut s: SyllableChoir, spec: StreamSpec) {
+    s.sr = spec.rate.hz_f32(); s.inv_sr = 1.0 / s.sr
+    Playable.prepare(mut s.choir, spec)
+    s.profiles = vsq_build_profiles(s.choir.breaths, s.sr)
+    vch_nb_prepare(mut s.nb_l, spec.rate, spec.seed ^ 0x51A1_0001u64)
+    vch_nb_prepare(mut s.nb_r, spec.rate, spec.seed ^ 0x51A2_0003u64)
+    vsq_reset_state(mut s, spec.seed)
+}
+
+priv fn vsq_reset(mut s: SyllableChoir, seed: u64) {
+    Playable.reset(mut s.choir, seed)
+    s.choir.set_unison_scale(s.spec.unison_scale)
+    s.choir.set_legato_glide(s.spec.step_mode is .LegatoSlur, s.spec.glide_ms)
+    vsq_reset_state(mut s, seed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vsq_handle_param(mut s: SyllableChoir, id: ParamId, to: Norm) -> bool {
+    if id == s.id_seq {
+        s.set_preset(SyllablePreset.from_index(std.f32.round(clamp_f32(to.raw(), 0.0, 1.0) * 7.0).to_u32()))
+        return true
+    }
+    if id == s.id_mode {
+        s.set_step_mode(SyllableStepMode.from_index(std.f32.round(clamp_f32(to.raw(), 0.0, 1.0) * 2.0).to_u32()))
+        return true
+    }
+    if id == s.id_cons { s.set_consonants(to.raw()); return true }
+    if id == s.id_vowel {
+        s.manual_vowel_norm = to; s.has_manual_vowel = true
+        if s.seq_len > 0 { return true }
+    }
+    false
+}
+
+impl Module for SyllableChoir {
+    fn prepare(mut s: Self, spec: StreamSpec) { vsq_prepare(mut s, spec) }
+    fn reset(mut s: Self, seed: u64) { vsq_reset(mut s, seed) }
+    fn describe(s: Self, mut rows: Vec<ParamDesc>) {
+        s.choir.describe(mut rows)
+        for d in syllable_param_descs(s.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut s: Self, v: [f32]) {
+        s.choir.configure(v)
+        if v.len() > VCH_PARAMS { s.set_preset(SyllablePreset.from_index(std.f32.round(clamp_f32(v[VCH_PARAMS], 0.0, 7.0)).to_u32())) }
+        if v.len() > VCH_PARAMS + 1 { s.set_step_mode(SyllableStepMode.from_index(std.f32.round(clamp_f32(v[VCH_PARAMS + 1], 0.0, 2.0)).to_u32())) }
+        if v.len() > VCH_PARAMS + 2 { s.set_consonants(v[VCH_PARAMS + 2]) }
+    }
+}
+
+impl Playable for SyllableChoir {
+    fn prepare(mut s: Self, spec: StreamSpec) { vsq_prepare(mut s, spec) }
+    fn reset(mut s: Self, seed: u64) { vsq_reset(mut s, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut s: Self, g: Gesture, frame: u64) {
+        match g {
+            .NoteOn { note, vel } => {
+                let vr = vel.raw()
+                if vr <= 0.0 {
+                    if vsq_held_remove(mut s, note) { s.last_off_frame = frame; s.has_off = true; vsq_trigger_coda(mut s, frame) }
+                } else { vsq_on_note_on(mut s, note, vr, frame) }
+                s.choir.send(g, frame)
+            }
+            .NoteOff { note, .. } => {
+                if vsq_held_remove(mut s, note) { s.last_off_frame = frame; s.has_off = true; vsq_trigger_coda(mut s, frame) }
+                s.choir.send(g, frame)
+            }
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    if s.sustain && !down {
+                        let before = s.held_cnt
+                        for i in 0..VSQ_MAX_HELD {
+                            if s.held_sus[i] { s.held_sus[i] = false; if !s.held_on[i] && s.held_cnt > 0 { s.held_cnt -= 1 } }
+                        }
+                        if before > 0 && s.held_cnt == 0 { s.last_off_frame = frame; s.has_off = true; vsq_trigger_coda(mut s, frame) }
+                    }
+                    s.sustain = down
+                }
+                s.choir.send(g, frame)
+            }
+            .SetParam { id, to } => { if !vsq_handle_param(mut s, id, to) { s.choir.send(g, frame) } }
+            .RampParam { id, to, .. } => { if !vsq_handle_param(mut s, id, to) { s.choir.send(g, frame) } }
+            .AllNotesOff => {
+                s.sustain = false; s.held_cnt = 0; s.group_open = false
+                for i in 0..VSQ_MAX_HELD { s.held_on[i] = false; s.held_sus[i] = false }
+                s.last_off_frame = frame; s.has_off = true; s.pending_vowel = -1.0; s.diph_vowel = -1.0
+                s.choir.send(g, frame)
+            }
+            _ => s.choir.send(g, frame)
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut s: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        if ctx.lo == 0 { vsq_quantum(mut s, ctx.frame) }
+        s.choir.run(ctx, mut out)
+        if s.nb_l.active || s.nb_r.active || s.duck_cur < 0.9999 || s.duck_tgt < 0.9999 {
+            let d0 = s.duck_cur; let ds = s.duck_tgt - d0
+            for i in ctx.lo..hi {
+                let t_idx = (i + 1).to_f32()
+                let dk = d0 + ds * (t_idx * VSQ_INV_Q)
+                let nl = vch_nb_step(mut s.nb_l, t_idx, 1.0)
+                let nr = vch_nb_step(mut s.nb_r, t_idx, 1.0)
+                out.l[i] = vch_soft_limit(out.l[i] * dk + 0.78 * nl + 0.22 * nr)
+                out.r[i] = vch_soft_limit(out.r[i] * dk + 0.78 * nr + 0.22 * nl)
+            }
+        }
+        let inv_sr = s.inv_sr
+        if s.ev_on.active {
+            let tot = s.ev_on.d1_s + s.ev_on.d2_s
+            for _ in ctx.lo..hi { s.ev_on.age_s += inv_sr }
+            if s.ev_on.age_s >= tot { s.ev_on.active = false }
+        }
+        if s.ev_off.active {
+            let tot = s.ev_off.d1_s + s.ev_off.d2_s
+            for _ in ctx.lo..hi { s.ev_off.age_s += inv_sr }
+            if s.ev_off.age_s >= tot { s.ev_off.active = false }
+        }
+        if hi == QUANTUM {
+            vch_nb_commit(mut s.nb_l); vch_nb_commit(mut s.nb_r)
+            s.duck_cur = s.duck_tgt
+        }
+    }
+
+    fn latency(s: Self) -> u32 { s.choir.latency() }
+    fn tail_s(s: Self) -> f32 { s.choir.tail_s() + (if s.seq_len > 0 { 0.12 } else { 0.0 }) }
+}
