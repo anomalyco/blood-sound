@@ -1,0 +1,478 @@
+/// Residual-safe multi-scale wet mouth-click suppressor (`WetClickSpec`,
+/// `WetClickReport`, `wet_mouth_declick`, `wet_mouth_declick_report`).
+/// (`namespace sounds`, `caps: []`, `priv` prefix `vnd_` / `VND_`).
+namespace sounds
+
+priv const VND_POW_FLOOR: f64 = 1.0e-20
+priv const VND_DENORM: f64 = 1.0e-18
+priv const VND_MIN_DB: f32 = -120.0
+priv const VND_WET_EDGES: [f32; 6] = [1800.0, 3200.0, 5200.0, 8000.0, 11500.0, 16000.0]
+
+/// Settings for `wet_mouth_declick`. Off (bit-identical) at `sensitivity <= 0.0`.
+/// Size: 32 bytes (`<= 64`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct WetClickSpec {
+    /// Overall detection sensitivity in `0..=10`. `<= 0.0` disables processing.
+    pub sensitivity: f32 = 0.0
+    /// Maximum single-click duration in milliseconds (longer bursts are spared as plosives).
+    pub max_click_ms: f32 = 4.5
+    /// Maximum subband attenuation in dB applied to an impulsive wet click.
+    pub max_cut_db: f32 = 28.0
+    /// Minimum local kurtosis (over `+-6 ms`) required to flag a click inside speech/fricatives.
+    pub min_kurtosis: f32 = 6.2
+    /// Extra threshold margin (dB) inside stationary unvoiced fricatives to prevent chewing.
+    pub fric_guard_db: f32 = 3.2
+    /// Strength of the pause-only `500..1800 Hz` low-mid lip-pop band (`0..=2`).
+    pub pause_strength: f32 = 1.25
+    /// When true, runs a fricative-tail-guarded harmonic-residual pre-pass for voiced vowels.
+    pub harmonic_pre: bool = true
+    /// Sensitivity passed to the optional harmonic-residual pre-pass.
+    pub harmonic_sens: f32 = 5.4
+}
+
+/// Curated wet mouth-click settings used by `CleanPreset.CrispNarration`.
+pub fn WetClickSpec.crisp_narration() -> WetClickSpec {
+    WetClickSpec {
+        sensitivity: 6.8,
+        max_click_ms: 4.8,
+        max_cut_db: 40.0,
+        min_kurtosis: 5.4,
+        fric_guard_db: 3.2,
+        pause_strength: 1.65,
+        harmonic_pre: true,
+        harmonic_sens: 5.8,
+    }
+}
+
+/// Summary diagnostics returned by `wet_mouth_declick_report` (16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct WetClickReport {
+    pub clicks_removed: u32 = 0u32
+    pub harmonic_fixes: u32 = 0u32
+    pub pause_fixes: u32 = 0u32
+    pub max_cut_db: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct VndWetScale {
+    win_steps: u64
+    gap_steps: u64
+    flank_steps: u64
+    th_off_db: f32
+}
+
+@derive(Copy)
+priv struct VndWetBandConfig {
+    fs: f32
+    step: u64
+    hop1: u64
+    ref_v: f32
+    is_low_pause: bool
+    band_hz: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vnd_pow_db(p: f64) -> f32 {
+    if p > VND_POW_FLOOR { (10.0 * std.f64.log10(p)).to_f32() } else { VND_MIN_DB }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vnd_finite(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+/// Insertion-sort median of `buf[0..cnt]` (zero-alloc, `cnt <= 64`).
+@budget(max_heap_allocs: 0)
+priv fn vnd_median_small(mut buf: Vec<f32>, cnt: u64) -> f32 {
+    if cnt == 0 { return VND_MIN_DB }
+    for i in 1..cnt {
+        let key = buf[i]
+        let j = i
+        while j > 0 && buf[j - 1] > key {
+            buf[j] = buf[j - 1]
+            j -= 1
+        }
+        buf[j] = key
+    }
+    let mid = cnt / 2
+    if (cnt & 1u64) == 1u64 { buf[mid] } else { 0.5 * (buf[mid - 1] + buf[mid]) }
+}
+
+/// Computes `1 ms` fricative-stationarity, quiet-trailing-fricative, and pause masks.
+priv fn vnd_wet_masks(
+    x: [f32], sr: SampleRate, nyq_hz: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<bool>, f32, u64) {
+    let fs = sr.hz()
+    let hop1 = std.num.max(1u64, std.f64.round(0.001 * fs).to_u64())
+    let cap = clamp_f32(nyq_hz * 0.90, 1200.0, (0.45 * fs).to_f32())
+    let body_hi = std.num.min(2600.0, cap * 0.7)
+    let hf_lo = std.num.min(3400.0, cap * 0.65)
+    let hf_hi = std.num.min(14000.0, cap)
+    let body_s = filtfilt_bp(x, sr, 120.0, body_hi, 2u32)
+    let hf_s = if hf_hi > hf_lo * 1.15 {
+        filtfilt_bp(x, sr, hf_lo, hf_hi, 2u32)
+    } else {
+        filtfilt_hp(x, sr, hf_lo, 2u32)
+    }
+    let body_db = block_rms_db(body_s.view_of(), hop1, 0.0)
+    let hf_db = block_rms_db(hf_s.view_of(), hop1, 0.0)
+    let nf = body_db.len()
+    let body_med = median_filter_1d(body_db.view_of(), 15)
+    let hf_med = median_filter_1d(hf_db.view_of(), 15)
+
+    let max_b: f32 = VND_MIN_DB
+    for f in 0..nf {
+        if body_med[f] > hf_med[f] + 2.0 && body_med[f] > max_b { max_b = body_med[f] }
+    }
+    if max_b <= -105.0 {
+        for f in 0..nf { if body_med[f] > max_b { max_b = body_med[f] } }
+    }
+    let act: Vec<f32> = []
+    for f in 0..nf {
+        if body_med[f] > max_b - 24.0 && body_med[f] > hf_med[f] + 3.0 {
+            act.push(body_med[f])
+        }
+    }
+    let ref_v = if act.len() >= 4 { percentile_f32(act.view_of(), 78.0) } else { max_b }
+
+    let fric_raw: Vec<f32> = Vec.filled(nf, 0.0)
+    let pause: Vec<bool> = Vec.filled(nf, false)
+    for f in 0..nf {
+        let dom = smooth_gate(hf_med[f] - body_med[f], -6.0, 2.0)
+        let lvl = smooth_gate(hf_med[f], ref_v - 60.0, ref_v - 48.0)
+        fric_raw[f] = dom * lvl
+    }
+    // Keep only sustained fricatives (>= 16 ms) so isolated clicks are never labeled fricative.
+    let tmp: Vec<f32> = Vec.filled(nf, 0.0)
+    let fric: Vec<f32> = Vec.filled(nf, 0.0)
+    arxv_morph_open(fric_raw.view_of(), 16, mut tmp, mut fric)
+
+    // Quiet trailing-fricative guard: arms only on a genuine sibilant (hf_med > ref_v - 30 dB)
+    // and protects its decaying quiet tail (up to 180 ms) without shielding pause room hiss.
+    let tail_guard: Vec<f32> = Vec.filled(nf, 0.0)
+    let since_sib: u64 = 1000
+    for f in 0..nf {
+        let quiet_body = body_med[f] < ref_v - 22.0
+        let strong_fric = fric[f] > 0.45 && hf_med[f] > ref_v - 30.0
+        if strong_fric {
+            since_sib = 0
+        } else if since_sib < 1000 {
+            since_sib += 1
+        }
+        let in_tail = since_sib > 0 && since_sib <= 180 && quiet_body
+            && hf_med[f] > ref_v - 60.0 && hf_med[f] > body_med[f] - 4.0
+        if in_tail {
+            let q = 1.0 - smooth_gate(hf_med[f], ref_v - 44.0, ref_v - 36.0)
+            let age_w = 1.0 - smooth_gate(since_sib.to_f32(), 120.0, 180.0)
+            tail_guard[f] = q * age_w
+        }
+        if !strong_fric && tail_guard[f] < 0.15
+            && body_med[f] < ref_v - 30.0 && hf_med[f] < ref_v - 36.0 {
+            pause[f] = true
+        }
+    }
+    let tg_sm = gaussian_1d(tail_guard.view_of(), 3.0)
+    (fric, tg_sm, pause, ref_v, hop1)
+}
+
+/// Builds prefix sums of `x^2` and `x^4` for O(1) short-window RMS and kurtosis queries.
+@budget(max_heap_allocs: 0)
+priv fn vnd_prefix_moments(bp: [f32], mut p2: Vec<f64>, mut p4: Vec<f64>) {
+    p2[0] = 0.0; p4[0] = 0.0
+    for i in 0..bp.len() {
+        let v = bp[i].to_f64()
+        let v2 = v * v
+        p2[i + 1] = p2[i] + v2
+        p4[i + 1] = p4[i] + v2 * v2
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vnd_kurtosis(p2: [f64], p4: [f64], a: u64, b: u64) -> f32 {
+    if b <= a + 4 { return 3.0 }
+    let inv = 1.0 / (b - a).to_f64()
+    let m2 = (p2[b] - p2[a]) * inv + VND_DENORM
+    let m4 = (p4[b] - p4[a]) * inv
+    (m4 / (m2 * m2 + 1.0e-36)).to_f32()
+}
+
+/// Detects and attenuates impulsive `0.5..4.5 ms` wet clicks in one complementary subband.
+priv fn vnd_wet_band_pass(
+    bp: [f32], fric: [f32], pause: [bool], pitch: VkPitch, cfg: VndWetBandConfig, spec: WetClickSpec,
+    mut delta: Vec<f32>, mut rep: WetClickReport,
+) {
+    let n = bp.len()
+    let step = cfg.step
+    let ns = n / step
+    if ns < 32 { return }
+    let p2: Vec<f64> = Vec.filled(n + 1, 0.0)
+    let p4: Vec<f64> = Vec.filled(n + 1, 0.0)
+    vnd_prefix_moments(bp, mut p2, mut p4)
+
+    let env: Vec<f32> = Vec.filled(ns, VND_MIN_DB)
+    let flag: Vec<bool> = Vec.filled(ns, false)
+    let tgt_db: Vec<f32> = Vec.filled(ns, VND_MIN_DB)
+    let scratch: Vec<f32> = Vec.filled(64, 0.0)
+    let p_scr: Vec<f32> = Vec.filled(8, 0.0)
+
+    let sens = clamp_f32(spec.sensitivity, 0.0, 10.0)
+    let base_th = clamp_f32(14.8 - 0.92 * sens, 6.2, 18.0)
+    let pause_th = clamp_f32(base_th - 2.6 * clamp_f32(spec.pause_strength, 0.0, 2.0), 4.8, 15.0)
+    let floor_db = std.num.max(-82.0, cfg.ref_v - 68.0)
+    let kurt_half = std.num.max(16u64, std.f64.round(0.006 * cfg.fs.to_f64()).to_u64())
+    let nf1 = fric.len()
+    let hz_add: f32 = if cfg.band_hz < 2800.0 { 1.6 } else if cfg.band_hz < 4500.0 { 0.6 } else { 0.0 }
+
+    // Three scales at 0.25 ms step: 0.5 ms, 1.25 ms, and 2.75 ms.
+    let scales: [VndWetScale; 3] = [
+        VndWetScale { win_steps: 2, gap_steps: 5, flank_steps: 14, th_off_db: 0.6 },
+        VndWetScale { win_steps: 5, gap_steps: 8, flank_steps: 20, th_off_db: 0.0 },
+        VndWetScale { win_steps: 11, gap_steps: 14, flank_steps: 28, th_off_db: 0.8 },
+    ]
+    for si in 0..3 {
+        let sc = scales[si]
+        let hw = std.num.max(2u64, (sc.win_steps * step) / 2)
+        for t in 0..ns {
+            let c = t * step + step / 2
+            let a = if c > hw { c - hw } else { 0 }
+            let b = std.num.min(n, c + hw)
+            env[t] = vnd_pow_db((p2[b] - p2[a]) / std.num.max(1u64, b - a).to_f64())
+        }
+        let need = sc.gap_steps + sc.flank_steps
+        if ns <= need * 2 + 2 { continue }
+        for t in need..(ns - need) {
+            let ev = env[t]
+            if ev < floor_db { continue }
+            let cs = t * step
+            let fm = std.num.min(nf1 - 1, cs / cfg.hop1)
+            let is_p = pause[fm]
+            if cfg.is_low_pause && !is_p { continue }
+
+            let lc: u64 = 0
+            let la = t - need; let lb = t - sc.gap_steps
+            let stride: u64 = if sc.flank_steps > 24 { 2 } else { 1 }
+            let u = la
+            while u < lb && lc < 64 { scratch[lc] = env[u]; lc += 1; u += stride }
+            let l_med = vnd_median_small(mut scratch, lc)
+
+            let rc: u64 = 0
+            let ra = t + sc.gap_steps + 1; let rb = std.num.min(ns, t + need + 1)
+            u = ra
+            while u < rb && rc < 64 { scratch[rc] = env[u]; rc += 1; u += stride }
+            let r_med = vnd_median_small(mut scratch, rc)
+
+            // Compare against max(left, right) so monotonic /s/ onsets/offsets never trigger.
+            let fl = if l_med > r_med { l_med } else { r_med }
+            let fw = fric[fm]
+            let th = if is_p {
+                pause_th + sc.th_off_db
+            } else {
+                base_th + hz_add + sc.th_off_db + spec.fric_guard_db * fw
+            }
+            // Reject periodic glottal-closure pulses inside voiced vowels using +-T0, +-2*T0.
+            let ref_fl = fl
+            if !is_p && pitch.voicing.len() > 0 {
+                let vi = std.num.min(pitch.voicing.len() - 1, cs / pitch.hop)
+                if pitch.voicing[vi] >= 0.30 {
+                    let t0_s = pitch.period_steps[vi]
+                    if t0_s >= 6 {
+                        let pc: u64 = 0
+                        let mults: [i64; 4] = [-2, -1, 1, 2]
+                        let tol: u64 = std.num.max(2u64, t0_s / 10)
+                        for mi in 0..4 {
+                            let c = t.to_i64() + mults[mi] * t0_s.to_i64()
+                            if c >= tol.to_i64() && c + tol.to_i64() + 1 < ns.to_i64() {
+                                let cu = c.to_u64()
+                                p_scr[pc] = vk_slice_max(env.view_of(), cu - tol, cu + tol + 1)
+                                pc += 1
+                            }
+                        }
+                        if pc >= 2 {
+                            let p_ref = vnd_median_small(mut p_scr, pc)
+                            if p_ref > ref_fl { ref_fl = p_ref }
+                        }
+                    }
+                }
+            }
+            if ev - ref_fl < th { continue }
+            let fl = ref_fl
+
+            // Kurtosis gate rejects Gaussian stationary fricative turbulence (kurt ~ 3).
+            let ka = if cs > kurt_half { cs - kurt_half } else { 0 }
+            let kb = std.num.min(n, cs + kurt_half)
+            let kurt = vnd_kurtosis(p2.view_of(), p4.view_of(), ka, kb)
+            let k_need = if is_p {
+                4.4
+            } else if fw > 0.35 {
+                spec.min_kurtosis + 2.2 * fw
+            } else {
+                spec.min_kurtosis
+            }
+            if kurt < k_need { continue }
+
+            let pad_s = std.num.max(1u64, sc.win_steps / 2)
+            let t0 = if t > pad_s { t - pad_s } else { 0 }
+            let t1 = std.num.min(ns, t + pad_s + 1)
+            for j in t0..t1 {
+                if !flag[j] || fl < tgt_db[j] { tgt_db[j] = fl }
+                flag[j] = true
+            }
+        }
+    }
+
+    // Apply smooth cosine-tapered Wiener-like envelope reduction to short spans only.
+    let max_steps = std.num.max(4u64, std.f64.round(clamp_f32(spec.max_click_ms, 0.5, 8.0).to_f64() / 0.25).to_u64() + 4)
+    let g_min = db_to_lin(-clamp_f32(spec.max_cut_db, 0.0, 42.0)).to_f64()
+    let hwin = std.num.max(4u64, std.f64.round(0.00020 * cfg.fs.to_f64()).to_u64())
+    let fade = std.num.max(4u64, std.f64.round(0.00025 * cfg.fs.to_f64()).to_u64())
+    let t: u64 = 0
+    while t < ns {
+        if !flag[t] { t += 1; continue }
+        let r0 = t; let r1 = t + 1
+        while r1 < ns && (flag[r1] || (r1 + 1 < ns && flag[r1 + 1])) { r1 += 1 }
+        t = r1
+        if r1 - r0 > max_steps { continue }
+        let mid_fm = std.num.min(nf1 - 1, (((r0 + r1) / 2) * step) / cfg.hop1)
+        let span_pause = pause[mid_fm]
+        let best_fl: f32 = 0.0
+        let first = true
+        for j in r0..r1 {
+            if flag[j] {
+                let take = if first { true } else if span_pause { tgt_db[j] < best_fl } else { tgt_db[j] > best_fl }
+                if take { best_fl = tgt_db[j]; first = false }
+            }
+        }
+        let s0 = if r0 * step > fade { r0 * step - fade } else { 0 }
+        let s1 = std.num.min(n, r1 * step + fade)
+        let glen = s1 - s0
+        if glen < 4 { continue }
+        let fd = if fade * 2 > glen { std.num.max(1u64, glen / 2) } else { fade }
+        let p_tgt = std.f64.pow(10.0, best_fl.to_f64() / 10.0)
+        let span_max_cut: f32 = 0.0
+        for i in 0..glen {
+            let idx = s0 + i
+            let a = if idx > hwin { idx - hwin } else { 0 }
+            let b = std.num.min(n, idx + hwin + 1)
+            let lp = (p2[b] - p2[a]) / (b - a).to_f64() + VND_DENORM
+            if lp <= p_tgt * 1.12 { continue }
+            let g_raw = clamp_f64(std.f64.sqrt(p_tgt / lp), g_min, 1.0)
+            let w_edge: f64 = if i < fd {
+                0.5 - 0.5 * std.f64.cos(std.f64.PI * i.to_f64() / fd.to_f64())
+            } else if glen - 1 - i < fd {
+                0.5 - 0.5 * std.f64.cos(std.f64.PI * (glen - 1 - i).to_f64() / fd.to_f64())
+            } else { 1.0 }
+            let g = 1.0 - (1.0 - g_raw) * w_edge
+            delta[idx] += ((g - 1.0) * bp[idx].to_f64()).to_f32()
+            let c_db = (-20.0 * std.f64.log10(g + 1.0e-9)).to_f32()
+            if c_db > span_max_cut { span_max_cut = c_db }
+        }
+        if span_max_cut > 0.5 {
+            rep.clicks_removed += 1u32
+            let fm = std.num.min(nf1 - 1, ((s0 + s1) / 2) / cfg.hop1)
+            if pause[fm] { rep.pause_fixes += 1u32 }
+            if span_max_cut > rep.max_cut_db { rep.max_cut_db = span_max_cut }
+        }
+    }
+}
+
+/// Nyquist-capped residual-safe wet mouth-click suppressor.
+priv fn vnd_wet_declick_lim(
+    x: [f32], sr: SampleRate, spec: WetClickSpec, nyq_hz: f32,
+) -> (Vec<f32>, WetClickReport) {
+    let rep = WetClickReport {}
+    let n = x.len()
+    if n == 0 || spec.sensitivity <= 0.0 || n < sr.frames(0.06) {
+        return (vs_copy_f32(x), rep)
+    }
+    let clean_in = sanitize_mono(x)
+    let (fric, tail_guard, pause, ref_v, hop1) = vnd_wet_masks(clean_in.view_of(), sr, nyq_hz)
+    let nf1 = fric.len()
+    if nf1 < 16 || ref_v <= -100.0 { return (clean_in, rep) }
+
+    // Optional harmonic-residual pre-pass for voiced vowels, guarded on decaying /s/ tails
+    // so pause-mode TF attenuation cannot chew quiet phrase-final fricatives.
+    let cur = if spec.harmonic_pre && spec.harmonic_sens > 0.0 && n >= sr.frames(0.08) {
+        let hsp = HarmonicDeclickSpec {
+            sensitivity: clamp_f32(spec.harmonic_sens, 0.5, 9.0),
+            harmonic_strength: 1.40, mid_click_gain: 1.32,
+            wetness: 1.30, pause_clean: 1.90, broadband_sens: 4.2,
+            lpc_boost_db: 2.4, min_hz: 1350.0, max_smack_ms: 16.0,
+        }
+        let hr = arxv_declick_v6_lim(clean_in.view_of(), sr, hsp, nyq_hz)
+        rep.harmonic_fixes = hr.report.harmonic_fixes + hr.report.ar_fixes
+            + hr.report.pause_low_fixes + hr.report.pause_tf_fixes
+        let y = hr.audio
+        for i in 0..n {
+            let fm = std.num.min(nf1 - 1, i / hop1)
+            let tg = clamp_f32(tail_guard[fm], 0.0, 1.0)
+            if tg > 0.001 {
+                y[i] = y[i] * (1.0 - tg) + clean_in[i] * tg
+            }
+        }
+        y
+    } else {
+        vs_copy_f32(clean_in.view_of())
+    }
+
+    // Complementary zero-phase subband partition via low-pass differences (no crossover double-cut).
+    let fs = sr.hz()
+    let cap = clamp_f32(nyq_hz * 0.90, 1000.0, (0.44 * fs).to_f32())
+    let step = std.num.max(2u64, std.f64.round(0.00025 * fs).to_u64())
+    let low_p = filtfilt_bp(cur.view_of(), sr, 100.0, clamp_f32(900.0, 200.0, cap), 2u32)
+    let pitch = vk_track_pitch(low_p.view_of(), fs, step)
+    let delta: Vec<f32> = Vec.filled(n, 0.0)
+    let edges: Vec<f32> = []
+    for ei in 0..6 {
+        let eh = VND_WET_EDGES[ei]
+        if eh < cap * 0.96 { edges.push(eh) }
+    }
+    if edges.len() > 0 && cap > edges[edges.len() - 1] * 1.18 { edges.push(cap) }
+
+    if spec.pause_strength > 0.0 && edges.len() > 0 && edges[0] > 700.0 {
+        let lp_lo = filtfilt_lp(cur.view_of(), sr, 500.0, 2u32)
+        let lp_hi = filtfilt_lp(cur.view_of(), sr, edges[0], 2u32)
+        let bp: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n { bp[i] = lp_hi[i] - lp_lo[i] }
+        let cfg = VndWetBandConfig { fs: fs.to_f32(), step, hop1, ref_v, is_low_pause: true, band_hz: 1100.0 }
+        vnd_wet_band_pass(bp.view_of(), fric.view_of(), pause.view_of(), pitch, cfg, spec, mut delta, mut rep)
+    }
+    if edges.len() >= 2 {
+        let prev_lp = filtfilt_lp(cur.view_of(), sr, edges[0], 2u32)
+        let bp: Vec<f32> = Vec.filled(n, 0.0)
+        for bi in 0..(edges.len() - 1) {
+            let next_lp = filtfilt_lp(cur.view_of(), sr, edges[bi + 1], 2u32)
+            for i in 0..n { bp[i] = next_lp[i] - prev_lp[i] }
+            let mid_hz = 0.5 * (edges[bi] + edges[bi + 1])
+            let cfg = VndWetBandConfig { fs: fs.to_f32(), step, hop1, ref_v, is_low_pause: false, band_hz: mid_hz }
+            vnd_wet_band_pass(bp.view_of(), fric.view_of(), pause.view_of(), pitch, cfg, spec, mut delta, mut rep)
+            prev_lp = next_lp
+        }
+    }
+    for i in 0..n { cur[i] = vnd_finite(cur[i] + delta[i]) }
+    (cur, rep)
+}
+
+/// Chain adapter returning `(cleaned, residual_buf, click_peak, total_clicks)` for `clean_voice`.
+priv fn vnd_chain_wet_declick(
+    before: [f32], after_dc: [f32], sr: SampleRate,
+    spec: WetClickSpec, nyq_hz: f32, want_res: bool,
+) -> (Vec<f32>, AudioBuffer, f32, u32) {
+    let (cleaned, rep) = vnd_wet_declick_lim(after_dc, sr, spec, nyq_hz)
+    let pk = vc_diff_peak(before, cleaned.view_of())
+    let rbuf = if want_res { vc_diff_buf(sr.hz_u32(), before, cleaned.view_of()) }
+        else { AudioBuffer.silent(sr.hz_u32(), 0) }
+    (cleaned, rbuf, pk, rep.clicks_removed + rep.harmonic_fixes)
+}
+
+/// Runs the residual-safe wet mouth-click suppressor and returns `(audio, report)`.
+pub fn wet_mouth_declick_report(x: [f32], sr: SampleRate, spec: WetClickSpec) -> (Vec<f32>, WetClickReport) {
+    vnd_wet_declick_lim(x, sr, spec, sr.hz_f32() * 0.5)
+}
+
+/// Runs the residual-safe wet mouth-click suppressor. Bit-identical when `spec.sensitivity <= 0.0`.
+pub fn wet_mouth_declick(x: [f32], sr: SampleRate, spec: WetClickSpec) -> Vec<f32> {
+    vnd_wet_declick_lim(x, sr, spec, sr.hz_f32() * 0.5).0
+}

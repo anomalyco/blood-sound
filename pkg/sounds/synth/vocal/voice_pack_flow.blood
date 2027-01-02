@@ -1,0 +1,416 @@
+/// Pure-Blood FlowLM causal GQA transformer and `SimpleMLPAdaLN` sampler head
+/// (`lsd`, `flow_matching`, `drifting`, and `pointwise`) for [[VoicePack]].
+namespace sounds
+
+priv const VPK_FLOW_LSD: u32 = 0u32
+priv const VPK_FLOW_OT: u32 = 1u32
+priv const VPK_FLOW_DRIFTING: u32 = 2u32
+priv const VPK_FLOW_POINTWISE: u32 = 3u32
+priv const VPK_MIN_FRAMES_BEFORE_EOS: u64 = 6
+
+priv struct VpkFlowLayer {
+    norm1_w: Vec<f32>
+    norm1_b: Vec<f32>
+    in_proj: VpkTensor
+    out_proj: VpkTensor
+    norm2_w: Vec<f32>
+    norm2_b: Vec<f32>
+    linear1: VpkTensor
+    linear2: VpkTensor
+}
+
+priv struct VpkTimeEmbed {
+    freqs: Vec<f32>
+    mlp0_w: VpkTensor
+    mlp0_b: Vec<f32>
+    mlp2_w: VpkTensor
+    mlp2_b: Vec<f32>
+    rms_alpha: Vec<f32>
+}
+
+priv struct VpkResBlock {
+    in_ln_w: Vec<f32>
+    in_ln_b: Vec<f32>
+    ada_w: VpkTensor
+    ada_b: Vec<f32>
+    mlp0_w: VpkTensor
+    mlp0_b: Vec<f32>
+    mlp2_w: VpkTensor
+    mlp2_b: Vec<f32>
+}
+
+priv struct VpkFlowWeights {
+    bos_emb: Vec<f32>
+    emb_mean: Vec<f32>
+    emb_std: Vec<f32>
+    lut_embed: VpkTensor
+    has_lut_proj: bool
+    lut_proj: VpkTensor
+    input_linear: VpkTensor
+    layers: Vec<VpkFlowLayer>
+    out_norm_w: Vec<f32>
+    out_norm_b: Vec<f32>
+    has_z_proj: bool
+    z_proj: VpkTensor
+    out_eos_w: Vec<f32>
+    out_eos_b: f32
+    flow_cond_w: VpkTensor
+    flow_cond_b: Vec<f32>
+    flow_in_w: VpkTensor
+    flow_in_b: Vec<f32>
+    time_embeds: Vec<VpkTimeEmbed>
+    res_blocks: Vec<VpkResBlock>
+    final_ada_w: VpkTensor
+    final_ada_b: Vec<f32>
+    final_lin_w: VpkTensor
+    final_lin_b: Vec<f32>
+    rope_freqs: Vec<f32>
+}
+
+priv struct VpkFlowState {
+    kv: Vec<f32>
+    cap: u64
+    offset: u64
+    pad: u64
+    kv_dim: u64
+    // Pre-allocated scratch buffers so each token step performs zero heap allocations.
+    x: Vec<f32>
+    xn: Vec<f32>
+    qkv: Vec<f32>
+    attn_out: Vec<f32>
+    proj_out: Vec<f32>
+    ff: Vec<f32>
+    scores: Vec<f32>
+    lut_tmp: Vec<f32>
+    cond: Vec<f32>
+    fy: Vec<f32>
+    fsy: Vec<f32>
+    fx: Vec<f32>
+    fh: Vec<f32>
+    fh2: Vec<f32>
+    fada: Vec<f32>
+    ft_in: Vec<f32>
+    ft_h: Vec<f32>
+    ft_o: Vec<f32>
+    fdir: Vec<f32>
+    fcur: Vec<f32>
+    empty: Vec<f32>
+}
+
+priv fn vpk_flow_state_new(
+    cfg: VpkConfig,
+    data: [u8],
+    voice: VpkVoiceEntry,
+    extra_steps: u64,
+) -> VpkFlowState {
+    let d = cfg.lm_d_model.to_u64()
+    let layers = cfg.lm_layers.to_u64()
+    let heads = cfg.lm_heads.to_u64()
+    let kv_heads = cfg.lm_kv_heads.to_u64()
+    let attn_dim = cfg.lm_attn_dim.to_u64()
+    let hd = attn_dim / heads
+    let kv_dim = kv_heads * hd
+    let ff_dim = cfg.lm_ff_dim.to_u64()
+    let ldim = cfg.latent_dim.to_u64()
+    let cond_dim = if cfg.lm_z_dim > 0u32 { cfg.lm_z_dim.to_u64() } else { d }
+    let fd = cfg.flow_dim.to_u64()
+    let lut_w = if cfg.lut_rank > 0u32 { cfg.lut_rank.to_u64() } else { d }
+    let vlen = voice.seq_len.to_u64()
+    let voff = voice.offset.to_u64()
+    let cap = voff + extra_steps + 1
+    let kv: Vec<f32> = Vec.filled(layers * 2 * cap * kv_dim, 0.0)
+    // Copy precomputed voice KV cache [layer][2][vlen][kv_dim] -> [layer][2][cap][kv_dim].
+    let elem_b: u64 = if voice.dtype == VPK_DT_F16 { 2 } else { 4 }
+    for l in 0..layers {
+        for side in 0..2u64 {
+            let src_base = voice.data_off + ((l * 2 + side) * vlen * kv_dim) * elem_b
+            let dst_base = (l * 2 + side) * cap * kv_dim
+            let cnt = voff * kv_dim
+            if voice.dtype == VPK_DT_F16 {
+                for i in 0..cnt {
+                    kv[dst_base + i] = vpk_f16_to_f32(vpk_u16_le(data, src_base + i * 2))
+                }
+            } else {
+                for i in 0..cnt {
+                    kv[dst_base + i] = vpk_f32_le(data, src_base + i * 4)
+                }
+            }
+        }
+    }
+    VpkFlowState {
+        kv,
+        cap,
+        offset: voff,
+        pad: voice.pad.to_u64(),
+        kv_dim,
+        x: Vec.filled(d, 0.0),
+        xn: Vec.filled(d, 0.0),
+        qkv: Vec.filled(attn_dim + 2 * kv_dim, 0.0),
+        attn_out: Vec.filled(attn_dim, 0.0),
+        proj_out: Vec.filled(d, 0.0),
+        ff: Vec.filled(ff_dim, 0.0),
+        scores: Vec.filled(cap, 0.0),
+        lut_tmp: Vec.filled(lut_w, 0.0),
+        cond: Vec.filled(cond_dim, 0.0),
+        fy: Vec.filled(fd, 0.0),
+        fsy: Vec.filled(fd, 0.0),
+        fx: Vec.filled(fd, 0.0),
+        fh: Vec.filled(fd, 0.0),
+        fh2: Vec.filled(fd, 0.0),
+        fada: Vec.filled(3 * fd, 0.0),
+        ft_in: Vec.filled(256, 0.0),
+        ft_h: Vec.filled(fd, 0.0),
+        ft_o: Vec.filled(fd, 0.0),
+        fdir: Vec.filled(ldim, 0.0),
+        fcur: Vec.filled(ldim, 0.0),
+        empty: [],
+    }
+}
+
+/// Runs one token already placed in `st.x[0..d_model]` through all FlowLM transformer layers
+/// and advances `st.offset` by 1.
+@budget(max_heap_allocs: 0)
+priv fn vpk_flow_run_token(cfg: VpkConfig, data: [u8], fw: VpkFlowWeights, mut st: VpkFlowState) {
+    let d = cfg.lm_d_model.to_u64()
+    let heads = cfg.lm_heads.to_u64()
+    let kv_heads = cfg.lm_kv_heads.to_u64()
+    let group = heads / kv_heads
+    let attn_dim = cfg.lm_attn_dim.to_u64()
+    let hd = attn_dim / heads
+    let kv_dim = st.kv_dim
+    let ff_dim = cfg.lm_ff_dim.to_u64()
+    let pos = st.offset
+    let pad = st.pad
+    let cap = st.cap
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let ev = st.empty.view_of()
+    let rf = fw.rope_freqs.view_of()
+    let valid_len = pos + 1 - pad
+    for l in 0..fw.layers.len() {
+        let ly = fw.layers[l]
+        vpk_layer_norm(st.x.view_of(), 0, d, ly.norm1_w.view_of(), ly.norm1_b.view_of(), 1.0e-5, mut st.xn, 0)
+        vpk_matvec(data, ly.in_proj, ev, st.xn.view_of(), 0, mut st.qkv, 0)
+        vpk_rope_apply(mut st.qkv, 0, heads, hd, pos, rf)
+        vpk_rope_apply(mut st.qkv, attn_dim, kv_heads, hd, pos, rf)
+        let k_layer = (l * 2) * cap * kv_dim
+        let v_layer = (l * 2 + 1) * cap * kv_dim
+        let k_dst = k_layer + pos * kv_dim
+        let v_dst = v_layer + pos * kv_dim
+        let v_src = attn_dim + kv_dim
+        for i in 0..kv_dim {
+            st.kv[k_dst + i] = st.qkv[attn_dim + i]
+            st.kv[v_dst + i] = st.qkv[v_src + i]
+        }
+        for i in 0..attn_dim { st.attn_out[i] = 0.0 }
+        let kvv = st.kv.view_of()
+        let qv = st.qkv.view_of()
+        for h in 0..heads {
+            let hk = h / group
+            let qo = h * hd
+            let hko = hk * hd
+            for ti in 0..valid_len {
+                let tk = pad + ti
+                st.scores[ti] = vpk_dot_f32(qv, qo, kvv, k_layer + tk * kv_dim + hko, hd) * scale
+            }
+            vpk_softmax_inplace(mut st.scores, valid_len)
+            for ti in 0..valid_len {
+                let tk = pad + ti
+                let w = st.scores[ti]
+                vpk_axpy_f32(mut st.attn_out, qo, kvv, v_layer + tk * kv_dim + hko, hd, w)
+            }
+        }
+        vpk_matvec(data, ly.out_proj, ev, st.attn_out.view_of(), 0, mut st.proj_out, 0)
+        for i in 0..d { st.x[i] += st.proj_out[i] }
+        vpk_layer_norm(st.x.view_of(), 0, d, ly.norm2_w.view_of(), ly.norm2_b.view_of(), 1.0e-5, mut st.xn, 0)
+        vpk_matvec(data, ly.linear1, ev, st.xn.view_of(), 0, mut st.ff, 0)
+        vpk_gelu_tanh_inplace(mut st.ff, ff_dim)
+        vpk_matvec(data, ly.linear2, ev, st.ff.view_of(), 0, mut st.proj_out, 0)
+        for i in 0..d { st.x[i] += st.proj_out[i] }
+    }
+    st.offset = pos + 1
+}
+
+/// Prefills tokenized text conditioning into the FlowLM KV cache.
+@budget(max_heap_allocs: 0)
+priv fn vpk_flow_prefill_text(
+    cfg: VpkConfig,
+    data: [u8],
+    fw: VpkFlowWeights,
+    tokens: [u32],
+    mut st: VpkFlowState,
+) {
+    let ev = st.empty.view_of()
+    for i in 0..tokens.len() {
+        let tid = tokens[i].to_u64()
+        if fw.has_lut_proj {
+            vpk_dequant_row(data, fw.lut_embed, tid, mut st.lut_tmp, 0)
+            vpk_matvec(data, fw.lut_proj, ev, st.lut_tmp.view_of(), 0, mut st.x, 0)
+        } else {
+            vpk_dequant_row(data, fw.lut_embed, tid, mut st.x, 0)
+        }
+        vpk_flow_run_token(cfg, data, fw, mut st)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vpk_flow_time_add(
+    data: [u8],
+    te: VpkTimeEmbed,
+    t: f32,
+    fd: u64,
+    inv_cnt: f32,
+    mut st: VpkFlowState,
+) {
+    let half = te.freqs.len()
+    for j in 0..half {
+        let a = t * te.freqs[j]
+        st.ft_in[j] = std.f32.cos(a)
+        st.ft_in[half + j] = std.f32.sin(a)
+    }
+    vpk_matvec(data, te.mlp0_w, te.mlp0_b.view_of(), st.ft_in.view_of(), 0, mut st.ft_h, 0)
+    vpk_silu_inplace(mut st.ft_h, fd)
+    vpk_matvec(data, te.mlp2_w, te.mlp2_b.view_of(), st.ft_h.view_of(), 0, mut st.ft_o, 0)
+    vpk_rms_norm_inplace(mut st.ft_o, fd, te.rms_alpha.view_of(), 1.0e-5)
+    for i in 0..fd { st.fy[i] += st.ft_o[i] * inv_cnt }
+}
+
+/// Evaluates `SimpleMLPAdaLN(st.cond, ts, st.fcur) -> st.fdir`.
+@budget(max_heap_allocs: 0)
+priv fn vpk_flow_mlp_eval(
+    cfg: VpkConfig,
+    data: [u8],
+    fw: VpkFlowWeights,
+    t0: f32,
+    t1: f32,
+    mut st: VpkFlowState,
+) {
+    let fd = cfg.flow_dim.to_u64()
+    let ev = st.empty.view_of()
+    vpk_matvec(data, fw.flow_in_w, fw.flow_in_b.view_of(), st.fcur.view_of(), 0, mut st.fx, 0)
+    vpk_matvec(data, fw.flow_cond_w, fw.flow_cond_b.view_of(), st.cond.view_of(), 0, mut st.fy, 0)
+    let nt = fw.time_embeds.len()
+    if nt == 1 {
+        vpk_flow_time_add(data, fw.time_embeds[0], t0, fd, 1.0, mut st)
+    } else if nt >= 2 {
+        vpk_flow_time_add(data, fw.time_embeds[0], t0, fd, 0.5, mut st)
+        vpk_flow_time_add(data, fw.time_embeds[1], t1, fd, 0.5, mut st)
+    }
+    for i in 0..fd { st.fsy[i] = st.fy[i] }
+    vpk_silu_inplace(mut st.fsy, fd)
+    for bi in 0..fw.res_blocks.len() {
+        let rb = fw.res_blocks[bi]
+        vpk_matvec(data, rb.ada_w, rb.ada_b.view_of(), st.fsy.view_of(), 0, mut st.fada, 0)
+        vpk_layer_norm(st.fx.view_of(), 0, fd, rb.in_ln_w.view_of(), rb.in_ln_b.view_of(), 1.0e-6, mut st.fh, 0)
+        for i in 0..fd {
+            st.fh[i] = st.fh[i] * (1.0 + st.fada[fd + i]) + st.fada[i]
+        }
+        vpk_matvec(data, rb.mlp0_w, rb.mlp0_b.view_of(), st.fh.view_of(), 0, mut st.fh2, 0)
+        vpk_silu_inplace(mut st.fh2, fd)
+        vpk_matvec(data, rb.mlp2_w, rb.mlp2_b.view_of(), st.fh2.view_of(), 0, mut st.fh, 0)
+        for i in 0..fd {
+            st.fx[i] += st.fada[2 * fd + i] * st.fh[i]
+        }
+    }
+    vpk_matvec(data, fw.final_ada_w, fw.final_ada_b.view_of(), st.fsy.view_of(), 0, mut st.fada, 0)
+    vpk_layer_norm(st.fx.view_of(), 0, fd, ev, ev, 1.0e-6, mut st.fh, 0)
+    for i in 0..fd {
+        st.fh[i] = st.fh[i] * (1.0 + st.fada[fd + i]) + st.fada[i]
+    }
+    vpk_matvec(data, fw.final_lin_w, fw.final_lin_b.view_of(), st.fh.view_of(), 0, mut st.fdir, 0)
+}
+
+/// Runs one autoregressive FlowLM step given `in_lat[0..ldim]` and `noise[0..ldim]`.
+/// Writes the sampled latent to `out_lat[0..ldim]` and returns the raw EOS logit.
+@budget(max_heap_allocs: 0)
+priv fn vpk_flow_step(
+    cfg: VpkConfig,
+    data: [u8],
+    fw: VpkFlowWeights,
+    in_lat: [f32],
+    noise: [f32],
+    steps: u32,
+    mut st: VpkFlowState,
+    mut out_lat: Vec<f32>,
+) -> f32 {
+    let d = cfg.lm_d_model.to_u64()
+    let ldim = cfg.latent_dim.to_u64()
+    let ev = st.empty.view_of()
+    vpk_matvec(data, fw.input_linear, ev, in_lat, 0, mut st.x, 0)
+    vpk_flow_run_token(cfg, data, fw, mut st)
+    vpk_layer_norm(st.x.view_of(), 0, d, fw.out_norm_w.view_of(), fw.out_norm_b.view_of(), 1.0e-5, mut st.xn, 0)
+    if fw.has_z_proj {
+        vpk_matvec(data, fw.z_proj, ev, st.xn.view_of(), 0, mut st.cond, 0)
+    } else {
+        for i in 0..d { st.cond[i] = st.xn[i] }
+    }
+    let cond_dim = st.cond.len()
+    let eos_logit = vpk_dot_f32(st.cond.view_of(), 0, fw.out_eos_w.view_of(), 0, cond_dim) + fw.out_eos_b
+    for i in 0..ldim { st.fcur[i] = noise[i] }
+    let ft = cfg.flow_type
+    if ft == VPK_FLOW_DRIFTING {
+        vpk_flow_mlp_eval(cfg, data, fw, 0.0, 0.0, mut st)
+        for i in 0..ldim { out_lat[i] = st.fdir[i] }
+    } else if ft == VPK_FLOW_POINTWISE {
+        vpk_flow_mlp_eval(cfg, data, fw, 0.0, 0.0, mut st)
+        for i in 0..ldim { out_lat[i] = noise[i] + st.fdir[i] }
+    } else {
+        let ns = if steps == 0u32 { 1u32 } else { steps }
+        let inv = 1.0 / ns.to_f32()
+        for si in 0..ns.to_u64() {
+            let s = si.to_f32() * inv
+            let t = (si + 1).to_f32() * inv
+            vpk_flow_mlp_eval(cfg, data, fw, s, t, mut st)
+            for i in 0..ldim { st.fcur[i] += st.fdir[i] * inv }
+        }
+        for i in 0..ldim { out_lat[i] = st.fcur[i] }
+    }
+    eos_logit
+}
+
+@derive(Copy)
+priv struct VpkGenParams {
+    max_gen_len: u64 = 1
+    frames_after_eos: u64 = 3
+    eos_threshold: f32 = -1.0
+    temp: f32 = 0.3
+    noise_clamp: f32 = 0.0
+    lsd_steps: u32 = 1u32
+}
+
+/// Generates denormalized latent frames `[T_lat * ldim]` for one tokenized text chunk.
+priv fn vpk_flow_generate(
+    cfg: VpkConfig,
+    data: [u8],
+    fw: VpkFlowWeights,
+    voice: VpkVoiceEntry,
+    tokens: [u32],
+    gp: VpkGenParams,
+    mut rng: VpkRng,
+) -> Vec<f32> {
+    let ldim = cfg.latent_dim.to_u64()
+    let st = vpk_flow_state_new(cfg, data, voice, tokens.len() + gp.max_gen_len)
+    vpk_flow_prefill_text(cfg, data, fw, tokens, mut st)
+    let cur_in: Vec<f32> = Vec.filled(ldim, 0.0)
+    for i in 0..ldim { cur_in[i] = fw.bos_emb[i] }
+    let noise: Vec<f32> = Vec.filled(ldim, 0.0)
+    let nxt: Vec<f32> = Vec.filled(ldim, 0.0)
+    let out: Vec<f32> = Vec.with_capacity(gp.max_gen_len * ldim)
+    let std_dev = if gp.temp > 0.0 { std.f32.sqrt(gp.temp) } else { 0.0 }
+    let have_eos = false
+    let eos_step: u64 = 0
+    for step in 0..gp.max_gen_len {
+        vpk_rng_fill_normal(mut rng, mut noise, ldim, std_dev, gp.noise_clamp)
+        let logit = vpk_flow_step(cfg, data, fw, cur_in.view_of(), noise.view_of(), gp.lsd_steps, mut st, mut nxt)
+        if logit > gp.eos_threshold && !have_eos && step >= VPK_MIN_FRAMES_BEFORE_EOS {
+            have_eos = true
+            eos_step = step
+        }
+        if have_eos && step >= eos_step + gp.frames_after_eos { break }
+        for i in 0..ldim {
+            let v = nxt[i]
+            cur_in[i] = v
+            out.push(v * fw.emb_std[i] + fw.emb_mean[i])
+        }
+    }
+    out
+}
