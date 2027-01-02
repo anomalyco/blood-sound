@@ -1,0 +1,639 @@
+/// Fixed-roster (1..24 singer) parametric studio choir engine ([[StudioChoir]]):
+/// on-demand per-register [[VocBank]] decoding, 256/512-pt dynamic IFFT ping-pong
+/// synthesis with cubic Hermite lookup, 24-band stereo-decorrelated SIMD `f32x4`
+/// pitch-synchronous aperiodic noise, Ternstrom OU pitch flutter/wow, staggered
+/// onset and release asynchrony, staggered breathing, live `choir.vowel` knob,
+/// 3D semicircular arc spatialization, and `HybridRoom` + `MeasuredIr`.
+namespace sounds
+
+priv const VCH_CYCLE_MAX: u64 = 512
+priv const VCH_XFADE_Q: u64 = 8
+priv const VCH_XFADE_FRAMES: f32 = 512.0
+priv const VCH_INV_XFADE: f32 = 1.0 / 512.0
+priv const VCH_INV_Q: f32 = 1.0 / 64.0
+priv const VCH_ST_IDLE: u8 = 0u8
+priv const VCH_ST_WAIT_ON: u8 = 1u8
+priv const VCH_ST_SING: u8 = 2u8
+priv const VCH_ST_WAIT_REL: u8 = 3u8
+priv const VCH_ST_REL: u8 = 4u8
+priv const VCH_ST_STEAL: u8 = 5u8
+
+/// One active polyphonic MIDI note slot shared by its assigned divisi chairs.
+priv struct VchNoteSlot {
+    active: bool = false
+    held: bool = false
+    sustained: bool = false
+    has_press: bool = false
+    bright_own: bool = false
+    place_own: bool = false
+    speed_own: bool = false
+    section: u8 = 0u8
+    chair_count: u8 = 0u8
+    note: NoteRef = NoteRef { key: 0u8 }
+    vel: f32 = 0.7
+    gen: u32 = 0u32
+    start_frame: u64 = 0
+    press: RdRamp = RdRamp { val: 0.7, from: 0.7, to: 0.7 }
+    bright: RdRamp = RdRamp { val: 0.56, from: 0.56, to: 0.56 }
+    speed: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    bend: RdRamp = RdRamp { val: 0.0, from: 0.0, to: 0.0 }
+    vowel: VchVowelState = VchVowelState {}
+}
+
+/// Runtime state for one virtual choir singer (paired 1:1 with [[VchSeat]]).
+priv struct VchChair {
+    state: u8 = 0u8
+    note_idx: u8 = 255u8
+    pending_note: u8 = 255u8
+    key: u8 = 60u8
+    breath_idx: u8 = 0u8
+    q_phase: u8 = 0u8
+    tbl_flip: bool = false
+    need_init: bool = false
+    note_gen: u32 = 0u32
+    wait_frames: u32 = 0u32
+    tbl_n: u64 = 256
+    vel: f32 = 0.7
+    age_s: f32 = 0.0
+    rel_s: f32 = 0.0
+    env: f32 = 0.0
+    env_rel_start: f32 = 0.0
+    atk_s: f32 = 0.08
+    rel_dur_s: f32 = 0.26
+    puff_s: f32 = 0.0
+    puff_dur_s: f32 = 0.055
+    puff_amp: f32 = 0.0
+    norm_gain: f32 = 0.4
+    norm_tgt: f32 = 0.4
+    dyn_cur: f32 = 0.0
+    dyn_tgt: f32 = 0.0
+    idle_drain: u32 = 0u32
+    phi: f64 = 0.0
+    dphi_cur: f64 = 0.005
+    dphi_tgt: f64 = 0.005
+    f0_hz: f64 = 220.0
+    vib_ph: f32 = 0.0
+    fl: VchFlutter = VchFlutter {}
+    rng: u64 = 1
+    vowel_cur: VchVowelState = VchVowelState {}
+    effort: f32 = 0.65
+    bright: f32 = 0.56
+    speed: f32 = 0.5
+    bend_st: f32 = 0.0
+    ps1: f32 = 0.25
+    ps2: f32 = 0.08
+    ps_norm: f32 = 0.96
+    ps_tc: f32 = 1.0
+    ps_ts: f32 = 0.0
+    n_pow: [f32; 24] = [0.0; 24]
+    // Cache last morph inputs to skip redundant 5D table blends when steady.
+    frame: VchFrame = VchFrame {}
+    frame_valid: bool = false
+    c_midi: f32 = -999.0
+    c_eff: f32 = -999.0
+    c_vpos: f32 = -999.0
+    c_vu: f32 = -999.0
+    c_hum: f32 = -999.0
+    c_vtouched: bool = false
+}
+
+/// Rate-aware, zero-allocation fixed-roster parametric studio choir (`impl Module`, `impl Playable`).
+pub struct StudioChoir {
+    priv spec: StudioChoirSpec
+    priv init_spec: StudioChoirSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv sr: f32 = 48000.0
+    priv inv_sr: f32 = 0.000020833333
+    priv pitch: f64 = 1.0
+    priv seed: u64 = 1
+    priv q_idx: u64 = 0
+    priv next_gen: u32 = 1u32
+    priv banks: [VchBank; 4] = [VchBank {}, VchBank {}, VchBank {}, VchBank {}]
+    priv breaths: VchBreathBank = VchBreathBank {}
+    priv ng: VchNoiseGrid = VchNoiseGrid {}
+    priv seats: Vec<VchSeat> = []
+    priv chairs: Vec<VchChair> = []
+    priv notes: Vec<VchNoteSlot> = []
+    priv cycles: Vec<f32> = []
+    priv ph_ou: Vec<f32> = []
+    priv plan256: FftPlan = FftPlan.new(2)
+    priv plan512: FftPlan = FftPlan.new(2)
+    priv fft_re: Vec<f32> = []
+    priv fft_im: Vec<f32> = []
+    priv rc_buf: Vec<f32> = []
+    priv rs_buf: Vec<f32> = []
+    priv scratch: VchMorphScratch = VchMorphScratch {}
+    priv nb_l: VchNoiseBank = VchNoiseBank {}
+    priv nb_r: VchNoiseBank = VchNoiseBank {}
+    priv sec_wow: [f32; 4] = [0.0; 4]
+    priv sec_rng: u64 = 0x7711_3355u64
+    priv arc: VchArcStage = VchArcStage {}
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv hp_l: RateBiquad = RateBiquad.identity()
+    priv hp_r: RateBiquad = RateBiquad.identity()
+    priv room: HybridRoom = HybridRoom.new(HybridRoomSpec.concert_chamber())
+    priv has_room: bool = false
+    priv sustain: bool = false
+    priv press_active: bool = false
+    priv press: RdRamp = RdRamp { val: 0.7, from: 0.7, to: 0.7 }
+    priv bright: RdRamp = RdRamp { val: 0.56, from: 0.56, to: 0.56 }
+    priv speed: RdRamp = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    priv vowel: VchVowelState = VchVowelState {}
+    priv table: ParamTable
+    priv last_phys: [f32; 10] = [0.0; 10]
+    priv touched: bool = false
+    priv pending_sync: bool = false
+    priv last_note_off_s: f32 = 10.0
+}
+
+/// Creates a new [[StudioChoir]]; register banks, seats, and room buffers are allocated in `prepare`.
+pub fn StudioChoir.new(spec: StudioChoirSpec) -> StudioChoir {
+    let table = ParamTable.new()
+    let rows = vch_choir_param_descs(spec)
+    let _ = table.mount("", rows.view_of()) catch { DuplicateParam { .. } => ParamGroup {} }
+    let last_phys: [f32; 10] = [0.0; 10]
+    let n = std.num.min(VCH_PARAMS, table.len())
+    for i in 0..n { last_phys[i] = table.physical_at(i) }
+    table.clear_dirty()
+    StudioChoir {
+        spec, init_spec: spec,
+        bright: RdRamp { val: spec.bright, from: spec.bright, to: spec.bright },
+        vowel: VchVowelState { from_pos: spec.vowel, to_pos: spec.vowel, cur_pos: spec.vowel, u: 1.0 },
+        table, last_phys,
+    }
+}
+
+/// Sets the global tuning multiplier (`1.0` = A440).
+pub fn StudioChoir.set_pitch(mut c: StudioChoir, ratio: f64) {
+    c.pitch = if std.f64.is_finite(ratio) && ratio > 0.25 && ratio < 4.0 { ratio } else { 1.0 }
+}
+
+priv fn vch_choir_prepare(mut c: StudioChoir, spec: StreamSpec) {
+    c.rate = spec.rate
+    c.sr = spec.rate.hz_f32()
+    c.inv_sr = 1.0 / c.sr
+    c.ng = vch_noise_grid_new()
+    let total = std.num.max(1u64, std.num.min(VCH_MAX_SEATS, c.spec.singers.to_u64()))
+    let mixed = vch_is_mixed_choir(c.spec.kind) && total >= 4
+    // Decode ONLY the register bank(s) this preset actually uses!
+    let bank_ns: [u64; 4] = [0; 4]
+    if mixed {
+        for s in 0..4 {
+            if !c.banks[s].loaded { c.banks[s] = vch_bank_load(vch_section_bank(s.to_u8())) }
+            bank_ns[s] = c.banks[s].n_singers
+        }
+    } else {
+        let s = vch_single_section(c.spec.kind).to_u64()
+        if !c.banks[s].loaded { c.banks[s] = vch_bank_load(vch_section_bank(s.to_u8())) }
+        bank_ns[s] = c.banks[s].n_singers
+    }
+    if c.breaths.breath.is_empty() && c.breaths.cv.is_empty() {
+        c.breaths = vch_breath_bank_load()
+    }
+    c.seats = vch_build_seats(c.spec, bank_ns, spec.seed)
+    let ns = c.seats.len()
+    vch_arc_prepare(mut c.arc, c.seats, spec.rate)
+    vch_seats_update_pan(mut c.seats, c.spec.width, c.sr, c.arc.seat_cap - 2)
+    c.chairs.clear()
+    for _ in 0..ns { c.chairs.push(VchChair {}) }
+    c.notes.clear()
+    for _ in 0..VCH_MAX_NOTES { c.notes.push(VchNoteSlot {}) }
+    c.cycles = Vec.filled(ns * 2 * VCH_CYCLE_MAX, 0.0)
+    c.ph_ou = Vec.filled(ns * 256, 0.0)
+    c.plan256 = FftPlan.new(256)
+    c.plan512 = FftPlan.new(512)
+    c.fft_re = Vec.filled(VCH_CYCLE_MAX, 0.0)
+    c.fft_im = Vec.filled(VCH_CYCLE_MAX, 0.0)
+    c.rc_buf = Vec.filled(256, 0.0)
+    c.rs_buf = Vec.filled(256, 0.0)
+    vch_nb_prepare(mut c.nb_l, spec.rate, spec.seed ^ 0x1111_0001u64)
+    vch_nb_prepare(mut c.nb_r, spec.rate, spec.seed ^ 0x2222_0003u64)
+    let hp_hz: f32 = match c.spec.kind {
+        .Bass => 32.0
+        .Cathedral => 56.0
+        .Satb => 62.0
+        .Tenor => 82.0
+        .Alto => 120.0
+        _ => 170.0
+    }
+    c.dc_l.prepare(spec.rate, 20.0); c.dc_r.prepare(spec.rate, 20.0)
+    c.hp_l = RateBiquad.highpass(spec.rate, hp_hz, 0.7071)
+    c.hp_r = RateBiquad.highpass(spec.rate, hp_hz, 0.7071)
+    if !c.spec.dry {
+        c.room = vch_build_room(c.spec.kind, c.spec.hall_t60_s, spec)
+        c.has_room = true
+    } else {
+        c.has_room = false
+    }
+    c.table.prepare(spec.rate)
+    vch_choir_reset(mut c, spec.seed)
+}
+
+priv fn vch_choir_reset(mut c: StudioChoir, seed: u64) {
+    if c.touched {
+        c.spec = c.init_spec
+        let n = std.num.min(VCH_PARAMS, c.table.len())
+        for i in 0..n {
+            let nm = c.table.descs_view()[i].to_norm(c.table.descs_view()[i].nominal)
+            c.table.snap_idx(i, nm)
+            c.last_phys[i] = c.table.physical_at(i)
+        }
+        c.table.clear_dirty()
+        if c.arc.seat_cap >= 2 {
+            vch_seats_update_pan(mut c.seats, c.spec.width, c.sr, c.arc.seat_cap - 2)
+        }
+        c.touched = false; c.pending_sync = false
+    }
+    c.seed = if seed == 0 { 1 } else { seed }
+    c.q_idx = 0; c.next_gen = 1u32
+    c.sec_wow = [0.0; 4]
+    c.sec_rng = c.seed ^ 0x9E37_79B9_1234u64
+    c.sustain = false; c.press_active = false
+    c.press = RdRamp { val: 0.7, from: 0.7, to: 0.7 }
+    c.bright = RdRamp { val: c.spec.bright, from: c.spec.bright, to: c.spec.bright }
+    c.speed = RdRamp { val: 0.5, from: 0.5, to: 0.5 }
+    c.vowel = VchVowelState { from_pos: c.spec.vowel, to_pos: c.spec.vowel, cur_pos: c.spec.vowel, u: 1.0 }
+    c.last_note_off_s = 10.0
+    for i in 0..c.notes.len() { c.notes[i] = VchNoteSlot {} }
+    for i in 0..c.chairs.len() {
+        c.chairs[i] = VchChair {}
+        let rs = hash_event_seed(c.seed, 0xC401u32, i.to_u32())
+        c.chairs[i].rng = if rs == 0 { 1 } else { rs }
+        c.chairs[i].q_phase = (i & 7u64).to_u8()
+    }
+    for x in mut c.cycles { x = 0.0 }
+    for x in mut c.ph_ou { x = 0.0 }
+    vch_nb_reset(mut c.nb_l, hash_event_seed(c.seed, 0xA100u32, 0u32))
+    vch_nb_reset(mut c.nb_r, hash_event_seed(c.seed, 0xB200u32, 0u32))
+    vch_arc_reset(mut c.arc)
+    c.dc_l.reset(); c.dc_r.reset()
+    c.hp_l.reset(); c.hp_r.reset()
+    if c.has_room { c.room.reset(c.seed ^ 0x5A5Au64) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_choir_sync_params(mut c: StudioChoir) {
+    c.pending_sync = false
+    let n = std.num.min(VCH_PARAMS, c.table.len())
+    let repan = false
+    for i in 0..n {
+        let v = c.table.physical_at(i)
+        if v == c.last_phys[i] { continue }
+        c.last_phys[i] = v
+        match i {
+            0 => {
+                // Live `choir.vowel` knob: marks vowel as touched so all 6 voiced choirs respond!
+                c.spec.vowel = clamp_f32(v, 0.0, 1.0)
+                vch_vowel_aim(mut c.vowel, c.spec.vowel, 28.0, c.sr)
+                for ni in 0..c.notes.len() {
+                    if c.notes[ni].active && (c.notes[ni].held || c.notes[ni].sustained) && !c.notes[ni].place_own {
+                        vch_vowel_aim(mut c.notes[ni].vowel, c.spec.vowel, 28.0, c.sr)
+                    }
+                }
+            }
+            1 => {
+                c.spec.bright = clamp_f32(v, 0.0, 1.0)
+                rd_ramp_aim(mut c.bright, c.spec.bright, 18.0, c.sr)
+                for ni in 0..c.notes.len() {
+                    if c.notes[ni].active && (c.notes[ni].held || c.notes[ni].sustained) && !c.notes[ni].bright_own {
+                        rd_ramp_aim(mut c.notes[ni].bright, c.spec.bright, 18.0, c.sr)
+                    }
+                }
+            }
+            2 => { c.spec.breath = clamp_f32(v, 0.0, 1.0) }
+            3 => { c.spec.vibrato = clamp_f32(v, 0.0, 2.0) }
+            4 => { c.spec.detune = clamp_f32(v, 0.0, 2.0) }
+            5 => { c.spec.width = clamp_f32(v, 0.0, 1.0); repan = true }
+            6 => { c.spec.attack_ms = clamp_f32(v, 15.0, 260.0) }
+            7 => { c.spec.release_ms = clamp_f32(v, 50.0, 900.0) }
+            8 => { c.spec.hall_mix = clamp_f32(v, 0.0, 0.65) }
+            9 => { c.spec.gain_db = clamp_f32(v, -24.0, 12.0) }
+            _ => {}
+        }
+    }
+    c.table.clear_dirty()
+    if repan && c.arc.seat_cap >= 2 {
+        vch_seats_update_pan(mut c.seats, c.spec.width, c.sr, c.arc.seat_cap - 2)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_chair_begin(mut c: StudioChoir, ci: u64, ni: u64) {
+    let ns = c.notes[ni]
+    let st = c.seats[ci]
+    let vel = clamp_f32(ns.vel, 0.02, 1.0)
+    let stag_ms = clamp_f32(c.spec.stagger_ms, 0.0, 60.0) * st.onset_frac * (1.18 - 0.48 * vel)
+    let wf = std.f32.round(stag_ms * c.sr * 0.001).to_u32()
+    let atk_ms = clamp_f32(c.spec.attack_ms, 15.0, 260.0) * (1.18 - 0.36 * vel) * (0.86 + 0.28 * rng_u01(mut c.chairs[ci].rng))
+    let rel_ms = clamp_f32(c.spec.release_ms, 50.0, 900.0) * (0.85 + 0.30 * rng_u01(mut c.chairs[ci].rng))
+    let f_nom = midi_to_hz(ns.note.key.to_f32()).to_f64() * c.pitch
+    let use512 = f_nom < 68.0
+    c.chairs[ci].note_idx = ni.to_u8()
+    c.chairs[ci].pending_note = VCH_NO_NOTE
+    c.chairs[ci].note_gen = ns.gen
+    c.chairs[ci].key = ns.note.key
+    c.chairs[ci].vel = vel
+    c.chairs[ci].tbl_n = if use512 { 512 } else { 256 }
+    c.chairs[ci].state = if wf > 0u32 { VCH_ST_WAIT_ON } else { VCH_ST_SING }
+    c.chairs[ci].wait_frames = wf
+    c.chairs[ci].age_s = 0.0
+    c.chairs[ci].rel_s = 0.0
+    c.chairs[ci].env = 0.0
+    c.chairs[ci].env_rel_start = 0.0
+    c.chairs[ci].atk_s = std.num.max(0.012, atk_ms * 0.001)
+    c.chairs[ci].rel_dur_s = std.num.max(0.045, rel_ms * 0.001)
+    c.chairs[ci].phi = rng_u01(mut c.chairs[ci].rng).to_f64()
+    c.chairs[ci].vib_ph = rng_u01(mut c.chairs[ci].rng) * TAU_F32
+    c.chairs[ci].vowel_cur = ns.vowel
+    c.chairs[ci].effort = if ns.has_press { ns.press.val } else { vel }
+    c.chairs[ci].bright = ns.bright.val
+    c.chairs[ci].speed = ns.speed.val
+    c.chairs[ci].bend_st = ns.bend.val
+    c.chairs[ci].f0_hz = f_nom
+    c.chairs[ci].dphi_cur = f_nom * c.inv_sr.to_f64()
+    c.chairs[ci].dphi_tgt = c.chairs[ci].dphi_cur
+    c.chairs[ci].frame_valid = false
+    c.chairs[ci].need_init = true
+    c.chairs[ci].dyn_cur = 0.0
+    c.chairs[ci].dyn_tgt = 0.0
+    c.chairs[ci].idle_drain = (c.arc.seat_cap + 64).to_u32()
+    c.chairs[ci].tbl_flip = false
+    c.chairs[ci].q_phase = (ci & 7u64).to_u8()
+    // Subtle async breath/CV onset puff (stronger on BreathH and after phrase gaps).
+    let br_k: f32 = match c.spec.attack_kind {
+        .BreathH => 0.042
+        .SoftL | .SoftN => 0.024
+        .HumM => 0.016
+        .Pure => 0.008
+    }
+    let gap_k: f32 = if c.last_note_off_s > 0.18 { 1.35 } else { 0.65 }
+    c.chairs[ci].puff_s = 0.0
+    c.chairs[ci].puff_dur_s = 0.040 + 0.032 * rng_u01(mut c.chairs[ci].rng)
+    c.chairs[ci].puff_amp = br_k * gap_k * (0.45 + 1.1 * c.spec.breath) * (0.4 + 0.6 * vel)
+    c.chairs[ci].breath_idx = (splitmix64_next(mut c.chairs[ci].rng) & 15u64).to_u8()
+    let sec = st.section.to_u64()
+    if c.banks[sec].n_singers > 0 {
+        let si = std.num.min(st.singer_a.to_u64(), c.banks[sec].n_singers - 1)
+        let th = c.banks[sec].table.singers[si].psync_ph[3]
+        c.chairs[ci].ps_tc = std.f32.cos(th)
+        c.chairs[ci].ps_ts = std.f32.sin(th)
+    }
+    let ob = ci * 256
+    for k in 0..256 { c.ph_ou[ob + k] = 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_choir_rebalance(mut c: StudioChoir) {
+    let nc = c.chairs.len()
+    let cur_note: [u8; 24] = [VCH_NO_NOTE; 24]
+    let cur_env: [f32; 24] = [0.0; 24]
+    let want: [u8; 24] = [VCH_NO_NOTE; 24]
+    for ci in 0..nc {
+        let st = c.chairs[ci].state
+        cur_env[ci] = c.chairs[ci].env
+        if st == VCH_ST_WAIT_ON || st == VCH_ST_SING {
+            cur_note[ci] = c.chairs[ci].note_idx
+        } else if st == VCH_ST_STEAL {
+            cur_note[ci] = c.chairs[ci].pending_note
+        }
+    }
+    let max_pn: u64 = 6
+    for sec in 0..VCH_SECTIONS {
+        let cids: [u8; 24] = [0u8; 24]; let n_ch: u64 = 0
+        for ci in 0..nc {
+            if c.seats[ci].section.to_u64() == sec { cids[n_ch] = ci.to_u8(); n_ch += 1 }
+        }
+        if n_ch == 0 { continue }
+        let nids: [u8; 12] = [0u8; 12]; let n_nt: u64 = 0
+        for ni in 0..c.notes.len() {
+            if c.notes[ni].active && (c.notes[ni].held || c.notes[ni].sustained)
+                && c.notes[ni].section.to_u64() == sec {
+                nids[n_nt] = ni.to_u8(); n_nt += 1
+            }
+        }
+        vch_divisi_section(cids, n_ch, nids, n_nt, max_pn, cur_note, cur_env, mut want)
+    }
+    for ni in 0..c.notes.len() { c.notes[ni].chair_count = 0u8 }
+    for ci in 0..nc {
+        let wn = want[ci]
+        if wn != VCH_NO_NOTE { c.notes[wn.to_u64()].chair_count += 1u8 }
+        let st = c.chairs[ci].state
+        if wn == VCH_NO_NOTE {
+            if st == VCH_ST_WAIT_ON {
+                c.chairs[ci].state = VCH_ST_IDLE
+                c.chairs[ci].note_idx = VCH_NO_NOTE
+                c.chairs[ci].pending_note = VCH_NO_NOTE
+                c.chairs[ci].need_init = false
+            } else if st == VCH_ST_SING {
+                // Real release asynchrony: stagger each singer's cutoff by `rel_lag_ms`!
+                let rf = std.f32.round(c.seats[ci].rel_lag_ms * c.sr * 0.001).to_u32()
+                if rf > 0u32 {
+                    c.chairs[ci].state = VCH_ST_WAIT_REL
+                    c.chairs[ci].wait_frames = rf
+                } else {
+                    c.chairs[ci].state = VCH_ST_REL
+                    c.chairs[ci].rel_s = 0.0
+                    c.chairs[ci].env_rel_start = c.chairs[ci].env
+                }
+            } else if st == VCH_ST_STEAL {
+                c.chairs[ci].pending_note = VCH_NO_NOTE
+            }
+        } else {
+            let wni = wn.to_u64()
+            let same = c.chairs[ci].note_idx == wn && c.chairs[ci].note_gen == c.notes[wni].gen
+                && (st == VCH_ST_WAIT_ON || st == VCH_ST_SING)
+            if same { continue }
+            if st == VCH_ST_IDLE || st == VCH_ST_WAIT_ON || c.chairs[ci].env < 0.002 {
+                vch_chair_begin(mut c, ci, wni)
+            } else {
+                c.chairs[ci].state = VCH_ST_STEAL
+                c.chairs[ci].pending_note = wn
+            }
+        }
+    }
+    // Update smooth per-chair 1/sqrt(count) normalization target.
+    for ci in 0..nc {
+        let ni = c.chairs[ci].note_idx
+        if ni != VCH_NO_NOTE && (c.chairs[ci].state == VCH_ST_WAIT_ON || c.chairs[ci].state == VCH_ST_SING) {
+            let cnt = std.num.max(1u64, c.notes[ni.to_u64()].chair_count.to_u64())
+            let tgt = c.seats[ci].gain_lin / std.f32.sqrt(cnt.to_f32())
+            c.chairs[ci].norm_tgt = tgt
+            if c.chairs[ci].env < 0.001 { c.chairs[ci].norm_gain = tgt }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_choir_note_on(mut c: StudioChoir, note: NoteRef, vel: f32, frame: u64) {
+    if vel <= 0.0 { vch_choir_note_off(mut c, note); return }
+    let nc = c.chairs.len()
+    let mixed = vch_is_mixed_choir(c.spec.kind) && nc >= 4
+    let sec = if mixed { vch_section_for_midi(note.key) } else { vch_single_section(c.spec.kind) }
+    // Reuse existing slot for same NoteRef, else first free, else oldest.
+    let pick: u64 = VCH_MAX_NOTES
+    for i in 0..c.notes.len() {
+        if c.notes[i].active && c.notes[i].note == note { pick = i; break }
+    }
+    if pick >= VCH_MAX_NOTES {
+        for i in 0..c.notes.len() {
+            if !c.notes[i].active || (!c.notes[i].held && !c.notes[i].sustained) { pick = i; break }
+        }
+    }
+    if pick >= VCH_MAX_NOTES {
+        let old_f = c.notes[0].start_frame; pick = 0
+        for i in 1..c.notes.len() {
+            if c.notes[i].start_frame < old_f { old_f = c.notes[i].start_frame; pick = i }
+        }
+    }
+    let gen = c.next_gen; c.next_gen = if gen > 0x7FFF_0000u32 { 1u32 } else { gen + 1u32 }
+    let pv = if c.press_active { c.press.val } else { vel }
+    c.notes[pick] = VchNoteSlot {
+        active: true, held: true, sustained: false,
+        has_press: c.press_active, section: sec, note, vel, gen, start_frame: frame,
+        press: RdRamp { val: pv, from: pv, to: pv },
+        bright: c.bright, speed: c.speed,
+        bend: RdRamp { val: 0.0, from: 0.0, to: 0.0 },
+        vowel: c.vowel,
+    }
+    vch_choir_rebalance(mut c)
+    c.last_note_off_s = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_choir_note_off(mut c: StudioChoir, note: NoteRef) {
+    let changed = false
+    for i in 0..c.notes.len() {
+        if c.notes[i].active && c.notes[i].held && c.notes[i].note == note {
+            c.notes[i].held = false
+            if c.sustain { c.notes[i].sustained = true } else { c.notes[i].active = false; changed = true }
+        }
+    }
+    if changed { vch_choir_rebalance(mut c) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_choir_touch(mut c: StudioChoir, note: Option<NoteRef>, axis: TouchAxis, u: f32, over_ms: f32) {
+    let sr = c.sr
+    let nn = c.notes.len()
+    match axis {
+        .Pressure => {
+            if note is .None { c.press_active = true; rd_ramp_aim(mut c.press, u, over_ms, sr) }
+            for i in 0..nn {
+                if !c.notes[i].active || !(c.notes[i].held || c.notes[i].sustained) { continue }
+                let hit = match note { .Some(nr) => c.notes[i].note == nr, .None => true }
+                if hit { c.notes[i].has_press = true; rd_ramp_aim(mut c.notes[i].press, u, over_ms, sr) }
+            }
+        }
+        .Bright => {
+            if note is .None { rd_ramp_aim(mut c.bright, u, over_ms, sr) }
+            for i in 0..nn {
+                if !c.notes[i].active || !(c.notes[i].held || c.notes[i].sustained) { continue }
+                let hit = match note { .Some(nr) => c.notes[i].note == nr, .None => true }
+                if hit { c.notes[i].bright_own = note.is_some(); rd_ramp_aim(mut c.notes[i].bright, u, over_ms, sr) }
+            }
+        }
+        .Place => {
+            if note is .None { vch_vowel_aim(mut c.vowel, u, over_ms, sr) }
+            for i in 0..nn {
+                if !c.notes[i].active || !(c.notes[i].held || c.notes[i].sustained) { continue }
+                let hit = match note { .Some(nr) => c.notes[i].note == nr, .None => true }
+                if hit { c.notes[i].place_own = note.is_some(); vch_vowel_aim(mut c.notes[i].vowel, u, over_ms, sr) }
+            }
+        }
+        .Speed => {
+            if note is .None { rd_ramp_aim(mut c.speed, u, over_ms, sr) }
+            for i in 0..nn {
+                if !c.notes[i].active || !(c.notes[i].held || c.notes[i].sustained) { continue }
+                let hit = match note { .Some(nr) => c.notes[i].note == nr, .None => true }
+                if hit { c.notes[i].speed_own = note.is_some(); rd_ramp_aim(mut c.notes[i].speed, u, over_ms, sr) }
+            }
+        }
+    }
+}
+
+impl Module for StudioChoir {
+    fn prepare(mut c: Self, spec: StreamSpec) { vch_choir_prepare(mut c, spec) }
+    fn reset(mut c: Self, seed: u64) { vch_choir_reset(mut c, seed) }
+    fn describe(c: Self, mut rows: Vec<ParamDesc>) {
+        for d in vch_choir_param_descs(c.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut c: Self, v: [f32]) {
+        let n = std.num.min(v.len(), std.num.min(VCH_PARAMS, c.table.len()))
+        for i in 0..n {
+            let nm = c.table.descs_view()[i].to_norm(v[i])
+            c.table.snap_idx(i, nm)
+        }
+        if n > 0 { c.touched = true; vch_choir_sync_params(mut c) }
+    }
+}
+
+impl Playable for StudioChoir {
+    fn prepare(mut c: Self, spec: StreamSpec) { vch_choir_prepare(mut c, spec) }
+    fn reset(mut c: Self, seed: u64) { vch_choir_reset(mut c, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut c: Self, g: Gesture, frame: u64) {
+        match g {
+            .NoteOn { note, vel } => {
+                if c.touched && c.pending_sync { vch_choir_sync_params(mut c) }
+                vch_choir_note_on(mut c, note, vel.raw(), frame)
+            }
+            .NoteOff { note, .. } => vch_choir_note_off(mut c, note)
+            .Pedal { kind, to } => {
+                if kind is .Sustain {
+                    let down = to.raw() >= 0.5
+                    if c.sustain && !down {
+                        let ch = false
+                        for i in 0..c.notes.len() {
+                            if c.notes[i].sustained {
+                                c.notes[i].sustained = false
+                                if !c.notes[i].held { c.notes[i].active = false; ch = true }
+                            }
+                        }
+                        if ch { vch_choir_rebalance(mut c) }
+                    }
+                    c.sustain = down
+                }
+            }
+            .Touch { note, axis, to, over_ms } => {
+                vch_choir_touch(mut c, note, axis, clamp_f32(to.raw(), 0.0, 1.0), over_ms)
+            }
+            .Bend { note, semitones, over_ms } => {
+                let st = clamp_f32(if std.f32.is_finite(semitones) { semitones } else { 0.0 }, -12.0, 12.0)
+                for i in 0..c.notes.len() {
+                    if !c.notes[i].active || !(c.notes[i].held || c.notes[i].sustained) { continue }
+                    let hit = match note { .Some(nr) => c.notes[i].note == nr, .None => true }
+                    if hit { rd_ramp_aim(mut c.notes[i].bend, st, over_ms, c.sr) }
+                }
+            }
+            .SetParam { id, to } => {
+                if c.table.aim(id, to) { c.touched = true; c.pending_sync = true }
+            }
+            .RampParam { id, to, over_ms } => {
+                if c.table.aim_over(id, to, over_ms) { c.touched = true; c.pending_sync = true }
+            }
+            .AllNotesOff => {
+                c.sustain = false; c.press_active = false
+                for i in 0..c.notes.len() {
+                    c.notes[i].held = false; c.notes[i].sustained = false; c.notes[i].active = false
+                }
+                vch_choir_rebalance(mut c)
+            }
+            _ => {}
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut c: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        vch_choir_render(mut c, ctx, mut out)
+    }
+
+    fn latency(_c: Self) -> u32 { 0u32 }
+
+    fn tail_s(c: Self) -> f32 {
+        let rel = 0.001 * clamp_f32(c.spec.release_ms, 50.0, 900.0) * 1.4
+        let stag = 0.001 * clamp_f32(c.spec.stagger_ms, 0.0, 60.0) + 0.07
+        (if c.has_room && !c.spec.dry { c.room.tail_s() } else { 0.0 }) + rel + stag + 0.08
+    }
+}

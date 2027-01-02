@@ -1,0 +1,599 @@
+/// Pre-indexed parametric vocal-bank loader, 64-bin minimum-phase Bode estimator,
+/// formant-warped 5D interpolation (singer, vowel, pitch, dynamic/mode, bright),
+/// direct non-adjacent vowel morphing (no Ee detour on Ah<->Oh), R1:f0 jaw tracking,
+/// smooth passaggio blending, and solo-vs-choir singer's-formant shaping.
+/// Strictly `caps: []`, zero-allocation in all evaluation paths, zero raw PCM.
+namespace sounds
+
+priv const VCH_BODE_N: u64 = 64
+priv const VCH_BODE_LO_HZ: f64 = 80.0
+priv const VCH_BODE_HI_HZ: f64 = 18000.0
+priv const VCH_BODE_LN_RATIO: f64 = 5.41610040220442 // ln(18000 / 80)
+priv const VCH_MAX_KNOTS: u64 = 10
+priv const VCH_MAX_BREATH: u64 = 16
+priv const VCH_MAX_CV: u64 = 12
+priv const VCH_DENORM: f32 = 1.0e-18
+priv const VCH_PARAMS: u64 = 10
+
+/// Compact, O(1)-indexed wrapper over one decoded [[VocTable]] plus precomputed
+/// 64-bin log-spaced minimum-phase (Bode) curves per row.
+priv struct VchBank {
+    table: VocTable = VocTable {}
+    n_singers: u64 = 0
+    n_knots: u64 = 0
+    n_modes: u64 = 3
+    knots: [f32; 10] = [60.0; 10]
+    idx: Vec<u16> = []
+    bode: Vec<f32> = []
+    loaded: bool = false
+}
+
+/// Compact normalized 24-band breath and soft CV-onset noise profiles decoded from `VocBank.Throat`.
+priv struct VchBreathBank {
+    breath: Vec<[f32; 24]> = []
+    cv: Vec<[f32; 24]> = []
+}
+
+/// Interpolated parametric vocal frame (non-Copy; reused in place to stay zero-alloc).
+priv struct VchFrame {
+    env_db: [f32; 128] = [-80.0; 128]
+    bode_ph: [f32; 64] = [0.0; 64]
+    src_db: [f32; 32] = [0.0; 32]
+    bap_atk: [f32; 16] = [0.15; 16]
+    bap_sus: [f32; 16] = [0.10; 16]
+    n_atk_db: [f32; 24] = [-80.0; 24]
+    n_sus_db: [f32; 24] = [-80.0; 24]
+    n_rel_db: [f32; 24] = [-80.0; 24]
+    ph_c: [f32; 16] = [1.0; 16]
+    ph_s: [f32; 16] = [0.0; 16]
+    ph_coh: [f32; 16] = [0.0; 16]
+    traj_db: [f32; 112] = [0.0; 112]
+    anchors: [VocAnchor; 6] = [VocAnchor {}; 6]
+    psync1: f32 = 0.25
+    psync2: f32 = 0.08
+    rise_ms: f32 = 30.0
+    scoop_c: f32 = 0.0
+    rel_sag_c: f32 = -4.0
+    life_shim: f32 = 0.5
+    rms_db: f32 = -18.0
+}
+
+/// Pre-allocated scratch buffers for zero-allocation 5D formant-warped morphing.
+priv struct VchMorphScratch {
+    fa: VchFrame = VchFrame {}
+    fb: VchFrame = VchFrame {}
+    fc: VchFrame = VchFrame {}
+    fd: VchFrame = VchFrame {}
+    env_tmp: [f32; 128] = [-80.0; 128]
+}
+
+/// Continuous vowel-morph state supporting direct formant-warped jumps across non-adjacent
+/// vowels (such as `Ah 0.0 <-> Oh 0.6`) without sweeping through `Eh` or `Ee`.
+@derive(Copy, Eq, Show)
+priv struct VchVowelState {
+    from_pos: f32 = 0.0
+    to_pos: f32 = 0.0
+    cur_pos: f32 = 0.0
+    u: f32 = 1.0
+    du: f32 = 0.0
+    direct: bool = false
+    touched: bool = false
+}
+
+/// Query parameters for 5D formant-warped vocal-frame evaluation.
+@derive(Copy, Eq, Show)
+priv struct VchMorphQuery {
+    singer_a: u8 = 0u8
+    singer_b: u8 = 0u8
+    singer_mix: f32 = 0.0
+    midi: f32 = 60.0
+    effort: f32 = 0.6
+    breathy: f32 = 0.0
+    /// Default untouched `Ah -> Oh` direct blend (`0.0` = pure Ah, `1.0` = pure Oh).
+    default_oh: f32 = 0.0
+    /// Direct `Mm` onset blend weight (`0.0` = target vowel, `1.0` = closed `/m/`).
+    hum_w: f32 = 0.0
+    vowel: VchVowelState = VchVowelState {}
+}
+
+/// Per-singer spectral-shaping controls applied when sampling a [[VchFrame]] at `k * f0_inst`.
+@derive(Copy, Eq, Show)
+priv struct VchShapeConfig {
+    vtl_mul: f32 = 1.0
+    df1: f32 = 0.0
+    df2: f32 = 0.0
+    sf_hz: f32 = 2950.0
+    sf_db: f32 = 0.0
+    tilt_db_oct: f32 = 0.0
+    air_lp_hz: f32 = 12500.0
+    breath_scale: f32 = 1.0
+    breath_add: f32 = 0.0
+    r1_track: f32 = 0.85
+    onset_f1_mul: f32 = 1.0
+    onset_f2_mul: f32 = 1.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_smoothstep(x: f32) -> f32 {
+    let t = clamp_f32(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_lerp(a: f32, b: f32, u: f32) -> f32 {
+    a + (b - a) * u
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_bode_sample(bode: [f32], hz: f64) -> f32 {
+    if bode.len() < VCH_BODE_N { return 0.0 }
+    if hz <= VCH_BODE_LO_HZ { return bode[0] }
+    if hz >= VCH_BODE_HI_HZ { return bode[VCH_BODE_N - 1] }
+    let u = std.f64.ln(hz / VCH_BODE_LO_HZ) / VCH_BODE_LN_RATIO
+    let pos = clamp_f64(u * (VCH_BODE_N - 1).to_f64(), 0.0, (VCH_BODE_N - 1).to_f64())
+    let i0 = std.num.min(std.f64.floor(pos).to_u64(), VCH_BODE_N - 2)
+    let t = (pos - i0.to_f64()).to_f32()
+    bode[i0] + (bode[i0 + 1] - bode[i0]) * t
+}
+
+/// Decodes one [[VocBank]] on demand, builds its O(1) `(singer, vowel, knot, mode)` index,
+/// and precomputes smooth 64-bin minimum-phase Bode curves for every row.
+priv fn vch_bank_load(bank: VocBank) -> VchBank {
+    let table = voc_load_bank(bank)
+    let ns = table.singers.len()
+    let nr = table.rows.len()
+    if ns == 0 || nr == 0 {
+        return VchBank { table: move table, loaded: true }
+    }
+    let knots: [f32; 10] = [60.0; 10]
+    let nk: u64 = 0
+    for i in 0..nr {
+        let mf = table.rows[i].midi.to_f32()
+        let seen = for j in 0..nk {
+            if (knots[j] - mf).abs() < 0.01 { break true }
+        } else { false }
+        if !seen && nk < VCH_MAX_KNOTS {
+            knots[nk] = mf
+            nk += 1
+        }
+    }
+    // Insertion sort unique pitch knots ascending.
+    for i in 1..nk {
+        let key = knots[i]
+        let j = i
+        while j > 0 && knots[j - 1] > key {
+            knots[j] = knots[j - 1]
+            j -= 1
+        }
+        knots[j] = key
+    }
+    if nk == 0 { knots[0] = 60.0; nk = 1 }
+    let nm: u64 = if bank is .SoloF || bank is .SoloM { 4 } else { 3 }
+    let total = ns * VOC_VOWEL_N * nk * nm
+    let idx: Vec<u16> = Vec.filled(total, 0xFFFFu16)
+    for ri in 0..nr {
+        let r = table.rows[ri]
+        let si_opt: Option<u64> = .None
+        for s in 0..ns {
+            if table.singers[s].singer_id == r.singer_id { si_opt = .Some(s); break }
+        }
+        let .Some(si) = si_opt else { continue }
+        let vi = r.vowel_id.to_u64()
+        if vi >= VOC_VOWEL_N { continue }
+        let mi = r.mode.to_u8().to_u64()
+        if mi >= nm { continue }
+        let mf = r.midi.to_f32()
+        let ki_opt: Option<u64> = .None
+        for k in 0..nk {
+            if (knots[k] - mf).abs() < 0.01 { ki_opt = .Some(k); break }
+        }
+        let .Some(ki) = ki_opt else { continue }
+        let slot = ((si * VOC_VOWEL_N + vi) * nk + ki) * nm + mi
+        if ri < 0xFFFFu64 { idx[slot] = ri.to_u16() }
+    }
+    for si in 0..ns {
+        let sid = table.singers[si].singer_id
+        for vi in 0..VOC_VOWEL_N {
+            for ki in 0..nk {
+                for mi in 0..nm {
+                    let slot = ((si * VOC_VOWEL_N + vi) * nk + ki) * nm + mi
+                    if idx[slot] == 0xFFFFu16 {
+                        let md = VocMode.from_u8(mi.to_u8())
+                        let ni = table.find_nearest(sid, vi.to_u8(), md, knots[ki]) ?? 0u64
+                        idx[slot] = std.num.min(ni, 0xFFFEu64).to_u16()
+                    }
+                }
+            }
+        }
+    }
+    // Precompute 64-bin log-spaced Bode kernel once, then transform every row.
+    let du = VCH_BODE_LN_RATIO / (VCH_BODE_N - 1).to_f64()
+    let hz_grid: [f64; 64] = [80.0; 64]
+    let kern: [f32; 64] = [0.0; 64]
+    let scale = 0.115129255 / std.f64.PI
+    for i in 0..VCH_BODE_N {
+        hz_grid[i] = VCH_BODE_LO_HZ * std.f64.exp(du * i.to_f64())
+        let far = i.to_f64() + 0.5
+        let w = if i == 0 { 1.0 + std.f64.ln(2.0 / du) } else { -std.f64.ln(std.f64.tanh(0.5 * far * du)) }
+        kern[i] = (w * scale).to_f32()
+    }
+    let bode: Vec<f32> = Vec.filled(nr * VCH_BODE_N, 0.0)
+    let db_g: [f32; 64] = [0.0; 64]
+    let ddb: [f32; 63] = [0.0; 63]
+    for ri in 0..nr {
+        let env = table.rows[ri].env_db
+        for i in 0..VCH_BODE_N { db_g[i] = voc_env_sample_db(env, hz_grid[i]) }
+        for j in 0..(VCH_BODE_N - 1) { ddb[j] = db_g[j + 1] - db_g[j] }
+        let base = ri * VCH_BODE_N
+        for i in 0..VCH_BODE_N {
+            let acc: f32 = 0.0
+            for j in 0..(VCH_BODE_N - 1) {
+                let d = if j >= i { j - i } else { i - 1 - j }
+                acc += ddb[j] * kern[d]
+            }
+            bode[base + i] = acc
+        }
+    }
+    VchBank { table: move table, n_singers: ns, n_knots: nk, n_modes: nm, knots, idx: move idx, bode: move bode, loaded: true }
+}
+
+priv fn vch_norm_noise24(raw_db: [f32; 24]) -> [f32; 24] {
+    let out: [f32; 24] = [0.0; 24]
+    let p_sum: f64 = 0.0
+    for b in 0..VOC_NOISE_N {
+        let fc = voc_noise_hz(b)
+        // Gently tame sub-220 Hz rumble and >11 kHz hiss in breath/CV profiles.
+        let trim: f32 = if fc < 220.0 { -14.0 } else if fc > 11000.0 { -10.0 } else { 0.0 }
+        let p = std.f64.pow(10.0, clamp_f32(raw_db[b] + trim, -96.0, 12.0).to_f64() * 0.1)
+        out[b] = p.to_f32()
+        p_sum += p
+    }
+    let inv = if p_sum > 1.0e-12 { (1.0 / p_sum).to_f32() } else { 0.0 }
+    for b in 0..VOC_NOISE_N { out[b] = out[b] * inv }
+    out
+}
+
+/// Loads compact unit-power 24-band breath and CV noise envelopes from `VocBank.Throat`.
+priv fn vch_breath_bank_load() -> VchBreathBank {
+    let t = voc_load_bank(.Throat)
+    let breath: Vec<[f32; 24]> = []
+    let cv: Vec<[f32; 24]> = []
+    for i in 0..t.rows.len() {
+        let r = t.rows[i]
+        if r.mode is .Breath && breath.len() < VCH_MAX_BREATH {
+            breath.push(vch_norm_noise24(r.noise_sus_db))
+        } else if r.mode is .Cv && cv.len() < VCH_MAX_CV {
+            cv.push(vch_norm_noise24(r.noise_sus_db))
+        }
+    }
+    VchBreathBank { breath: move breath, cv: move cv }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_bank_row_idx(b: VchBank, si: u64, vi: u64, ki: u64, mi: u64) -> u64 {
+    let s = std.num.min(si, b.n_singers - 1)
+    let v = std.num.min(vi, VOC_VOWEL_N - 1)
+    let k = std.num.min(ki, b.n_knots - 1)
+    let m = std.num.min(mi, b.n_modes - 1)
+    b.idx[((s * VOC_VOWEL_N + v) * b.n_knots + k) * b.n_modes + m].to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_frame_copy(src: VchFrame, mut dst: VchFrame) {
+    for i in 0..VOC_ENV_BINS { dst.env_db[i] = src.env_db[i] }
+    for i in 0..VCH_BODE_N { dst.bode_ph[i] = src.bode_ph[i] }
+    for i in 0..VOC_SRC_N { dst.src_db[i] = src.src_db[i] }
+    for i in 0..VOC_BAP_N { dst.bap_atk[i] = src.bap_atk[i]; dst.bap_sus[i] = src.bap_sus[i] }
+    for i in 0..VOC_NOISE_N {
+        dst.n_atk_db[i] = src.n_atk_db[i]
+        dst.n_sus_db[i] = src.n_sus_db[i]
+        dst.n_rel_db[i] = src.n_rel_db[i]
+    }
+    for i in 0..VOC_PH_N {
+        dst.ph_c[i] = src.ph_c[i]; dst.ph_s[i] = src.ph_s[i]; dst.ph_coh[i] = src.ph_coh[i]
+    }
+    for i in 0..VOC_TRAJ_N { dst.traj_db[i] = src.traj_db[i] }
+    for i in 0..VOC_ANCHOR_N { dst.anchors[i] = src.anchors[i] }
+    dst.psync1 = src.psync1; dst.psync2 = src.psync2
+    dst.rise_ms = src.rise_ms; dst.scoop_c = src.scoop_c
+    dst.rel_sag_c = src.rel_sag_c; dst.life_shim = src.life_shim; dst.rms_db = src.rms_db
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_frame_zero(mut f: VchFrame) {
+    for i in 0..VOC_ENV_BINS { f.env_db[i] = 0.0 }
+    for i in 0..VCH_BODE_N { f.bode_ph[i] = 0.0 }
+    for i in 0..VOC_SRC_N { f.src_db[i] = 0.0 }
+    for i in 0..VOC_BAP_N { f.bap_atk[i] = 0.0; f.bap_sus[i] = 0.0 }
+    for i in 0..VOC_NOISE_N { f.n_atk_db[i] = 0.0; f.n_sus_db[i] = 0.0; f.n_rel_db[i] = 0.0 }
+    for i in 0..VOC_PH_N { f.ph_c[i] = 0.0; f.ph_s[i] = 0.0; f.ph_coh[i] = 0.0 }
+    for i in 0..VOC_TRAJ_N { f.traj_db[i] = 0.0 }
+    for i in 0..VOC_ANCHOR_N { f.anchors[i] = VocAnchor { hz: 0.0, bw: 0.0 } }
+    f.psync1 = 0.0; f.psync2 = 0.0; f.rise_ms = 0.0; f.scoop_c = 0.0
+    f.rel_sag_c = 0.0; f.life_shim = 0.0; f.rms_db = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_frame_accum_row(b: VchBank, ri: u64, w: f32, mut f: VchFrame) {
+    if w <= 1.0e-5 { return }
+    let r = b.table.rows[ri]
+    let bb = ri * VCH_BODE_N
+    for i in 0..VOC_ENV_BINS { f.env_db[i] += r.env_db[i] * w }
+    for i in 0..VCH_BODE_N { f.bode_ph[i] += b.bode[bb + i] * w }
+    for i in 0..VOC_SRC_N { f.src_db[i] += r.src_resid_db[i] * w }
+    for i in 0..VOC_BAP_N { f.bap_atk[i] += r.bap_atk[i] * w; f.bap_sus[i] += r.bap_sus[i] * w }
+    for i in 0..VOC_NOISE_N {
+        f.n_atk_db[i] += r.noise_atk_db[i] * w
+        f.n_sus_db[i] += r.noise_sus_db[i] * w
+        f.n_rel_db[i] += r.noise_rel_db[i] * w
+    }
+    for i in 0..VOC_PH_N {
+        let ph = r.rel_ph[i]
+        f.ph_c[i] += std.f32.cos(ph) * w
+        f.ph_s[i] += std.f32.sin(ph) * w
+        f.ph_coh[i] += r.ph_coh[i] * w
+    }
+    for i in 0..VOC_TRAJ_N { f.traj_db[i] += r.traj_db[i] * w }
+    for i in 0..VOC_ANCHOR_N {
+        f.anchors[i].hz += r.anchors[i].hz * w
+        f.anchors[i].bw += r.anchors[i].bw * w
+    }
+    f.psync1 += r.psync1 * w; f.psync2 += r.psync2 * w
+    f.rise_ms += r.rise_ms * w; f.scoop_c += r.scoop_c * w
+    f.rel_sag_c += r.rel_sag_c * w; f.life_shim += r.life_shim * w; f.rms_db += r.rms_db * w
+}
+
+/// Fast zero-libm formant-warped 128-bin envelope blend (matches `voc_warp_env_db` without `pow`/`ln`).
+@budget(max_heap_allocs: 0)
+priv fn vch_warp_env_fast(
+    env_a: [f32], anch_a: [VocAnchor; 6],
+    env_b: [f32], anch_b: [VocAnchor; 6],
+    u: f32, mut out: [f32],
+) {
+    let w = clamp_f32(u, 0.0, 1.0)
+    let wd = w.to_f64()
+    let ka = vsm_build_knots(anch_a)
+    let kb = vsm_build_knots(anch_b)
+    let kt: [f64; 8] = [0.0; 8]
+    for i in 0..8 { kt[i] = ka[i] + (kb[i] - ka[i]) * wd }
+    // 80 linear bins: 80 + i*49 Hz; 48 log bins: 4000 * (4.5)^(j/47), step = 1.03252042.
+    let seg: u64 = 0
+    for i in 0..VOC_ENV_LIN_BINS {
+        let f = 80.0 + i.to_f64() * 49.0
+        while seg < 6 && f > kt[seg + 1] { seg += 1 }
+        let span = std.num.max(1.0, kt[seg + 1] - kt[seg])
+        let r = (f - kt[seg]) / span
+        let fa = (ka[seg] + r * (ka[seg + 1] - ka[seg])).to_f32()
+        let fb = (kb[seg] + r * (kb[seg + 1] - kb[seg])).to_f32()
+        let ea = vch_env_sample_fast(env_a, fa)
+        let eb = vch_env_sample_fast(env_b, fb)
+        out[i] = ea + (eb - ea) * w
+    }
+    let fl: f64 = 4000.0
+    for j in 0..VOC_ENV_LOG_BINS {
+        while seg < 6 && fl > kt[seg + 1] { seg += 1 }
+        let span = std.num.max(1.0, kt[seg + 1] - kt[seg])
+        let r = (fl - kt[seg]) / span
+        let fa = (ka[seg] + r * (ka[seg + 1] - ka[seg])).to_f32()
+        let fb = (kb[seg] + r * (kb[seg + 1] - kb[seg])).to_f32()
+        let ea = vch_env_sample_fast(env_a, fa)
+        let eb = vch_env_sample_fast(env_b, fb)
+        out[VOC_ENV_LIN_BINS + j] = ea + (eb - ea) * w
+        fl *= 1.03252042243
+    }
+}
+/// Formant-warped blend of `a` and `b` into `out` (safe when `out` aliases `a` or `b` via `env_tmp`).
+@budget(max_heap_allocs: 0)
+priv fn vch_frame_warp_into(mut out: VchFrame, b: VchFrame, u: f32, mut env_tmp: [f32]) {
+    let w = clamp_f32(u, 0.0, 1.0)
+    if w <= 1.0e-4 { return }
+    if w >= 0.9999 { vch_frame_copy(b, mut out); return }
+    let iw = 1.0 - w
+    vch_warp_env_fast(out.env_db, out.anchors, b.env_db, b.anchors, w, mut env_tmp)
+    for i in 0..VOC_ENV_BINS { out.env_db[i] = env_tmp[i] }
+    for i in 0..VCH_BODE_N { out.bode_ph[i] = out.bode_ph[i] * iw + b.bode_ph[i] * w }
+    for i in 0..VOC_SRC_N { out.src_db[i] = out.src_db[i] * iw + b.src_db[i] * w }
+    for i in 0..VOC_BAP_N {
+        out.bap_atk[i] = out.bap_atk[i] * iw + b.bap_atk[i] * w
+        out.bap_sus[i] = out.bap_sus[i] * iw + b.bap_sus[i] * w
+    }
+    for i in 0..VOC_NOISE_N {
+        out.n_atk_db[i] = out.n_atk_db[i] * iw + b.n_atk_db[i] * w
+        out.n_sus_db[i] = out.n_sus_db[i] * iw + b.n_sus_db[i] * w
+        out.n_rel_db[i] = out.n_rel_db[i] * iw + b.n_rel_db[i] * w
+    }
+    for i in 0..VOC_PH_N {
+        out.ph_c[i] = out.ph_c[i] * iw + b.ph_c[i] * w
+        out.ph_s[i] = out.ph_s[i] * iw + b.ph_s[i] * w
+        out.ph_coh[i] = out.ph_coh[i] * iw + b.ph_coh[i] * w
+    }
+    for i in 0..VOC_TRAJ_N { out.traj_db[i] = out.traj_db[i] * iw + b.traj_db[i] * w }
+    for i in 0..VOC_ANCHOR_N {
+        out.anchors[i] = VocAnchor {
+            hz: out.anchors[i].hz * iw + b.anchors[i].hz * w,
+            bw: out.anchors[i].bw * iw + b.anchors[i].bw * w,
+        }
+    }
+    out.psync1 = out.psync1 * iw + b.psync1 * w
+    out.psync2 = out.psync2 * iw + b.psync2 * w
+    out.rise_ms = out.rise_ms * iw + b.rise_ms * w
+    out.scoop_c = out.scoop_c * iw + b.scoop_c * w
+    out.rel_sag_c = out.rel_sag_c * iw + b.rel_sag_c * w
+    out.life_shim = out.life_shim * iw + b.life_shim * w
+    out.rms_db = out.rms_db * iw + b.rms_db * w
+}
+
+/// Evaluates one `(singer, vowel_id)` across 2 pitch knots (with smooth passaggio easing)
+/// and 3 dynamic layers (`pp -> mf -> ff`) plus optional `breathy` mode on 4-mode solo banks.
+@budget(max_heap_allocs: 0)
+priv fn vch_eval_sv(b: VchBank, si: u64, vi: u64, q: VchMorphQuery, mut out: VchFrame) {
+    if b.n_singers == 0 || b.n_knots == 0 { return }
+    let s = std.num.min(si, b.n_singers - 1)
+    let k0: u64 = 0; let k1: u64 = 0; let kt: f32 = 0.0
+    if b.n_knots > 1 {
+        if q.midi <= b.knots[0] {
+            k0 = 0; k1 = 0; kt = 0.0
+        } else if q.midi >= b.knots[b.n_knots - 1] {
+            k0 = b.n_knots - 1; k1 = k0; kt = 0.0
+        } else {
+            for k in 0..(b.n_knots - 1) {
+                if q.midi <= b.knots[k + 1] {
+                    k0 = k; k1 = k + 1
+                    let span = std.num.max(0.5, b.knots[k + 1] - b.knots[k])
+                    kt = clamp_f32((q.midi - b.knots[k]) / span, 0.0, 1.0)
+                    break
+                }
+            }
+        }
+    }
+    // Smooth passaggio transition across the singer's measured register-bridge zone.
+    let p_lo = b.table.singers[s].passaggio[0].to_f32()
+    let p_hi = b.table.singers[s].passaggio[1].to_f32()
+    if q.midi >= p_lo - 2.0 && q.midi <= p_hi + 2.0 {
+        kt = vch_smoothstep(kt)
+    }
+    let eff = clamp_f32(q.effort, 0.0, 1.0)
+    let m0: u64 = if eff < 0.52 { 0 } else { 1 }
+    let m1: u64 = if eff < 0.52 { 1 } else { 2 }
+    let mt = if eff < 0.52 { eff / 0.52 } else { (eff - 0.52) / 0.48 }
+    let bw = if b.n_modes >= 4 { clamp_f32(q.breathy, 0.0, 0.85) } else { 0.0 }
+    let dw = 1.0 - bw
+    let wk0 = 1.0 - kt; let wk1 = kt
+    let wm0 = (1.0 - mt) * dw; let wm1 = mt * dw
+    vch_frame_zero(mut out)
+    vch_frame_accum_row(b, vch_bank_row_idx(b, s, vi, k0, m0), wk0 * wm0, mut out)
+    vch_frame_accum_row(b, vch_bank_row_idx(b, s, vi, k0, m1), wk0 * wm1, mut out)
+    if k1 != k0 && wk1 > 1.0e-5 {
+        vch_frame_accum_row(b, vch_bank_row_idx(b, s, vi, k1, m0), wk1 * wm0, mut out)
+        vch_frame_accum_row(b, vch_bank_row_idx(b, s, vi, k1, m1), wk1 * wm1, mut out)
+    }
+    if bw > 1.0e-4 {
+        vch_frame_accum_row(b, vch_bank_row_idx(b, s, vi, k0, 3), wk0 * bw, mut out)
+        if k1 != k0 && wk1 > 1.0e-5 {
+            vch_frame_accum_row(b, vch_bank_row_idx(b, s, vi, k1, 3), wk1 * bw, mut out)
+        }
+    }
+}
+
+/// Evaluates one canonical vowel `vi` with optional barycentric two-singer blend.
+@budget(max_heap_allocs: 0)
+priv fn vch_eval_vowel_id(
+    b: VchBank, vi: u64, q: VchMorphQuery,
+    mut tmp: VchFrame, mut env_tmp: [f32], mut out: VchFrame,
+) {
+    let sa = q.singer_a.to_u64()
+    let sb = q.singer_b.to_u64()
+    let sm = clamp_f32(q.singer_mix, 0.0, 1.0)
+    vch_eval_sv(b, sa, vi, q, mut out)
+    if sm > 0.02 && sb != sa && b.n_singers > 1 {
+        vch_eval_sv(b, sb, vi, q, mut tmp)
+        vch_frame_warp_into(mut out, tmp, sm, mut env_tmp)
+    }
+}
+
+/// Splits a backward-compatible `ChoirVowel.pos()` (`0=Ah, 0.2=Eh, 0.4=Ee, 0.6=Oh, 0.8=Oo, 1.0=Mm`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_vowel_split(pos: f32) -> (u64, u64, f32) {
+    let p = clamp_f32(pos, 0.0, 1.0) * 5.0
+    let i0 = std.num.min(std.f32.floor(p).to_u64(), 4u64)
+    let w = clamp_f32(p - i0.to_f32(), 0.0, 1.0)
+    (i0, i0 + 1, w)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_eval_vowel_pos(
+    b: VchBank, pos: f32, q: VchMorphQuery,
+    mut tmp_a: VchFrame, mut tmp_b: VchFrame, mut env_tmp: [f32], mut out: VchFrame,
+) {
+    let (v0, v1, w) = vch_vowel_split(pos)
+    if w <= 0.005 {
+        vch_eval_vowel_id(b, v0, q, mut tmp_b, mut env_tmp, mut out)
+    } else if w >= 0.995 {
+        vch_eval_vowel_id(b, v1, q, mut tmp_b, mut env_tmp, mut out)
+    } else {
+        vch_eval_vowel_id(b, v0, q, mut tmp_b, mut env_tmp, mut out)
+        vch_eval_vowel_id(b, v1, q, mut tmp_b, mut env_tmp, mut tmp_a)
+        vch_frame_warp_into(mut out, tmp_a, w, mut env_tmp)
+    }
+}
+
+/// Full 5D formant-warped frame evaluation including direct `Ah<->Oh` morphing and `Mm` onset.
+@budget(max_heap_allocs: 0)
+priv fn vch_morph_frame(b: VchBank, q: VchMorphQuery, mut sc: VchMorphScratch, mut out: VchFrame) {
+    if !q.vowel.touched && q.default_oh > 0.005 {
+        // Untouched preset: blend Ah (0) and Oh (3) directly (never passing through Eh/Ee).
+        vch_eval_vowel_id(b, 0, q, mut sc.fc, mut sc.env_tmp, mut out)
+        vch_eval_vowel_id(b, 3, q, mut sc.fc, mut sc.env_tmp, mut sc.fa)
+        vch_frame_warp_into(mut out, sc.fa, q.default_oh, mut sc.env_tmp)
+    } else if q.vowel.direct && q.vowel.u < 0.999 {
+        let su = vch_smoothstep(q.vowel.u)
+        vch_eval_vowel_pos(b, q.vowel.from_pos, q, mut sc.fb, mut sc.fc, mut sc.env_tmp, mut out)
+        vch_eval_vowel_pos(b, q.vowel.to_pos, q, mut sc.fb, mut sc.fc, mut sc.env_tmp, mut sc.fa)
+        vch_frame_warp_into(mut out, sc.fa, su, mut sc.env_tmp)
+    } else {
+        vch_eval_vowel_pos(b, q.vowel.cur_pos, q, mut sc.fa, mut sc.fc, mut sc.env_tmp, mut out)
+    }
+    if q.hum_w > 0.005 {
+        vch_eval_vowel_id(b, 5, q, mut sc.fc, mut sc.env_tmp, mut sc.fd)
+        vch_frame_warp_into(mut out, sc.fd, clamp_f32(q.hum_w, 0.0, 1.0), mut sc.env_tmp)
+    }
+}
+
+/// Aims a [[VchVowelState]] toward `to` over `over_ms`; jumps of `>= 0.30` morph directly
+/// in formant-warped `(E, F1..F5)` space so `Ah <-> Oh` never sweeps through `Ee`.
+@budget(max_heap_allocs: 0)
+priv fn vch_vowel_aim(mut vs: VchVowelState, to: f32, over_ms: f32, sr: f32) {
+    let tgt = clamp_f32(if std.f32.is_finite(to) { to } else { 0.0 }, 0.0, 1.0)
+    vs.touched = true
+    let ms = if std.f32.is_finite(over_ms) { over_ms } else { 0.0 }
+    if ms <= 0.25 || sr <= 1.0 {
+        vs.from_pos = tgt; vs.to_pos = tgt; vs.cur_pos = tgt
+        vs.u = 1.0; vs.du = 0.0; vs.direct = false
+        return
+    }
+    let start = if vs.direct && vs.u < 0.5 { vs.from_pos } else { vs.cur_pos }
+    vs.from_pos = start
+    vs.to_pos = tgt
+    vs.u = 0.0
+    vs.du = 1.0 / std.num.max(1.0, ms * 0.001 * sr)
+    vs.direct = (tgt - start).abs() >= 0.30
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_vowel_step(mut vs: VchVowelState) {
+    if vs.u < 1.0 {
+        let nu = vs.u + vs.du
+        if nu >= 1.0 {
+            vs.u = 1.0; vs.du = 0.0; vs.cur_pos = vs.to_pos; vs.from_pos = vs.to_pos; vs.direct = false
+        } else {
+            vs.u = nu
+            vs.cur_pos = if vs.direct {
+                if nu >= 0.5 { vs.to_pos } else { vs.from_pos }
+            } else {
+                vs.from_pos + (vs.to_pos - vs.from_pos) * nu
+            }
+        }
+    }
+}
+
+/// Evaluates singer's-formant Gaussian bell, `Bright` spectral tilt (1 kHz pivot),
+/// and gentle upper-air damping in dB at frequency `hz`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_shape_db(hz: f64, sh: VchShapeConfig) -> f32 {
+    let hf = hz.to_f32()
+    let ds = (hf - sh.sf_hz) * (1.0 / 490.0)
+    let sf = if ds.abs() < 3.2 { sh.sf_db * fast_exp(-0.5 * ds * ds) } else { 0.0 }
+    let oct = vch_fast_log2(clamp_f32(hf, 100.0, 16000.0) * 0.001)
+    let tilt = clamp_f32(sh.tilt_db_oct * oct, -7.5, 6.5)
+    let air = if hf > sh.air_lp_hz {
+        let ao = vch_fast_log2(hf / sh.air_lp_hz)
+        -10.0 * ao * ao - 6.0 * ao
+    } else { 0.0 }
+    sf + tilt + air
+}
