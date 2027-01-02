@@ -1,0 +1,410 @@
+/// Optional pure-Blood neural voice pack runtime (`BSVP` v1, `caps: []`, zero FFI, no bundled
+/// weights, no voice-cloning encoder).
+///
+/// Executes parameterized CALM-style continuous-latent TTS packs (SentencePiece unigram
+/// tokenizer, FlowLM causal GQA transformer with `lsd` / `flow_matching` / `drifting` /
+/// `pointwise` sampler head, and Mimi latent decoder with SEANet) from caller-supplied bytes.
+/// Use `sounds.io.load_voice_pack` to load a `.bsvp` file from disk.
+namespace sounds
+
+priv const VPK_TOKENS_PER_SEC: f64 = 3.0
+priv const VPK_GEN_PAD_SEC: f64 = 2.0
+
+/// Summary metadata for a loaded [[VoicePack]].
+@derive(Eq, Show)
+pub struct VoicePackInfo {
+    pub name: str
+    pub license: str
+    pub language: str
+    pub flow_type: str
+    pub sample_rate: u32
+    pub vocab_size: u32
+    pub voice_count: u32
+    pub tensor_count: u32
+    pub param_count: u64
+    pub byte_len: u64
+    pub default_temperature: f32
+    pub default_eos_threshold: f32
+}
+
+/// Metadata for one precomputed voice prompt stored inside a [[VoicePack]].
+@derive(Eq, Show)
+pub struct VoicePackVoice {
+    pub name: str
+    pub license: str
+    pub prompt_frames: u32
+}
+
+/// Synthesis options for [[VoicePack.speak]].
+@derive(Copy, Eq, Show)
+pub struct VoicePackOptions {
+    /// Deterministic RNG seed for latent sampling.
+    pub seed: u64 = 42
+    /// Sampling temperature (`< 0.0` uses the pack default; `0.0` is deterministic zero-noise).
+    pub temperature: f32 = -1.0
+    /// Number of decode steps for `lsd` and `flow_matching` heads (ignored by 1-step heads).
+    pub lsd_steps: u32 = 1u32
+    /// Maximum generated latent frames per chunk (`0` estimates from token count).
+    pub max_frames: u32 = 0u32
+    /// Optional EOS logit threshold override (`.None` uses the pack default).
+    pub eos_threshold: Option<f32> = .None
+    /// Optional trailing frames after EOS (`.None` uses pack recommendation or length heuristic).
+    pub frames_after_eos: Option<u32> = .None
+    /// Optional symmetric Gaussian noise clamp (`<= 0.0` disables clamping).
+    pub noise_clamp: f32 = 0.0
+    /// Maximum tokens per sentence chunk (`0` uses `50`).
+    pub max_tokens_per_chunk: u32 = 50u32
+    /// Target output sample rate (`SampleRate.studio()` is 48 kHz).
+    pub sample_rate: SampleRate = SampleRate.studio()
+}
+
+/// Validated, immutable in-memory `BSVP` v1 neural voice pack.
+pub struct VoicePack {
+    priv meta: VoicePackInfo
+    priv cfg: VpkConfig
+    priv replaces: Vec<VpkReplace>
+    priv tok: VpkTokenizer
+    priv voice_table: Vec<VpkVoiceEntry>
+    priv flow: VpkFlowWeights
+    priv dec: VpkDecWeights
+    priv payload: Vec<u8>
+}
+
+priv fn vpk_flow_type_name(ft: u32) -> str {
+    if ft == VPK_FLOW_LSD { "lsd" }
+    else if ft == VPK_FLOW_OT { "flow_matching" }
+    else if ft == VPK_FLOW_DRIFTING { "drifting" }
+    else { "pointwise" }
+}
+
+priv fn vpk_tensor_bytes(dtype: u8, rows: u64, cols: u64, name: str) -> u64 fails { SoundError } {
+    let numel = vpk_mul_u64(rows, cols, name)?
+    if dtype == VPK_DT_F32 { vpk_mul_u64(numel, 4, name)? }
+    else if dtype == VPK_DT_F16 { vpk_mul_u64(numel, 2, name)? }
+    else if dtype == VPK_DT_I8 {
+        let sb = vpk_mul_u64(rows, 4, name)?
+        vpk_add_u64(sb, numel, name)?
+    } else {
+        fail sound_err("unsupported BSVP tensor dtype $dtype for '$name'")
+    }
+}
+
+/// Parses and strictly validates a `BSVP` v1 voice pack from raw bytes.
+/// Rejects truncated, misaligned, overflowing, or non-finite inputs without panicking.
+pub fn VoicePack.from_bytes(bytes: [u8]) -> VoicePack fails { SoundError } {
+    let c = VpkCursor { pos: 0 }
+    vpk_need(bytes, c, 16, "header")?
+    if bytes[0] != 0x42u8 || bytes[1] != 0x53u8 || bytes[2] != 0x56u8 || bytes[3] != 0x50u8 {
+        fail sound_err("invalid BSVP magic header")
+    }
+    c.pos = 4
+    let ver = vpk_rd_u32(bytes, mut c, "version")?
+    if ver != VPK_VERSION { fail sound_err("unsupported BSVP version $ver (expected 1)") }
+    let flags = vpk_rd_u32(bytes, mut c, "flags")?
+    if (flags & ~VPK_FLAGS_MASK) != 0u32 { fail sound_err("unsupported BSVP flags") }
+    let reserved = vpk_rd_u32(bytes, mut c, "reserved")?
+    if reserved != 0u32 { fail sound_err("non-zero BSVP reserved header field") }
+
+    let name = vpk_rd_str(bytes, mut c, 256, "pack name")?
+    let license = vpk_rd_str(bytes, mut c, 256, "pack license")?
+    let language = vpk_rd_str(bytes, mut c, 64, "pack language")?
+    let cfg = vpk_parse_config(bytes, mut c, flags)?
+
+    let n_rep = vpk_rd_u32(bytes, mut c, "n_replace")?
+    if n_rep > 64u32 { fail sound_err("BSVP too many replace entries") }
+    let replaces: Vec<VpkReplace> = Vec.with_capacity(n_rep.to_u64())
+    for _ in 0..n_rep.to_u64() {
+        let fr = vpk_rd_str8(bytes, mut c, 32, "replace.from")?
+        let to = vpk_rd_str8(bytes, mut c, 32, "replace.to")?
+        if fr.is_empty() { fail sound_err("empty BSVP replace.from") }
+        replaces.push(VpkReplace { from: fr, to })
+    }
+
+    let vsz = cfg.vocab_size.to_u64()
+    let pieces: Vec<VpkPiece> = Vec.with_capacity(vsz)
+    let arena: Vec<u8> = Vec.with_capacity(vsz * 6)
+    for _ in 0..vsz {
+        let kind = vpk_rd_u8(bytes, mut c, "piece.kind")?
+        if kind < 1u8 || kind > 6u8 { fail sound_err("invalid BSVP piece kind $kind") }
+        let score = vpk_rd_f32(bytes, mut c, "piece.score")?
+        let plen = vpk_rd_u16(bytes, mut c, "piece.len")?
+        if plen > 256u16 { fail sound_err("BSVP piece too long") }
+        let pu = plen.to_u64()
+        vpk_need(bytes, c, pu, "piece.bytes")?
+        if !vpk_is_valid_utf8(bytes[c.pos..c.pos + pu]) {
+            fail sound_err("invalid UTF-8 in BSVP tokenizer piece")
+        }
+        let off = arena.len()
+        if off > 0x0FFFFFFF { fail sound_err("BSVP tokenizer arena too large") }
+        for k in 0..pu { arena.push(bytes[c.pos + k]) }
+        c.pos += pu
+        pieces.push(VpkPiece { kind, off: off.to_u32(), len: plen, score })
+    }
+    let tok = vpk_tok_build(move pieces, move arena)
+
+    let n_voices = vpk_rd_u32(bytes, mut c, "n_voices")?
+    if n_voices > 256u32 { fail sound_err("BSVP too many voices") }
+    let hd = (cfg.lm_attn_dim / cfg.lm_heads).to_u64()
+    let kv_dim = cfg.lm_kv_heads.to_u64() * hd
+    let voice_table: Vec<VpkVoiceEntry> = Vec.with_capacity(n_voices.to_u64())
+    for _ in 0..n_voices.to_u64() {
+        let vn = vpk_rd_str(bytes, mut c, 64, "voice.name")?
+        if vn.is_empty() { fail sound_err("empty BSVP voice name") }
+        for j in 0..voice_table.len() {
+            if voice_table[j].name == vn { fail sound_err("duplicate BSVP voice '$vn'") }
+        }
+        let vl = vpk_rd_str(bytes, mut c, 128, "voice.license")?
+        let seq_len = vpk_rd_u32(bytes, mut c, "voice.seq_len")?
+        let offset = vpk_rd_u32(bytes, mut c, "voice.offset")?
+        let pad = vpk_rd_u32(bytes, mut c, "voice.pad")?
+        let dt = vpk_rd_u8(bytes, mut c, "voice.dtype")?
+        let doff = vpk_rd_u64(bytes, mut c, "voice.data_offset")?
+        let dlen = vpk_rd_u64(bytes, mut c, "voice.data_len")?
+        if seq_len > 4096u32 || offset > seq_len || pad > offset {
+            fail sound_err("invalid BSVP voice dimensions for '$vn'")
+        }
+        if dt != VPK_DT_F32 && dt != VPK_DT_F16 {
+            fail sound_err("unsupported BSVP voice dtype $dt for '$vn'")
+        }
+        let eb: u64 = if dt == VPK_DT_F16 { 2 } else { 4 }
+        let elems = vpk_mul_u64(
+            vpk_mul_u64(cfg.lm_layers.to_u64() * 2, seq_len.to_u64(), "voice elems")?,
+            kv_dim,
+            "voice elems",
+        )?
+        let want = vpk_mul_u64(elems, eb, "voice bytes")?
+        if dlen != want || (doff & 15u64) != 0u64 {
+            fail sound_err("invalid BSVP voice offset/length for '$vn'")
+        }
+        voice_table.push(VpkVoiceEntry { name: vn, license: vl, seq_len, offset, pad, dtype: dt, data_off: doff, data_len: dlen })
+    }
+
+    let n_tensors = vpk_rd_u32(bytes, mut c, "n_tensors")?
+    if n_tensors > 4096u32 { fail sound_err("BSVP too many tensors") }
+    let dir: Vec<VpkNamedTensor> = Vec.with_capacity(n_tensors.to_u64())
+    let param_count: u64 = 0
+    for _ in 0..n_tensors.to_u64() {
+        let tn = vpk_rd_str(bytes, mut c, 128, "tensor.name")?
+        if tn.is_empty() { fail sound_err("empty BSVP tensor name") }
+        for j in 0..dir.len() {
+            if dir[j].name == tn { fail sound_err("duplicate BSVP tensor '$tn'") }
+        }
+        let dt = vpk_rd_u8(bytes, mut c, "tensor.dtype")?
+        let ndim = vpk_rd_u8(bytes, mut c, "tensor.ndim")?
+        if ndim < 1u8 || ndim > 4u8 { fail sound_err("invalid BSVP tensor ndim for '$tn'") }
+        let dims: [u32; 4] = [1u32; 4]
+        for k in 0..ndim.to_u64() {
+            let dv = vpk_rd_u32(bytes, mut c, "tensor.dim")?
+            if dv == 0u32 { fail sound_err("zero BSVP tensor dim for '$tn'") }
+            dims[k] = dv
+        }
+        let rows = dims[0].to_u64()
+        let cols: u64 = 1
+        for k in 1..ndim.to_u64() { cols = vpk_mul_u64(cols, dims[k].to_u64(), tn)? }
+        let doff = vpk_rd_u64(bytes, mut c, "tensor.data_offset")?
+        let dlen = vpk_rd_u64(bytes, mut c, "tensor.data_len")?
+        let want = vpk_tensor_bytes(dt, rows, cols, tn)?
+        if dlen != want || (doff & 15u64) != 0u64 {
+            fail sound_err("invalid BSVP tensor offset/length for '$tn'")
+        }
+        let numel = vpk_mul_u64(rows, cols, tn)?
+        param_count = vpk_add_u64(param_count, numel, "param_count")?
+        dir.push(VpkNamedTensor {
+            name: tn,
+            t: VpkTensor { dtype: dt, ndim, d0: dims[0], d1: dims[1], d2: dims[2], d3: dims[3], rows, cols, off: doff, len: dlen },
+        })
+    }
+
+    let rem = c.pos & 15u64
+    let pad_b = if rem == 0 { 0u64 } else { 16u64 - rem }
+    let payload_base = vpk_add_u64(c.pos, pad_b, "payload_base")?
+    if payload_base > bytes.len() { fail sound_err("truncated BSVP before payload") }
+    let payload_len = bytes.len() - payload_base
+    if payload_len > VPK_MAX_PAYLOAD { fail sound_err("BSVP payload exceeds 512 MiB limit") }
+    let pv_src = bytes[payload_base..bytes.len()]
+
+    for i in 0..voice_table.len() {
+        let ve = voice_table[i]
+        if ve.data_off > payload_len || ve.data_len > payload_len - ve.data_off {
+            fail sound_err("BSVP voice '${ve.name}' payload out of bounds")
+        }
+        let eb: u64 = if ve.dtype == VPK_DT_F16 { 2 } else { 4 }
+        vpk_check_finite_slice(pv_src, ve.dtype, ve.data_off, 1, ve.data_len / eb, ve.name)?
+    }
+    for i in 0..dir.len() {
+        let nt = dir[i]
+        if nt.t.off > payload_len || nt.t.len > payload_len - nt.t.off {
+            fail sound_err("BSVP tensor '${nt.name}' payload out of bounds")
+        }
+        vpk_check_finite_slice(pv_src, nt.t.dtype, nt.t.off, nt.t.rows, nt.t.cols, nt.name)?
+    }
+
+    let flow = vpk_resolve_flow(cfg, pv_src, dir.view_of())?
+    let dec = vpk_resolve_dec(cfg, pv_src, dir.view_of())?
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0..payload_len { payload.push(pv_src[i]) }
+
+    let meta = VoicePackInfo {
+        name,
+        license,
+        language,
+        flow_type: vpk_flow_type_name(cfg.flow_type).clone(),
+        sample_rate: cfg.sample_rate,
+        vocab_size: cfg.vocab_size,
+        voice_count: n_voices,
+        tensor_count: n_tensors,
+        param_count,
+        byte_len: bytes.len(),
+        default_temperature: cfg.default_temp,
+        default_eos_threshold: cfg.default_eos_threshold,
+    }
+    VoicePack { meta, cfg, replaces, tok, voice_table, flow, dec, payload }
+}
+
+/// Returns summary metadata for `pack`.
+pub fn VoicePack.info(pack: VoicePack) -> VoicePackInfo {
+    VoicePackInfo {
+        name: pack.meta.name.clone(),
+        license: pack.meta.license.clone(),
+        language: pack.meta.language.clone(),
+        flow_type: pack.meta.flow_type.clone(),
+        sample_rate: pack.meta.sample_rate,
+        vocab_size: pack.meta.vocab_size,
+        voice_count: pack.meta.voice_count,
+        tensor_count: pack.meta.tensor_count,
+        param_count: pack.meta.param_count,
+        byte_len: pack.meta.byte_len,
+        default_temperature: pack.meta.default_temperature,
+        default_eos_threshold: pack.meta.default_eos_threshold,
+    }
+}
+
+/// Returns the list of precomputed voices stored in `pack`.
+pub fn VoicePack.voices(pack: VoicePack) -> Vec<VoicePackVoice> {
+    let out: Vec<VoicePackVoice> = Vec.with_capacity(pack.voice_table.len())
+    for i in 0..pack.voice_table.len() {
+        let v = pack.voice_table[i]
+        out.push(VoicePackVoice { name: v.name.clone(), license: v.license.clone(), prompt_frames: v.offset })
+    }
+    out
+}
+
+/// Prepares `text` with the pack's normalization rules and returns its SentencePiece token IDs.
+pub fn VoicePack.tokenize(pack: VoicePack, text: str) -> Vec<u32> fails { SoundError } {
+    let (prep, _) = vpk_prepare_text(text, pack.replaces.view_of(), pack.cfg.flags)?
+    let add_prefix = (pack.cfg.flags & 16u32) != 0u32
+    vpk_tok_encode(pack.tok, prep, add_prefix)
+}
+
+/// Synthesizes `text` in `voice` into a deterministic dual-mono stereo [[AudioBuffer]]
+/// resampled to `options.sample_rate`.
+pub fn VoicePack.speak(
+    pack: VoicePack,
+    text: str,
+    voice: str,
+    options: VoicePackOptions,
+) -> AudioBuffer fails { SoundError } {
+    let vidx: u64 = pack.voice_table.len()
+    for i in 0..pack.voice_table.len() {
+        if pack.voice_table[i].name == voice { vidx = i; break }
+    }
+    if vidx >= pack.voice_table.len() {
+        fail sound_err("unknown voice '$voice' in voice pack '${pack.meta.name}'")
+    }
+    let cfg = pack.cfg
+    let max_tok: u64 = if options.max_tokens_per_chunk == 0u32 { 50 } else { options.max_tokens_per_chunk.to_u64() }
+    let chunks = vpk_split_chunks(pack.tok, text, pack.replaces.view_of(), cfg.flags, max_tok)?
+    if chunks.is_empty() { fail sound_err("voice pack text prompt cannot be empty") }
+
+    let temp = if std.f32.is_finite(options.temperature) && options.temperature >= 0.0 {
+        clamp_f32(options.temperature, 0.0, 4.0)
+    } else {
+        cfg.default_temp
+    }
+    let eos_th = match options.eos_threshold {
+        .Some(v) => if std.f32.is_finite(v) { v } else { cfg.default_eos_threshold }
+        .None => cfg.default_eos_threshold
+    }
+    let nclamp = if std.f32.is_finite(options.noise_clamp) && options.noise_clamp > 0.0 { options.noise_clamp } else { 0.0 }
+    let add_prefix = (cfg.flags & 16u32) != 0u32
+    let ldim = cfg.latent_dim.to_u64()
+    let data = pack.payload.view_of()
+    let ve = pack.voice_table[vidx]
+    let rng = vpk_rng_new(options.seed)
+    let fade_n = std.num.max(1u64, cfg.sample_rate.to_u64() / 200) // 5 ms
+    let mono: Vec<f32> = []
+
+    for ci in 0..chunks.len() {
+        let (prep, guess) = vpk_prepare_text(chunks[ci], pack.replaces.view_of(), cfg.flags)?
+        let tokens = vpk_tok_encode(pack.tok, prep, add_prefix)
+        if tokens.is_empty() { continue }
+        let fae: u64 = match options.frames_after_eos {
+            .Some(v) => std.num.min(v.to_u64(), 64u64)
+            .None => if cfg.rec_frames_after_eos >= 0.0 {
+                cfg.rec_frames_after_eos.to_u64()
+            } else {
+                (guess + 2u32).to_u64()
+            }
+        }
+        let max_gen: u64 = if options.max_frames > 0u32 {
+            std.num.min(options.max_frames.to_u64(), 4096u64)
+        } else {
+            let sec = tokens.len().to_f64() / VPK_TOKENS_PER_SEC + VPK_GEN_PAD_SEC
+            std.num.max(1u64, std.f64.ceil(sec * cfg.frame_rate.to_f64()).to_u64())
+        }
+        let gp = VpkGenParams {
+            max_gen_len: max_gen, frames_after_eos: fae, eos_threshold: eos_th,
+            temp, noise_clamp: nclamp, lsd_steps: options.lsd_steps,
+        }
+        let lats = vpk_flow_generate(cfg, data, pack.flow, ve, tokens.view_of(), gp, mut rng)
+        let t_lat = lats.len() / ldim
+        if t_lat == 0 { continue }
+        let pcm = vpk_mimi_decode(cfg, data, pack.dec, lats.view_of(), t_lat)
+        let pn = pcm.len()
+        let fi = std.num.min(fade_n, pn)
+        for i in 0..fi {
+            let g = if fade_n > 1 { i.to_f32() / (fade_n - 1).to_f32() } else { 1.0 }
+            pcm[i] *= g
+        }
+        let fo = std.num.min(fade_n, pn)
+        for i in 0..fo {
+            let idx = pn - fo + i
+            let c = std.f64.cos(0.5 * std.f64.PI * (i + 1).to_f64() / fo.to_f64())
+            pcm[idx] *= (c * c).to_f32()
+        }
+        for i in 0..pn {
+            let s = pcm[i]
+            mono.push(if std.f32.is_finite(s) { clamp_f32(s, -0.99, 0.99) } else { 0.0 })
+        }
+    }
+
+    let n = mono.len()
+    let buf = AudioBuffer.silent(cfg.sample_rate, n)
+    if n == 0 {
+        return AudioBuffer.silent(options.sample_rate.hz_u32(), 0)
+    }
+    // Remove significant DC bias gently if present while keeping clean outputs untouched.
+    let dc_sum: f64 = 0.0
+    for i in 0..n { dc_sum += mono[i].to_f64() }
+    let dc = (dc_sum / n.to_f64()).to_f32()
+    let sub_dc = if dc.abs() > 0.001 { dc } else { 0.0 }
+    for i in 0..n {
+        let s = clamp_f32(mono[i] - sub_dc, -0.99, 0.99)
+        buf.samples[i * 2] = s
+        buf.samples[i * 2 + 1] = s
+    }
+    if sub_dc != 0.0 {
+        let fe = std.num.min(fade_n, n)
+        for i in 0..fe {
+            let gi = if fe > 1 { i.to_f32() / (fe - 1).to_f32() } else { 0.0 }
+            buf.samples[i * 2] *= gi; buf.samples[i * 2 + 1] *= gi
+            let j = n - 1 - i
+            buf.samples[j * 2] *= gi; buf.samples[j * 2 + 1] *= gi
+        }
+    }
+    if options.sample_rate.hz_u32() == cfg.sample_rate {
+        buf
+    } else {
+        rir_resample_sinc32(move buf, options.sample_rate)
+    }
+}
