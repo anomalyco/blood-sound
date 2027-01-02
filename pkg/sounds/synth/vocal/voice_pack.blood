@@ -56,6 +56,12 @@ pub struct VoicePackOptions {
     pub max_tokens_per_chunk: u32 = 50u32
     /// Target output sample rate (`SampleRate.studio()` is 48 kHz).
     pub sample_rate: SampleRate = SampleRate.studio()
+    /// Optional dual-mono BS.1770-4 target loudness in LUFS (`.None` keeps raw model level).
+    pub target_lufs: Option<f32> = .Some(-16.1)
+    /// True-peak ceiling in dBTP applied when `target_lufs` is `.Some`.
+    pub peak_ceiling_db: f32 = -2.0
+    /// Expand English numbers, currency, times, units, and abbreviations before tokenizing.
+    pub normalize_text: bool = true
 }
 
 /// Validated, immutable in-memory `BSVP` v1 neural voice pack.
@@ -163,16 +169,11 @@ pub fn VoicePack.from_bytes(bytes: [u8]) -> VoicePack fails { SoundError } {
         if seq_len > 4096u32 || offset > seq_len || pad > offset {
             fail sound_err("invalid BSVP voice dimensions for '$vn'")
         }
-        if dt != VPK_DT_F32 && dt != VPK_DT_F16 {
+        if dt != VPK_DT_F32 && dt != VPK_DT_F16 && dt != VPK_DT_I8 {
             fail sound_err("unsupported BSVP voice dtype $dt for '$vn'")
         }
-        let eb: u64 = if dt == VPK_DT_F16 { 2 } else { 4 }
-        let elems = vpk_mul_u64(
-            vpk_mul_u64(cfg.lm_layers.to_u64() * 2, seq_len.to_u64(), "voice elems")?,
-            kv_dim,
-            "voice elems",
-        )?
-        let want = vpk_mul_u64(elems, eb, "voice bytes")?
+        let v_rows = vpk_mul_u64(cfg.lm_layers.to_u64() * 2, seq_len.to_u64(), "voice rows")?
+        let want = vpk_tensor_bytes(dt, v_rows, kv_dim, vn)?
         if dlen != want || (doff & 15u64) != 0u64 {
             fail sound_err("invalid BSVP voice offset/length for '$vn'")
         }
@@ -228,8 +229,8 @@ pub fn VoicePack.from_bytes(bytes: [u8]) -> VoicePack fails { SoundError } {
         if ve.data_off > payload_len || ve.data_len > payload_len - ve.data_off {
             fail sound_err("BSVP voice '${ve.name}' payload out of bounds")
         }
-        let eb: u64 = if ve.dtype == VPK_DT_F16 { 2 } else { 4 }
-        vpk_check_finite_slice(pv_src, ve.dtype, ve.data_off, 1, ve.data_len / eb, ve.name)?
+        let v_rows = cfg.lm_layers.to_u64() * 2 * ve.seq_len.to_u64()
+        vpk_check_finite_slice(pv_src, ve.dtype, ve.data_off, v_rows, kv_dim, ve.name)?
     }
     for i in 0..dir.len() {
         let nt = dir[i]
@@ -313,7 +314,9 @@ pub fn VoicePack.speak(
     }
     let cfg = pack.cfg
     let max_tok: u64 = if options.max_tokens_per_chunk == 0u32 { 50 } else { options.max_tokens_per_chunk.to_u64() }
-    let chunks = vpk_split_chunks(pack.tok, text, pack.replaces.view_of(), cfg.flags, max_tok)?
+    let do_norm = options.normalize_text && (pack.meta.language.is_empty() || pack.meta.language.starts_with("en"))
+    let src_text = if do_norm { vpk_normalize_text(text) } else { text.clone() }
+    let chunks = vpk_split_chunks(pack.tok, src_text, pack.replaces.view_of(), cfg.flags, max_tok)?
     if chunks.is_empty() { fail sound_err("voice pack text prompt cannot be empty") }
 
     let temp = if std.f32.is_finite(options.temperature) && options.temperature >= 0.0 {
@@ -379,32 +382,128 @@ pub fn VoicePack.speak(
     }
 
     let n = mono.len()
-    let buf = AudioBuffer.silent(cfg.sample_rate, n)
-    if n == 0 {
-        return AudioBuffer.silent(options.sample_rate.hz_u32(), 0)
-    }
+    let out_sr = options.sample_rate.hz_u32()
+    if n == 0 { return AudioBuffer.silent(out_sr, 0) }
     // Remove significant DC bias gently if present while keeping clean outputs untouched.
     let dc_sum: f64 = 0.0
     for i in 0..n { dc_sum += mono[i].to_f64() }
     let dc = (dc_sum / n.to_f64()).to_f32()
-    let sub_dc = if dc.abs() > 0.001 { dc } else { 0.0 }
-    for i in 0..n {
-        let s = clamp_f32(mono[i] - sub_dc, -0.99, 0.99)
-        buf.samples[i * 2] = s
-        buf.samples[i * 2 + 1] = s
-    }
+    let dc_thr: f32 = if options.target_lufs is .Some(_) { 0.0002 } else { 0.001 }
+    let sub_dc = if dc.abs() > dc_thr { dc } else { 0.0 }
     if sub_dc != 0.0 {
+        for i in 0..n { mono[i] = clamp_f32(mono[i] - sub_dc, -0.99, 0.99) }
         let fe = std.num.min(fade_n, n)
         for i in 0..fe {
             let gi = if fe > 1 { i.to_f32() / (fe - 1).to_f32() } else { 0.0 }
-            buf.samples[i * 2] *= gi; buf.samples[i * 2 + 1] *= gi
-            let j = n - 1 - i
-            buf.samples[j * 2] *= gi; buf.samples[j * 2 + 1] *= gi
+            mono[i] *= gi; mono[n - 1 - i] *= gi
         }
     }
-    if options.sample_rate.hz_u32() == cfg.sample_rate {
-        buf
+    let out = if out_sr == cfg.sample_rate * 2u32 {
+        vpk_upsample_2x_stereo(mono.view_of(), out_sr)
     } else {
-        rir_resample_sinc32(move buf, options.sample_rate)
+        let buf = AudioBuffer.silent(cfg.sample_rate, n)
+        for i in 0..n {
+            let s = mono[i]
+            buf.samples[i * 2] = s; buf.samples[i * 2 + 1] = s
+        }
+        if out_sr == cfg.sample_rate { buf } else { rir_resample_sinc32(move buf, options.sample_rate) }
     }
+    match options.target_lufs {
+        .Some(tgt) => vpk_normalize_loudness(move out, tgt, options.peak_ceiling_db)
+        .None => out
+    }
+}
+
+/// 31-tap symmetric Kaiser (`beta = 7.0`) half-band 2x interpolation odd-tap weights
+/// for offsets `+-1, +-3, ..., +-15`, normalized so `2 * sum(h) == 1.0` (`> 70 dB` stopband).
+priv const VPK_HB31_ODD: [f32; 8] = [
+    0.6286668873, -0.1892064500, 0.0921181006, -0.0474850991,
+    0.0232496861, -0.0100749296, 0.0035205994, -0.0007887948,
+]
+priv const VPK_MAX_NORM_GAIN_DB: f32 = 24.0
+priv const VPK_MAX_LIM_GR_DB: f32 = 6.0
+priv const VPK_TP_MARGIN_DB: f32 = 0.15
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vpk_hb31_fill(mono: [f32], mut dst: [f32]) {
+    let n = mono.len()
+    let h0 = VPK_HB31_ODD[0]; let h1 = VPK_HB31_ODD[1]; let h2 = VPK_HB31_ODD[2]; let h3 = VPK_HB31_ODD[3]
+    let h4 = VPK_HB31_ODD[4]; let h5 = VPK_HB31_ODD[5]; let h6 = VPK_HB31_ODD[6]; let h7 = VPK_HB31_ODD[7]
+    let lo = if n > 7 { 7u64 } else { n }
+    let hi = if n > 8 { n - 8 } else { 0u64 }
+    for i in 0..n {
+        let ev = mono[i]
+        let odd = if i >= lo && i < hi {
+            h0 * (mono[i] + mono[i + 1])
+                + h1 * (mono[i - 1] + mono[i + 2])
+                + h2 * (mono[i - 2] + mono[i + 3])
+                + h3 * (mono[i - 3] + mono[i + 4])
+                + h4 * (mono[i - 4] + mono[i + 5])
+                + h5 * (mono[i - 5] + mono[i + 6])
+                + h6 * (mono[i - 6] + mono[i + 7])
+                + h7 * (mono[i - 7] + mono[i + 8])
+        } else {
+            let acc: f32 = 0.0
+            for k in 0..8u64 {
+                let a = if i >= k { mono[i - k] } else { 0.0 }
+                let b = if i + 1 + k < n { mono[i + 1 + k] } else { 0.0 }
+                acc += VPK_HB31_ODD[k] * (a + b)
+            }
+            acc
+        }
+        let o = i * 4
+        dst[o] = ev; dst[o + 1] = ev
+        dst[o + 2] = odd; dst[o + 3] = odd
+    }
+}
+
+priv fn vpk_upsample_2x_stereo(mono: [f32], out_sr: u32) -> AudioBuffer {
+    let n = mono.len()
+    let buf = AudioBuffer.silent(out_sr, n * 2)
+    if n > 0 { vpk_hb31_fill(mono, mut buf.samples) }
+    buf
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vpk_scale_slice(mut s: [f32], gain: f32) {
+    let n = s.len(); let n4 = n & ~3u64; let vg = std.simd.f32x4.splat(gain); let i: u64 = 0
+    while i < n4 {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(s, i) * vg, mut s, i)
+        i += 4
+    }
+    while i < n { s[i] *= gain; i += 1 }
+}
+
+/// Deterministic dual-mono BS.1770-4 loudness normalization with a 4x true-peak ceiling.
+/// Uses pure static gain when headroom permits, and the `dsp/dynamics` C1-smoothed lookahead
+/// true-peak limiter (capped at `VPK_MAX_LIM_GR_DB` to avoid pumping) only on overshoot.
+priv fn vpk_normalize_loudness(move buf: AudioBuffer, target_lufs: f32, peak_ceiling_db: f32) -> AudioBuffer {
+    if buf.frames() == 0 || !std.f32.is_finite(target_lufs) || target_lufs >= 0.0 { return buf }
+    let sr = buf.sample_rate
+    let stats = measure_lufs(buf.samples.view_of(), sr)
+    if stats.integrated_lufs <= -100.0 { return buf }
+    let ceil_raw = if std.f32.is_finite(peak_ceiling_db) { peak_ceiling_db } else { -2.0 }
+    let ceil_db = clamp_f32(ceil_raw, -24.0, -0.1)
+    let lim_db = ceil_db - VPK_TP_MARGIN_DB
+    let want_db = clamp_f32(target_lufs - stats.integrated_lufs, -60.0, VPK_MAX_NORM_GAIN_DB)
+    let proj_tp = stats.true_peak_dbtp + want_db
+    if proj_tp <= lim_db {
+        let out = buf
+        vpk_scale_slice(mut out.samples, std.f64.pow(10.0, want_db.to_f64() / 20.0).to_f32())
+        return out
+    }
+    let over = proj_tp - lim_db
+    let drive_db = if over > VPK_MAX_LIM_GR_DB { want_db - (over - VPK_MAX_LIM_GR_DB) } else { want_db }
+    let mul = std.f64.pow(10.0, drive_db.to_f64() / 20.0)
+    let lim_ceil = clamp_f64(std.f64.pow(10.0, lim_db.to_f64() / 20.0), 0.01, 0.995)
+    let out = AudioBuffer.silent(sr, buf.frames())
+    apply_true_peak_limiter(buf.samples.view_of(), mut out.samples, sr, mul, lim_ceil)
+    let after = measure_lufs(out.samples.view_of(), sr)
+    if after.true_peak_dbtp > ceil_db {
+        let trim_db = (ceil_db - 0.05) - after.true_peak_dbtp
+        vpk_scale_slice(mut out.samples, std.f64.pow(10.0, trim_db.to_f64() / 20.0).to_f32())
+    }
+    out
 }
