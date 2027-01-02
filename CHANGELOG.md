@@ -15,6 +15,24 @@ All notable changes to `blood-sound` are documented in this file.
   six cellos in all. In a MIDI file, CC92 (Tremolo Depth) and GM program 44 (0-based, Tremolo Strings)
   play it. Notes without tremolo sound as before.
 
+### Changed
+
+- **`trumpet` sounds like somebody is playing it:** the horn engine gained `HornConfig.player`
+  (`0.0` by default, `1.0` on the catalog `trumpet`). A note starts with a puff of air and a lip that
+  finds its pitch within a quarter of a second. Held, it is an arch: the tone opens, then closes until
+  the note ends, all partials above 1 kHz together, while the loudness stays within a decibel. Slurs
+  step from note to note instead of gliding, with a short dip and a color of its own for each note,
+  the same pitch tongued again no longer knocks, gaps and endings differ from note to note, notes lie
+  10 cents beside equal temperament, and a rest after a long phrase is for breathing in. Every seed is
+  another player with their own tuning, tone, vibrato, and timing, so three trumpets make a section.
+  `trumpet` also keeps only a third of its built-in room, whose resonance lifted A5 by 5 dB. The shapes
+  were set against VSCO 2 CE, University of Iowa MIS, TinySOL, and URMP trumpets, and the fitted tables
+  are untouched. All other horns, saxes, and `brass_section` stay bit-identical.
+- **`trumpet` can be played:** what a hand does on `Pressure`, `Bright`, or `Bend` (CC2 or CC11, CC74, and
+  the pitch wheel in a MIDI file) the built-in player stops making up. More breath is brighter at once, 1 dB
+  above 1.7 kHz for every dB of loudness, `Bright` moves those highs by 9 dB either way and leaves the
+  partials under 700 Hz alone, and a note speaks within 20 ms when it is asked to.
+
 ### Fixed
 
 - **Timpani, tidied up after their review (#240):** after `reset()` a `timpani` plays the same bytes again, also

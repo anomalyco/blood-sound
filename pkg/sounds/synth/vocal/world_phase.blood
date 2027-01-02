@@ -1,6 +1,7 @@
 /// Zero-allocation phase-dispersion, PML-style log-domain noise-masked phase (Degottex et al.,
-/// 2016/2018), cosine-tapered pre-ring, and V/UV-safe log-domain BAP interpolation helpers for
-/// [[WorldVocoder]] (`priv` prefix `wph_` / `WPH_`).
+/// 2016/2018), pitch-synchronous open-phase voiced noise modulation, cosine-tapered pre-ring,
+/// and V/UV-safe log-domain BAP interpolation helpers for [[WorldVocoder]]
+/// (`priv` prefix `wph_` / `WPH_`).
 namespace sounds
 
 priv const WPH_DISP_LO_HZ: f32 = 1400.0
@@ -9,7 +10,26 @@ priv const WPH_PML_LO_HZ: f32 = 1800.0
 priv const WPH_PML_SPAN_HZ: f32 = 4500.0
 priv const WPH_N_MODES: u64 = 10u64
 priv const WPH_PRE_KEEP: u64 = 28u64
-priv const WPH_PRE_TAPER: u64 = 16u64
+priv const WPH_PRE_MAX: u64 = 128u64
+
+/// Internal per-render excitation controls for [[WorldVocoder]] (keeps [[WorldSynthConfig]] 40 B).
+@derive(Copy)
+priv struct WphExtra {
+    /// Open-phase pitch-synchronous voiced aspiration noise modulation depth (`0.0..0.95`).
+    noise_mod: f32 = 0.0
+    /// Lower onset frequency (Hz) for PML noise-masked phase rotation.
+    pml_lo_hz: f32 = 1800.0
+    /// Smoothstep transition span (Hz) for PML noise-masked phase rotation.
+    pml_span_hz: f32 = 4500.0
+    /// Minimum PML phase-mask weight at zero aperiodicity (`0.0..0.95`).
+    pml_floor: f32 = 0.10
+    /// Upper clamp on PML phase-mask blend weight (`0.1..0.995`).
+    pml_cap: f32 = 0.92
+    /// Anti-causal pre-ring samples retained (with raised-cosine taper) when PML is active.
+    pml_pre: u64 = 28u64
+    /// Uses `sqrt(ap)` instead of linear `ap` to lift mid-band phase masking on voiced frames.
+    pml_sqrt: bool = false
+}
 
 /// Smoothly interpolates 5-band aperiodicity in the log domain between frames `i0` and `i1`.
 /// When `v0 != v1` (a V/UV boundary) and the caller is emitting a voiced pulse, avoids flooding
@@ -39,6 +59,40 @@ priv fn wph_interp_bap(
     }
 }
 
+/// Shapes a voiced zero-mean Gaussian burst `n_re[0..ns]` with a unit-RMS glottal open-phase
+/// envelope so aspiration turbulence fuses with the voiced cycle while preserving expected power.
+@budget(max_heap_allocs: 0)
+priv fn wph_shape_voiced_noise(mut n_re: Vec<f32>, ns: u64, depth: f32) {
+    let d = clamp_f32(depth, 0.0, 0.95)
+    if d < 1.0e-3 || ns < 8 || n_re.len() < ns { return }
+    let inv_ns = 1.0 / ns.to_f32()
+    let w2_sum: f64 = 0.0
+    for i in 0..ns {
+        let u = (i.to_f32() + 0.5) * inv_ns
+        let env: f32 = if u > 0.22 {
+            let s = std.f32.sin(std.f32.PI * (u - 0.22) / 0.78)
+            s * s
+        } else { 0.0 }
+        let w = (1.0 - d) + d * env
+        w2_sum += (w * w).to_f64()
+    }
+    if w2_sum <= 1.0e-12 { return }
+    let norm = std.f64.sqrt(ns.to_f64() / w2_sum).to_f32()
+    let avg: f32 = 0.0
+    for i in 0..ns {
+        let u = (i.to_f32() + 0.5) * inv_ns
+        let env: f32 = if u > 0.22 {
+            let s = std.f32.sin(std.f32.PI * (u - 0.22) / 0.78)
+            s * s
+        } else { 0.0 }
+        let s = n_re[i] * ((1.0 - d) + d * env) * norm
+        n_re[i] = s
+        avg += s
+    }
+    avg *= inv_ns
+    for i in 0..ns { n_re[i] -= avg }
+}
+
 /// Applies fractional-sample delay plus compact, zero-drift random phase dispersion (sine-series
 /// group delay supported within `+-0.45 ms`) and optional PML-style log-domain noise-masked phase
 /// (blending minimum phase toward a smooth, aperiodicity-masked random pulse phase) into
@@ -46,7 +100,7 @@ priv fn wph_interp_bap(
 @budget(max_heap_allocs: 0)
 priv fn wph_rotate_periodic(
     mp_re: [f32], mp_im: [f32], ap: [f32],
-    frac: f32, phase_disp: f32, pml_mix: f32,
+    frac: f32, phase_disp: f32, pml_mix: f32, ex: WphExtra,
     mut rng: u64, mut re: Vec<f32>, mut im: Vec<f32>,
 ) {
     let n = WORLD_FFT_N
@@ -54,19 +108,22 @@ priv fn wph_rotate_periodic(
     let df = WORLD_SR.to_f32() / n.to_f32()
     let has_disp = phase_disp > 1.0e-4
     let has_pml = pml_mix > 1.0e-4
+    let pml_lo = if ex.pml_lo_hz > 50.0 { ex.pml_lo_hz } else { WPH_PML_LO_HZ }
+    let pml_span = if ex.pml_span_hz > 100.0 { ex.pml_span_hz } else { WPH_PML_SPAN_HZ }
+    let pml_fl = clamp_f32(ex.pml_floor, 0.0, 0.95)
+    let pml_cap = clamp_f32(ex.pml_cap, 0.1, 0.995)
 
     // Compact odd-symmetric Fourier-sine phase coefficients (0 at DC and Nyquist, zero drift,
     // strictly localized to +-WPH_N_MODES samples = +-0.42 ms around the glottal closure instant).
     let coef: [f32; 10] = [0.0; 10]
-    if has_disp || has_pml {
+    if has_disp {
         let sc = 0.55 * phase_disp
         for r in 0..WPH_N_MODES {
             let decay = 1.0 / std.f32.sqrt((r + 1).to_f32())
             coef[r] = rng_bipolar(mut rng) * sc * decay
         }
     }
-    // PML-style wider-support (up to +-20 samples) smoothed complex noise-mask phase via a
-    // second compact quadrature-smoothed random process in log-frequency domain.
+    // PML-style smoothed complex noise-mask phase via a quadrature-smoothed random process.
     let p_re: f32 = 1.0
     let p_im: f32 = 0.0
     let w_step = std.f32.PI / WVC_HALF.to_f32()
@@ -94,10 +151,10 @@ priv fn wph_rotate_periodic(
             }
             ang += sw * acc * us * (0.22 + 0.78 * ak)
         }
-        if has_pml && hz > WPH_PML_LO_HZ {
-            let u = clamp_f32((hz - WPH_PML_LO_HZ) / WPH_PML_SPAN_HZ, 0.0, 1.0)
+        if has_pml && hz > pml_lo {
+            let u = clamp_f32((hz - pml_lo) / pml_span, 0.0, 1.0)
             let us = u * u * (3.0 - 2.0 * u)
-            // Smooth complex Gaussian innovation across ~10 bins (~230 Hz -> ~+-1 ms time support).
+            // Smooth complex innovation across ~8-10 bins (~200 Hz) to keep pulse support compact.
             let gr = rng_bipolar(mut rng)
             let gi = rng_bipolar(mut rng)
             p_re += 0.12 * (gr - p_re)
@@ -105,8 +162,9 @@ priv fn wph_rotate_periodic(
             let nrm = std.f32.sqrt(p_re * p_re + p_im * p_im + 1.0e-12)
             let nr = p_re / nrm
             let ni = p_im / nrm
+            let aw = if ex.pml_sqrt { std.f32.sqrt(ak) } else { ak }
             // PML noise-mask weight: replaces rigid harmonic phase smoothly as aperiodicity rises.
-            let m = clamp_f32(pml_mix * us * (0.10 + 0.90 * ak), 0.0, 0.92)
+            let m = clamp_f32(pml_mix * us * (pml_fl + (1.0 - pml_fl) * aw), 0.0, pml_cap)
             let br = (1.0 - m) + m * nr
             let bi = m * ni
             ang += std.f32.atan2(bi, br)
@@ -123,21 +181,23 @@ priv fn wph_rotate_periodic(
 }
 
 /// Performs `fftshift` of the periodic impulse response `re` into `per_ir` with a smooth
-/// raised-cosine taper on the short anti-causal pre-ring (eliminates hard truncation clicks)
-/// and removes residual DC via `dc_rem`. Strictly zero heap allocations.
+/// raised-cosine taper on the anti-causal pre-ring of length `pre_keep` (eliminates hard
+/// truncation clicks) and removes residual DC via `dc_rem`. Strictly zero heap allocations.
 @budget(max_heap_allocs: 0)
 priv fn wph_shift_and_taper(
-    re: [f32], dc_rem: [f32], has_pre: bool, mut per_ir: Vec<f32>,
+    re: [f32], dc_rem: [f32], pre_keep: u64, mut per_ir: Vec<f32>,
 ) {
     let n = WORLD_FFT_N
-    let keep_lo: u64 = if has_pre { WVC_HALF - WPH_PRE_KEEP } else { WVC_HALF }
-    let taper_hi: u64 = if has_pre { keep_lo + WPH_PRE_TAPER } else { WVC_HALF }
+    let pk = std.num.min(WPH_PRE_MAX, pre_keep)
+    let keep_lo: u64 = WVC_HALF - pk
+    let tap = if pk == 0 { 0u64 } else { std.num.min(pk, std.num.max(8u64, pk / 2u64 + 2u64)) }
+    let taper_hi: u64 = keep_lo + tap
     let dc: f32 = 0.0
     for i in 0..keep_lo { per_ir[i] = 0.0 }
     for i in keep_lo..n {
         let s = re[(i + WVC_HALF) & (n - 1)]
-        let w: f32 = if i < taper_hi {
-            let u = (i - keep_lo).to_f32() / WPH_PRE_TAPER.to_f32()
+        let w: f32 = if i < taper_hi && tap > 0 {
+            let u = (i - keep_lo).to_f32() / tap.to_f32()
             0.5 * (1.0 - std.f32.cos(std.f32.PI * u))
         } else { 1.0 }
         let sw = s * w

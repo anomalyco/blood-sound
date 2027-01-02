@@ -1,0 +1,598 @@
+/// Shared zero-allocation DSP primitives for [[StudioChoir]] and [[StudioSinger]]:
+/// 24-band SIMD `f32x4` TPT SVF noise bank, Ternstrom-style 2-pole OU pitch flutter/wow,
+/// energy-preserving harmonic + BAP evaluator with slow OU phase walk, dynamic IFFT
+/// cycle builder with cubic Hermite lookup, soft-knee output limiter, and
+/// `HybridRoom` + `MeasuredIr` acoustic-space builder.
+namespace sounds
+
+priv const VCH_NOISE_GRPS: u64 = 6
+priv const VCH_MAX_H_SOLO: u64 = 160
+priv const VCH_MAX_H_CHOIR: u64 = 255
+priv const VCH_LN10_OVER_10: f32 = 0.230258509
+
+/// Precomputed 24-band log-spaced noise-band upper edges and centers (avoids `pow` in inner loops).
+priv struct VchNoiseGrid {
+    hi_hz: [f64; 24] = [18000.0; 24]
+    fc_hz: [f64; 24] = [1000.0; 24]
+}
+
+priv fn vch_noise_grid_new() -> VchNoiseGrid {
+    let g = VchNoiseGrid {}
+    for b in 0..VOC_NOISE_N {
+        let (lo, hi) = voc_noise_edges(b)
+        g.hi_hz[b] = hi
+        g.fc_hz[b] = std.f64.sqrt(lo * hi)
+    }
+    g
+}
+
+/// 24-band (6 x `f32x4`) Cytomic TPT SVF bandpass noise bank with exact bilinear
+/// unit-RMS normalization, independent white-noise lanes, and `+1.0e-18` denormal bias.
+priv struct VchNoiseBank {
+    a1: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    a2: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    a3: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    norm: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    ic1: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    ic2: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    ic1b: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    ic2b: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    g_cur: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    g_step: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    g_tgt: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+    rng: u64 = 0x1234_5678u64
+    active: bool = false
+}
+
+priv fn vch_nb_prepare(mut nb: VchNoiseBank, rate: SampleRate, seed: u64) {
+    let sr = rate.hz()
+    for j in 0..VCH_NOISE_GRPS {
+        let ca1: [f32; 4] = [0.0; 4]
+        let ca2: [f32; 4] = [0.0; 4]
+        let ca3: [f32; 4] = [0.0; 4]
+        let cnm: [f32; 4] = [0.0; 4]
+        for l in 0..4 {
+            let b = j * 4 + l
+            let (lo, hi) = voc_noise_edges(b)
+            if lo >= 0.43 * sr {
+                ca1[l] = 0.0; ca2[l] = 0.0; ca3[l] = 0.0; cnm[l] = 0.0
+                continue
+            }
+            let fc = std.num.min(std.f64.sqrt(lo * hi), 0.43 * sr)
+            let bw = std.num.max(22.0, hi - lo)
+            let q = clamp_f64((fc / bw) * 0.85, 1.0, 9.0)
+            let g = std.f64.tan(std.f64.PI * fc / sr)
+            let k = 1.0 / q
+            let a1 = 1.0 / (1.0 + g * (g + k))
+            let a2 = g * a1
+            let a3 = g * a2
+            // For uniform [-1,1] noise (var=1/3), 0-dB-peak BP (k*v1) has var = (1/3)*k*g/(1+k*g+g^2).
+            let bp_var = std.num.max(1.0e-5, (k * g) * a1)
+            let taper = if hi > 0.44 * sr { 0.55 } else { 1.0 }
+            ca1[l] = a1.to_f32()
+            ca2[l] = a2.to_f32()
+            ca3[l] = a3.to_f32()
+            // Two cascaded 0-dB-peak BPs (k*v1)^2 have ~0.5 * bp_var and -12 dB/oct skirts.
+            cnm[l] = (k * k * std.f64.sqrt(6.0 / bp_var) * taper).to_f32()
+        }
+        nb.a1[j] = std.simd.f32x4.from_array(ca1)
+        nb.a2[j] = std.simd.f32x4.from_array(ca2)
+        nb.a3[j] = std.simd.f32x4.from_array(ca3)
+        nb.norm[j] = std.simd.f32x4.from_array(cnm)
+    }
+    vch_nb_reset(mut nb, seed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_nb_reset(mut nb: VchNoiseBank, seed: u64) {
+    let z = std.simd.f32x4.splat(0.0)
+    for j in 0..VCH_NOISE_GRPS {
+        nb.ic1[j] = z; nb.ic2[j] = z; nb.ic1b[j] = z; nb.ic2b[j] = z
+        nb.g_cur[j] = z; nb.g_step[j] = z; nb.g_tgt[j] = z
+    }
+    nb.rng = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    nb.active = false
+}
+
+/// Sets per-band RMS amplitude targets for the upcoming 64-frame quantum (call at `ctx.lo == 0`).
+@budget(max_heap_allocs: 0)
+priv fn vch_nb_aim(mut nb: VchNoiseBank, amps: [f32; 24]) {
+    let inv_q = std.simd.f32x4.splat(1.0 / QUANTUM.to_f32())
+    let any = false
+    for j in 0..VCH_NOISE_GRPS {
+        let b = j * 4
+        let raw = std.simd.f32x4.from_array([amps[b], amps[b + 1], amps[b + 2], amps[b + 3]])
+        let tgt = raw * nb.norm[j]
+        nb.g_tgt[j] = tgt
+        nb.g_step[j] = (tgt - nb.g_cur[j]) * inv_q
+        if amps[b] > 1.0e-6 || amps[b + 1] > 1.0e-6 || amps[b + 2] > 1.0e-6 || amps[b + 3] > 1.0e-6 {
+            any = true
+        }
+        let cs = std.simd.f32x4.reduce_add(nb.g_cur[j])
+        if cs > 1.0e-6 { any = true }
+    }
+    nb.active = any
+}
+
+/// Commits target gains at the end of a 64-frame quantum (call at `ctx.hi == QUANTUM`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_nb_commit(mut nb: VchNoiseBank) {
+    let z = std.simd.f32x4.splat(0.0)
+    for j in 0..VCH_NOISE_GRPS {
+        nb.g_cur[j] = nb.g_tgt[j]
+        nb.g_step[j] = z
+    }
+}
+
+/// Steps all 24 bands with per-group pitch-synchronous gates (`t_idx = (i + 1)` in `1..=64`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_nb_step_gated(mut nb: VchNoiseBank, t_idx: f32, gates: [f32; 6]) -> f32 {
+    if !nb.active { return 0.0 }
+    let t = std.simd.f32x4.splat(t_idx)
+    let two = std.simd.f32x4.splat(2.0)
+    let den = std.simd.f32x4.splat(VCH_DENORM)
+    let acc = std.simd.f32x4.splat(0.0)
+    let seed = nb.rng
+    for j in 0..VCH_NOISE_GRPS {
+        let x = vch_noise4_fast(mut seed)
+        let c1 = nb.a1[j]; let c2 = nb.a2[j]; let c3 = nb.a3[j]
+        let s1 = nb.ic1[j]; let s2 = nb.ic2[j]
+        let v3 = x - s2
+        let v1a = ft_mul_add4(c1, s1, c2 * v3)
+        let v2a = ft_mul_add4(c2, s1, ft_mul_add4(c3, v3, s2))
+        nb.ic1[j] = ft_mul_add4(two, v1a, den - s1)
+        nb.ic2[j] = ft_mul_add4(two, v2a, den - s2)
+        let s1b = nb.ic1b[j]; let s2b = nb.ic2b[j]
+        let v3b = v1a - s2b
+        let v1 = ft_mul_add4(c1, s1b, c2 * v3b)
+        let v2b = ft_mul_add4(c2, s1b, ft_mul_add4(c3, v3b, s2b))
+        nb.ic1b[j] = ft_mul_add4(two, v1, den - s1b)
+        nb.ic2b[j] = ft_mul_add4(two, v2b, den - s2b)
+        let g = ft_mul_add4(nb.g_step[j], t, nb.g_cur[j]) * std.simd.f32x4.splat(gates[j])
+        acc = ft_mul_add4(v1, g, acc)
+    }
+    nb.rng = seed
+    std.simd.f32x4.reduce_add(acc)
+}
+
+/// Steps all 24 bands with a single scalar pitch-synchronous gate (fast path for choir sections).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_nb_step(mut nb: VchNoiseBank, t_idx: f32, gate: f32) -> f32 {
+    if !nb.active { return 0.0 }
+    let t = std.simd.f32x4.splat(t_idx)
+    let two = std.simd.f32x4.splat(2.0)
+    let den = std.simd.f32x4.splat(VCH_DENORM)
+    let acc = std.simd.f32x4.splat(0.0)
+    let seed = nb.rng
+    for j in 0..VCH_NOISE_GRPS {
+        let x = vch_noise4_fast(mut seed)
+        let c1 = nb.a1[j]; let c2 = nb.a2[j]; let c3 = nb.a3[j]
+        let s1 = nb.ic1[j]; let s2 = nb.ic2[j]
+        let v3 = x - s2
+        let v1a = ft_mul_add4(c1, s1, c2 * v3)
+        let v2a = ft_mul_add4(c2, s1, ft_mul_add4(c3, v3, s2))
+        nb.ic1[j] = ft_mul_add4(two, v1a, den - s1)
+        nb.ic2[j] = ft_mul_add4(two, v2a, den - s2)
+        let s1b = nb.ic1b[j]; let s2b = nb.ic2b[j]
+        let v3b = v1a - s2b
+        let v1 = ft_mul_add4(c1, s1b, c2 * v3b)
+        let v2b = ft_mul_add4(c2, s1b, ft_mul_add4(c3, v3b, s2b))
+        nb.ic1b[j] = ft_mul_add4(two, v1, den - s1b)
+        nb.ic2b[j] = ft_mul_add4(two, v2b, den - s2b)
+        let g = ft_mul_add4(nb.g_step[j], t, nb.g_cur[j])
+        acc = ft_mul_add4(v1, g, acc)
+    }
+    nb.rng = seed
+    std.simd.f32x4.reduce_add(acc) * gate
+}
+
+/// Unit-variance zero-mean pseudo-Gaussian draw (sum of 3 uniform `[-1, 1]` draws, `Var = 1`).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_gauss(mut rng: u64) -> f32 {
+    rng_bipolar(mut rng) + rng_bipolar(mut rng) + rng_bipolar(mut rng)
+}
+
+/// Ternstrom & Friberg (1989) stochastic pitch flutter (2-pole LP, ~5.5 Hz), slow wow (~0.6 Hz),
+/// vibrato rate/extent wander, and 4-band slow organic micro-AM (zero periodic wrap jumps).
+@derive(Copy, Eq, Show)
+priv struct VchFlutter {
+    f1: f32 = 0.0
+    f2: f32 = 0.0
+    wow: f32 = 0.0
+    vib_r: f32 = 0.0
+    vib_e: f32 = 0.0
+    am: [f32; 4] = [0.0; 4]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_ou_step(cur: f32, a: f32, sig: f32, mut rng: u64) -> f32 {
+    let b = std.f32.sqrt(std.num.max(0.0, 1.0 - a * a))
+    cur * a + b * sig * vch_gauss(mut rng)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vch_flutter_step(
+    mut fl: VchFlutter, mut rng: u64, dt_s: f32,
+    fl_rms_c: f32, wow_rms_c: f32, shim_db: f32,
+) -> f32 {
+    let af = fast_exp(-TAU_F32 * 5.5 * dt_s)
+    // Two cascaded identical 1-pole OU stages shrink variance by ~0.5 -> compensate by sqrt(2).
+    fl.f1 = vch_ou_step(fl.f1, af, fl_rms_c * 1.414, mut rng)
+    fl.f2 = fl.f2 * af + (1.0 - af) * fl.f1
+    let aw = fast_exp(-TAU_F32 * 0.58 * dt_s)
+    fl.wow = vch_ou_step(fl.wow, aw, wow_rms_c, mut rng)
+    let av = fast_exp(-TAU_F32 * 0.85 * dt_s)
+    fl.vib_r = clamp_f32(vch_ou_step(fl.vib_r, av, 0.055, mut rng), -0.14, 0.14)
+    fl.vib_e = clamp_f32(vch_ou_step(fl.vib_e, av, 0.14, mut rng), -0.32, 0.35)
+    let aa = fast_exp(-TAU_F32 * 3.1 * dt_s)
+    for b in 0..4 {
+        let sc = shim_db * (0.55 + 0.25 * b.to_f32())
+        fl.am[b] = clamp_f32(vch_ou_step(fl.am[b], aa, sc, mut rng), -2.4, 2.4)
+    }
+    clamp_f32(fl.f2 + fl.wow, -28.0, 28.0)
+}
+
+/// Fast IEEE-754 `log2(x)` for `x > 0` (max error `~1.1e-5`, zero libm).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_fast_log2(x: f32) -> f32 {
+    let xc = if x > 1.0e-6 { x } else { 1.0e-6 }
+    let bits = std.f32.to_bits(xc)
+    let e = ((bits >> 23u32).to_i32() - 127i32).to_f32()
+    let m = std.f32.from_bits((bits & 0x007F_FFFFu32) | 0x3F80_0000u32)
+    let s = (m - 1.0) / (m + 1.0)
+    let s2 = s * s
+    e + 2.88539008 * s * (1.0 + s2 * (0.33333333 + s2 * (0.2 + s2 * 0.148)))
+}
+
+/// Fast `ln(x)` for `x > 0` (max error `~8e-6`, zero libm).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_fast_ln(x: f32) -> f32 {
+    vch_fast_log2(x) * 0.69314718
+}
+
+/// Fast `(cos(rad), sin(rad))` via `fast_sin01` (zero libm).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_fast_sincos(rad: f32) -> (f32, f32) {
+    let u = wrap01(rad * 0.15915494)
+    (fast_sin01(wrap01(u + 0.25)), fast_sin01(u))
+}
+
+/// Draws 4 independent 16-bit uniform `[-1, 1]` white-noise lanes from one `splitmix64` word.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_noise4_fast(mut seed: u64) -> simd<f32, 4> {
+    let w = splitmix64_next(mut seed)
+    let w0 = (w & 0xFFFFu64).to_i32()
+    let w1 = ((w >> 16) & 0xFFFFu64).to_i32()
+    let w2 = ((w >> 32) & 0xFFFFu64).to_i32()
+    let w3 = ((w >> 48) & 0xFFFFu64).to_i32()
+    let iv = std.simd.i32x4.from_array([w0, w1, w2, w3])
+    std.simd.i32x4.to_f32(iv) * std.simd.f32x4.splat(1.0 / 32767.5) - std.simd.f32x4.splat(1.0)
+}
+
+/// Fast zero-libm 128-bin `env_db` sampler matching `voc_env_sample_db`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_env_sample_fast(env_db: [f32], hz: f32) -> f32 {
+    if hz <= 80.0 { return env_db[0] }
+    if hz >= 18000.0 { return env_db[127] }
+    let pos = if hz < 4000.0 {
+        (hz - 80.0) * 0.020408163 // 1 / 49
+    } else {
+        // 47 / ln(18000 / 4000) = 31.24844, ln(4000) = 8.2940496
+        80.0 + (vch_fast_ln(hz) - 8.2940496) * 31.24844
+    }
+    let fl = std.f32.floor(pos)
+    let i0 = std.num.min(fl.to_u64(), 126u64)
+    let t = clamp_f32(pos - i0.to_f32(), 0.0, 1.0)
+    env_db[i0] + (env_db[i0 + 1] - env_db[i0]) * t
+}
+
+/// Fast zero-libm 16-band BAP sampler using precomputed `ln_hz`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_bap_sample_ln(bap: [f32], ln_hz: f32) -> f32 {
+    // ln(150) = 5.0106353, 16 / ln(16000/150) = 3.426328
+    let pos = clamp_f32((ln_hz - 5.0106353) * 3.426328 - 0.5, 0.0, 15.0)
+    let i0 = std.num.min(std.f32.floor(pos).to_u64(), 14u64)
+    let t = pos - i0.to_f32()
+    clamp_f32(bap[i0] + (bap[i0 + 1] - bap[i0]) * t, 0.0, 1.0)
+}
+
+/// Fast zero-libm 64-bin Bode-phase sampler using precomputed `ln_hz`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_bode_sample_ln(bode: [f32], ln_hz: f32) -> f32 {
+    // ln(80) = 4.3820266, 63 / ln(18000/80) = 11.631985
+    let pos = clamp_f32((ln_hz - 4.3820266) * 11.631985, 0.0, 63.0)
+    let i0 = std.num.min(std.f32.floor(pos).to_u64(), 62u64)
+    let t = pos - i0.to_f32()
+    bode[i0] + (bode[i0 + 1] - bode[i0]) * t
+}
+/// Per-update harmonic evaluation context (`<= 64` bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct VchHarmContext {
+    f0_hz: f64 = 220.0
+    sr: f64 = 48000.0
+    age_ms: f32 = 100.0
+    atk_w: f32 = 0.0
+    rel_w: f32 = 0.0
+    dt_s: f32 = 0.001333
+    amp: f32 = 1.0
+    dens_comp: f32 = 1.0
+    ou_scale: f32 = 1.0
+    max_h: u32 = 127u32
+    am: [f32; 4] = [0.0; 4]
+}
+
+/// Fast `10^(db / 10)` using `fast_exp` for power-domain spectral-envelope conversion.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_db_to_pow(db: f32) -> f32 {
+    if db <= -82.0 { return 0.0 }
+    fast_exp(clamp_f32(db, -82.0, 22.0) * VCH_LN10_OVER_10)
+}
+
+/// Fast `2^(cents / 1200)` via `fast_exp`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_cents_to_ratio(cents: f32) -> f64 {
+    fast_exp(clamp_f32(cents, -1200.0, 1200.0) * 0.00057762265).to_f64()
+}
+
+/// Evaluates energy-preserving periodic harmonic coefficients `(rc, rs)` and 24-band
+/// aperiodic noise power `n_pow` (pre-`amp`, multiplied by `amp^2` by caller or here)
+/// at instantaneous `f0_hz` for authentic coupled formant-AM vibrato shimmer.
+/// Phase combines minimum-phase `Bode(E)` with measured `rel_ph` (weighted by coherence)
+/// plus a slow Ornstein-Uhlenbeck walk (`tau ~ 140 ms`, never random per-frame phase).
+@budget(max_heap_allocs: 0)
+priv fn vch_eval_harmonics(
+    fr: VchFrame, sh: VchShapeConfig, hc: VchHarmContext, ng: VchNoiseGrid,
+    mut ph_ou: [f32], mut rng: u64,
+    mut rc: [f32], mut rs: [f32], mut n_pow: [f32; 24],
+) -> u64 {
+    let f0 = clamp_f64(hc.f0_hz, 20.0, 4000.0)
+    let f_nyq = std.num.min(13500.0, 0.44 * hc.sr)
+    let f_taper = 0.84 * f_nyq
+    let cap = std.num.min(hc.max_h.to_u64(), std.num.min(rc.len(), std.num.min(rs.len(), ph_ou.len())))
+    let kh = std.num.min(cap, std.f64.floor(f_nyq / f0).to_u64())
+    for b in 0..VOC_NOISE_N { n_pow[b] = 0.0 }
+    let wf1 = clamp_f64(fr.anchors[0].hz.to_f64(), 200.0, 1050.0)
+    let wf2 = clamp_f64(fr.anchors[1].hz.to_f64(), wf1 + 160.0, 2900.0)
+    let wvtl = clamp_f64(sh.vtl_mul.to_f64(), 0.85, 1.18)
+    let wf1_s = wf1 * (1.0 + sh.df1.to_f64()) * sh.onset_f1_mul.to_f64() * wvtl
+    let wf1_t = if sh.r1_track > 0.01 && f0 > 0.86 * wf1_s {
+        let rt = clamp_f64((f0 / wf1_s - 0.86) / 0.28, 0.0, 1.0) * sh.r1_track.to_f64()
+        let lift = std.num.min(1180.0, 1.06 * f0)
+        if lift > wf1_s { wf1_s + (lift - wf1_s) * rt } else { wf1_s }
+    } else { wf1_s }
+    let wf2_t = std.num.max(wf1_t + 140.0, wf2 * (1.0 + sh.df2.to_f64()) * sh.onset_f2_mul.to_f64() * wvtl)
+    let wf3_s = std.num.max(wf2 + 450.0, 2850.0)
+    let wf3_t = std.num.max(wf2_t + 320.0, wf3_s * wvtl)
+    let ws0 = wf1 / std.num.max(80.0, wf1_t)
+    let ws1 = (wf2 - wf1) / (wf2_t - wf1_t)
+    let ws2 = (wf3_s - wf2) / (wf3_t - wf2_t)
+    let ws3 = 1.0 / wvtl
+    let atk_w = clamp_f32(hc.atk_w, 0.0, 1.0)
+    let rel_w = clamp_f32(hc.rel_w, 0.0, 1.0)
+    let i_atk = 1.0 - atk_w
+    let use_traj = hc.age_ms < 280.0
+    let traj_fade = if hc.age_ms < 160.0 { 0.42 } else { 0.42 * (1.0 - (hc.age_ms - 160.0) / 120.0) }
+    let a_ou = fast_exp(-std.num.max(0.0, hc.dt_s) / 0.145)
+    let b_ou = std.f32.sqrt(std.num.max(0.0, 1.0 - a_ou * a_ou))
+    let dens = clamp_f32(hc.dens_comp, 0.22, 2.2)
+    let amp = hc.amp
+    let inv_sf = 1.0 / 490.0
+    let log2_air = vch_fast_log2(sh.air_lp_hz)
+    let nb_cur: u64 = 0
+    for k in 0..kh {
+        let fk = (k + 1).to_f64() * f0
+        let fk_f = fk.to_f32()
+        let fs = (if fk <= wf1_t { fk * ws0 } else if fk <= wf2_t { wf1 + (fk - wf1_t) * ws1 } else if fk <= wf3_t { wf2 + (fk - wf2_t) * ws2 } else { wf3_s + (fk - wf3_t) * ws3 }).to_f32()
+        let edb = vch_env_sample_fast(fr.env_db, fs)
+        let sdb = if k < 6 { clamp_f32(fr.src_db[k], -6.5, 6.5) } else if k < VOC_SRC_N { clamp_f32(fr.src_db[k], -5.0, 5.0) * 0.60 } else { 0.0 }
+        let ds = (fk_f - sh.sf_hz) * inv_sf
+        let sf = if ds.abs() < 3.2 { sh.sf_db * fast_exp(-0.5 * ds * ds) } else { 0.0 }
+        let l2_fk = vch_fast_log2(clamp_f32(fk_f, 100.0, 16000.0))
+        let tilt = clamp_f32(sh.tilt_db_oct * (l2_fk - 9.965784), -7.5, 6.5)
+        let air = if fk_f > sh.air_lp_hz {
+            let ao = l2_fk - log2_air
+            -10.0 * ao * ao - 6.0 * ao
+        } else { 0.0 }
+        let tdb = if use_traj {
+            clamp_f32(voc_traj_sample_db(fr.traj_db, hc.age_ms.to_f64(), fs.to_f64()), -14.0, 8.0) * traj_fade
+        } else { 0.0 }
+        let amb = if fk_f < 500.0 { hc.am[0] } else if fk_f < 1500.0 { hc.am[1] } else if fk_f < 3800.0 { hc.am[2] } else { hc.am[3] }
+        let tot_db = edb + sdb + tdb + sf + tilt + air + amb
+        if tot_db <= -76.0 {
+            rc[k] = 0.0; rs[k] = 0.0
+            ph_ou[k] = ph_ou[k] * a_ou
+            continue
+        }
+        let p_tot = vch_db_to_pow(tot_db) * dens
+        if fk > f_taper {
+            let u = clamp_f32(((fk - f_taper) / std.num.max(1.0, f_nyq - f_taper)).to_f32(), 0.0, 1.0)
+            let tw = 1.0 - vch_smoothstep(u)
+            p_tot = p_tot * tw * tw
+        }
+        let ln_fs = vch_fast_ln(fs)
+        let ap_s = vch_bap_sample_ln(fr.bap_sus, ln_fs)
+        let ap_raw = if atk_w > 0.002 {
+            ap_s * i_atk + vch_bap_sample_ln(fr.bap_atk, ln_fs) * atk_w
+        } else { ap_s }
+        let ap = clamp_f32(ap_raw * sh.breath_scale + sh.breath_add, 0.0, 0.992)
+        let ap2 = ap * ap
+        let ak = std.f32.sqrt(std.num.max(0.0, 2.0 * p_tot * (1.0 - ap2))) * amp
+        let p_ap = p_tot * ap2
+        while nb_cur + 1 < VOC_NOISE_N && fk >= ng.hi_hz[nb_cur] { nb_cur += 1 }
+        if fk >= 75.0 && fk < ng.hi_hz[nb_cur] {
+            n_pow[nb_cur] += p_ap
+        }
+        let coh = if k < VOC_PH_N { clamp_f32(fr.ph_coh[k], 0.0, 1.0) } else { 0.22 }
+        let k_fac = 0.25 + 0.75 * clamp_f32(k.to_f32() * 0.07142857, 0.0, 1.0)
+        let sig = 0.28 * (1.0 - coh) * k_fac * hc.ou_scale
+        let pou = if sig > 1.0e-5 {
+            ph_ou[k] * a_ou + b_ou * sig * rng_bipolar(mut rng) * 1.732
+        } else {
+            ph_ou[k] * a_ou
+        }
+        ph_ou[k] = pou
+        let bp = vch_bode_sample_ln(fr.bode_ph, ln_fs)
+        if k < VOC_PH_N && coh > 0.01 {
+            let (bc, bs) = vch_fast_sincos(bp)
+            let mc = fr.ph_c[k]; let ms = fr.ph_s[k]
+            let mn = std.f32.sqrt(mc * mc + ms * ms)
+            let imn = if mn > 1.0e-4 { 1.0 / mn } else { 0.0 }
+            let ic = 1.0 - coh
+            let xc = coh * mc * imn + ic * bc
+            let xs = coh * ms * imn + ic * bs
+            let xn = std.f32.sqrt(xc * xc + xs * xs)
+            let (pc, ps) = if xn > 1.0e-4 { (xc / xn, xs / xn) } else { (bc, bs) }
+            let (oc, os) = vch_fast_sincos(pou)
+            rc[k] = ak * (pc * oc - ps * os)
+            rs[k] = ak * (pc * os + ps * oc)
+        } else {
+            let (pc, ps) = vch_fast_sincos(bp + pou)
+            rc[k] = ak * pc
+            rs[k] = ak * ps
+        }
+    }
+    // Merge fitted 24-band broadband residual (and release exhale) with BAP aperiodic power.
+    let br_n = clamp_f32(sh.breath_scale, 0.25, 2.2)
+    let br_n2 = br_n * br_n
+    let amp2 = amp * amp
+    for b in 0..VOC_NOISE_N {
+        let fc = ng.fc_hz[b]
+        if fc >= f_nyq { n_pow[b] = 0.0; continue }
+        let ns = fr.n_sus_db[b] * i_atk + fr.n_atk_db[b] * atk_w
+        let ndb = if rel_w > 0.001 {
+            let nr = std.num.min(fr.n_rel_db[b], fr.n_sus_db[b] + 2.5)
+            ns * (1.0 - rel_w) + nr * rel_w
+        } else { ns }
+        let sh_n = vch_shape_db(fc, sh) * 0.65
+        let pn = vch_db_to_pow(ndb + sh_n) * 0.06 * br_n2 * dens
+        let pt = std.num.max(n_pow[b], pn)
+        // Guard against sub-fundamental low-end breath rumble on high notes (e.g. soprano C6).
+        let sub_g: f32 = if ng.hi_hz[b] < 0.88 * f0 || fc < 160.0 { 0.0 } else if fc < 1.15 * f0 { 0.22 } else { 1.0 }
+        // Natural vocal aspiration rolloff above 5.5 kHz (matches real singing/choir spectra).
+        let hi_g: f32 = if fc > 10500.0 { 0.015 } else if fc > 7800.0 { 0.08 } else if fc > 5500.0 { 0.34 } else { 1.0 }
+        n_pow[b] = pt * sub_g * hi_g * amp2
+    }
+    kh
+}
+
+/// Builds one exact bandlimited real cycle of length `n` (`256` or `512`) from `(rc, rs)`
+/// matching `sum_{k=1..kh} (rc[k-1]*cos(k*phi) - rs[k-1]*sin(k*phi))` via `FftPlan.exec_inv`.
+@budget(max_heap_allocs: 0)
+priv fn vch_build_cycle_ifft(
+    plan: FftPlan, n: u64, kh: u64, rc: [f32], rs: [f32],
+    mut re: Vec<f32>, mut im: Vec<f32>, mut dst: [f32],
+) {
+    for i in 0..n { re[i] = 0.0; im[i] = 0.0 }
+    let half = n / 2
+    let lim = std.num.min(kh, half - 1)
+    let sc = half.to_f32()
+    for k in 0..lim {
+        let m = k + 1
+        let vr = rc[k] * sc
+        let vi = rs[k] * sc
+        re[m] = vr; im[m] = vi
+        re[n - m] = vr; im[n - m] = -vi
+    }
+    plan.exec_inv(mut re, mut im)
+    for i in 0..n { dst[i] = re[i] }
+}
+
+/// 4-point cubic Hermite wrap-around lookup into a power-of-two single-cycle buffer.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_hermite_xfade(tbl: [f32], old_b: u64, new_b: u64, mask: u64, pos: f32, xu: f32) -> f32 {
+    let ir = pos.to_u64()
+    let f = pos - ir.to_f32()
+    let i1 = ir & mask
+    let i0 = (i1 + mask) & mask
+    let i2 = (i1 + 1) & mask
+    let i3 = (i1 + 2) & mask
+    let y0 = tbl[old_b + i0] + (tbl[new_b + i0] - tbl[old_b + i0]) * xu
+    let y1 = tbl[old_b + i1] + (tbl[new_b + i1] - tbl[old_b + i1]) * xu
+    let y2 = tbl[old_b + i2] + (tbl[new_b + i2] - tbl[old_b + i2]) * xu
+    let y3 = tbl[old_b + i3] + (tbl[new_b + i3] - tbl[old_b + i3]) * xu
+    let c1 = 0.5 * (y2 - y0)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    ((c3 * f + c2) * f + c1) * f + y1
+}
+
+/// Pitch-synchronous glottal open-phase gate, RMS-normalized.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_psync_gate(c1: f32, s1: f32, tc: f32, ts: f32, ps1: f32, ps2: f32, norm: f32) -> f32 {
+    let d1 = c1 * tc + s1 * ts
+    let d2 = 2.0 * d1 * d1 - 1.0
+    std.num.max(0.08, 1.0 + ps1 * d1 + ps2 * d2) * norm
+}
+
+/// Transparent soft-knee safety limiter: strictly linear below `0.72` (`-2.85 dBFS`) so
+/// dense wet choir chords incur zero intermodulation, smoothly capping at `0.98`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vch_soft_limit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0 }
+    let ax = x.abs()
+    if ax <= 0.72 { return x }
+    let over = (ax - 0.72) * (1.0 / 0.26)
+    let y = 0.72 + 0.26 * tanh7(over)
+    if x < 0.0 { -y } else { y }
+}
+
+/// Builds a rate-aware `HybridRoom` blended with an embedded `MeasuredIr` for each vocal archetype,
+/// calibrated to unity late-field energy (`+12.2..12.8 dB`) so `hall_mix` tracks true wet/dry balance.
+priv fn vch_build_room(kind: ChoirKind, t60_s: f32, spec: StreamSpec) -> HybridRoom {
+    let t60 = clamp_f32(t60_s, 0.55, 5.0)
+    let (rs, ir_id, ir_mix): (HybridRoomSpec, MeasuredIr, f32) = match kind {
+        .Cathedral => {
+            let s = HybridRoomSpec.stone_sanctuary()
+            s.t60_low_s = t60 * 1.12; s.t60_mid_s = t60; s.t60_high_s = t60 * 0.46
+            s.predelay_ms = 22.0; s.hp_hz = 65.0; s.lp_hz = 10500.0
+            s.warmth_db = 0.6; s.air_tilt_db = -2.2; s.side_hp_hz = 150.0; s.width = 1.00
+            s.gain_db = 12.6; s.mix = 1.0
+            (move s, .Heslington, 0.50)
+        }
+        .Bass => {
+            let s = HybridRoomSpec.stone_sanctuary()
+            s.t60_low_s = t60 * 1.02; s.t60_mid_s = t60; s.t60_high_s = t60 * 0.46
+            s.predelay_ms = 18.0; s.hp_hz = 58.0; s.lp_hz = 9800.0
+            s.warmth_db = 0.0; s.air_tilt_db = -2.2; s.side_hp_hz = 165.0; s.width = 0.94
+            s.gain_db = 12.2; s.mix = 1.0
+            (move s, .Heslington, 0.48)
+        }
+        .SoloSinger => {
+            let s = HybridRoomSpec.concert_chamber()
+            s.t60_low_s = t60 * 0.98; s.t60_mid_s = t60; s.t60_high_s = t60 * 0.54
+            s.predelay_ms = 16.0; s.hp_hz = 95.0; s.lp_hz = 11200.0
+            s.warmth_db = 0.4; s.air_tilt_db = -1.8; s.side_hp_hz = 160.0; s.width = 0.92
+            s.gain_db = 12.8; s.mix = 1.0
+            (move s, .StMargarets, 0.46)
+        }
+        _ => {
+            let s = HybridRoomSpec.concert_chamber()
+            s.t60_low_s = t60 * 1.04; s.t60_mid_s = t60; s.t60_high_s = t60 * 0.54
+            s.predelay_ms = 16.0; s.hp_hz = 75.0; s.lp_hz = 11200.0
+            s.warmth_db = 0.4; s.air_tilt_db = -1.8; s.side_hp_hz = 150.0; s.width = 0.96
+            s.gain_db = 12.6; s.mix = 1.0
+            (move s, .StMargarets, 0.48)
+        }
+    }
+    let room = HybridRoom.new(move rs)
+    room.prepare(spec)
+    room.set_hybrid_ir(ir_id, ir_mix, 0.0)
+    room
+}

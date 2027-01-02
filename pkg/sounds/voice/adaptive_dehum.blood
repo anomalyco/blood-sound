@@ -1,0 +1,515 @@
+/// Offline fractional-Hz tracking 50/60 Hz adaptive de-hum and dynamic harmonic
+/// buzz suppressor using speech-weighted coherent sinusoidal subtraction plus a
+/// residual-gated zero-phase notch pass (`AdaptiveDehumSpec`,
+/// `AdaptiveDehumReport`, `adaptive_dehum`, `adaptive_dehum_report`,
+/// `adaptive_dehum_delta`). (`namespace sounds`, `caps: []`, `priv` prefix `vah_` / `VAH_`).
+namespace sounds
+
+priv const VAH_MAX_HARM: u32 = 48u32
+priv const VAH_EPS: f64 = 1.0e-18
+priv const VAH_RESYNC: u64 = 256
+priv const VAH_TARGET_DEC_HZ: f64 = 2400.0
+
+/// Settings for `adaptive_dehum`. Off (bit-identical) at `max_reduction_db <= 0.0`.
+/// Size: 28 bytes (`<= 64`, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct AdaptiveDehumSpec {
+    /// Maximum attenuation per detected harmonic in dB. `<= 0.0` bypasses bit-identically.
+    pub max_reduction_db: f32 = 0.0
+    /// Nominal mains frequency in Hz (`<= 0.0` auto-detects 50 vs 60 Hz; else `30..=120`).
+    pub nominal_hz: f32 = 0.0
+    /// Half-width of the fractional-Hz search window around nominal (`0.1..=5.0 Hz`).
+    pub search_hz: f32 = 1.5
+    /// Minimum harmonic prominence above flanking bins in dB (`3.0..=24.0`).
+    pub detect_thresh_db: f32 = 8.0
+    /// Base Q for residual-gated zero-phase dynamic buzz notches (`12.0..=120.0`).
+    pub notch_q: f32 = 42.0
+    /// Maximum harmonic order to inspect and suppress (`1..=48`).
+    pub max_harmonics: u32 = 24u32
+    /// Track slow mains-frequency drift across overlapping 1.5 s windows.
+    pub track_drift: bool = true
+    /// Apply residual-gated zero-phase notches for intermittent or AM buzz harmonics.
+    pub dynamic_buzz: bool = true
+}
+
+/// Curated auto-detecting 50/60 Hz mains hum removal for studio and room dialogue.
+pub fn AdaptiveDehumSpec.auto_mains() -> AdaptiveDehumSpec {
+    AdaptiveDehumSpec {
+        max_reduction_db: 36.0,
+        nominal_hz: 0.0,
+        search_hz: 1.5,
+        detect_thresh_db: 8.5,
+        notch_q: 44.0,
+        max_harmonics: 16u32,
+        track_drift: true,
+        dynamic_buzz: true,
+    }
+}
+
+/// Curated wide-harmonic tracking de-hum and dimmer/generator buzz removal for field takes.
+pub fn AdaptiveDehumSpec.field_buzz() -> AdaptiveDehumSpec {
+    AdaptiveDehumSpec {
+        max_reduction_db: 40.0,
+        nominal_hz: 0.0,
+        search_hz: 2.0,
+        detect_thresh_db: 7.5,
+        notch_q: 38.0,
+        max_harmonics: 32u32,
+        track_drift: true,
+        dynamic_buzz: true,
+    }
+}
+
+/// Summary diagnostics returned by `adaptive_dehum_report` (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct AdaptiveDehumReport {
+    pub detected_hz: f32 = 0.0
+    pub drift_hz: f32 = 0.0
+    pub hum_snr_db: f32 = 0.0
+    pub reduction_db: f32 = 0.0
+    pub harmonics_removed: u32 = 0u32
+    pub detected: bool = false
+}
+
+@derive(Copy)
+priv struct VahProbe {
+    hz: f64
+    score: f64
+    best_snr_db: f64
+    strong_cnt: u32
+    has_low: bool
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn vah_fin(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+/// Computes weighted squared sinusoidal amplitude at `hz` over `x[s0..s1]` using a
+/// re-synced `f64` phasor recurrence and blockwise weights `w_blk` (spacing `w_hop`).
+@budget(max_heap_allocs: 0)
+priv fn vah_weighted_pow(
+    x: [f32], w_blk: [f32], w_hop: u64,
+    s0: u64, s1: u64, fs: f64, hz: f64,
+) -> f64 {
+    if s1 <= s0 + 8 || hz <= 1.0 || hz >= 0.48 * fs { return 0.0 }
+    let len = s1 - s0
+    let inv_len = 1.0 / len.to_f64()
+    let dphi = std.f64.TAU * hz / fs
+    let dc = std.f64.cos(dphi); let ds = std.f64.sin(dphi)
+    let cr: f64 = 1.0; let ci: f64 = 0.0
+    let acc_r: f64 = 0.0; let acc_i: f64 = 0.0; let w_sum: f64 = 0.0
+    let nb = w_blk.len()
+    let i: u64 = 0
+    while i < len {
+        if (i & (VAH_RESYNC - 1)) == 0 {
+            let ang = dphi * i.to_f64()
+            cr = std.f64.cos(ang); ci = std.f64.sin(ang)
+        }
+        let idx = s0 + i
+        let bi = idx / w_hop
+        let wb = if bi < nb { w_blk[bi].to_f64() } else { w_blk[nb - 1].to_f64() }
+        // Fast raised-cosine taper cuts spectral leakage without extra allocations.
+        let u = i.to_f64() * inv_len
+        let hann = 4.0 * u * (1.0 - u)
+        let w = wb * hann * hann
+        let v = x[idx].to_f64() * w
+        acc_r += v * cr; acc_i += v * ci; w_sum += w
+        let nr = cr * dc - ci * ds
+        ci = cr * ds + ci * dc
+        cr = nr
+        i += 1
+    }
+    if w_sum <= 1.0e-12 { return 0.0 }
+    let ar = 2.0 * acc_r / w_sum; let ai = 2.0 * acc_i / w_sum
+    ar * ar + ai * ai
+}
+
+/// Returns prominence (dB) of `hz` above its four flanking offsets (`+-4.2, +-7.8 Hz`).
+@budget(max_heap_allocs: 0)
+priv fn vah_prom_db(
+    x: [f32], w_blk: [f32], w_hop: u64,
+    s0: u64, s1: u64, fs: f64, hz: f64,
+) -> f64 {
+    let p0 = vah_weighted_pow(x, w_blk, w_hop, s0, s1, fs, hz)
+    if p0 < 1.0e-12 { return 0.0 }
+    let f1 = vah_weighted_pow(x, w_blk, w_hop, s0, s1, fs, hz - 4.2)
+    let f2 = vah_weighted_pow(x, w_blk, w_hop, s0, s1, fs, hz + 4.2)
+    let f3 = vah_weighted_pow(x, w_blk, w_hop, s0, s1, fs, hz - 7.8)
+    let f4 = vah_weighted_pow(x, w_blk, w_hop, s0, s1, fs, hz + 7.8)
+    // Trim highest flank so a nearby vocal harmonic does not mask real hum.
+    let mx = std.f64.max(std.f64.max(f1, f2), std.f64.max(f3, f4))
+    let flank = (f1 + f2 + f3 + f4 - mx) / 3.0
+    10.0 * std.f64.log10((p0 + VAH_EPS) / (flank + 1.0e-14))
+}
+
+/// Evaluates a 6-harmonic comb score around candidate fundamental `f0`.
+@budget(max_heap_allocs: 0)
+priv fn vah_eval_comb(
+    x: [f32], w_blk: [f32], w_hop: u64,
+    s0: u64, s1: u64, fs: f64, f0: f64, thresh_db: f64,
+) -> VahProbe {
+    let score: f64 = 0.0; let best: f64 = 0.0; let cnt: u32 = 0u32; let has_low = false
+    for k in 1u32..=6u32 {
+        let hz = f0 * k.to_f64()
+        if hz >= 0.44 * fs { break }
+        let pr = vah_prom_db(x, w_blk, w_hop, s0, s1, fs, hz)
+        if pr > 0.0 {
+            let wt = if k <= 3u32 { 1.0 } else { 0.7 }
+            score += wt * std.f64.min(pr, 36.0)
+        }
+        if pr > best { best = pr }
+        if pr >= thresh_db - 2.5 {
+            cnt += 1u32
+            if k <= 2u32 { has_low = true }
+        }
+    }
+    VahProbe { hz: f0, score, best_snr_db: best, strong_cnt: cnt, has_low }
+}
+
+/// Fast power-only harmonic sum for fine fractional-Hz refinement.
+@budget(max_heap_allocs: 0)
+priv fn vah_comb_pow(
+    x: [f32], w_blk: [f32], w_hop: u64,
+    s0: u64, s1: u64, fs: f64, f0: f64,
+) -> f64 {
+    let sum: f64 = 0.0
+    for k in 1u32..=6u32 {
+        let hz = f0 * k.to_f64()
+        if hz >= 0.44 * fs { break }
+        let p = vah_weighted_pow(x, w_blk, w_hop, s0, s1, fs, hz)
+        sum += std.f64.ln(1.0 + p * 1.0e10)
+    }
+    sum
+}
+
+priv fn vah_search_band(
+    dec: [f32], w_dec: [f32], w_hop: u64,
+    s0: u64, s1: u64, dec_fs: f64,
+    center_hz: f64, half_hz: f64, thresh_db: f64,
+) -> VahProbe {
+    let lo = std.f64.max(25.0, center_hz - half_hz)
+    let hi = std.f64.min(130.0, center_hz + half_hz)
+    let best_f = center_hz; let best_p = -1.0
+    let step = 0.10
+    let steps = std.num.max(1u64, std.f64.ceil((hi - lo) / step).to_u64())
+    for i in 0..=steps {
+        let f = std.f64.min(hi, lo + i.to_f64() * step)
+        let p = vah_comb_pow(dec, w_dec, w_hop, s0, s1, dec_fs, f)
+        if p > best_p { best_p = p; best_f = f }
+    }
+    // Two-stage fine refinement down to 0.002 Hz.
+    let f_mid = best_f
+    for i in 0..=30 {
+        let f = f_mid - 0.15 + i.to_f64() * 0.01
+        if f < lo || f > hi { continue }
+        let p = vah_comb_pow(dec, w_dec, w_hop, s0, s1, dec_fs, f)
+        if p > best_p { best_p = p; best_f = f }
+    }
+    let f_fine = best_f
+    for i in 0..=16 {
+        let f = f_fine - 0.016 + i.to_f64() * 0.002
+        if f < lo || f > hi { continue }
+        let p = vah_comb_pow(dec, w_dec, w_hop, s0, s1, dec_fs, f)
+        if p > best_p { best_p = p; best_f = f }
+    }
+    vah_eval_comb(dec, w_dec, w_hop, s0, s1, dec_fs, best_f, thresh_db)
+}
+
+/// Builds quiet-preferring inverse-speech-energy weights at ~20 ms hop.
+priv fn vah_build_weights(x: [f32], hop: u64) -> Vec<f32> {
+    let rms_db = block_rms_db(x, hop, 1.0)
+    let nb = rms_db.len()
+    if nb == 0 { return [1.0] }
+    let p25 = percentile_f32(rms_db.view_of(), 25.0)
+    let p85 = percentile_f32(rms_db.view_of(), 85.0)
+    let w: Vec<f32> = Vec.filled(nb, 1.0)
+    if p85 - p25 < 6.0 { return w }
+    let quiet_cnt: u64 = 0
+    for i in 0..nb { if rms_db[i] <= p25 + 3.0 { quiet_cnt += 1 } }
+    let floor_w: f32 = if quiet_cnt >= 12 && p85 - p25 >= 10.0 { 0.0 } else { 0.02 }
+    for i in 0..nb {
+        let g = smooth_gate(rms_db[i], p25 + 2.5, p25 + 11.0)
+        w[i] = 1.0 - (1.0 - floor_w) * g
+    }
+    w
+}
+
+/// Builds a smoothed per-block fundamental track (Hz) and returns `(f_blocks, drift_hz)`.
+priv fn vah_track_f0(
+    dec: [f32], w_dec: [f32], w_hop: u64, dec_fs: f64,
+    global_hz: f64, n_blocks: u64, blk_s: f64,
+    track: bool, thresh_db: f64,
+) -> (Vec<f64>, f64) {
+    let out: Vec<f64> = Vec.filled(n_blocks, global_hz)
+    let win = std.f64.round(1.2 * dec_fs).to_u64()
+    if !track || dec.len() < win + win / 2 || n_blocks < 4 {
+        return (out, 0.0)
+    }
+    let valid: Vec<bool> = Vec.filled(n_blocks, false)
+    let raw: Vec<f64> = Vec.filled(n_blocks, global_hz)
+    let n_ok: u64 = 0
+    for b in 0..n_blocks {
+        let center = std.f64.round((b.to_f64() + 0.5) * blk_s * dec_fs).to_u64()
+        let half = win / 2
+        let s0 = if center > half { center - half } else { 0 }
+        let s1 = std.num.min(dec.len(), s0 + win)
+        let s0c = if s1 > win { s1 - win } else { 0 }
+        let pr = vah_search_band(dec, w_dec, w_hop, s0c, s1, dec_fs, global_hz, 0.65, thresh_db)
+        if pr.best_snr_db >= thresh_db - 1.5 {
+            raw[b] = pr.hz; valid[b] = true; n_ok += 1
+        }
+    }
+    if n_ok < 2 { return (out, 0.0) }
+    // Fill invalid (loud-speech) blocks from nearest valid measurements.
+    let last_v = global_hz
+    for b in 0..n_blocks {
+        if valid[b] { last_v = raw[b]; out[b] = last_v } else { out[b] = last_v }
+    }
+    let f_min = out[0]; let f_max = out[0]
+    let sm: Vec<f64> = Vec.filled(n_blocks, global_hz)
+    for b in 0..n_blocks {
+        let a = if b > 0 { out[b - 1] } else { out[b] }
+        let c = if b + 1 < n_blocks { out[b + 1] } else { out[b] }
+        let v = 0.25 * a + 0.5 * out[b] + 0.25 * c
+        sm[b] = v
+        if v < f_min { f_min = v }
+        if v > f_max { f_max = v }
+    }
+    (sm, f_max - f_min)
+}
+
+/// Demodulates harmonic `k` across `blk_len`-sample blocks using the tracked phase `phi_blk`.
+@budget(max_heap_allocs: 0)
+priv fn vah_demod_harmonic(
+    x: [f32], w_blk: [f32], w_hop: u64,
+    f_blk: [f64], phi0: [f64], blk_len: u64, fs: f64, k: u32,
+    mut cb: Vec<f64>, mut sb: Vec<f64>, mut wb_out: Vec<f64>,
+) {
+    let n = x.len(); let nb = f_blk.len(); let nw = w_blk.len()
+    let kf = k.to_f64()
+    for b in 0..nb {
+        let s0 = b * blk_len
+        let s1 = std.num.min(n, s0 + blk_len)
+        let dphi = std.f64.TAU * kf * f_blk[b] / fs
+        let dc = std.f64.cos(dphi); let ds = std.f64.sin(dphi)
+        let base_p = kf * phi0[b]
+        let cr: f64 = 1.0; let ci: f64 = 0.0
+        let ac: f64 = 0.0; let as_: f64 = 0.0; let aw: f64 = 0.0
+        let i: u64 = 0
+        while s0 + i < s1 {
+            if (i & (VAH_RESYNC - 1)) == 0 {
+                let ang = base_p + dphi * i.to_f64()
+                cr = std.f64.cos(ang); ci = std.f64.sin(ang)
+            }
+            let idx = s0 + i
+            let wi = idx / w_hop
+            let w = if wi < nw { w_blk[wi].to_f64() } else { w_blk[nw - 1].to_f64() }
+            let v = x[idx].to_f64() * w
+            ac += v * cr; as_ += v * ci; aw += w
+            let nr = cr * dc - ci * ds
+            ci = cr * ds + ci * dc
+            cr = nr
+            i += 1
+        }
+        cb[b] = ac; sb[b] = as_; wb_out[b] = aw
+    }
+}
+
+/// Subtracts a smoothly interpolated coherent harmonic from `cur` in place.
+@budget(max_heap_allocs: 0)
+priv fn vah_subtract_harmonic(
+    mut cur: Vec<f32>, f_blk: [f64], phi0: [f64],
+    amp_c: [f64], amp_s: [f64], blk_len: u64, fs: f64, k: u32, gain: f64,
+) {
+    let n = cur.len(); let nb = f_blk.len(); let kf = k.to_f64()
+    for b in 0..nb {
+        let s0 = b * blk_len
+        let s1 = std.num.min(n, s0 + blk_len)
+        let len = s1 - s0
+        if len == 0 { continue }
+        let inv_l = 1.0 / len.to_f64()
+        let c0 = amp_c[b]; let c1 = if b + 1 < nb { amp_c[b + 1] } else { c0 }
+        let t0 = amp_s[b]; let t1 = if b + 1 < nb { amp_s[b + 1] } else { t0 }
+        let dphi = std.f64.TAU * kf * f_blk[b] / fs
+        let dc = std.f64.cos(dphi); let ds = std.f64.sin(dphi)
+        let base_p = kf * phi0[b]
+        let cr: f64 = 1.0; let ci: f64 = 0.0
+        for i in 0..len {
+            if (i & (VAH_RESYNC - 1)) == 0 {
+                let ang = base_p + dphi * i.to_f64()
+                cr = std.f64.cos(ang); ci = std.f64.sin(ang)
+            }
+            let u = i.to_f64() * inv_l
+            let ac = c0 + u * (c1 - c0)
+            let as_ = t0 + u * (t1 - t0)
+            let h = gain * (ac * cr + as_ * ci)
+            cur[s0 + i] = (cur[s0 + i].to_f64() - h).to_f32()
+            let nr = cr * dc - ci * ds
+            ci = cr * ds + ci * dc
+            cr = nr
+        }
+    }
+}
+
+/// Runs `adaptive_dehum` on mono audio, returning `(clean, report)`.
+/// Bit-identical copy when `spec.max_reduction_db <= 0.0` or when no hum is detected.
+pub fn adaptive_dehum_report(
+    x: [f32], sr: SampleRate, spec: AdaptiveDehumSpec,
+) -> (Vec<f32>, AdaptiveDehumReport) {
+    let n = x.len()
+    let max_red = vah_fin(spec.max_reduction_db, 0.0).to_f64()
+    if n == 0 || max_red <= 0.0 || spec.max_harmonics == 0u32 {
+        return (vs_copy_f32(x), AdaptiveDehumReport {})
+    }
+    let fs = sr.hz()
+    if n.to_f64() / fs < 0.25 { return (sanitize_mono(x), AdaptiveDehumReport {}) }
+    let clean_in = sanitize_mono(x)
+    let thresh = clamp_f64(vah_fin(spec.detect_thresh_db, 8.0).to_f64(), 3.0, 24.0)
+    let search = clamp_f64(vah_fin(spec.search_hz, 1.5).to_f64(), 0.1, 5.0)
+    let max_red_c = clamp_f64(max_red, 1.0, 60.0)
+
+    // Anti-aliased decimation to ~2.4 kHz for fast fractional-Hz fundamental search.
+    let d_fac = std.num.max(1u64, std.f64.floor(fs / VAH_TARGET_DEC_HZ).to_u64())
+    let dec_fs = fs / d_fac.to_f64()
+    let lp_hz = clamp_f32((0.36 * dec_fs).to_f32(), 400.0, (0.42 * fs).to_f32())
+    let lp = if d_fac > 1 { filtfilt_lp(clean_in.view_of(), sr, lp_hz, 2u32) } else { vs_copy_f32(clean_in.view_of()) }
+    let dn = (n + d_fac - 1) / d_fac
+    let dec: Vec<f32> = Vec.filled(dn, 0.0)
+    for i in 0..dn { dec[i] = lp[i * d_fac] }
+
+    let w_hop_full = std.num.max(16u64, std.f64.round(0.020 * fs).to_u64())
+    let w_full = vah_build_weights(clean_in.view_of(), w_hop_full)
+    let w_hop_dec = std.num.max(1u64, w_hop_full / d_fac)
+    let scan_end = std.num.min(dn, std.f64.round(8.0 * dec_fs).to_u64())
+
+    let probe = if spec.nominal_hz > 0.0 {
+        let nom = clamp_f64(vah_fin(spec.nominal_hz, 60.0).to_f64(), 30.0, 120.0)
+        vah_search_band(dec.view_of(), w_full.view_of(), w_hop_dec, 0, scan_end, dec_fs, nom, search, thresh)
+    } else {
+        let p50 = vah_search_band(dec.view_of(), w_full.view_of(), w_hop_dec, 0, scan_end, dec_fs, 50.0, search, thresh)
+        let p60 = vah_search_band(dec.view_of(), w_full.view_of(), w_hop_dec, 0, scan_end, dec_fs, 60.0, search, thresh)
+        if p60.score >= p50.score { p60 } else { p50 }
+    }
+
+    let is_hum = probe.has_low && ((probe.best_snr_db >= thresh && probe.strong_cnt >= 2u32)
+        || probe.best_snr_db >= thresh + 4.0)
+    if !is_hum {
+        return (clean_in, AdaptiveDehumReport { hum_snr_db: probe.best_snr_db.to_f32() })
+    }
+
+    let blk_len = std.num.max(256u64, std.f64.round(0.25 * fs).to_u64())
+    let n_blk = (n + blk_len - 1) / blk_len
+    let blk_s = blk_len.to_f64() / fs
+    let (f_blk, drift_hz) = vah_track_f0(
+        dec.view_of(), w_full.view_of(), w_hop_dec, dec_fs,
+        probe.hz, n_blk, blk_s, spec.track_drift, thresh,
+    )
+    let phi0: Vec<f64> = Vec.filled(n_blk, 0.0)
+    let acc_phi: f64 = 0.0
+    for b in 0..n_blk {
+        phi0[b] = acc_phi
+        let len = std.num.min(n, (b + 1) * blk_len) - b * blk_len
+        acc_phi += std.f64.TAU * f_blk[b] * len.to_f64() / fs
+    }
+
+    let cur = vs_copy_f32(clean_in.view_of())
+    let nh = std.num.min(spec.max_harmonics, VAH_MAX_HARM)
+    let lim_hz = 0.45 * fs
+    let full_scan = std.num.min(n, std.f64.round(6.0 * fs).to_u64())
+    let cb: Vec<f64> = Vec.filled(n_blk, 0.0)
+    let sb: Vec<f64> = Vec.filled(n_blk, 0.0)
+    let wb: Vec<f64> = Vec.filled(n_blk, 0.0)
+    let amp_c: Vec<f64> = Vec.filled(n_blk, 0.0)
+    let amp_s: Vec<f64> = Vec.filled(n_blk, 0.0)
+    let q0 = clamp_f32(vah_fin(spec.notch_q, 42.0), 12.0, 120.0)
+    let sigma_b = if drift_hz > 0.08 { 1.8 } else { 5.0 }
+    let rad: u64 = if drift_hz > 0.08 { 4 } else { 12 }
+    let removed: u32 = 0u32
+    let hum_in: f64 = 0.0; let hum_out: f64 = 0.0
+
+    for k in 1u32..=nh {
+        let hz = probe.hz * k.to_f64()
+        if hz >= lim_hz { break }
+        let prom = vah_prom_db(clean_in.view_of(), w_full.view_of(), w_hop_full, 0, full_scan, fs, hz)
+        if prom < thresh { continue }
+        let p_before = vah_weighted_pow(cur.view_of(), w_full.view_of(), w_hop_full, 0, full_scan, fs, hz)
+        hum_in += p_before
+
+        // Stage 1: speech-weighted coherent sinusoidal subtraction.
+        vah_demod_harmonic(
+            cur.view_of(), w_full.view_of(), w_hop_full,
+            f_blk.view_of(), phi0.view_of(), blk_len, fs, k,
+            mut cb, mut sb, mut wb,
+        )
+        for b in 0..n_blk {
+            let b0 = if b > rad { b - rad } else { 0 }
+            let b1 = std.num.min(n_blk - 1, b + rad)
+            let sc: f64 = 0.0; let ss: f64 = 0.0; let sw: f64 = 0.0
+            for j in b0..=b1 {
+                let d = (j.to_f64() - b.to_f64()) / sigma_b
+                let gw = std.f64.exp(-0.5 * d * d)
+                sc += gw * cb[j]; ss += gw * sb[j]; sw += gw * wb[j]
+            }
+            if sw > 1.0e-12 {
+                amp_c[b] = 2.0 * sc / sw; amp_s[b] = 2.0 * ss / sw
+            } else {
+                amp_c[b] = 0.0; amp_s[b] = 0.0
+            }
+        }
+        let target_red = std.f64.min(prom, max_red_c)
+        let sub_g = 1.0 - std.f64.pow(10.0, -target_red / 20.0)
+        vah_subtract_harmonic(
+            mut cur, f_blk.view_of(), phi0.view_of(),
+            amp_c.view_of(), amp_s.view_of(), blk_len, fs, k, sub_g,
+        )
+
+        // Stage 2: residual-gated zero-phase notch for intermittent/AM/drifting buzz.
+        if spec.dynamic_buzz {
+            let res_prom = vah_prom_db(cur.view_of(), w_full.view_of(), w_hop_full, 0, full_scan, fs, hz)
+            if res_prom >= thresh {
+                let bw_drift = k.to_f64() * drift_hz * 1.4
+                let q_nom = q0.to_f64() * std.f64.sqrt(k.to_f64())
+                let q_cap = if bw_drift > 0.2 { hz / (hz / q_nom + bw_drift) } else { q_nom }
+                let qk = clamp_f32(q_cap.to_f32(), 6.0, 160.0)
+                let notched = filtfilt_notch(cur.view_of(), sr, hz.to_f32(), qk)
+                let mix = (1.0 - std.f64.pow(10.0, -std.f64.min(res_prom, max_red_c) / 20.0)).to_f32()
+                vx_mix_inplace(mut cur, notched.view_of(), clamp_f32(mix, 0.0, 1.0))
+            }
+        }
+        let p_after = vah_weighted_pow(cur.view_of(), w_full.view_of(), w_hop_full, 0, full_scan, fs, hz)
+        hum_out += p_after
+        removed += 1u32
+    }
+
+    for i in 0..n { cur[i] = vah_fin(cur[i], 0.0) }
+    let red_db = if hum_in > 1.0e-16 {
+        std.f64.max(0.0, 10.0 * std.f64.log10((hum_in + VAH_EPS) / (hum_out + VAH_EPS))).to_f32()
+    } else { 0.0 }
+    let rep = AdaptiveDehumReport {
+        detected_hz: probe.hz.to_f32(),
+        drift_hz: drift_hz.to_f32(),
+        hum_snr_db: probe.best_snr_db.to_f32(),
+        reduction_db: red_db,
+        harmonics_removed: removed,
+        detected: removed > 0u32,
+    }
+    (cur, rep)
+}
+
+/// Runs `adaptive_dehum` on mono audio. Bit-identical when `spec.max_reduction_db <= 0.0`.
+pub fn adaptive_dehum(x: [f32], sr: SampleRate, spec: AdaptiveDehumSpec) -> Vec<f32> {
+    adaptive_dehum_report(x, sr, spec).0
+}
+
+/// Runs `adaptive_dehum` and returns `(clean, removed, report)` where `clean + removed`
+/// reconstructs the sanitized input (`removed` is the extracted hum/buzz residual).
+pub fn adaptive_dehum_delta(
+    x: [f32], sr: SampleRate, spec: AdaptiveDehumSpec,
+) -> (Vec<f32>, Vec<f32>, AdaptiveDehumReport) {
+    let (clean, rep) = adaptive_dehum_report(x, sr, spec)
+    let delta: Vec<f32> = Vec.filled(clean.len(), 0.0)
+    for i in 0..clean.len() { delta[i] = vah_fin(x[i], 0.0) - clean[i] }
+    (clean, delta, rep)
+}

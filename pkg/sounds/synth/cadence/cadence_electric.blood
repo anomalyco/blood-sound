@@ -1,0 +1,499 @@
+/// Standalone, rate-aware, zero-allocation electric guitar engine covering 3 distinct voicings:
+/// `SemiHollow` (`semi_hollow_electric`), `MutedFunk` (`muted_funk_electric`), and
+/// `ShoegazeGlide` (`shoegaze_glide_guitar`).
+///
+/// Reuses [[ElectricStrings]], [[PickupModel]], [[ChannelComp]], [[GuitarAmp]], [[Chorus]],
+/// [[FdnReverb]], and embedded [[MeasuredIr]] spaces via [[CdnIrRoom]].
+/// Touch lanes:
+/// - `Bright`: spectral tilt.
+/// - `Pressure`: palm mute (on `MutedFunk`, `> 0.58` triggers crisp dead-note muted scratches).
+/// - `Place`: vibrato depth (`SemiHollow`), envelope-wah blend (`MutedFunk`), or glide/sway depth (`ShoegazeGlide`).
+/// - `Speed`: controlled feedback bloom above `0.55` (`SemiHollow`), scratch snap (`MutedFunk`), or glide/chorus rate (`ShoegazeGlide`).
+namespace sounds
+
+priv const CDG_SALT: u64 = 0x4341_4445_4754_5231u64
+priv const CDG_SWAY_MAX_S: f64 = 0.012
+
+/// Standalone electric guitar instrument covering the 3 [[CadenceElectricKind]] voices.
+pub struct CadenceElectric {
+    priv spec: CadenceElectricSpec
+    priv rate: SampleRate = SampleRate.studio()
+    priv pitch: f64 = 1.0
+    priv baked_cents: f32 = 0.0
+    priv extra_st: f32 = 0.0
+    priv user_bend_st: f32 = 0.0
+    priv prepared: bool = false
+    priv dirty_eq: bool = true
+    priv dirty_mod: bool = true
+    priv core: ElectricStrings
+    priv pickup: PickupModel
+    priv wing: CdnModalBody = CdnModalBody {}
+    priv pre_eq: [RateBiquad; 4] = [
+        RateBiquad.identity(), RateBiquad.identity(),
+        RateBiquad.identity(), RateBiquad.identity(),
+    ]
+    priv post_l: [RateBiquad; 2] = [RateBiquad.identity(), RateBiquad.identity()]
+    priv post_r: [RateBiquad; 2] = [RateBiquad.identity(), RateBiquad.identity()]
+    priv comp: ChannelComp
+    priv pre_wash: FdnReverb
+    priv amp: GuitarAmp
+    priv chorus: Chorus
+    priv ir: CdnIrRoom = CdnIrRoom {}
+    // Floating-vibrato slow arm-sway delay line (ShoegazeGlide).
+    priv sway_dl: RateDelay = RateDelay.new()
+    priv sway_ph: f32 = 0.0
+    // Dual-band pick-scrape & dead-note "chicka" scratch transient.
+    priv scr_bp1: RateSvf = RateSvf.new()
+    priv scr_bp2: RateSvf = RateSvf.new()
+    priv scr_env: f32 = 0.0
+    priv scr_dec: f32 = 0.99
+    priv scr_age: f32 = 1.0
+    priv scr_dead: bool = false
+    // Dynamic envelope-follower wah (MutedFunk).
+    priv wah_svf: RateSvf = RateSvf.new()
+    priv wah_env: f32 = 0.0
+    priv wah_att: f32 = 0.01
+    priv wah_rel: f32 = 0.001
+    // Palm-mute / dead-note choke helper.
+    priv mute_lp: RateSvf = RateSvf.new()
+    priv mute_env: f32 = 1.0
+    priv mute_dec: f32 = 1.0
+    priv dead_hold: bool = false
+    // Smoothed velocity-linked dynamic trim (preserves >= 6 dB range through comp/drive).
+    priv dyn_tgt: f32 = 1.0
+    priv dyn_cur: f32 = 1.0
+    priv dyn_a: f32 = 0.01
+    // Touch lanes.
+    priv touch_mute: f32 = 0.0
+    priv touch_bright: f32 = 0.5
+    priv last_bright: f32 = -1.0
+    priv touch_place: f32 = 0.0
+    priv touch_speed: f32 = 0.5
+    priv last_fb: f32 = -1.0
+    priv dc_l: RateDc = RateDc.new()
+    priv dc_r: RateDc = RateDc.new()
+    priv rng: u64 = CDG_SALT
+}
+
+/// Creates a new [[CadenceElectric]] configured by `spec`.
+pub fn CadenceElectric.new(spec: CadenceElectricSpec) -> CadenceElectric {
+    let cs = cdg_clean(spec)
+    CadenceElectric {
+        spec: cs,
+        core: cdg_make_strings(cs, 0.0),
+        pickup: PickupModel.new(cdg_pickup_spec(cs)),
+        comp: ChannelComp.new(cdg_comp_spec()),
+        pre_wash: FdnReverb.from_room(cdg_pre_wash_spec()),
+        amp: GuitarAmp.new(cdg_amp_spec(cs, 0.0)),
+        chorus: Chorus.new(cdg_chorus_spec(cs, 0.5)),
+    }
+}
+
+/// Returns the active sanitized [[CadenceElectricSpec]].
+@budget(max_heap_allocs: 0)
+pub fn CadenceElectric.spec(g: CadenceElectric) -> CadenceElectricSpec { g.spec }
+
+/// Updates live voicing parameters without allocating (`kind` and `dry` IR changes apply on `prepare`).
+@budget(max_heap_allocs: 0)
+pub fn CadenceElectric.set_spec(mut g: CadenceElectric, spec: CadenceElectricSpec) {
+    g.spec = cdg_clean(spec)
+    g.pickup.set_spec(cdg_pickup_spec(g.spec))
+    g.dirty_eq = true
+    g.dirty_mod = true
+}
+
+/// Sets global tuning as a frequency ratio (e.g. `2^(cents / 1200)`).
+@budget(max_heap_allocs: 0)
+pub fn CadenceElectric.set_pitch(mut g: CadenceElectric, ratio: f64) {
+    g.pitch = if std.f64.is_finite(ratio) && ratio > 0.0 { clamp_f64(ratio, 0.5, 2.0) } else { 1.0 }
+    if g.prepared {
+        let want = cdn_ratio_to_cents(g.pitch)
+        g.extra_st = clamp_f32((want - g.baked_cents) / 100.0, -12.0, 12.0)
+        g.core.send(.Bend { note: .None, semitones: g.extra_st + g.user_bend_st, over_ms: 0.0 }, 0u64)
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdg_clamp_key(key: u8) -> u8 {
+    if key < 28u8 { 28u8 } else if key > 104u8 { 104u8 } else { key }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cdg_fb_amount(s: CadenceElectricSpec, speed: f32) -> f32 {
+    if !(s.kind is .SemiHollow) { return 0.0 }
+    let spd_u = clamp_f32((speed - 0.55) / 0.45, 0.0, 1.0)
+    clamp_f32(s.mod_amt * 0.16 + spd_u * 0.42, 0.0, 0.58)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cdg_update_eq(mut g: CadenceElectric) {
+    let bq = cdg_pre_eq(g.rate, g.spec, g.touch_bright)
+    for i in 0..4 { g.pre_eq[i].set_coeffs(bq[i]) }
+    let pq = cdg_post_eq(g.rate, g.spec.kind)
+    for i in 0..2 {
+        g.post_l[i].set_coeffs(pq[i])
+        g.post_r[i].set_coeffs(pq[i])
+    }
+    g.last_bright = g.touch_bright
+    g.dirty_eq = false
+}
+
+priv fn cdg_prepare(mut g: CadenceElectric, spec: StreamSpec) {
+    g.rate = spec.rate
+    let tc = cdn_ratio_to_cents(g.pitch)
+    g.baked_cents = clamp_f32(tc, -44.0, 44.0)
+    g.extra_st = clamp_f32((tc - g.baked_cents) / 100.0, -12.0, 12.0)
+    g.core = cdg_make_strings(g.spec, g.baked_cents)
+    g.core.prepare(spec)
+    g.pickup = PickupModel.new(cdg_pickup_spec(g.spec))
+    g.pickup.prepare(spec)
+    cdn_body_set(mut g.wing, spec.rate, CDG_SH_HZ, CDG_SH_Q, CDG_SH_G)
+    g.comp = ChannelComp.new(cdg_comp_spec())
+    g.comp.prepare(spec)
+    g.pre_wash = FdnReverb.from_room(cdg_pre_wash_spec())
+    g.pre_wash.prepare(spec)
+    let fb0 = cdg_fb_amount(g.spec, 0.5)
+    g.amp = GuitarAmp.new(cdg_amp_spec(g.spec, fb0))
+    g.amp.prepare(spec)
+    g.chorus = Chorus.new(cdg_chorus_spec(g.spec, 0.5))
+    g.chorus.prepare(spec)
+    let (ir_id, ir_cfg) = cdg_ir_choice(g.spec)
+    cdn_ir_prepare(mut g.ir, ir_id, ir_cfg, spec.rate)
+    g.sway_dl.prepare(spec.rate, CDG_SWAY_MAX_S)
+    let c = (0.44 * spec.rate.hz()).to_f32()
+    g.scr_bp1.set(spec.rate, clamp_f32(1180.0, 400.0, c), 2.20)
+    g.scr_bp2.set(spec.rate, clamp_f32(2650.0, 600.0, c), 2.40)
+    g.scr_dec = cdn_tau_dec(spec.rate, 0.0042)
+    g.wah_svf.set(spec.rate, clamp_f32(680.0, 250.0, c), 2.9)
+    g.wah_att = 1.0 - cdn_tau_dec(spec.rate, 0.006)
+    g.wah_rel = 1.0 - cdn_tau_dec(spec.rate, 0.095)
+    g.mute_lp.set(spec.rate, clamp_f32(15000.0, 1000.0, c), 0.68)
+    g.dyn_a = 1.0 - cdn_tau_dec(spec.rate, 0.012)
+    g.dc_l.prepare(spec.rate, CDN_DC_HZ)
+    g.dc_r.prepare(spec.rate, CDN_DC_HZ)
+    g.prepared = true
+    cdg_reset(mut g, spec.seed)
+}
+
+priv fn cdg_reset(mut g: CadenceElectric, seed: u64) {
+    let sd = if seed == 0u64 { 1u64 } else { seed }
+    g.core.reset(sd)
+    g.pickup.reset(sd)
+    cdn_body_reset(mut g.wing)
+    for i in 0..4 { g.pre_eq[i].reset() }
+    for i in 0..2 { g.post_l[i].reset(); g.post_r[i].reset() }
+    g.comp.reset(sd)
+    g.pre_wash.reset(sd ^ 0x517C_C1B7_2722_0A95u64)
+    g.amp.reset(sd)
+    g.chorus.reset(sd ^ 0x9E37_79B9_7F4A_7C15u64)
+    cdn_ir_reset(mut g.ir)
+    g.sway_dl.reset(); g.sway_ph = 0.0
+    g.scr_bp1.reset(); g.scr_bp2.reset()
+    g.scr_env = 0.0; g.scr_age = 1.0; g.scr_dead = false
+    g.wah_svf.reset(); g.wah_env = 0.0
+    g.mute_lp.reset(); g.mute_env = 1.0; g.mute_dec = 1.0; g.dead_hold = false
+    g.dyn_tgt = 1.0; g.dyn_cur = 1.0
+    g.user_bend_st = 0.0
+    g.touch_mute = 0.0; g.touch_bright = 0.5; g.last_bright = -1.0
+    g.touch_place = 0.0; g.touch_speed = 0.5; g.last_fb = -1.0
+    g.dc_l.reset(); g.dc_r.reset()
+    g.rng = sd ^ CDG_SALT
+    g.dirty_eq = true; g.dirty_mod = true
+    cdg_update_eq(mut g)
+}
+
+impl Module for CadenceElectric {
+    fn prepare(mut m: Self, spec: StreamSpec) { cdg_prepare(mut m, spec) }
+    fn reset(mut m: Self, seed: u64) { cdg_reset(mut m, seed) }
+    fn describe(m: Self, mut rows: Vec<ParamDesc>) {
+        for d in cdg_param_descs(m.spec) { rows.push(d.clone()) }
+    }
+    fn configure(mut m: Self, v: [f32]) {
+        let sp = m.spec
+        if v.len() > 0 { sp.gain = v[0] }
+        if v.len() > 1 { sp.tone = v[1] }
+        if v.len() > 2 { sp.pick_pos = v[2] }
+        if v.len() > 3 { sp.character = v[3] }
+        if v.len() > 4 { sp.mod_amt = v[4] }
+        if v.len() > 5 { sp.reverb = v[5] }
+        if v.len() > 6 { sp.room_mix = v[6] }
+        if v.len() > 7 { sp.gain_db = v[7] }
+        m.set_spec(sp)
+    }
+}
+
+impl Playable for CadenceElectric {
+    fn prepare(mut g: Self, spec: StreamSpec) { cdg_prepare(mut g, spec) }
+    fn reset(mut g: Self, seed: u64) { cdg_reset(mut g, seed) }
+
+    @budget(max_heap_allocs: 0)
+    fn send(mut g: Self, ev: Gesture, frame: u64) {
+        let kind = g.spec.kind
+        match ev {
+            .NoteOn { note, vel } => {
+                let vr = vel.raw()
+                let ck = cdg_clamp_key(note.key)
+                let cn = NoteRef { key: ck, channel: note.channel }
+                if !std.f32.is_finite(vr) || vr <= 0.0 {
+                    g.core.send(.NoteOff { note: cn, vel: Norm.of(0.5) }, frame)
+                    return
+                }
+                let vc = clamp_f32(vr, 0.04, 1.0)
+                let f0 = midi_to_hz(ck.to_f32())
+                g.pickup.tune(f0)
+                if kind is .SemiHollow { g.amp.set_feedback_hz(f0) }
+                g.mute_env = 1.0
+                let is_dead = kind is .MutedFunk && (vc < 0.18 || g.touch_mute > 0.58)
+                g.dead_hold = is_dead
+                g.scr_dead = is_dead
+                g.scr_age = 0.0
+                if is_dead {
+                    let snap = 0.70 + 0.50 * g.touch_speed
+                    let amp_s = (0.012 + 0.085 * vc * vc) * (0.50 + 0.65 * g.spec.character) * snap
+                    g.scr_env = std.num.max(g.scr_env, amp_s)
+                    g.scr_dec = cdn_tau_dec(g.rate, 0.0072)
+                } else {
+                    let sc_g: f32 = match kind {
+                        .SemiHollow => 0.022
+                        .MutedFunk => 0.026 * (0.6 + 0.5 * g.spec.character)
+                        .ShoegazeGlide => 0.016
+                    }
+                    g.scr_env = std.num.max(g.scr_env, sc_g * vc * vc)
+                    g.scr_dec = cdn_tau_dec(g.rate, 0.0034)
+                }
+                let span: f32 = match kind {
+                    .SemiHollow => 2.5
+                    .MutedFunk => 4.2
+                    .ShoegazeGlide => 3.5
+                }
+                let db = -span * (1.0 - clamp_f32((vc - 0.15) / 0.78, 0.0, 1.0))
+                g.dyn_tgt = db_to_lin(db)
+                let send_v = if is_dead { clamp_f32(vc * 0.45, 0.04, 0.35) } else { vc }
+                g.core.send(.NoteOn { note: cn, vel: Norm.of(send_v) }, frame)
+                if is_dead {
+                    g.core.send(.Touch { note: .Some(cn), axis: .Pressure, to: Norm.of(0.92), over_ms: 0.0 }, frame)
+                } else if kind is .MutedFunk {
+                    let rest_m = clamp_f32(0.16 * g.spec.character + g.touch_mute, 0.0, 0.95)
+                    if rest_m > 0.01 {
+                        g.core.send(.Touch { note: .Some(cn), axis: .Pressure, to: Norm.of(rest_m), over_ms: 0.0 }, frame)
+                    }
+                }
+                let base_st = g.extra_st + g.user_bend_st
+                if kind is .ShoegazeGlide {
+                    let dip = (0.10 + 0.24 * g.spec.character) * (0.55 + 0.90 * g.touch_place)
+                    let gms = 140.0 + 180.0 * (1.0 - g.touch_speed)
+                    g.core.send(.Bend { note: .Some(cn), semitones: clamp_f32(base_st - dip, -24.0, 24.0), over_ms: 0.0 }, frame)
+                    g.core.send(.Bend { note: .Some(cn), semitones: clamp_f32(base_st, -24.0, 24.0), over_ms: gms }, frame)
+                } else if base_st.abs() > 1.0e-4 {
+                    g.core.send(.Bend { note: .Some(cn), semitones: clamp_f32(base_st, -24.0, 24.0), over_ms: 0.0 }, frame)
+                }
+            }
+            .NoteOff { note, vel } => {
+                let cn = NoteRef { key: cdg_clamp_key(note.key), channel: note.channel }
+                g.core.send(.NoteOff { note: cn, vel }, frame)
+            }
+            .Touch { axis, to, .. } => {
+                let u = cdn_fin(to.raw(), 0.5, 0.0, 1.0)
+                match axis {
+                    .Pressure => {
+                        g.touch_mute = u
+                        g.core.send(ev, frame)
+                    }
+                    .Bright => {
+                        g.touch_bright = u
+                        g.core.send(ev, frame)
+                    }
+                    .Place => {
+                        g.touch_place = u
+                        if kind is .SemiHollow {
+                            let vb = Norm.of(clamp_f32(u * 0.60, 0.0, 0.70))
+                            g.core.send(.Touch { note: .None, axis: .Place, to: vb, over_ms: 40.0 }, frame)
+                        }
+                    }
+                    .Speed => {
+                        g.touch_speed = u
+                        g.dirty_mod = true
+                    }
+                }
+            }
+            .Bend { note, semitones, over_ms } => {
+                if !std.f32.is_finite(semitones) { return }
+                let st_u = clamp_f32(semitones, -24.0, 24.0)
+                if note is .None { g.user_bend_st = st_u }
+                let st = clamp_f32(st_u + g.extra_st, -24.0, 24.0)
+                let ms = cdn_fin(over_ms, 0.0, 0.0, 5000.0)
+                g.core.send(.Bend { note, semitones: st, over_ms: ms }, frame)
+            }
+            .AllNotesOff => {
+                g.dead_hold = false; g.touch_place = 0.0; g.dirty_mod = true
+                g.core.send(ev, frame)
+            }
+            _ => g.core.send(ev, frame)
+        }
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn run(mut g: Self, ctx: ProcessContext, mut out: StereoBlock) {
+        let hi = std.num.min(ctx.hi, QUANTUM)
+        if ctx.lo >= hi { return }
+        let kind = g.spec.kind
+        let is_sh = kind is .SemiHollow
+        let is_fk = kind is .MutedFunk
+        let is_sg = kind is .ShoegazeGlide
+        let is_dry = g.spec.dry
+
+        if ctx.lo == 0 {
+            if g.dirty_eq || (g.touch_bright - g.last_bright).abs() > 1.0e-4 {
+                cdg_update_eq(mut g)
+            }
+            let fb = cdg_fb_amount(g.spec, g.touch_speed)
+            if g.dirty_mod || (fb - g.last_fb).abs() > 1.0e-3 {
+                g.amp.set_spec(cdg_amp_spec(g.spec, fb))
+                if is_sg { g.chorus.set_spec(cdg_chorus_spec(g.spec, g.touch_speed)) }
+                g.last_fb = fb
+                g.dirty_mod = false
+            }
+            let c = (0.44 * g.rate.hz()).to_f32()
+            let mt = if g.dead_hold { std.num.max(g.touch_mute, 0.88) } else { g.touch_mute }
+            let lp_hz = if mt > 0.01 { clamp_f32(12500.0 * fast_exp2(-2.9 * mt), 540.0, c) } else { clamp_f32(16000.0, 1000.0, c) }
+            g.mute_lp.set(g.rate, lp_hz, 0.68)
+            g.mute_dec = if g.dead_hold {
+                g.rate.radius(0.032)
+            } else if mt > 0.01 {
+                g.rate.radius((0.08 + 0.52 * (1.0 - mt)).to_f64())
+            } else { 1.0 }
+            if is_fk {
+                let whz = clamp_f32(420.0 + 2100.0 * clamp_f32(g.wah_env * 4.5, 0.0, 1.0), 320.0, c)
+                g.wah_svf.set(g.rate, whz, 2.8)
+            }
+        }
+
+        let raw_b = StereoBlock {}
+        g.core.run(ctx, mut raw_b)
+
+        let sr = g.rate.hz_f32()
+        let dt = g.rate.dt_f32()
+        let use_mute = g.dead_hold || g.touch_mute > 0.01
+        let pre_drv: f32 = match kind {
+            .SemiHollow => 1.08
+            .MutedFunk => 1.38
+            .ShoegazeGlide => 0.92
+        }
+        let wing_pre = if is_sh { 0.24 * g.spec.character } else { 0.0 }
+        let wing_air = if is_sh && !is_dry { 0.14 * g.spec.character } else { 0.0 }
+        let wah_mix = if is_fk { clamp_f32(g.spec.mod_amt * 0.42 + g.touch_place * 0.62, 0.0, 0.85) } else { 0.0 }
+        let sway_hz = 0.36 + 0.78 * g.touch_speed
+        let sway_base = 0.0045 * sr
+        let sway_dep = if is_sg { (0.00045 + 0.0012 * g.spec.character) * (0.45 + 0.85 * g.touch_place) * sr } else { 0.0 }
+        let air_b = StereoBlock {}
+
+        for i in ctx.lo..hi {
+            if g.mute_dec < 1.0 { g.mute_env *= g.mute_dec }
+            let x0 = cdn_safe(raw_b.l[i])
+            let xs = if is_sg {
+                g.sway_dl.write(x0)
+                g.sway_ph = wrap01(g.sway_ph + sway_hz * dt)
+                let s1 = fast_sin01(g.sway_ph)
+                let s2 = fast_sin01(wrap01(g.sway_ph * 2.0 + 0.17)) * 0.22
+                g.sway_dl.read_lin(clamp_f32(sway_base + sway_dep * (s1 + s2), 2.0, 0.010 * sr))
+            } else { x0 }
+
+            let wn = rng_bipolar(mut g.rng)
+            let sc = if g.scr_env > 1.0e-5 {
+                g.scr_age += dt
+                let ripple = if g.scr_dead { 0.62 + 0.38 * fast_sin01(wrap01(g.scr_age * 240.0)).abs() } else { 1.0 }
+                let b1 = g.scr_bp1.step_bp(wn) * 0.68
+                let b2 = g.scr_bp2.step_bp(wn) * 0.52
+                let v = (b1 + b2) * g.scr_env * ripple
+                g.scr_env *= g.scr_dec
+                v
+            } else { 0.0 }
+
+            let st_m = xs * g.mute_env
+            let muted = if use_mute { g.mute_lp.step_lp(st_m + CDN_DENORM) } else { st_m }
+            let pk = g.pickup.step_loaded((muted + sc) * pre_drv)
+
+            let body_x = if is_sh {
+                let (wl, wr) = cdn_body_step(mut g.wing, muted + sc * 0.4, is_dry)
+                air_b.l[i] = wl * wing_air
+                air_b.r[i] = wr * wing_air
+                pk + 0.5 * (wl + wr) * wing_pre
+            } else { pk }
+
+            let em = body_x
+            for k in 0..4 { em = g.pre_eq[k].step(em + CDN_DENORM) }
+
+            let ym = if is_fk {
+                let ax = em.abs()
+                let ka = if ax > g.wah_env { g.wah_att } else { g.wah_rel }
+                g.wah_env += ka * (ax - g.wah_env)
+                let wb = g.wah_svf.step_bp(em + CDN_DENORM) * 1.65
+                em * (1.0 - 0.55 * wah_mix) + wb * wah_mix
+            } else { em }
+
+            out.l[i] = ym
+            out.r[i] = ym
+        }
+
+        let quiet = StereoBlock {}
+        let meter = Meter {}
+        if is_fk {
+            g.comp.process(ctx, quiet, mut out, mut meter)
+        }
+        if is_sg && !is_dry && g.spec.reverb > 0.001 {
+            // Classic pre-drive reverb wash into a warm overdriven combo.
+            let wm = clamp_f32(g.spec.reverb * (0.35 + 0.55 * g.spec.mod_amt), 0.0, 0.55)
+            cdn_room_blend(mut g.pre_wash, ctx, hi, wm, mut out)
+        }
+
+        g.amp.process(ctx, quiet, mut out, mut meter)
+
+        for i in ctx.lo..hi {
+            let yl = out.l[i] + (if is_sh { air_b.l[i] } else { 0.0 })
+            let yr = out.r[i] + (if is_sh { air_b.r[i] } else { 0.0 })
+            for k in 0..2 {
+                yl = g.post_l[k].step(yl + CDN_DENORM)
+                yr = g.post_r[k].step(yr + CDN_DENORM)
+            }
+            out.l[i] = yl
+            out.r[i] = yr
+        }
+
+        if is_sg && g.spec.mod_amt > 0.005 {
+            g.chorus.process(ctx, quiet, mut out, mut meter)
+        }
+        if !is_dry && g.spec.room_mix > 0.0005 {
+            cdn_ir_blend(mut g.ir, ctx, hi, g.spec.room_mix, mut out)
+        }
+
+        let gain = db_to_lin(g.spec.gain_db)
+        let da = g.dyn_a
+        let dtgt = g.dyn_tgt
+        for i in ctx.lo..hi {
+            g.dyn_cur += da * (dtgt - g.dyn_cur)
+            let gt = gain * g.dyn_cur
+            let dl = g.dc_l.step(out.l[i] * gt)
+            let dr = g.dc_r.step(out.r[i] * gt)
+            out.l[i] = cdn_soft_ceil(dl, CDN_CEIL_KNEE, CDN_CEIL_CAP)
+            out.r[i] = cdn_soft_ceil(dr, CDN_CEIL_KNEE, CDN_CEIL_CAP)
+        }
+
+        if hi == QUANTUM {
+            g.pickup.flush()
+            cdn_body_flush(mut g.wing)
+            for k in 0..4 { g.pre_eq[k].flush() }
+            for k in 0..2 { g.post_l[k].flush(); g.post_r[k].flush() }
+            g.scr_bp1.flush(); g.scr_bp2.flush(); g.wah_svf.flush(); g.mute_lp.flush()
+            g.dc_l.flush(); g.dc_r.flush()
+            if g.scr_env < CDN_DENORM { g.scr_env = 0.0 }
+            if g.wah_env < CDN_DENORM { g.wah_env = 0.0 }
+            if g.mute_env < CDN_DENORM { g.mute_env = 0.0 }
+        }
+    }
+
+    fn tail_s(g: Self) -> f32 {
+        if g.spec.dry { 1.1 } else { 1.1 + cdn_ir_tail(g.ir) }
+    }
+}

@@ -1,0 +1,418 @@
+/// Chunk-streaming synthesis with `warmup_latents` Mimi continuity, scratch reuse, and mono-first
+/// output resampling (cascaded 31-tap half-band 4x and rational polyphase 32-tap sinc) for
+/// [[VoicePack]] (`namespace sounds`, `caps: []`, `priv` prefix `vpk_` / `VPK_`).
+namespace sounds
+
+/// Trailing denormalized latent frames replayed into Mimi (audio dropped) before each continuation
+/// chunk so causal decoder state follows smoothly without a fresh-state transient (~1 s at 12.5 Hz).
+priv const VPK_DECODER_WARMUP_FRAMES: u64 = 12
+priv const VPK_SINC_HALF: i64 = 16
+priv const VPK_SINC_TAPS: u64 = 32
+priv const VPK_POLY_MAX_PHASES: u64 = 1024
+
+priv struct VpkChunkPlan {
+    tokens: Vec<u32>
+    frames_after_eos: u64
+    max_gen_len: u64
+}
+
+/// Incremental chunk-by-chunk synthesizer created by [[VoicePack.stream]].
+///
+/// Reuses FlowLM KV/scratch state and Mimi decoder buffers across chunks, and warms Mimi with the
+/// previous chunk's trailing latent frames (dropping the warmup PCM) so continuation chunks avoid
+/// fresh-state boundary transients. Pass the same [[VoicePack]] to every [[VoicePackStream.next_chunk]]
+/// call; passing a different pack returns a [[SoundError]].
+pub struct VoicePackStream {
+    priv plans: Vec<VpkChunkPlan>
+    priv next_idx: u64
+    priv vidx: u64
+    priv voice_name: str
+    priv voice_off: u64
+    priv voice_len: u64
+    priv pack_bytes: u64
+    priv pack_params: u64
+    priv pack_tensors: u32
+    priv pack_sr: u32
+    priv pack_ldim: u32
+    priv pack_lm_d: u32
+    priv pack_lm_l: u32
+    priv pack_dec_d: u32
+    priv pack_dec_l: u32
+    priv options: VoicePackOptions
+    priv temp: f32
+    priv eos_th: f32
+    priv nclamp: f32
+    priv rng: VpkRng
+    priv flow_st: VpkFlowState
+    priv dec_sc: VpkDecScratch
+    priv warmup: Vec<f32>
+    priv lat_buf: Vec<f32>
+    priv emitted_any: bool
+}
+
+priv fn vpk_stream_check_pack(st: VoicePackStream, pack: VoicePack) fails { SoundError } {
+    let cfg = pack.cfg
+    let ok = st.vidx < pack.voice_table.len()
+        && pack.meta.byte_len == st.pack_bytes
+        && pack.meta.param_count == st.pack_params
+        && pack.meta.tensor_count == st.pack_tensors
+        && cfg.sample_rate == st.pack_sr
+        && cfg.latent_dim == st.pack_ldim
+        && cfg.lm_d_model == st.pack_lm_d
+        && cfg.lm_layers == st.pack_lm_l
+        && cfg.dec_d_model == st.pack_dec_d
+        && cfg.dec_layers == st.pack_dec_l
+    if !ok {
+        fail sound_err("VoicePackStream.next_chunk called with a different VoicePack")
+    }
+    let ve = pack.voice_table[st.vidx]
+    if ve.name != st.voice_name || ve.data_off != st.voice_off || ve.data_len != st.voice_len {
+        fail sound_err("VoicePackStream.next_chunk called with a different VoicePack")
+    }
+}
+
+/// Prepares a deterministic chunk-by-chunk [[VoicePackStream]] for `text` in `voice`.
+pub fn VoicePack.stream(
+    pack: VoicePack,
+    text: str,
+    voice: str,
+    options: VoicePackOptions = VoicePackOptions {},
+) -> VoicePackStream fails { SoundError } {
+    let vidx: u64 = pack.voice_table.len()
+    for i in 0..pack.voice_table.len() {
+        if pack.voice_table[i].name == voice { vidx = i; break }
+    }
+    if vidx >= pack.voice_table.len() {
+        fail sound_err("unknown voice '$voice' in voice pack '${pack.meta.name}'")
+    }
+    let cfg = pack.cfg
+    let max_tok: u64 = if options.max_tokens_per_chunk == 0u32 { 50 } else { options.max_tokens_per_chunk.to_u64() }
+    let do_norm = options.normalize_text && (pack.meta.language.is_empty() || pack.meta.language.starts_with("en"))
+    let src_text = if do_norm { vpk_normalize_text(text) } else { text.clone() }
+    let chunks = vpk_split_chunks(pack.tok, src_text, pack.replaces.view_of(), cfg.flags, max_tok)?
+    if chunks.is_empty() { fail sound_err("voice pack text prompt cannot be empty") }
+
+    let temp = if std.f32.is_finite(options.temperature) && options.temperature >= 0.0 {
+        clamp_f32(options.temperature, 0.0, 4.0)
+    } else {
+        cfg.default_temp
+    }
+    let eos_th = match options.eos_threshold {
+        .Some(v) => if std.f32.is_finite(v) { v } else { cfg.default_eos_threshold }
+        .None => cfg.default_eos_threshold
+    }
+    let nclamp = if std.f32.is_finite(options.noise_clamp) && options.noise_clamp > 0.0 { options.noise_clamp } else { 0.0 }
+    let add_prefix = (cfg.flags & 16u32) != 0u32
+
+    let plans: Vec<VpkChunkPlan> = Vec.with_capacity(chunks.len())
+    let max_extra: u64 = 0
+    for ci in 0..chunks.len() {
+        let (prep, guess) = vpk_prepare_text(chunks[ci], pack.replaces.view_of(), cfg.flags)?
+        let tokens = vpk_tok_encode(pack.tok, prep, add_prefix)
+        if tokens.is_empty() { continue }
+        let fae: u64 = match options.frames_after_eos {
+            .Some(v) => std.num.min(v.to_u64(), 64u64)
+            .None => if cfg.rec_frames_after_eos >= 0.0 {
+                cfg.rec_frames_after_eos.to_u64()
+            } else {
+                (guess + 2u32).to_u64()
+            }
+        }
+        let max_gen: u64 = if options.max_frames > 0u32 {
+            std.num.min(options.max_frames.to_u64(), 4096u64)
+        } else {
+            let sec = tokens.len().to_f64() / VPK_TOKENS_PER_SEC + VPK_GEN_PAD_SEC
+            std.num.max(1u64, std.f64.ceil(sec * cfg.frame_rate.to_f64()).to_u64())
+        }
+        let extra = tokens.len() + max_gen
+        if extra > max_extra { max_extra = extra }
+        plans.push(VpkChunkPlan { tokens, frames_after_eos: fae, max_gen_len: max_gen })
+    }
+
+    let ve = pack.voice_table[vidx]
+    let flow_st = vpk_flow_state_new(cfg, pack.payload.view_of(), ve, max_extra)
+    VoicePackStream {
+        plans,
+        next_idx: 0,
+        vidx,
+        voice_name: ve.name.clone(),
+        voice_off: ve.data_off,
+        voice_len: ve.data_len,
+        pack_bytes: pack.meta.byte_len,
+        pack_params: pack.meta.param_count,
+        pack_tensors: pack.meta.tensor_count,
+        pack_sr: cfg.sample_rate,
+        pack_ldim: cfg.latent_dim,
+        pack_lm_d: cfg.lm_d_model,
+        pack_lm_l: cfg.lm_layers,
+        pack_dec_d: cfg.dec_d_model,
+        pack_dec_l: cfg.dec_layers,
+        options,
+        temp,
+        eos_th,
+        nclamp,
+        rng: vpk_rng_new(options.seed),
+        flow_st,
+        dec_sc: vpk_dec_scratch_new(),
+        warmup: [],
+        lat_buf: [],
+        emitted_any: false,
+    }
+}
+
+/// Returns the number of queued text chunks not yet synthesized.
+@inline
+pub fn VoicePackStream.remaining(stream: VoicePackStream) -> u64 {
+    if stream.next_idx >= stream.plans.len() { 0 } else { stream.plans.len() - stream.next_idx }
+}
+
+/// Synthesizes the next non-empty chunk and appends clamped, finite native-rate mono PCM to `dst`.
+/// Returns `false` when the stream is exhausted.
+priv fn vpk_stream_next_mono(
+    mut st: VoicePackStream, pack: VoicePack, mut dst: Vec<f32>,
+) -> bool fails { SoundError } {
+    vpk_stream_check_pack(st, pack)?
+    let cfg = pack.cfg
+    let ldim = cfg.latent_dim.to_u64()
+    let data = pack.payload.view_of()
+    let ve = pack.voice_table[st.vidx]
+    let fade_n = std.num.max(1u64, cfg.sample_rate.to_u64() / 200) // 5 ms
+    let hop = vpk_mimi_hop(cfg, pack.dec)
+
+    while st.next_idx < st.plans.len() {
+        let ci = st.next_idx
+        st.next_idx = ci + 1
+        let is_last = st.next_idx >= st.plans.len()
+        let plan = st.plans[ci]
+        let gp = VpkGenParams {
+            max_gen_len: plan.max_gen_len,
+            frames_after_eos: plan.frames_after_eos,
+            eos_threshold: st.eos_th,
+            temp: st.temp,
+            noise_clamp: st.nclamp,
+            lsd_steps: st.options.lsd_steps,
+        }
+        st.lat_buf.clear()
+        let n_warm = st.warmup.len() / ldim
+        for i in 0..st.warmup.len() { st.lat_buf.push(st.warmup[i]) }
+        let t_lat = vpk_flow_generate_into(
+            cfg, data, pack.flow, ve, plan.tokens.view_of(), gp,
+            mut st.flow_st, mut st.rng, mut st.lat_buf,
+        )
+        if t_lat == 0 { continue }
+        let t_all = n_warm + t_lat
+        let (in_a, pcm_all) = vpk_mimi_decode_into(
+            cfg, data, pack.dec, st.lat_buf.view_of(), t_all, mut st.dec_sc,
+        )
+        let skip = std.num.min(n_warm * hop, pcm_all)
+        let pn = pcm_all - skip
+        let is_first = !st.emitted_any
+        let fi = if is_first { std.num.min(fade_n, pn) } else { 0u64 }
+        let fo = if is_last { std.num.min(fade_n, pn) } else { 0u64 }
+        let pcm = if in_a { st.dec_sc.a.view_of() } else { st.dec_sc.b.view_of() }
+        for i in 0..pn {
+            let s = pcm[skip + i]
+            if i < fi {
+                let g = if fade_n > 1 { i.to_f32() / (fade_n - 1).to_f32() } else { 1.0 }
+                s *= g
+            }
+            if fo > 0 && i >= pn - fo {
+                let k = i - (pn - fo)
+                let c = std.f64.cos(0.5 * std.f64.PI * (k + 1).to_f64() / fo.to_f64())
+                s *= (c * c).to_f32()
+            }
+            dst.push(if std.f32.is_finite(s) { clamp_f32(s, -0.99, 0.99) } else { 0.0 })
+        }
+        // Keep the trailing VPK_DECODER_WARMUP_FRAMES denormalized latents for the next chunk.
+        let keep = std.num.min(VPK_DECODER_WARMUP_FRAMES, t_all)
+        let w_start = (t_all - keep) * ldim
+        st.warmup.clear()
+        for i in 0..(keep * ldim) { st.warmup.push(st.lat_buf[w_start + i]) }
+        st.emitted_any = true
+        return true
+    }
+    false
+}
+
+/// Synthesizes and returns the next chunk as a dual-mono stereo [[AudioBuffer]] at
+/// `options.sample_rate`, or `.None` once all chunks have been emitted.
+///
+/// When `options.target_lufs` is `.Some`, loudness normalization runs per chunk; pass `.None`
+/// when concatenating streamed chunks and normalizing once at the end.
+pub fn VoicePackStream.next_chunk(
+    mut stream: VoicePackStream, pack: VoicePack,
+) -> Option<AudioBuffer> fails { SoundError } {
+    let mono: Vec<f32> = []
+    let got = vpk_stream_next_mono(mut stream, pack, mut mono)?
+    if !got { return .None }
+    let out = vpk_resample_mono_to_stereo(
+        mono.view_of(), pack.cfg.sample_rate, stream.options.sample_rate,
+    )
+    let fin = match stream.options.target_lufs {
+        .Some(tgt) => vpk_normalize_loudness(move out, tgt, stream.options.peak_ceiling_db)
+        .None => out
+    }
+    .Some(fin)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vpk_hb31_fill_mono(mono: [f32], mut dst: [f32]) {
+    let n = mono.len()
+    let h0 = VPK_HB31_ODD[0]; let h1 = VPK_HB31_ODD[1]; let h2 = VPK_HB31_ODD[2]; let h3 = VPK_HB31_ODD[3]
+    let h4 = VPK_HB31_ODD[4]; let h5 = VPK_HB31_ODD[5]; let h6 = VPK_HB31_ODD[6]; let h7 = VPK_HB31_ODD[7]
+    let lo = if n > 7 { 7u64 } else { n }
+    let hi = if n > 8 { n - 8 } else { 0u64 }
+    for i in 0..n {
+        let odd = if i >= lo && i < hi {
+            h0 * (mono[i] + mono[i + 1])
+                + h1 * (mono[i - 1] + mono[i + 2])
+                + h2 * (mono[i - 2] + mono[i + 3])
+                + h3 * (mono[i - 3] + mono[i + 4])
+                + h4 * (mono[i - 4] + mono[i + 5])
+                + h5 * (mono[i - 5] + mono[i + 6])
+                + h6 * (mono[i - 6] + mono[i + 7])
+                + h7 * (mono[i - 7] + mono[i + 8])
+        } else {
+            let acc: f32 = 0.0
+            for k in 0..8u64 {
+                let a = if i >= k { mono[i - k] } else { 0.0 }
+                let b = if i + 1 + k < n { mono[i + 1 + k] } else { 0.0 }
+                acc += VPK_HB31_ODD[k] * (a + b)
+            }
+            acc
+        }
+        let o = i * 2
+        dst[o] = mono[i]
+        dst[o + 1] = odd
+    }
+}
+
+/// 4x mono-to-stereo upsampler cascading two 31-tap Kaiser half-band stages (e.g. 24 -> 96 kHz).
+priv fn vpk_upsample_4x_stereo(mono: [f32], out_sr: u32) -> AudioBuffer {
+    let n = mono.len()
+    let buf = AudioBuffer.silent(out_sr, n * 4)
+    if n > 0 {
+        let mid: Vec<f32> = Vec.filled(n * 2, 0.0)
+        vpk_hb31_fill_mono(mono, mut mid)
+        vpk_hb31_fill(mid.view_of(), mut buf.samples)
+    }
+    buf
+}
+
+priv fn vpk_gcd_u64(a0: u64, b0: u64) -> u64 {
+    let a = a0; let b = b0
+    while b != 0 { let t = a % b; a = b; b = t }
+    a
+}
+
+/// Fills one normalized 32-tap Blackman-Harris windowed-sinc phase row (`k = -15..=16`).
+priv fn vpk_fill_sinc_phase(frac: f64, cutoff: f64, mut weights: Vec<f32>, base: u64) {
+    let half_f = VPK_SINC_HALF.to_f64()
+    let row: [f64; 32] = [0.0; 32]
+    let wsum: f64 = 0.0
+    for t in 0..VPK_SINC_TAPS {
+        let k = t.to_i64() - VPK_SINC_HALF + 1
+        let d = k.to_f64() - frac
+        let u = d / half_f
+        if u > -1.0 && u < 1.0 {
+            let x = d * cutoff
+            let sc = if x.abs() < 1.0e-9 { 1.0 } else {
+                let px = std.f64.PI * x
+                std.f64.sin(px) / px
+            }
+            let w = sc * rir_bh4(u)
+            row[t] = w; wsum += w
+        }
+    }
+    let inv = if wsum.abs() > 1.0e-12 { 1.0 / wsum } else { 0.0 }
+    for t in 0..VPK_SINC_TAPS { weights[base + t] = (row[t] * inv).to_f32() }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn vpk_sinc_poly_run(
+    mono: [f32], wv: [f32], out_f: u64, step_int: u64, step_rem: u64, q: u64, mut dst: [f32],
+) {
+    let in_f = mono.len(); let in_i = in_f.to_i64()
+    let center: u64 = 0; let rem: u64 = 0
+    for oi in 0..out_f {
+        let base = rem * VPK_SINC_TAPS
+        let s: f32 = if center >= 15 && center + 16 < in_f {
+            let s0 = center - 15
+            let acc = std.simd.f32x4.splat(0.0)
+            let t: u64 = 0
+            while t < VPK_SINC_TAPS {
+                acc = ft_mul_add4(std.simd.f32x4.load_slice(mono, s0 + t), std.simd.f32x4.load_slice(wv, base + t), acc)
+                t += 4
+            }
+            vpk_hsum4(acc)
+        } else {
+            let ci = center.to_i64(); let acc: f32 = 0.0
+            for t in 0..VPK_SINC_TAPS {
+                let si = ci + t.to_i64() - VPK_SINC_HALF + 1
+                if si >= 0 && si < in_i { acc += mono[si.to_u64()] * wv[base + t] }
+            }
+            acc
+        }
+        let o = oi * 2
+        dst[o] = s; dst[o + 1] = s
+        center += step_int; rem += step_rem
+        if rem >= q { rem -= q; center += 1 }
+    }
+}
+
+/// Resamples `mono` at `src_sr_u` into a dual-mono stereo [[AudioBuffer]] at `dst_rate`,
+/// performing all filtering in mono before duplicating to L/R.
+priv fn vpk_resample_mono_to_stereo(mono: [f32], src_sr_u: u32, dst_rate: SampleRate) -> AudioBuffer {
+    let n = mono.len(); let out_sr = dst_rate.hz_u32()
+    if n == 0 || src_sr_u == 0u32 { return AudioBuffer.silent(out_sr, 0) }
+    let s64 = src_sr_u.to_u64(); let d64 = out_sr.to_u64()
+    if d64 == s64 {
+        let buf = AudioBuffer.silent(out_sr, n)
+        for i in 0..n { let s = mono[i]; buf.samples[i * 2] = s; buf.samples[i * 2 + 1] = s }
+        return buf
+    }
+    if d64 == s64 * 2 { return vpk_upsample_2x_stereo(mono, out_sr) }
+    if d64 == s64 * 4 { return vpk_upsample_4x_stereo(mono, out_sr) }
+
+    let src_sr = src_sr_u.to_f64(); let dst_sr = dst_rate.hz()
+    let out_f = std.num.max(1u64, std.f64.round(n.to_f64() * dst_sr / src_sr).to_u64())
+    let cutoff = if dst_sr < src_sr { 0.94 * (dst_sr / src_sr) } else { 0.96 }
+    let out = AudioBuffer.silent(out_sr, out_f)
+    let g = vpk_gcd_u64(s64, d64)
+    let p = s64 / g; let q = d64 / g
+    if q <= VPK_POLY_MAX_PHASES && out_f > q {
+        let weights: Vec<f32> = Vec.filled(q * VPK_SINC_TAPS, 0.0)
+        let q_f = q.to_f64()
+        for ph in 0..q { vpk_fill_sinc_phase(ph.to_f64() / q_f, cutoff, mut weights, ph * VPK_SINC_TAPS) }
+        let step_int = p / q; let step_rem = p % q
+        vpk_sinc_poly_run(mono, weights.view_of(), out_f, step_int, step_rem, q, mut out.samples)
+    } else {
+        let ratio = src_sr / dst_sr; let in_i = n.to_i64()
+        let row: Vec<f32> = Vec.filled(VPK_SINC_TAPS, 0.0)
+        for oi in 0..out_f {
+            let pos = oi.to_f64() * ratio
+            let center = std.f64.floor(pos).to_i64()
+            vpk_fill_sinc_phase(pos - center.to_f64(), cutoff, mut row, 0)
+            let acc: f32 = 0.0
+            for t in 0..VPK_SINC_TAPS {
+                let si = center + t.to_i64() - VPK_SINC_HALF + 1
+                if si >= 0 && si < in_i { acc += mono[si.to_u64()] * row[t] }
+            }
+            out.samples[oi * 2] = acc; out.samples[oi * 2 + 1] = acc
+        }
+    }
+    // Pin the final few frames smoothly to exact 0.0 so sinc skirts never leave a tail step.
+    let guard = std.num.min(16u64, out_f)
+    for i in 0..guard {
+        let idx = out_f - guard + i
+        let c = std.f64.cos(0.5 * std.f64.PI * (i + 1).to_f64() / guard.to_f64())
+        let g = (c * c).to_f32()
+        out.samples[idx * 2] *= g
+        out.samples[idx * 2 + 1] *= g
+    }
+    out.samples[(out_f - 1) * 2] = 0.0
+    out.samples[(out_f - 1) * 2 + 1] = 0.0
+    out
+}
