@@ -82,9 +82,12 @@ Bars and beats start at 0. Beat 4.0 is the start of the second bar in 4/4. Notes
 - An automation track holds a value with `set` and moves to one with `lin_at`, `ease_at`, `auto_at` or
   `spring_at`. For example, `piano.mix.pan.set(0.0, -0.2)`.
 
-To list the parameter keys of an instrument, call `sounds.catalog_params("trumpet")`.
-`Piece.lint()` warns about unknown keys, notes outside MIDI range, overlaps in a mono part, notes past
-the end and a pedal left down.
+To list the parameter keys of an instrument, call `sounds.catalog_params("trumpet")` (or
+`sounds.catalog_params_for_spec(id, spec)` to match a specific `engine` and `dry` flag).
+`Piece.lint()` checks keys against each part's `dry` and `engine` (default `.Studio`; set
+`part.engine = .Classic` when authoring `.Classic`-only descriptors such as `OrganRig` lanes), and
+warns about unknown keys, notes outside MIDI range, overlaps in a mono part, notes past the end and
+a pedal left down.
 
 ## Write a horn line
 

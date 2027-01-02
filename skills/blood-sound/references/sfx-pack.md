@@ -1,9 +1,9 @@
 # Procedural SFX & Foley Pack
 
-Thirty-four rate-aware, zero-allocation physical-modeling SFX and foley engines in
-`pkg/sounds/phys/foley/` (264 wired presets, 100% procedural, `caps: []`, no sampled audio), exposed
+Forty-two rate-aware, zero-allocation physical-modeling SFX and foley engines in
+`pkg/sounds/phys/foley/` (309 wired presets, 100% procedural, `caps: []`, no sampled audio), exposed
 through `sfx_catalog()` and `./scripts/sounds sfx` alongside the 18 existing 48 kHz `tactile` and
-10 `whoosh` presets (292 total across 36 categories). All 264 rate-aware presets support `44100`,
+10 `whoosh` presets (337 total across 44 categories, 46 loopable). All 309 rate-aware presets support `44100`,
 `48000`, and `96000` Hz.
 
 ## CLI (`lab sfx` / `./scripts/sounds sfx`)
@@ -24,10 +24,9 @@ through `sfx_catalog()` and `./scripts/sounds sfx` alongside the 18 existing 48 
 
 Flags: `--vel`, `--size`, `--dist` (meters, explosions), `--dur` (seconds), `--viscosity` (0..1,
 liquids), `--hardness` (0..1, impacts), `--pan` (-1..1), `--bounces` (0..6, impacts),
-`--shoe sneaker|boot|heel|barefoot`, `--seed`, `--rate`, `--loop` (`ambience`, `fire`, and
-`weather`), `--raw`, `--json`. The `tactile` and `whoosh` presets are fixed at 48000 Hz. Without `--raw`, `--loop` applies uniform gain to reach `-18.0 LUFS` capped at `-2.0 dBTP`, so sparse high-crest crackle loops such as `fire_campfire` stay quieter (around `-28 LUFS`) to keep transients unclipped.
+`--shoe sneaker|boot|heel|barefoot`, `--seed`, `--rate`, `--loop` (46 loopable presets across `ambience`, `fire`, `weather`, `clockwork`, `electrical`, `laboratory`, `steam_works`, and others), `--raw`, `--json`. The `tactile` and `whoosh` presets are fixed at 48000 Hz. Without `--raw`, `--loop` applies uniform gain to reach `-18.0 LUFS` capped at `-2.0 dBTP`, so sparse high-crest crackle loops such as `fire_campfire` stay quieter (around `-28 LUFS`) to keep transients unclipped.
 
-## Rate-Aware Synths and Presets (264)
+## Rate-Aware Synths and Presets (309)
 
 | Synth | Category | Count | Presets |
 | --- | --- | --- | --- |
@@ -44,7 +43,7 @@ liquids), `--hardness` (0..1, impacts), `--pan` (-1..1), `--bounces` (0..6, impa
 | `FireFoley` | `fire` | 5 | `fire_embers`, `fire_hearth`, `fire_campfire`, `fire_torch`, `fire_inferno` |
 | `RainThunderFoley` | `weather` | 8 | `rain_roof`, `rain_foliage`, `rain_puddle`, `rain_window`, `thunder_close`, `thunder_mid`, `thunder_far`, `storm_mix` |
 | `CombatSynth` | `combat` | 6 | `sword_draw`, `sword_clash`, `arrow_impact`, `punch_heavy`, `punch_quick`, `armor_clank` |
-| `FaunaSynth` | `fauna` | 7 | `songbird_chirp`, `dawn_chorus`, `owl_hoot`, `crow_caw`, `frog_chorus`, `cicadas`, `bee_buzz` |
+| `FaunaSynth` | `fauna` | 8 | `songbird_chirp`, `dawn_chorus`, `owl_hoot`, `crow_caw`, `frog_chorus`, `cicadas`, `bee_buzz`, `cat_purr` |
 | `VehicleSynth` | `vehicle` | 7 | `engine_idle`, `engine_rev`, `car_pass_by`, `helicopter_rotor`, `train_tracks`, `tire_screech`, `car_horn` |
 | `PropFoley` | `prop` | 13 | `coin_drop`, `coin_clink`, `keys_jingle`, `cork_pop`, `lighter_flick`, `typewriter_key`, `typewriter_bell`, `glass_clink`, `desk_bell`, `scissors_snip`, `can_open`, `doorbell_chime`, `pencil_write` |
 | `SciFiFoley` | `scifi` | 8 | `pulse_blaster`, `plasma_cannon`, `energy_shield`, `warp_jump`, `teleporter`, `servo_mech`, `scanner_sweep`, `reactor_hum` |
@@ -61,10 +60,18 @@ liquids), `--hardness` (0..1, impacts), `--pan` (-1..1), `--bounces` (0..6, impa
 | `PyroFoley` | `pyro` | 6 | `firework_burst`, `firecracker_string`, `fuse_sizzle`, `balloon_pop`, `ricochet_ping`, `demolition_charge` |
 | `MedievalFoley` | `medieval` | 6 | `portcullis_drop`, `cauldron_boil`, `war_horn`, `catapult_launch`, `blacksmith_quench`, `torch_whoosh` |
 | `WinterIceFoley` | `winter_ice` | 7 | `lake_ice_crack`, `avalanche`, `glacier_groan`, `icicle_shatter`, `blizzard_howl`, `ice_cubes_clink`, `snow_crunch` |
-| `WildlifeFoley` | `wildlife` | 4 | `wolf_howl`, `seagull_cry`, `cat_meow`, `big_cat_roar` |
+| `WildlifeFoley` | `wildlife` | 5 | `wolf_howl`, `seagull_cry`, `cat_meow`, `big_cat_roar`, `whale_song` |
 | `KitchenFoley` | `kitchen` | 4 | `blender_whir`, `toaster_pop`, `coffee_grind`, `popcorn_pop` |
-| `OceanFoley` | `ocean` | 6 | `underwater_bed`, `bubble_stream`, `reef_wave_crash`, `pebble_undertow`, `foghorn_blast`, `depth_charge` |
-| `CreatureFoley` | `creature` | 7 | `dragon_roar`, `monster_growl`, `beast_snarl`, `insect_chitter`, `leviathan_call`, `wyvern_screech`, `giant_footstep` |
+| `OceanFoley` | `ocean` | 8 | `underwater_bed`, `bubble_stream`, `reef_wave_crash`, `pebble_undertow`, `foghorn_blast`, `depth_charge`, `scuba_breath`, `buoy_bell` |
+| `CreatureFoley` | `creature` | 8 | `dragon_roar`, `monster_growl`, `beast_snarl`, `insect_chitter`, `leviathan_call`, `wyvern_screech`, `giant_footstep`, `shadow_breath` |
+| `DemolitionFoley` | `demolition` | 6 | `sonic_boom`, `building_collapse`, `artillery_distant`, `bunker_breach`, `steel_girder_snap`, `mine_detonation` |
+| `ClockworkFoley` | `clockwork` | 5 | `pocket_watch_tick`, `grandfather_pendulum`, `gear_train_wind`, `camera_shutter_mech`, `metronome_wood` |
+| `StationeryFoley` | `stationery` | 5 | `stapler_snap`, `cardboard_box_drop`, `book_slam`, `pen_click`, `paper_crumple` |
+| `ElectricalFoley` | `electrical` | 5 | `hv_coil_crackle`, `transformer_hum`, `breaker_trip`, `capacitor_charge`, `neon_buzz` |
+| `TabletopFoley` | `tabletop` | 5 | `dice_roll_wood`, `card_riffle_shuffle`, `card_deal_snap`, `chess_piece_clack`, `domino_cascade` |
+| `SignalsFoley` | `signals` | 5 | `elevator_ding`, `twin_bell_alarm`, `smoke_alarm_chirp`, `church_bell_toll`, `door_buzzer` |
+| `LaboratoryFoley` | `laboratory` | 4 | `chemical_fizz`, `vacuum_pump_hum`, `test_tube_clink`, `pipette_drop` |
+| `SteamWorksFoley` | `steam_works` | 5 | `boiler_simmer`, `iron_valve_turn`, `pneumatic_release`, `furnace_door_clank`, `bellows_pump` |
 
 Note: `FartPreset.Underwater` is listed as `fart_underwater` in `sfx_catalog()` so `underwater`
 remains `ExplosionPreset.Underwater`.

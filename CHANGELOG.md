@@ -4,43 +4,247 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-02
+
+Targets Blood `0.0.30`. Expands the engine to 260 catalog instruments across 11 families (250
+playable in `Piece` and `catalog_render`, all 250/250 with live `.Studio` parameter automation, plus
+10 `Score` synths), 337 procedural SFX presets across 44 categories (309 rate-aware across 42 foley
+engines plus 18 `tactile` and 10 `whoosh`, 46 loopable), 26 drum kit styles (41 pieces), 200
+`Chain` effects (189 compact 64-byte `Fx` variants plus 11 `FxExt`-only variants, alongside 10
+standalone Wave-17 stereo effects) with 36 curated `FxRackPreset`s, 217 DAW plugins (38 instruments
+and 179 stereo audio effects in CLAP, VST3, AUv2, and LV2), 8 embedded measured room impulse
+responses (4 in `sounds.live`), 50 `band` charts, 16 `CleanPreset`s and 20 `ModPreset`s,
+fitted-bank parametric `StudioChoir`, `StudioSinger`, `StudioWhisper`, and `StudioThroat` vocal
+engines, a pure-Blood WORLD + hybrid CART/MLPG/PML parametric speech and `sing_text` engine, and an
+optional pure-Blood `BSVP` v1 voice-pack runtime (with no bundled weights), with no sampled notes.
+
 ### Added
 
-- **Long high violins:** `chamber_strings` plays notes on channel 4 with its eleven violins alone. They divide
-  into the notes of a chord, and each turns the bow and comes forward in their own time, so a chord between C5
-  and G6 can be held for a minute. They lift one after the other. All other channels sound as before.
-- **String section tremolo:** `Speed` above 0.6 turns a held note of `chamber_strings` into bow tremolo
-  (full at 1), so a `Piece` can move from one into the other. Every player has a speed of their own, and
-  every stroke starts the string anew. While it lasts, back desks join in: eleven violins, seven violas, and
-  six cellos in all. In a MIDI file, CC92 (Tremolo Depth) and GM program 44 (0-based, Tremolo Strings)
-  play it. Notes without tremolo sound as before.
+- **DAW plugin suite: 217 plugins (#272, #273, #284, #287, #304, #305):** expanded `plugins/`
+  (`sounds.plugins`, `caps: []`, zero `unsafe`, `--rt-prefix bs_plug_rt`) from 185 to 217 plugins
+  (38 instruments and 179 stereo audio effects) across CLAP, VST3, AUv2 (macOS arm64), and LV2
+  (Linux, optional macOS), strictly append-only with `BSP1` state compatibility and all prior
+  plugin indices, IDs, and AU subtypes preserved.
+  - Added `Blood Nocturne` (`BsNc`, 8 presets: 7 in #272 plus `Handbells` appended at index 7 in
+    #304) and `Blood Cadence` (`BsCa`, 6 presets: Semi-Hollow Electric, Muted Funk Electric,
+    Shoegaze Glide Guitar, Short-Scale Flatwound Bass, Honky-Tonk Piano, and Bongo Set; #304).
+  - Wrapped 30 zero-latency stereo audio effects (4 factory presets each): 10 Wave-14 effects in
+    #272 (`Blood Vocal Throw Delay`, `Blood Ducked Reverb`, `Blood Slapback Tape`,
+    `Blood Vocal Halo`, `Blood Parallel Crush`, `Blood Boxiness Tamer`, `Blood Sibilance Shaper`,
+    `Blood Proximity Control`, `Blood Consonant Shaper`, `Blood Transition Wash`), 10 Wave-15
+    effects in #304 (`Blood Pick Attack Shaper`, `Blood Envelope Phaser`, `Blood Pickup Morph`,
+    `Blood Dynamic Tremolo`, `Blood Dynamic Air Shelf`, `Blood Expressive Vibrato`,
+    `Blood Slew Shaper`, `Blood Texture Bed`, `Blood Stereo Guard`, `Blood Center Focus`), and 10
+    Wave-16 effects in #304 (`Blood Dynamic Saturation`, `Blood Harmonic Sculptor`,
+    `Blood Loudness Contour EQ`, `Blood Dynamics Restore`, `Blood Dynamic Width`,
+    `Blood Transient Panner`, `Blood Ambience Extractor`, `Blood Cab Air Bloom`,
+    `Blood Bounce Delay`, `Blood Cross-Mod Ring`).
+  - Expanded `Blood IR Reverb` (`BsIr`) from 4 to 8 pre-prepared measured room IRs with
+    zero-allocation switching, grew `Blood Drums` from 22 to 26 kits (#287), grew `Blood SFX` from
+    33 banks (264 presets) to 41 banks (309 presets; #273, #284, #305), and raised the LV2
+    `lv2:scalePoint` enumeration span cap from 32 to 64 so all `Blood SFX` bank labels are emitted.
+- **200 `Chain` effects, 36 FX racks, and 10 standalone Wave-17 effects (#259, #266, #270, #275, #276, #297, #300):**
+  added and wired 30 new real-time, zero-latency, zero-allocation, sample-rate-aware stereo effects
+  into `Chain` and `fx_kind_catalog()` (170 to 200 total: 189 compact `Fx` variants keeping
+  `size_of<Fx>() == 64`, plus 11 `FxExt`-only variants across
+  `chain_wave3.blood`..`chain_wave17.blood`):
+  - Wave 14 (#259, #266): `VocalThrowDelay`, `DuckedReverb`, `SlapbackTape`, `VocalHalo`,
+    `ParallelCrush`, `BoxinessTamer`, `SibilanceShaper`, `ProximityControl`, `ConsonantShaper`, and
+    `TransitionWash`.
+  - Wave 15 (#270, #275): `PickAttackShaper`, `EnvelopePhaser`, `PickupMorph`, `DynamicTremolo`,
+    `DynamicAirShelf`, `ExpressiveVibrato`, `SlewShaper`, `TextureBed`, `StereoGuard`, and
+    `CenterFocus`.
+  - Wave 16 (#276, #297): `DynamicSaturation`, `HarmonicSculptor`, `LoudnessContourEq`,
+    `DynamicsRestore`, `DynamicWidth`, `TransientPanner`, `AmbienceExtractor`, `CabAirBloom`,
+    `BounceDelay`, and `CrossModRing`.
+  - Appended 12 curated `FxRackPreset`s (24 to 36): `vocal_throw_lead`, `close_mic_clarity`,
+    `ambient_vocal_halo`, `transition_wash_riser`, `expressive_lead_guitar`, `funk_touch_guitar`,
+    `silky_vocal_sheen`, `stereo_focus_guard`, `open_mix_revival`, `live_combo_room`,
+    `kinetic_percussion`, and `gravity_echo_prism`.
+  - Added 10 standalone, zero-latency Wave-17 stereo `Module + Effect` processors in
+    `pkg/sounds/dsp/fx/` (210 total effect pool, ready for future `Chain` wiring; #300):
+    `PowerSag`, `EmphasisDrive`, `MidSideTransient`, `MidSideGate`, `RtDeThump`, `RtCodecSmooth`,
+    `EuclideanGate`, `TransientPitch`, `LcrFilterDelay`, and `ChordEcho`.
+- **260 catalog instruments and new `cadence/` and vocal-pack families (#257, #281, #290, #307):**
+  expanded the main catalog from 238 to 260 instruments across 11 canonical families (250 playable
+  in `Piece` and `catalog_render`, plus 10 `Score` synths; 260/260 stage-mapped with dedicated 3D
+  seats and original solo audition phrases):
+  - Wired all 8 `nocturne/` instruments: `sarangi`, `appalachian_dulcimer`, `fortepiano`,
+    `carillon`, `tongue_drum`, `alphorn`, and `quena` (#257), plus `handbells` (#307).
+  - Added 8 `cadence/` instruments (#281) and wired 6 into the main catalog (#307):
+    `semi_hollow_electric`, `muted_funk_electric`, `shoegaze_glide_guitar`, and
+    `short_scale_flatwound_bass` (Strings), `honky_tonk_piano` (Pianos), and `bongo_set` (Mallets,
+    normalized from `Percussion`). `pandeiro` and `flexatone` remain standalone.
+  - Added 9 `VocalPackVoice` presets (#290) and wired 8 into `Voices` (#307): `choir_hum`,
+    `choir_gregorian`, `choir_treble`, `choir_chamber_close`, `choir_frost_drone`,
+    `choir_velvet_ooh`, `throat_khoomei`, and `throat_sygyt`. `solo_mezzo` remains standalone
+    (16 standalone instrument engines total outside the main catalog, excluding `Chassis`).
+- **Fitted-bank parametric vocal engines (#245, #265, #268, #294, #307, #310):** added
+  zero-allocation, rate-aware `StudioWhisper` (6 depth-staged unvoiced whisperers for
+  `choir_whisper` under `EngineGen.Studio`), `StudioChoir` and `StudioSinger` (wired under
+  `EngineGen.Studio` and `stage_map.blood` for `choir_satb`, `choir_cathedral`, `choir_soprano`,
+  `choir_alto`, `choir_tenor`, `choir_bass`, and `solo_singer`), and `StudioThroat` for biphonic
+  overtone throat singing (Kargyraa, Khoomei, and Sygyt), routing `.Studio` `throat_singer` to
+  `StudioThroat(.Kargyraa)` (#307, keeping `stage_map.blood` pinned so `salt_vespers` and
+  `obsidian_monolith` stay bit-identical). Refined `solo_singer`, `choir_tenor`, and `choir_bass`
+  voicing, breath, dynamics, and room blends (#294), and added vowel-safe F2/F3 valley EQ, a
+  3-mode breathy-phonation fallback, `StudioSingerSpec.singer = 3` (lyric soprano), curated
+  standalone `choir_alto` and `choir_soprano` rosters (with `choir_treble` rebalanced), and a
+  strictly male 10-tenor + 10-bass `choir_gregorian` split (#310). All `EngineGen.Classic` renders
+  remain unchanged.
+- **Parametric speech and singing synthesis (#238, #261, #285, #295, #303, #308):** added a
+  clean-room pure-Blood WORLD vocoder (`WorldVocoder`) and two-anchor parametric diphone tables
+  (`SP6D`, fitted offline on CMU ARCTIC `train` splits with no raw PCM or neural weights), upgraded
+  `speak_text` (`clarity > 0.15`) to a hybrid 5-state context-dependent CART (`SP7C`) + diphone +
+  banded-Cholesky MLPG + GV/MS pipeline with PML noise-masked phase, and refined broadband phase
+  masking, noise shaping, and F0 centering across male and female anchors (#285). Added
+  word-boundary and function-word juncture flags on `PhonemeEvent.flags`, softer coda stop
+  releases, unaspirated `/s/`-stop onsets, `sourdough` and `beige` pronunciation entries, and an
+  optional zero-allocation `SP8G` residual GBDT trailer on refitted `sp_voice_{m,f}_cart.blood`
+  tables (#303). Upgraded `sing_text` (`clarity > 0.15`) to a dry hybrid parametric singing engine
+  combining `SP7C`/`SP6D` speech tables with fitted `VocBank` singing tables, maximal-onset
+  syllabification, pre-beat consonant anticipation, coda-deferred melisma, and phrase breaths
+  (#295), then refined it with unified PML/BAP noise accounting, analytic LF `Rd` glottal phase,
+  a 63-tap Kaiser 24-to-48 kHz upsampler with anti-imaging taper, formant-warped vowel blending,
+  improved consonant-to-vowel and `s+stop` articulation, `_`/`~` melisma hold tokens, expressive
+  F0 transitions, and an internal per-chair synthesis seam (#308).
+- **Optional `BSVP` v1 voice-pack runtime, CLI, streaming, and `CueSheet`/`Score` wiring (#239, #252, #263, #296):**
+  added an optional, MIT-licensed, pure-Blood (`caps: []`, zero FFI, zero `unsafe`) `BSVP` v1
+  inference runtime and offline converter (`./scripts/sounds voice-pack`,
+  `labs/voice_pack_lab.blood`), plus `./scripts/sounds speak --pack <file.bsvp>` (`--list-voices`,
+  `--voice`, `--temp`, `--rate`, `--lufs`, `--ceiling`, `--eos`, `--max-frames`, `--steps`,
+  `--frames-after-eos`, `--no-norm`, `--raw`, `--json`), English text normalization,
+  loudness/true-peak ceiling, SIMD acceleration, overwrite guards, and the user-conversion guide in
+  `docs/voice-packs.md`. Added `VoicePackStream` (`VoicePack.stream`, `remaining`, `next_chunk`)
+  with 12-frame warmup-latent continuity and reused decoder scratch buffers, cascaded 4x half-band
+  (96 kHz) and mono-first rational polyphase 32-tap sinc resampling (44.1 kHz and arbitrary rates),
+  chunked wide `q15` `i8` matvec, `Score.speak_pack`, `render_cue_sheet_with_voice_pack`,
+  `Cue.voice`, and `render-cues --voice-pack` / `--voice`. **No model weights, tokenizers, voice
+  embeddings, audio, or voice-cloning encoder code are bundled in this repository or release.**
+- **String section tremolo and long high violins (#258, #286, thanks `@santissimoo`):** on
+  `chamber_strings`, `Speed` above 0.6 turns a held note into bow tremolo (full at 1) with
+  per-player stroke speeds, fresh string starts, and back desks joining in (11 violins, 7 violas,
+  6 cellos); in MIDI files, CC92 (Tremolo Depth) and 0-based GM program 44 (Tremolo Strings) play
+  it, and notes without tremolo sound as before (#258). On 0-based `note.channel` 4 (G3 to G7,
+  with all 12 `chairs` and `back_desks`), `chamber_strings` plays its 11 violins alone, dividing
+  held chords evenly with staggered bow turns, per-stroke arm weight, and staggered lifts so high
+  chords between C5 and G6 can be held for a minute, while leaving all other channels unchanged
+  (#286).
+- **337 procedural SFX presets across 44 categories (#273, #274, #284, #291, #305):** added 8
+  rate-aware `FoleyModel` engines (56 presets total): `DemolitionFoley`, `ClockworkFoley`,
+  `StationeryFoley`, and `ElectricalFoley` (#274), plus `TabletopFoley`, `SignalsFoley`,
+  `LaboratoryFoley`, and `SteamWorksFoley` (#291). Wired 45 new presets into `sfx_catalog()` (292
+  to 337 across 44 categories: 309 rate-aware across 42 engines plus 18 `tactile` and 10 `whoosh`,
+  46 loopable): 5 rescued presets (`cat_purr`, `whale_song`, `scuba_breath`, `buoy_bell`,
+  `shadow_breath`; #273), 19 from demolition/clockwork/stationery/electrical (#284, including
+  loopable `pocket_watch_tick`, `grandfather_pendulum`, `transformer_hum`, and `neon_buzz`), and 21
+  from tabletop/signals/laboratory/steam works plus rescued `metronome_wood` and `paper_crumple`
+  (#305, including loopable `metronome_wood`, `chemical_fizz`, `vacuum_pump_hum`, and
+  `boiler_simmer`). The remaining 16 held presets stay directly callable on their standalone
+  renderers.
+- **4 new drum kit styles: 22 to 26 (#287):** added `post_rock`, `trip_hop`, `minimal_techno`, and
+  `uk_garage` to `DrumKitStyle`, `Blood Drums`, and `stage_map.blood` `kit_route` (41 pieces; all
+  22 prior kits unchanged).
+- **4 new measured room and cathedral IRs: 4 to 8 (#242):** added `york_minster` (York Minster),
+  `lady_chapel` (Lady Chapel, St Albans Cathedral), `dixon_studio` (Dixon Studio Theatre,
+  University of York), and `hamilton_mausoleum` (Hamilton Mausoleum) from OpenAIR (CC BY 4.0,
+  direct-stripped BFP16 stereo at 48 kHz, credited in `THIRD-PARTY-NOTICES.md`) to `MeasuredIr`
+  and `band ir`. (`sounds.live` continues to expose the original 4 measured rooms.)
+- **5 new `band` charts: 45 to 50 (#283):** added `lichen_ossuary`, `alkali_motel`,
+  `moth_and_flax`, `slag_viaduct`, and `verdigris_ledger`, showcasing the `nocturne/` instruments
+  and the 4 new OpenAIR measured room IRs.
+- **Offline voice repair and vocal FX presets: 16 `CleanPreset`s, 20 `ModPreset`s (#262, #277):**
+  added opt-in, default-off, zero-lag offline `natural_deess` and `wet_mouth_declick` (#262), plus
+  `dialogue_dereverb` (two-stage STFT delayed complex linear prediction + 6-band RT60 late-reverb
+  estimator), `adaptive_dehum` (auto-detecting fractional-Hz 50/60 Hz mains tracker with coherent
+  subtraction and residual-gated notches up to 48 harmonics), and `room_tone_fill` (stationary
+  ambient envelope extraction and deterministic gap fill), each with delta/residual output (#277).
+  Added 3 `CleanPreset`s (13 to 16: `crisp_narration`, `dry_room_dialogue`, `field_dialogue`) and
+  4 stereo `ModPreset`s (16 to 20: `velvet_double`, `cathedral_vox`, `tape_crooner`,
+  `ghost_harmony`). All prior presets stay bit-identical.
+- **CI lab-binary coverage:** added `voice_pack_lab`, `speech_lab`, and `vocal_lab` release builds
+  to the `bins-labs` job in `.github/workflows/check.yml` (raising its timeout from 20 to 25
+  minutes).
 
 ### Changed
 
-- **`trumpet` sounds like somebody is playing it:** the horn engine gained `HornConfig.player`
-  (`0.0` by default, `1.0` on the catalog `trumpet`). A note starts with a puff of air and a lip that
-  finds its pitch within a quarter of a second. Held, it is an arch: the tone opens, then closes until
-  the note ends, all partials above 1 kHz together, while the loudness stays within a decibel. Slurs
-  step from note to note instead of gliding, with a short dip and a color of its own for each note,
-  the same pitch tongued again no longer knocks, gaps and endings differ from note to note, notes lie
-  10 cents beside equal temperament, and a rest after a long phrase is for breathing in. Every seed is
-  another player with their own tuning, tone, vibrato, and timing, so three trumpets make a section.
-  `trumpet` also keeps only a third of its built-in room, whose resonance lifted A5 by 5 dB. The shapes
-  were set against VSCO 2 CE, University of Iowa MIS, TinySOL, and URMP trumpets, and the fitted tables
-  are untouched. All other horns, saxes, and `brass_section` stay bit-identical.
-- **`trumpet` can be played:** what a hand does on `Pressure`, `Bright`, or `Bend` (CC2 or CC11, CC74, and
-  the pitch wheel in a MIDI file) the built-in player stops making up. More breath is brighter at once, 1 dB
-  above 1.7 kHz for every dB of loudness, `Bright` moves those highs by 9 dB either way and leaves the
-  partials under 700 Hz alone, and a note speaks within 20 ms when it is asked to.
+- **Expressive `trumpet` player model and continuous control (#267, thanks `@santissimoo`):**
+  added `HornConfig.player` (`0.0` by default, `1.0` on catalog `trumpet`) with breath-puff onsets,
+  lip pitch settling, arched held-note brightness above 1 kHz, stepped slurs, clean re-tonguing,
+  varied gaps and endings, subtle intonation offset, phrase-rest inhales, per-seed player identity,
+  and one-third built-in room level (removing the 5 dB A5 resonance lift). Active `Pressure`,
+  `Bright`, and `Bend` lanes (CC2/CC11, CC74, and pitch wheel in MIDI) take over directly from the
+  built-in player with 1 dB/dB brightness coupling above 1.7 kHz, +/-9 dB `Bright` range leaving
+  partials below 700 Hz untouched, and sub-20 ms response. Fitted tables, all other horns, saxes,
+  and `brass_section` remain bit-identical.
+- **Catalog and standalone instrument refinements (#249, #269, #271, #279, #292, #298, #302):**
+  refined 27 catalog instruments across five passes: `oud`, `wc_folded_lead`, `gran_frozen_choir`,
+  `euphonium`, and `bass_trombone` (#249); `high_gain_guitar`, `pedal_steel`, `surf_trem_guitar`,
+  and `braam` (#269); `hollowbody_guitar`, `lead_guitar`, `acid_mono_bass`, `tonewheel_organ`,
+  `tack_piano`, and `tape_strings` (#279); `slap_bass`, `vibraphone`, `toy_piano`,
+  `twelve_string_guitar`, `djembe`, and `slide_guitar` (#292); and `soapbar_guitar`,
+  `doom_fuzz_guitar`, `bridge_crunch`, `dark_brass_poly`, `tape_choir`, and `tape_flute` (#302).
+  Also refined 11 standalone instruments: `handbells` (subsequently wired in #307), `gamelan`,
+  `tabla`, `ney`, `glass_armonica`, `musical_saw`, and `angklung` (#271), plus `steelpan`, `cuica`,
+  `jaw_harp`, and `berimbau` (#298).
+- **Procedural SFX refinements (#250, #264, #278, #288, #293, #301, #309):** refined 42 catalog SFX
+  presets across five passes: `debris_collapse`, `tight_blast`, `demolition_charge`, `cough`,
+  `hiccup`, `sigh`, `carpet`, `hvac_hum`, and `wind_howl` (#264); `fire_campfire`, `fire_inferno`,
+  `thunder_close`, `waterfall_roar`, `leaves_rustle`, `crate_crash`, `glass_bottle`,
+  `train_tracks`, and `typewriter_key` (#278); `sword_clash`, `frying_sizzle`, `water_pour`,
+  `power_drill`, `hammer_nail`, `train_whistle`, `deadbolt_lock`, `bowling_strike`, and
+  `blender_whir` (#288); `cannon_shot`, `firework_burst`, `gravel`, `snow`, `reef_wave_crash`, and
+  `cat_meow` (#301); and `cicadas`, `rain_roof`, `fabric_rustle`, `helicopter_rotor`, `door_slam`,
+  `war_horn`, `transformer_hum`, `glass_pane`, and `keys_jingle` (#309). Also refined 15 standalone
+  SFX presets: `crowd_laugh`, `crowd_shush`, `shadow_breath`, `scuba_breath`, `buoy_bell`,
+  `horse_gallop`, `whale_song`, and `cat_purr` (#250, 5 wired in #273), plus `rubble_cascade`,
+  `stopwatch_click`, `metronome_wood`, `paper_crumple`, `paper_tear`, `envelope_open`, and
+  `short_circuit_pop` (#293, 2 wired in #305).
+
+### Performance
+
+- **Drum, cymbal, brush, and pluck hot loops (#244):** sped up `JazzDrums` / `Hv2Voice`, cymbal,
+  wire-brush, and plucked-string hot loops (plus shared 4-wide `ft_fast_exp2_x4`) with strictly
+  bit-identical output and zero public API changes.
+- **Polyphase IR resampling and warm reuse (#282):** replaced per-frame trig calls in
+  `rir_resample_sinc32` with exact rational polyphase 32-tap Blackman-Harris tables and added warm
+  same-rate reuse in `IrReverb.prepare` and CLAP `plg_deactivate`/`plg_activate`.
 
 ### Fixed
 
-- **Timpani, tidied up after their review (#240):** after `reset()` a `timpani` plays the same bytes again, also
-  after a hand-stop, and its high partials stop at the recipe's own speed from the first roll on
-  (`ArmSkin.rel_hf`). Opening it at 44.1, 48, 88.2 or 96 kHz no longer measures its takes, which was most of
-  the load time of `Blood Mallets`. `MalletEngineSpec.spot_db` is held to 0 to 18 dB, `push_timpani_roll` drops
-  a roll that starts before 0, an eleventh ringing drum no longer cuts one off, and a roll takes voices from
-  its own drum before it takes them from others. A plain roll on one drum is unchanged.
+- **100% live `catalog_params` parity and `.Studio` automation (#289, #299, #311, fixes #280, thanks `@lifeiscontent` for reporting):**
+  matched `catalog_params` / `catalog_params_for` (plus new `catalog_params_for_spec(id, spec)`)
+  and `Piece.lint()` to the actual rendering engine and `dry` flag, eliminating all completely
+  deaf parameter lists, stripping inactive room sends when `dry: true`, and fixing stale
+  `upright_bass` and piano/EP descriptors (#289). Wired zero-allocation live `SetParam`/`RampParam`
+  automation across extended catalog instruments (#289, #307), 35 `.Studio` engines (#299), and the
+  final 15 `.Studio` bowed (6) and mallet (9) engines plus opt-in comb `music_box` (#311),
+  reaching **250/250** (100%) live `.Studio` catalog instruments with 0 empty lists. Expanded
+  `HornEngine` (9 solo horns plus `brass_section`) from 2 keys to 30 (all 29 `HornRig` `exc.*`
+  controls plus `out.gain_db`; 29 on `french_horn`, omitting `exc.bright_db`), expanded
+  `harpsichord` and `choir_whisper`, and cleared all 34 remaining known-inactive extended-catalog
+  keys (#311).
+- **Timpani reset, load time, and voice stealing (#260, thanks `@santissimoo`):** made `timpani`
+  replay bit-identically after `reset()` (including after a hand-stop), honored `ArmSkin.rel_hf`
+  from the first roll, precomputed take brightness at 44.1/48/88.2/96 kHz to cut `Blood Mallets`
+  load time, clamped `MalletEngineSpec.spot_db` to `0..18 dB`, dropped `push_timpani_roll` calls
+  starting before 0, faded out stolen skins, and preferred stealing older voices from the same
+  drum.
+- **`CueSheet` grouping and MIDI note-off accuracy (#251, #253, #255, thanks `@mohak34`):** kept
+  drums and notes in their normal groups when a cue effect wet mix is zero so pedal closes still
+  choke open hi-hats (#251, closes #246), held overlapping same-pitch MIDI notes until their last
+  release while preserving later All Notes Off events (#253, closes #247), and released zero-length
+  melodic MIDI notes on their own tick in file order (#255, closes #248).
+- **SFX click safety and sub-block bit-identity (#278, #288, #293):** tapered upper ratchet-wheel
+  modes on `gear_train_wind` so auto-leveled renders stay click-free across 44.1/48/96 kHz (#293),
+  and gated per-quantum control updates and denormal flushes on 64-frame boundaries across
+  `ShatterSynth`, `VehicleSynth`, `ImpactSynth`, and the 7 foley engines touched in #288.
+- **Voice-pack safety and stage drum-kit routing:** kept alphanumeric tokens such as `p360`,
+  `h264`, `A100`, `mp3`, and `f32x4` intact in `vpk_normalize_text` instead of expanding trailing
+  digits; checked every element per 1024-column block for non-finite (`NaN`/`Inf`) values in
+  `vpk_matvec_i8_q15` (with zero heap allocations); required at least one `--voice` in
+  `voice_pack_lab pack` (exit code 2 when omitted); and added `post_rock`, `trip_hop`,
+  `minimal_techno`, and `uk_garage` to `stage_map.blood` `kit_route` (22 to 26 kits).
 
 ## [0.4.0] - 2027-01-02
 

@@ -23,19 +23,19 @@ One concept gets one word. If a name needs a note saying what it is not, change 
 
 | Term | Meaning |
 | --- | --- |
-| Catalog | The 238 named instruments. 228 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
+| Catalog | The 260 named instruments. 250 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
 | Instrument ID | The stable name of a catalog entry, such as `jazz_grand`. Saved projects depend on it. |
 | Family | One of the 11 catalog groups, such as Strings, Mallets or Voices. |
 | `Patch` | A recipe for a composed instrument: exciter, resonator, body and effects. It is data, not a running instrument. |
 | `Engine` | The running instrument built from a `Patch`. |
 | `EngineGen` | Synthesis generation in `CatalogRenderSpec`: `.Studio` (default, promoted engines) or `.Classic` (`0.1.0` engines, `--classic` in `lab compose`). |
-| `Chain` | Typed-pool stereo effect rack holding 170 rate-aware processors (159 compact 64-byte `Fx` variants plus 11 `FxExt`-only variants) with per-stage mix, bypass and taps. |
+| `Chain` | Typed-pool stereo effect rack holding 200 rate-aware processors (189 compact 64-byte `Fx` variants plus 11 `FxExt`-only variants) with per-stage mix, bypass and taps. |
 | `Playable` | The trait for anything that turns gestures into audio. `Engine`, the pianos, the organs and other dedicated instruments implement it. |
 | `Stream` | A `Playable` with a sample rate, a seed and optional taps, ready to render or run live. |
 | Exciter, resonator, body | What starts the vibration, what vibrates, and what radiates it. |
-| `KeyedInstrument` | The interface shared by the seven pianos. |
+| `KeyedInstrument` | The interface shared by the seven `phys/` pianos (also exposed by `sounds.live`). |
 | `PhysKnobs` | The 16 physical controls of a piano, including felt, lid and hammer hardness. |
-| `DrumKit` | A kit with one of 22 `DrumKitStyle` voicings and 41 `DrumPiece` sounds. |
+| `DrumKit` | A kit with one of 26 `DrumKitStyle` voicings and 41 `DrumPiece` sounds. |
 
 ## Playing
 
@@ -60,8 +60,8 @@ One concept gets one word. If a name needs a note saying what it is not, change 
 | `Score` | A cue, trailer or loop built from step patterns and exact nanosecond hits. |
 | `Rack` | A `Score` sound with six macros: tight, warm, grit, room, punch and bright. |
 | `KitBank` | The 13 foley clips a `Score` can trigger. `KitBank.procedural()` synthesizes them. |
-| `CueSheet` | A JSON-serializable timeline of instrument notes, drums and SFX cues rendered offline to WAV, stems and a `SyncReport` via `render_cue_sheet` or `render-cues`. |
-| `Chart` | A finished arrangement for the `band` command. There are 45, with stable IDs. |
+| `CueSheet` | A JSON-serializable timeline of instrument notes, drums, SFX and `speak` cues rendered offline to WAV, stems and a `SyncReport` via `render_cue_sheet`, `render_cue_sheet_with_voice_pack` or `render-cues`. |
+| `Chart` | A finished arrangement for the `band` command. There are 50, with stable IDs. |
 | Sketch | An accompaniment generated from a voice recording by `sketch_song`. |
 
 Use `Piece` for music with parts and `Score` for sound tied to picture or a step grid. "Song" and
@@ -72,7 +72,7 @@ Use `Piece` for music with parts and `Score` for sound tied to picture or a step
 | Term | Meaning |
 | --- | --- |
 | `FoleyModel` | The trait shared by the cue-triggered procedural foley engines. |
-| `sfx_catalog` | The 292 named procedural SFX presets across 36 categories, rendered by ID via `render_sfx_by_id` or `lab sfx`. |
+| `sfx_catalog` | The 337 named procedural SFX presets across 44 categories, rendered by ID via `render_sfx_by_id` or `lab sfx`. |
 | `MechKeyboard` | Key presses and releases, with 10 `SwitchPreset` values. |
 | `TactileSynth` | Small interface sounds, with 18 `TactilePreset` values. |
 | `WhooshSynth` | Air movement, with 10 `WhooshPreset` values. |
@@ -87,7 +87,7 @@ Use `Piece` for music with parts and `Score` for sound tied to picture or a step
 | `StageSource`, `StageMic` | One sound source and one microphone inside a `Room3d`. |
 | Dry, wet | Sound without the room, and sound with it. |
 | Bleed | A source reaching a microphone meant for another. |
-| `MeasuredIr` | One of 4 impulse responses recorded in real rooms. |
+| `MeasuredIr` | One of 8 impulse responses recorded in real rooms (4 are exposed by `sounds.live`). |
 | `BFP16` | Block floating-point 16-bit: 128-frame blocks of `i16` samples that share an exponent. It is how a `MeasuredIr` is stored. |
 | `MicPreamp`, `TapeMachine` | Models of a microphone input and a tape recorder. |
 
@@ -96,8 +96,9 @@ Use `Piece` for music with parts and `Score` for sound tied to picture or a step
 | Term | Meaning |
 | --- | --- |
 | Take | One recording. In code, `Take` is a rendered result with its measurements, so call a recording a voice take in docs. |
-| `CleanPreset` | One of 13 repair chains for a voice, such as `Narrator`, `CloseMicDry`, `PodcastBroadcast`, `FieldRescue`, `ArchivalTape` or `LiveStageMic`. |
-| `ModPreset` | One of 16 voice effects, such as `HarmonyThird` or `ChoirStack`. |
+| `CleanPreset` | One of 16 repair chains for a voice, such as `Narrator`, `CloseMicDry`, `PodcastBroadcast`, `FieldRescue`, `ArchivalTape`, `LiveStageMic`, `CrispNarration`, `DryRoomDialogue` or `FieldDialogue`. |
+| `ModPreset` | One of 20 voice effects, such as `HarmonyThird`, `ChoirStack` or `VelvetDouble`. |
+| `BSVP` | Optional, user-converted binary voice-pack format (v1) loaded by `VoicePack`, `speak --pack` and `render-cues --voice-pack`. No weights are bundled. |
 | `PitchTrack` | Pitch and confidence over time. |
 | `ProsodyMap` | The phrases, syllables, stress, pauses, key and tempo found in speech. |
 | P-center | The moment a syllable is heard to land. It is often later than its first sound. |

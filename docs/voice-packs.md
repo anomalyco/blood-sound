@@ -249,7 +249,7 @@ PACK="${WORK}/pocket-tts-en-7m-refl-2026-10-6v-i8.bsvp"
 | `--voice <name>` | first in pack | Voice prompt name stored in the pack. |
 | `--temp <0..4>` | pack default (`0.3`) | Sampling temperature (`0.0` disables sampling noise). |
 | `--seed <u64>` | `42` | Deterministic RNG seed. |
-| `--rate <hz>` | `48000` | Output sample rate (24 kHz native; 48 kHz uses a 31-tap half-band 2x upsampler). |
+| `--rate <hz>` | `48000` | Output sample rate (24 kHz native; 48 kHz uses a 31-tap half-band 2x upsampler, 96 kHz uses a cascaded 4x half-band, and 44.1 kHz or other rates use a mono-first rational polyphase 32-tap sinc resampler). |
 | `--lufs <f\|none>` | `-16.1` | Dual-mono BS.1770-4 target loudness (`-60.0` to `-0.1`), or `none`. |
 | `--ceiling <f>` | `-2.0` | True-peak ceiling in dBTP (`-24.0` to `-0.1`) when loudness normalization is active. |
 | `--eos <f>` | pack default (`-1.0`) | EOS logit threshold override (`-50.0` to `50.0`). |
@@ -261,3 +261,8 @@ PACK="${WORK}/pocket-tts-en-7m-refl-2026-10-6v-i8.bsvp"
 | `--json` | off | Emit JSON summary instead of a single status line. |
 
 `--persona`, `--speed`, and `--pitch` apply only to built-in parametric speech and are rejected when `--pack` is supplied. Output is written as a mono WAV; when read back by `lab qa`, mono WAVs are measured as dual-mono BS.1770-4 LUFS (`-16.1 LUFS` default, matching `VoiceLoudness`).
+
+### Streaming, `Score`, and `CueSheet`
+
+- **Chunked streaming:** call `VoicePack.stream` to obtain a `VoicePackStream` (`remaining`, `next_chunk`) with 12-frame warmup-latent continuity and reused decoder scratch buffers.
+- **`Score` and `CueSheet`:** use `Score.speak_pack` or `render_cue_sheet_with_voice_pack` (with optional per-cue `Cue.voice`) in Blood, or pass `--voice-pack <pack.bsvp> [--voice <name>]` to `./scripts/sounds render-cues` so `speak` cues render through a local pack.
