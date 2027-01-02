@@ -1,0 +1,534 @@
+/// Opt-in zero-allocation fast pulse synthesizer for [[WorldVocoder]], gated strictly behind
+/// `WphExtra.fast_pulse` (enabled only by [[sing_choir]] so `speak_text` and `sing_text` remain
+/// bit-identical). Combines silent-frame skipping, adaptive 512-point FFTs for `f0 >= 120 Hz` and
+/// unvoiced frames (retaining 1024-point for `f0 < 120 Hz` and 500 Hz unvoiced pulse rate for
+/// crisp stop bursts), dual-packed real-even minimum-phase FFTs (`4 -> 2`), dual-packed Hermitian
+/// inverse FFTs (`3 -> 2`), algebraic unit phasors (zero `atan2`), complex-recurrence fractional
+/// delay, cached `m_eff` / `cos(w)` / `sin(w)` / pre-ring taper, paired Box-Muller noise, `f32x4`
+/// MGC Chebyshev expansion via `ft_mul_add4`, and a `f32x4` 63-tap 24k->48k upsampler
+/// (`priv` prefix `wvf_` / `WVF_`).
+namespace sounds
+
+priv const WVF_N512: u64 = 512u64
+priv const WVF_HALF512: u64 = 256u64
+priv const WVF_BINS512: u64 = 257u64
+priv const WVF_UV_F0: f64 = 500.0
+priv const WVF_F0_512_MIN: f64 = 120.0
+priv const WVF_SIL_C0: f32 = -13.35
+priv const WVF_PML_ALPHA_1024: f32 = 0.12
+/// Matches the 1024-pt spectral smoothing bandwidth in Hz at 2x bin spacing: `1 - (1 - 0.12)^2`.
+priv const WVF_PML_ALPHA_512: f32 = 0.2256
+priv const WVF_OM_SCALE: f32 = 1.0e-4
+
+/// Pre-allocated scratch and lookup tables owned by [[WorldVocoder]] for `fast_pulse` synthesis.
+priv struct WvfState {
+    plan512: FftPlan, dc_rem512: Vec<f32>, cos_wt512: Vec<f32>,
+    cos_w: Vec<f32>, sin_w: Vec<f32>, m_eff: Vec<f32>,
+    per_log: Vec<f32>, ap_log: Vec<f32>, taper: Vec<f32>,
+    taper_len: u64, cached_alpha512: f32,
+}
+
+@derive(Copy)
+priv struct WvfPulseArgs {
+    pulse_idx: u64 = 0u64, ns: u64 = 48u64, frac: f32 = 0.0, p_gain: f32 = 1.0,
+    disp: f32 = 0.0, pml: f32 = 0.0, use_512: bool = true, c_hit: bool = false,
+}
+
+@derive(Copy)
+priv struct WvfFrameConfig {
+    n_frames: u64 = 0u64, mgc_order: u64 = 40u64, f0_floor: f32 = 38.0,
+    vuv_safe: bool = false, use_512: bool = true,
+}
+
+/// Allocates [[WvfState]] once inside `WorldVocoder.new()` so `wvf_synth_core` never allocates.
+priv fn wvf_state_new() -> WvfState {
+    let n = WVF_N512; let dc: Vec<f32> = Vec.filled(n, 0.0)
+    let dc_sum: f64 = 0.0; let denom = (n + 1u64).to_f64()
+    for i in 0..WVF_HALF512 {
+        let val = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * (i + 1u64).to_f64() / denom)
+        dc[i] = val.to_f32(); dc[n - 1u64 - i] = val.to_f32(); dc_sum += val * 2.0
+    }
+    let inv_dc = (1.0 / dc_sum).to_f32()
+    for i in 0..n { dc[i] *= inv_dc }
+    let cos_wt512: Vec<f32> = Vec.filled(WVF_BINS512, 0.0)
+    let step5 = std.f64.PI / WVF_HALF512.to_f64(); let a0 = WORLD_ALPHA_24K.to_f64()
+    for k in 0..WVF_BINS512 { cos_wt512[k] = std.f64.cos(wvc_warp_w(k.to_f64() * step5, a0)).to_f32() }
+    let cos_w: Vec<f32> = Vec.filled(WORLD_BINS, 0.0); let sin_w: Vec<f32> = Vec.filled(WORLD_BINS, 0.0)
+    let step1 = std.f64.PI / WVC_HALF.to_f64()
+    for k in 0..WORLD_BINS { let w = k.to_f64() * step1; cos_w[k] = std.f64.cos(w).to_f32(); sin_w[k] = std.f64.sin(w).to_f32() }
+    WvfState {
+        plan512: FftPlan.new(n), dc_rem512: move dc, cos_wt512: move cos_wt512,
+        cos_w: move cos_w, sin_w: move sin_w, m_eff: Vec.filled(WORLD_BINS, 0.0),
+        per_log: Vec.filled(WORLD_BINS, WVC_LOG_FLOOR), ap_log: Vec.filled(WORLD_BINS, WVC_LOG_FLOOR),
+        taper: Vec.filled(WPH_PRE_MAX, 0.0), taper_len: 0u64, cached_alpha512: WORLD_ALPHA_24K,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvf_ensure_alpha(mut v: WorldVocoder, alpha: f32) {
+    wvc_ensure_alpha(mut v, alpha)
+    let a = v.cached_alpha
+    if (a - v.fast.cached_alpha512).abs() < 1.0e-6 { return }
+    for k in 0..WVF_BINS512 { v.fast.cos_wt512[k] = v.cos_wt[k << 1u64] }
+    v.fast.cached_alpha512 = a
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wvf_ensure_taper(mut fs: WvfState, tap: u64) {
+    if tap == 0u64 || tap == fs.taper_len || tap > WPH_PRE_MAX { return }
+    let inv = std.f32.PI / tap.to_f32()
+    for i in 0..tap { fs.taper[i] = 0.5 * (1.0 - std.f32.cos(i.to_f32() * inv)) }
+    fs.taper_len = tap
+}
+
+/// 4-wide `f32x4` MGC Chebyshev expansion into `log_amp[0..bins]` (`bins` is 257 or 513).
+@budget(max_heap_allocs: 0)
+priv fn wvf_mgc_to_log_amp(mgc: [f32], m_len: u64, cos_wt: [f32], bins: u64, mut log_amp: Vec<f32>) {
+    if m_len == 0u64 { for k in 0..bins { log_amp[k] = WVC_LOG_FLOOR }; return }
+    let c0 = mgc[0]
+    if m_len == 1u64 {
+        let val = wvc_finite(c0, WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+        for k in 0..bins { log_amp[k] = val }
+        return
+    }
+    let c1 = mgc[1]
+    let c0v = std.simd.f32x4.splat(c0); let c1v = std.simd.f32x4.splat(c1)
+    let one = std.simd.f32x4.splat(1.0); let two = std.simd.f32x4.splat(2.0)
+    let lo = std.simd.f32x4.splat(WVC_LOG_FLOOR); let hi = std.simd.f32x4.splat(WVC_LOG_CEIL)
+    let qn = bins >> 2u64
+    for q in 0..qn {
+        let k = q << 2u64
+        let cw = std.simd.f32x4.load_slice(cos_wt, k)
+        let two_cw = cw * two; let t0 = one; let t1 = cw
+        let acc = ft_mul_add4(c1v, t1, c0v)
+        for m in 2..m_len {
+            let t2 = ft_mul_add4(two_cw, t1, std.simd.f32x4.neg(t0))
+            acc = ft_mul_add4(std.simd.f32x4.splat(mgc[m]), t2, acc)
+            t0 = t1; t1 = t2
+        }
+        let cl = std.simd.f32x4.min(hi, std.simd.f32x4.max(lo, acc))
+        std.simd.f32x4.store_slice(std.simd.f32x4.select(acc >= lo, cl, lo), mut log_amp, k)
+    }
+    for k in (qn << 2u64)..bins {
+        let cw = cos_wt[k]; let two_cw = 2.0 * cw; let t0: f32 = 1.0; let t1: f32 = cw
+        let acc = c0 + c1 * t1
+        for m in 2..m_len { let t2 = two_cw * t1 - t0; acc += mgc[m] * t2; t0 = t1; t1 = t2 }
+        log_amp[k] = wvc_finite(acc, WVC_LOG_FLOOR, WVC_LOG_FLOOR, WVC_LOG_CEIL)
+    }
+}
+
+/// Interpolates 5-band aperiodicity across `bins` (`257` or `513`) in the log domain.
+@budget(max_heap_allocs: 0)
+priv fn wvf_bap_to_ap(bap: [f32; 5], n: u64, bins: u64, mut ap: Vec<f32>) {
+    let lb: [f32; 5] = [0.0; 5]
+    for b in 0..5u64 { lb[b] = std.f32.ln(wvc_finite(bap[b], 1.0, WVC_AP_MIN, WVC_AP_MAX)) }
+    let df = WORLD_SR.to_f32() / n.to_f32()
+    let inv0 = 1.0 / (WORLD_BAP_HZ[1] - WORLD_BAP_HZ[0]); let inv1 = 1.0 / (WORLD_BAP_HZ[2] - WORLD_BAP_HZ[1])
+    let inv2 = 1.0 / (WORLD_BAP_HZ[3] - WORLD_BAP_HZ[2]); let inv3 = 1.0 / (WORLD_BAP_HZ[4] - WORLD_BAP_HZ[3])
+    let ap_lo = clamp_f32(fast_exp(lb[0]), WVC_AP_MIN, WVC_AP_MAX)
+    let ap_hi = clamp_f32(fast_exp(lb[4]), WVC_AP_MIN, WVC_AP_MAX)
+    for k in 0..bins {
+        let hz = k.to_f32() * df
+        if hz <= WORLD_BAP_HZ[0] { ap[k] = ap_lo }
+        else if hz >= WORLD_BAP_HZ[4] { ap[k] = ap_hi }
+        else {
+            let lv = if hz < WORLD_BAP_HZ[1] { lb[0] + (lb[1] - lb[0]) * ((hz - WORLD_BAP_HZ[0]) * inv0) }
+                else if hz < WORLD_BAP_HZ[2] { lb[1] + (lb[2] - lb[1]) * ((hz - WORLD_BAP_HZ[1]) * inv1) }
+                else if hz < WORLD_BAP_HZ[3] { lb[2] + (lb[3] - lb[2]) * ((hz - WORLD_BAP_HZ[2]) * inv2) }
+                else { lb[3] + (lb[4] - lb[3]) * ((hz - WORLD_BAP_HZ[3]) * inv3) }
+            ap[k] = clamp_f32(fast_exp(lv), WVC_AP_MIN, WVC_AP_MAX)
+        }
+    }
+}
+
+/// Fills `dst[0..ns]` with zero-mean unit-variance Gaussian noise using both Box-Muller twins.
+@budget(max_heap_allocs: 0)
+priv fn wvf_fill_gauss(mut rng: u64, ns: u64, mut dst: Vec<f32>) {
+    let avg: f32 = 0.0; let pairs = ns >> 1u64
+    for p in 0..pairs {
+        let u1 = std.num.max(1.0e-7f32, rng_u01(mut rng)); let th = std.f32.TAU * rng_u01(mut rng)
+        let r = std.f32.sqrt(-2.0 * std.f32.ln(u1))
+        let g0 = r * std.f32.cos(th); let g1 = r * std.f32.sin(th)
+        let i = p << 1u64; dst[i] = g0; dst[i + 1u64] = g1; avg += g0 + g1
+    }
+    if (ns & 1u64) != 0u64 { let g = wvc_randn(mut rng); dst[ns - 1u64] = g; avg += g }
+    let mean = avg / ns.to_f32()
+    for i in 0..ns { dst[i] -= mean }
+}
+
+/// Single-trig-pair open-phase voiced noise modulation; uses `n_im[0..ns]` as weight scratch
+/// and leaves `n_im[0..ns]` zeroed on return.
+@budget(max_heap_allocs: 0)
+priv fn wvf_shape_voiced_noise(mut n_re: Vec<f32>, mut n_im: Vec<f32>, ns: u64, depth: f32) {
+    let d = clamp_f32(depth, 0.0, 0.95)
+    if d < 1.0e-3 || ns < 8u64 { for i in 0..ns { n_im[i] = 0.0 }; return }
+    let inv_ns = 1.0 / ns.to_f32(); let base = 1.0 - d; let half_d = 0.5 * d
+    let dth = std.f32.TAU * inv_ns / 0.78
+    let dc = std.f32.cos(dth); let ds = std.f32.sin(dth)
+    let started = false; let cr: f32 = 1.0; let ci: f32 = 0.0; let w2_sum: f64 = 0.0
+    for i in 0..ns {
+        let u = (i.to_f32() + 0.5) * inv_ns
+        let w: f32 = if u > 0.22 {
+            if !started {
+                let th0 = std.f32.TAU * (u - 0.22) / 0.78
+                cr = std.f32.cos(th0); ci = std.f32.sin(th0); started = true
+            } else { let ncr = cr * dc - ci * ds; ci = cr * ds + ci * dc; cr = ncr }
+            base + half_d * (1.0 - cr)
+        } else { base }
+        n_im[i] = w; w2_sum += (w * w).to_f64()
+    }
+    if w2_sum <= 1.0e-12 { for i in 0..ns { n_im[i] = 0.0 }; return }
+    let norm = std.f64.sqrt(ns.to_f64() / w2_sum).to_f32(); let avg: f32 = 0.0
+    for i in 0..ns { let s = n_re[i] * n_im[i] * norm; n_re[i] = s; n_im[i] = 0.0; avg += s }
+    let mean = avg * inv_ns
+    for i in 0..ns { n_re[i] -= mean }
+}
+
+/// Computes `m_eff`, periodic, and aperiodic minimum-phase spectra simultaneously via one
+/// dual-packed `per_log + i * ap_log` IFFT + causal lifter + FFT (`4 -> 2` complex FFTs).
+@budget(max_heap_allocs: 0)
+priv fn wvf_min_phase_dual(mut v: WorldVocoder, use_512: bool, pml_mix: f32, ex: WphExtra) {
+    let n = if use_512 { WVF_N512 } else { WORLD_FFT_N }
+    let half = n >> 1u64; let bins = half + 1u64; let df = WORLD_SR.to_f32() / n.to_f32()
+    let pml_lo = if ex.pml_lo_hz > 50.0 { ex.pml_lo_hz } else { WPH_PML_LO_HZ }
+    let pml_span = if ex.pml_span_hz > 100.0 { ex.pml_span_hz } else { WPH_PML_SPAN_HZ }
+    let pml_fl = clamp_f32(ex.pml_floor, 0.0, 0.95); let pml_cap = clamp_f32(ex.pml_cap, 0.1, 0.995)
+    let has_pml = pml_mix > 1.0e-4
+    for k in 0..bins {
+        let la = v.log_amp[k]; let ak = clamp_f32(v.ap[k], WVC_AP_MIN, WVC_AP_MAX); let hz = k.to_f32() * df
+        if ex.pml_exact {
+            let (me, p_per, p_add) = wph_pml_split(ak, hz, pml_mix, ex)
+            v.fast.m_eff[k] = me
+            v.fast.per_log[k] = la + 0.5 * std.f32.ln(p_per)
+            v.fast.ap_log[k] = la + 0.5 * std.f32.ln(p_add)
+        } else {
+            let me: f32 = if has_pml && hz > pml_lo {
+                let u = clamp_f32((hz - pml_lo) / pml_span, 0.0, 1.0); let us = u * u * (3.0 - 2.0 * u)
+                let aw = if ex.pml_sqrt { std.f32.sqrt(ak) } else { ak }
+                clamp_f32(pml_mix * us * (pml_fl + (1.0 - pml_fl) * aw), 0.0, pml_cap)
+            } else { 0.0 }
+            v.fast.m_eff[k] = me
+            v.fast.per_log[k] = la + 0.5 * std.f32.ln(std.num.max(1.0e-12f32, 1.0 - ak * ak))
+            v.fast.ap_log[k] = la + std.f32.ln(ak)
+        }
+    }
+    // Both inputs are real and even, so IFFT(per_log + i*ap_log) = c_per + i*c_ap (both real).
+    v.re[0] = v.fast.per_log[0]; v.im[0] = v.fast.ap_log[0]
+    for k in 1..half {
+        let lp = v.fast.per_log[k]; let la = v.fast.ap_log[k]
+        v.re[k] = lp; v.re[n - k] = lp; v.im[k] = la; v.im[n - k] = la
+    }
+    v.re[half] = v.fast.per_log[half]; v.im[half] = v.fast.ap_log[half]
+    if use_512 { v.fast.plan512.exec_inv(mut v.re, mut v.im) } else { v.plan.exec_inv(mut v.re, mut v.im) }
+    for k in 1..half { v.re[k] *= 2.0; v.im[k] *= 2.0 }
+    for k in (half + 1u64)..n { v.re[k] = 0.0; v.im[k] = 0.0 }
+    if use_512 { v.fast.plan512.exec(mut v.re, mut v.im) } else { v.plan.exec(mut v.re, mut v.im) }
+    // Unpack Y = Y1 + i*Y2 via Hermitian symmetry; reuse exact log magnitudes via fast_exp.
+    v.mp_cache.per_re[0] = fast_exp(clamp_f32(v.fast.per_log[0], -22.0, 8.0)); v.mp_cache.per_im[0] = 0.0
+    v.mp_cache.ap_re[0] = fast_exp(clamp_f32(v.fast.ap_log[0], -22.0, 8.0)); v.mp_cache.ap_im[0] = 0.0
+    for k in 1..half {
+        let mk = n - k
+        let ph1 = 0.5 * (v.im[k] - v.im[mk]); let ph2 = 0.5 * (v.re[mk] - v.re[k])
+        let m1 = fast_exp(clamp_f32(v.fast.per_log[k], -22.0, 8.0))
+        let m2 = fast_exp(clamp_f32(v.fast.ap_log[k], -22.0, 8.0))
+        v.mp_cache.per_re[k] = m1 * std.f32.cos(ph1); v.mp_cache.per_im[k] = m1 * std.f32.sin(ph1)
+        v.mp_cache.ap_re[k] = m2 * std.f32.cos(ph2); v.mp_cache.ap_im[k] = m2 * std.f32.sin(ph2)
+    }
+    v.mp_cache.per_re[half] = fast_exp(clamp_f32(v.fast.per_log[half], -22.0, 8.0)); v.mp_cache.per_im[half] = 0.0
+    v.mp_cache.ap_re[half] = fast_exp(clamp_f32(v.fast.ap_log[half], -22.0, 8.0)); v.mp_cache.ap_im[half] = 0.0
+}
+
+/// Computes the unvoiced minimum-phase spectrum directly into `v.mp_cache.ap_re/ap_im`.
+@budget(max_heap_allocs: 0)
+priv fn wvf_min_phase_uv(mut v: WorldVocoder, use_512: bool) {
+    let n = if use_512 { WVF_N512 } else { WORLD_FFT_N }; let half = n >> 1u64
+    v.re[0] = v.log_amp[0]; v.im[0] = 0.0
+    for k in 1..half { let lv = v.log_amp[k]; v.re[k] = lv; v.re[n - k] = lv; v.im[k] = 0.0; v.im[n - k] = 0.0 }
+    v.re[half] = v.log_amp[half]; v.im[half] = 0.0
+    if use_512 { v.fast.plan512.exec_inv(mut v.re, mut v.im) } else { v.plan.exec_inv(mut v.re, mut v.im) }
+    v.im[0] = 0.0; for k in 1..half { v.re[k] *= 2.0; v.im[k] = 0.0 }; v.im[half] = 0.0
+    for k in (half + 1u64)..n { v.re[k] = 0.0; v.im[k] = 0.0 }
+    if use_512 { v.fast.plan512.exec(mut v.re, mut v.im) } else { v.plan.exec(mut v.re, mut v.im) }
+    v.mp_cache.ap_re[0] = fast_exp(clamp_f32(v.log_amp[0], -22.0, 8.0)); v.mp_cache.ap_im[0] = 0.0
+    for k in 1..half {
+        let mag = fast_exp(clamp_f32(v.log_amp[k], -22.0, 8.0)); let ph = v.im[k]
+        v.mp_cache.ap_re[k] = mag * std.f32.cos(ph); v.mp_cache.ap_im[k] = mag * std.f32.sin(ph)
+    }
+    v.mp_cache.ap_re[half] = fast_exp(clamp_f32(v.log_amp[half], -22.0, 8.0)); v.mp_cache.ap_im[half] = 0.0
+}
+
+/// Rotates periodic spectrum with algebraic unit phasors (zero `atan2`), multiplies aperiodic
+/// noise spectrum, and packs `C[k] = P[k] + i * A[k]` for a single inverse FFT.
+@budget(max_heap_allocs: 0)
+priv fn wvf_pack_voiced_spec(mut v: WorldVocoder, pa: WvfPulseArgs, ex: WphExtra) {
+    let n = if pa.use_512 { WVF_N512 } else { WORLD_FFT_N }; let half = n >> 1u64
+    let stride: u64 = if pa.use_512 { 2u64 } else { 1u64 }
+    let df = WORLD_SR.to_f32() / n.to_f32(); let f0_est = WORLD_SR.to_f32() / pa.ns.to_f32()
+    let d_coef = -std.f64.TAU * pa.frac.to_f64() / n.to_f64()
+    let dc = std.f64.cos(d_coef).to_f32(); let ds = std.f64.sin(d_coef).to_f32()
+    let dr: f32 = 1.0; let di: f32 = 0.0
+    let (lf_2sig, lf_w02) = wph_lf_glottal_pole(ex.lf_rd, f0_est); let has_lf = lf_2sig > 0.0
+    let s2 = lf_2sig * WVF_OM_SCALE; let w02 = lf_w02 * (WVF_OM_SCALE * WVF_OM_SCALE)
+    let om_step = std.f32.TAU * df * WVF_OM_SCALE
+    let has_disp = pa.disp > 1.0e-4; let has_pml = pa.pml > 1.0e-4
+    let pml_lo = if ex.pml_lo_hz > 50.0 { ex.pml_lo_hz } else { WPH_PML_LO_HZ }
+    let pml_a = if pa.use_512 { WVF_PML_ALPHA_512 } else { WVF_PML_ALPHA_1024 }
+    let coef: [f32; 10] = [0.0; 10]
+    if has_disp {
+        let sc = 0.55 * pa.disp
+        for r in 0..WPH_N_MODES { coef[r] = rng_bipolar(mut v.rng) * sc / std.f32.sqrt((r + 1u64).to_f32()) }
+    }
+    let p_re: f32 = 1.0; let p_im: f32 = 0.0
+    v.re[0] = v.mp_cache.per_re[0]; v.im[0] = v.n_re[0] * v.mp_cache.ap_re[0]
+    for k in 1..half {
+        let ndr = dr * dc - di * ds; di = dr * ds + di * dc; dr = ndr
+        if (k & 127u64) == 0u64 { let inv_d = 1.0 / std.f32.sqrt(dr * dr + di * di + 1.0e-12); dr *= inv_d; di *= inv_d }
+        let cs = dr; let sn = di; let kf = k.to_f32(); let hz = kf * df
+        if has_lf {
+            let om = kf * om_step; let x = w02 - om * om; let y = s2 * om
+            let x2 = x * x; let y2 = y * y; let inv_l = 1.0 / (x2 + y2 + 1.0e-18)
+            let lr = (x2 - y2) * inv_l; let li = (2.0 * x * y) * inv_l
+            let ncs = cs * lr - sn * li; sn = cs * li + sn * lr; cs = ncs
+        }
+        if has_disp && hz > WPH_DISP_LO_HZ {
+            let u = clamp_f32((hz - WPH_DISP_LO_HZ) / WPH_DISP_SPAN_HZ, 0.0, 1.0); let us = u * u * (3.0 - 2.0 * u)
+            let wi = k * stride; let two_cw = 2.0 * v.fast.cos_w[wi]; let sw = v.fast.sin_w[wi]
+            let u0: f32 = 1.0; let u1: f32 = two_cw; let acc = coef[0] * u0 + coef[1] * u1
+            for r in 2..WPH_N_MODES { let u2 = two_cw * u1 - u0; acc += coef[r] * u2; u0 = u1; u1 = u2 }
+            let da = sw * acc * us * (0.22 + 0.78 * clamp_f32(v.ap[k], WVC_AP_MIN, WVC_AP_MAX))
+            let qr = std.f32.cos(da); let qi = std.f32.sin(da)
+            let ncs = cs * qr - sn * qi; sn = cs * qi + sn * qr; cs = ncs
+        }
+        if has_pml && hz > pml_lo {
+            p_re += pml_a * (rng_bipolar(mut v.rng) - p_re); p_im += pml_a * (rng_bipolar(mut v.rng) - p_im)
+            let inv_n = 1.0 / std.f32.sqrt(p_re * p_re + p_im * p_im + 1.0e-12)
+            let m = v.fast.m_eff[k]; let br = (1.0 - m) + m * (p_re * inv_n); let bi = m * (p_im * inv_n)
+            let inv_b = 1.0 / std.f32.sqrt(br * br + bi * bi + 1.0e-12)
+            let qr = br * inv_b; let qi = bi * inv_b
+            let ncs = cs * qr - sn * qi; sn = cs * qi + sn * qr; cs = ncs
+        }
+        let mr = v.mp_cache.per_re[k]; let mi = v.mp_cache.per_im[k]
+        let pr = mr * cs - mi * sn; let pi = mr * sn + mi * cs
+        let nr = v.n_re[k]; let ni = v.n_im[k]; let amr = v.mp_cache.ap_re[k]; let ami = v.mp_cache.ap_im[k]
+        let ar = nr * amr - ni * ami; let ai = nr * ami + ni * amr
+        let mk = n - k
+        v.re[k] = pr - ai; v.im[k] = pi + ar; v.re[mk] = pr + ai; v.im[mk] = ar - pi
+    }
+    v.re[half] = v.mp_cache.per_re[half]; v.im[half] = v.n_re[half] * v.mp_cache.ap_re[half]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvf_emit_voiced(mut v: WorldVocoder, pa: WvfPulseArgs, ex: WphExtra, mut out: [f32]) {
+    let n = if pa.use_512 { WVF_N512 } else { WORLD_FFT_N }; let half = n >> 1u64; let mask = n - 1u64
+    let ns = std.num.max(1u64, std.num.min(n, pa.ns))
+    if !pa.c_hit { wvf_min_phase_dual(mut v, pa.use_512, pa.pml, ex) }
+    wvf_fill_gauss(mut v.rng, ns, mut v.n_re)
+    if ex.noise_mod > 1.0e-3 { wvf_shape_voiced_noise(mut v.n_re, mut v.n_im, ns, ex.noise_mod) }
+    else { for i in 0..ns { v.n_im[i] = 0.0 } }
+    for i in ns..n { v.n_re[i] = 0.0; v.n_im[i] = 0.0 }
+    if pa.use_512 { v.fast.plan512.exec(mut v.n_re, mut v.n_im) } else { v.plan.exec(mut v.n_re, mut v.n_im) }
+    let pa_cl = WvfPulseArgs {
+        pulse_idx: pa.pulse_idx, ns, frac: pa.frac, p_gain: pa.p_gain,
+        disp: pa.disp, pml: pa.pml, use_512: pa.use_512, c_hit: pa.c_hit,
+    }
+    wvf_pack_voiced_spec(mut v, pa_cl, ex)
+    if pa.use_512 { v.fast.plan512.exec_inv(mut v.re, mut v.im) } else { v.plan.exec_inv(mut v.re, mut v.im) }
+    let pre_raw: u64 = if ex.lf_rd > 0.05 {
+        if pa.use_512 { std.num.min(192u64, std.num.max(160u64, ex.pml_pre)) } else { std.num.max(224u64, ex.pml_pre) }
+    } else if pa.disp > 1.0e-4 || pa.pml > 1.0e-4 { std.num.max(WPH_PRE_KEEP, ex.pml_pre) } else { 0u64 }
+    let pk = std.num.min(if pa.use_512 { 192u64 } else { WPH_PRE_MAX }, pre_raw)
+    let keep_lo = half - pk
+    let tap = if pk == 0u64 { 0u64 } else { std.num.min(pk, std.num.max(8u64, pk / 2u64 + 2u64)) }
+    wvf_ensure_taper(mut v.fast, tap)
+    let taper_hi = keep_lo + tap; let dc: f32 = 0.0
+    for i in keep_lo..taper_hi { let sw = v.re[(i + half) & mask] * v.fast.taper[i - keep_lo]; v.per_ir[i] = sw; dc += sw }
+    for i in taper_hi..n { let s = v.re[(i + half) & mask]; v.per_ir[i] = s; dc += s }
+    let offset = pa.pulse_idx.to_i64() - half.to_i64() + 1i64
+    let lo = std.num.max(0i64, -offset).to_u64()
+    let hi = std.num.min(n.to_i64(), out.len().to_i64() - offset)
+    if hi <= lo.to_i64() { return }
+    let sqrt_ns = std.f32.sqrt(ns.to_f32()) * pa.p_gain
+    let dc_rem = if pa.use_512 { v.fast.dc_rem512.view_of() } else { v.dc_rem.view_of() }
+    for j in lo..hi.to_u64() {
+        let p0 = if j >= keep_lo { v.per_ir[j] } else { 0.0 }
+        out[(j.to_i64() + offset).to_u64()] += (p0 - dc * dc_rem[j]) * sqrt_ns + v.im[(j + half) & mask]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvf_emit_unvoiced(mut v: WorldVocoder, pa: WvfPulseArgs, mut out: [f32]) {
+    let n = if pa.use_512 { WVF_N512 } else { WORLD_FFT_N }; let half = n >> 1u64; let mask = n - 1u64
+    let ns = std.num.max(1u64, std.num.min(n, pa.ns))
+    if !pa.c_hit { wvf_min_phase_uv(mut v, pa.use_512) }
+    wvf_fill_gauss(mut v.rng, ns, mut v.n_re)
+    for i in 0..ns { v.n_im[i] = 0.0 }
+    for i in ns..n { v.n_re[i] = 0.0; v.n_im[i] = 0.0 }
+    if pa.use_512 { v.fast.plan512.exec(mut v.n_re, mut v.n_im) } else { v.plan.exec(mut v.n_re, mut v.n_im) }
+    v.n_re[0] = v.n_re[0] * v.mp_cache.ap_re[0]; v.n_im[0] = 0.0
+    for k in 1..half {
+        let nr = v.n_re[k]; let ni = v.n_im[k]; let mr = v.mp_cache.ap_re[k]; let mi = v.mp_cache.ap_im[k]
+        let rr = nr * mr - ni * mi; let ri = nr * mi + ni * mr
+        v.n_re[k] = rr; v.n_im[k] = ri; v.n_re[n - k] = rr; v.n_im[n - k] = -ri
+    }
+    v.n_re[half] = v.n_re[half] * v.mp_cache.ap_re[half]; v.n_im[half] = 0.0
+    if pa.use_512 { v.fast.plan512.exec_inv(mut v.n_re, mut v.n_im) } else { v.plan.exec_inv(mut v.n_re, mut v.n_im) }
+    let offset = pa.pulse_idx.to_i64() - half.to_i64() + 1i64
+    let lo = std.num.max(0i64, -offset).to_u64()
+    let hi = std.num.min(n.to_i64(), out.len().to_i64() - offset)
+    if hi <= lo.to_i64() { return }
+    for j in lo..hi.to_u64() { out[(j.to_i64() + offset).to_u64()] += v.n_re[(j + half) & mask] }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wvf_is_silent(tf: f64, n_frames: u64, mgc: [f32], ord: u64) -> bool {
+    let tc = std.num.max(0.0, std.num.min((n_frames - 1u64).to_f64(), tf))
+    let i0 = tc.to_u64(); let i1 = std.num.min(n_frames - 1u64, i0 + 1u64)
+    mgc[i0 * ord] <= WVF_SIL_C0 && mgc[i1 * ord] <= WVF_SIL_C0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wvf_load_mgc_frame(
+    mut v: WorldVocoder, tf: f64, fc: WvfFrameConfig, f0: [f32], mgc: [f32], bap: [f32], need_ap: bool,
+) {
+    let tc = std.num.max(0.0, std.num.min((fc.n_frames - 1u64).to_f64(), tf))
+    let i0 = tc.to_u64(); let i1 = std.num.min(fc.n_frames - 1u64, i0 + 1u64); let u = (tc - i0.to_f64()).to_f32()
+    let ord = fc.mgc_order; let o0 = i0 * ord; let o1 = i1 * ord
+    let v0 = std.f32.is_finite(f0[i0]) && f0[i0] >= fc.f0_floor
+    let v1 = std.f32.is_finite(f0[i1]) && f0[i1] >= fc.f0_floor
+    let um = if fc.vuv_safe && v0 != v1 { if u < 0.5 { u * 0.20 } else { 1.0 - (1.0 - u) * 0.20 } } else { u }
+    for m in 0..ord { let a = mgc[o0 + m]; v.tmp_mgc[m] = a + (mgc[o1 + m] - a) * um }
+    let n = if fc.use_512 { WVF_N512 } else { WORLD_FFT_N }; let bins = (n >> 1u64) + 1u64
+    let cwt = if fc.use_512 { v.fast.cos_wt512.view_of() } else { v.cos_wt.view_of() }
+    wvf_mgc_to_log_amp(v.tmp_mgc.view_of(), ord, cwt, bins, mut v.log_amp)
+    if need_ap {
+        let bi: [f32; 5] = [0.0; 5]
+        let vm: u8 = (if v0 { 1u8 } else { 0u8 }) | (if v1 { 2u8 } else { 0u8 })
+        wph_interp_bap(bap, i0, i1, u, vm, mut bi)
+        wvf_bap_to_ap(bi, n, bins, mut v.ap)
+    }
+}
+
+/// Fast zero-allocation 24 kHz MGC+BAP synthesis loop invoked when `ex.fast_pulse` is true.
+@budget(max_heap_allocs: 0)
+priv fn wvf_synth_core(
+    mut v: WorldVocoder, f0: [f32], mgc: [f32], mgc_order: u64,
+    bap: [f32], spec: WorldSynthConfig, ex: WphExtra, mut out: [f32],
+) {
+    let y_len = out.len(); for i in 0..y_len { out[i] = 0.0 }
+    let n_frames = f0.len()
+    if y_len == 0u64 || n_frames == 0u64 { return }
+    let hop_s = wvc_finite(spec.hop_ms, WORLD_HOP_MS, 1.0, 20.0).to_f64() * 0.001
+    let f0_floor = wvc_finite(spec.f0_floor, 38.0, 25.0, 200.0)
+    let disp = wvc_finite(spec.phase_disp, 0.25, 0.0, 1.0); let pml = wvc_finite(spec.pml_mix, 0.0, 0.0, 1.0)
+    let sub = wvc_finite(spec.subharmonic, 0.0, 0.0, 1.0)
+    let jit = wvc_finite(spec.jitter, 0.0, 0.0, 0.05); let shm = wvc_finite(spec.shimmer, 0.0, 0.0, 0.25)
+    wvf_ensure_alpha(mut v, spec.alpha); v.reset(spec.seed)
+    let inv_fs = 1.0 / WORLD_SR.to_f64(); let tf_step = inv_fs / hop_s
+    let phase: f64 = 0.0; let has_prev = false; let prev_idx: u64 = 0u64; let prev_frac: f32 = 0.0
+    let prev_vuv = false; let prev_hz: f64 = WVF_UV_F0; let voiced_count: u64 = 0u64; let cur_jit: f64 = 1.0
+    let def_ns: u64 = (WORLD_SR.to_f64() / WVF_UV_F0 + 0.5).to_u64()
+    for si in 0..y_len {
+        let (raw_hz, vuv) = wvc_f0_at(f0, n_frames, si.to_f64() * tf_step, f0_floor)
+        let hz = if vuv { raw_hz } else { WVF_UV_F0 }
+        let next_ph = phase + (if vuv { hz * cur_jit } else { hz }) * inv_fs
+        if next_ph >= 1.0 {
+            let frac = clamp_f32(((1.0 - phase) / (next_ph - phase)).to_f32(), 0.0, 0.9999)
+            phase = next_ph - std.f64.floor(next_ph)
+            if has_prev {
+                let p_tf = prev_idx.to_f64() * tf_step
+                if !wvf_is_silent(p_tf, n_frames, mgc, mgc_order) {
+                    let ns = if ex.vuv_safe_ns { wph_safe_ns(si - prev_idx, prev_hz, prev_vuv != vuv) } else { si - prev_idx }
+                    let use_512 = (!prev_vuv || prev_hz >= WVF_F0_512_MIN) && ns <= 320u64
+                    let ck = if ex.cache_mp {
+                        ((p_tf + 0.5).to_u64() << 2u64) | (if prev_vuv { 1u64 } else { 0u64 }) | (if use_512 { 2u64 } else { 0u64 })
+                    } else { WPH_CACHE_NONE }
+                    let c_hit = ex.cache_mp && ck == v.mp_cache.key
+                    if !c_hit {
+                        let fc = WvfFrameConfig { n_frames, mgc_order, f0_floor, vuv_safe: ex.vuv_safe_ns, use_512 }
+                        wvf_load_mgc_frame(mut v, p_tf, fc, f0, mgc, bap, prev_vuv)
+                        if ex.cache_mp { v.mp_cache.key = ck }
+                    }
+                    let pg: f32 = 1.0
+                    if prev_vuv {
+                        if sub > 1.0e-4 && (voiced_count & 1u64) == 1u64 { pg *= 1.0 - 0.52 * sub }
+                        if shm > 1.0e-4 { pg *= 1.0 + shm * rng_bipolar(mut v.rng) }
+                        voiced_count += 1u64
+                    }
+                    let pa = WvfPulseArgs { pulse_idx: prev_idx, ns, frac: prev_frac, p_gain: pg, disp, pml, use_512, c_hit }
+                    if prev_vuv { wvf_emit_voiced(mut v, pa, ex, mut out) } else { wvf_emit_unvoiced(mut v, pa, mut out) }
+                }
+            }
+            cur_jit = if vuv {
+                let j = if jit > 1.0e-5 { 1.0 + (jit * rng_bipolar(mut v.rng)).to_f64() } else { 1.0 }
+                let sa = if sub > 1.0e-4 { if (voiced_count & 1u64) == 0u64 { 1.0 + 0.025 * sub.to_f64() } else { 1.0 - 0.025 * sub.to_f64() } } else { 1.0 }
+                j * sa
+            } else { 1.0 }
+            prev_idx = si; prev_frac = frac; prev_vuv = vuv; prev_hz = hz; has_prev = true
+        } else { phase = next_ph }
+    }
+    if has_prev {
+        let p_tf = prev_idx.to_f64() * tf_step
+        if !wvf_is_silent(p_tf, n_frames, mgc, mgc_order) {
+            let ns = std.num.max(1u64, std.num.min(def_ns, y_len - prev_idx))
+            let use_512 = (!prev_vuv || prev_hz >= WVF_F0_512_MIN) && ns <= 320u64
+            let fc = WvfFrameConfig { n_frames, mgc_order, f0_floor, vuv_safe: ex.vuv_safe_ns, use_512 }
+            wvf_load_mgc_frame(mut v, p_tf, fc, f0, mgc, bap, prev_vuv)
+            let pa = WvfPulseArgs { pulse_idx: prev_idx, ns, frac: prev_frac, p_gain: 1.0, disp, pml, use_512, c_hit: false }
+            if prev_vuv { wvf_emit_voiced(mut v, pa, ex, mut out) } else { wvf_emit_unvoiced(mut v, pa, mut out) }
+        }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wvf_k63_edge(src: [f32], sn_i: i64, i: u64) -> f32 {
+    let c = (i >> 1u64).to_i64()
+    if (i & 1u64) == 0u64 {
+        let acc = LYP_K63_EVEN[0] * (if c < sn_i { src[c.to_u64()] } else { 0.0 })
+        for t in 1..16u64 {
+            let ti = t.to_i64(); let il = c - ti; let ir = c + ti
+            let sl: f32 = if il >= 0i64 && il < sn_i { src[il.to_u64()] } else { 0.0 }
+            let sr_v: f32 = if ir >= 0i64 && ir < sn_i { src[ir.to_u64()] } else { 0.0 }
+            acc += LYP_K63_EVEN[t] * (sl + sr_v)
+        }
+        acc
+    } else {
+        let acc: f32 = 0.0
+        for t in 0..16u64 {
+            let ti = t.to_i64(); let il = c - ti; let ir = c + 1i64 + ti
+            let sl: f32 = if il >= 0i64 && il < sn_i { src[il.to_u64()] } else { 0.0 }
+            let sr_v: f32 = if ir >= 0i64 && ir < sn_i { src[ir.to_u64()] } else { 0.0 }
+            acc += LYP_K63_ODD[t] * (sl + sr_v)
+        }
+        acc
+    }
+}
+
+/// Fast `f32x4` 63-tap Kaiser 24 kHz -> 48 kHz upsampler (bounds-check-free interior, 0 allocs).
+@budget(max_heap_allocs: 0)
+priv fn wvf_resample_24k_48k(src: [f32], mut dst: Vec<f32>) {
+    let sn = src.len(); let dn = dst.len()
+    if dn == 0u64 { return }
+    if sn == 0u64 { for i in 0..dn { dst[i] = 0.0 }; return }
+    let sn_i = sn.to_i64()
+    if sn < 40u64 || dn < 80u64 { for i in 0..dn { dst[i] = wvf_k63_edge(src, sn_i, i) }; return }
+    let c_lo: u64 = 16u64; let c_max = std.num.min(sn - 16u64, dn >> 1u64)
+    for i in 0..std.num.min(dn, c_lo << 1u64) { dst[i] = wvf_k63_edge(src, sn_i, i) }
+    let c = c_lo; let e0 = std.simd.f32x4.splat(LYP_K63_EVEN[0]); let zero = std.simd.f32x4.splat(0.0)
+    while c + 4u64 <= c_max {
+        let ev = std.simd.f32x4.load_slice(src, c) * e0; let od = zero
+        for t in 1..16u64 {
+            ev = ft_mul_add4(std.simd.f32x4.splat(LYP_K63_EVEN[t]), std.simd.f32x4.load_slice(src, c - t) + std.simd.f32x4.load_slice(src, c + t), ev)
+        }
+        for t in 0..16u64 {
+            od = ft_mul_add4(std.simd.f32x4.splat(LYP_K63_ODD[t]), std.simd.f32x4.load_slice(src, c - t) + std.simd.f32x4.load_slice(src, c + 1u64 + t), od)
+        }
+        let ea = std.simd.f32x4.to_array(ev); let oa = std.simd.f32x4.to_array(od); let o = c << 1u64
+        dst[o] = ea[0]; dst[o + 1u64] = oa[0]; dst[o + 2u64] = ea[1]; dst[o + 3u64] = oa[1]
+        dst[o + 4u64] = ea[2]; dst[o + 5u64] = oa[2]; dst[o + 6u64] = ea[3]; dst[o + 7u64] = oa[3]
+        c += 4u64
+    }
+    for i in (c << 1u64)..dn { dst[i] = wvf_k63_edge(src, sn_i, i) }
+}
