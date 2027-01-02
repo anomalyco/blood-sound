@@ -1,9 +1,9 @@
 # Procedural SFX & Foley Pack
 
-Twenty-five rate-aware, zero-allocation physical-modeling SFX and foley engines in
-`pkg/sounds/phys/foley/` (212 wired presets, 100% procedural, `caps: []`, no sampled audio), exposed
+Thirty-four rate-aware, zero-allocation physical-modeling SFX and foley engines in
+`pkg/sounds/phys/foley/` (264 wired presets, 100% procedural, `caps: []`, no sampled audio), exposed
 through `sfx_catalog()` and `./scripts/sounds sfx` alongside the 18 existing 48 kHz `tactile` and
-10 `whoosh` presets (240 total across 27 categories). All 212 rate-aware presets support `44100`,
+10 `whoosh` presets (292 total across 36 categories). All 264 rate-aware presets support `44100`,
 `48000`, and `96000` Hz.
 
 ## CLI (`lab sfx` / `./scripts/sounds sfx`)
@@ -27,7 +27,7 @@ liquids), `--hardness` (0..1, impacts), `--pan` (-1..1), `--bounces` (0..6, impa
 `--shoe sneaker|boot|heel|barefoot`, `--seed`, `--rate`, `--loop` (`ambience`, `fire`, and
 `weather`), `--raw`, `--json`. The `tactile` and `whoosh` presets are fixed at 48000 Hz. Without `--raw`, `--loop` applies uniform gain to reach `-18.0 LUFS` capped at `-2.0 dBTP`, so sparse high-crest crackle loops such as `fire_campfire` stay quieter (around `-28 LUFS`) to keep transients unclipped.
 
-## Rate-Aware Synths and Presets (212)
+## Rate-Aware Synths and Presets (264)
 
 | Synth | Category | Count | Presets |
 | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ liquids), `--hardness` (0..1, impacts), `--pan` (-1..1), `--bounces` (0..6, impa
 | `RainThunderFoley` | `weather` | 8 | `rain_roof`, `rain_foliage`, `rain_puddle`, `rain_window`, `thunder_close`, `thunder_mid`, `thunder_far`, `storm_mix` |
 | `CombatSynth` | `combat` | 6 | `sword_draw`, `sword_clash`, `arrow_impact`, `punch_heavy`, `punch_quick`, `armor_clank` |
 | `FaunaSynth` | `fauna` | 7 | `songbird_chirp`, `dawn_chorus`, `owl_hoot`, `crow_caw`, `frog_chorus`, `cicadas`, `bee_buzz` |
-| `VehicleSynth` | `vehicle` | 6 | `engine_rev`, `car_pass_by`, `helicopter_rotor`, `train_tracks`, `tire_screech`, `car_horn` |
+| `VehicleSynth` | `vehicle` | 7 | `engine_idle`, `engine_rev`, `car_pass_by`, `helicopter_rotor`, `train_tracks`, `tire_screech`, `car_horn` |
 | `PropFoley` | `prop` | 13 | `coin_drop`, `coin_clink`, `keys_jingle`, `cork_pop`, `lighter_flick`, `typewriter_key`, `typewriter_bell`, `glass_clink`, `desk_bell`, `scissors_snip`, `can_open`, `doorbell_chime`, `pencil_write` |
 | `SciFiFoley` | `scifi` | 8 | `pulse_blaster`, `plasma_cannon`, `energy_shield`, `warp_jump`, `teleporter`, `servo_mech`, `scanner_sweep`, `reactor_hum` |
 | `CinemaFoley` | `cinema` | 8 | `trailer_riser`, `abyss_drop`, `reverse_suck`, `metal_stinger`, `brass_horn_hit`, `tension_pulse`, `glitch_cut`, `tape_whoosh_hit` |
@@ -56,6 +56,15 @@ liquids), `--hardness` (0..1, impacts), `--pan` (-1..1), `--bounces` (0..6, impa
 | `CrowdFoley` | `crowd` | 5 | `applause`, `crowd_cheer`, `crowd_gasp`, `crowd_murmur`, `stadium_roar` |
 | `SportsFoley` | `sports` | 6 | `basketball_bounce`, `tennis_hit`, `golf_swing_hit`, `bowling_strike`, `referee_whistle`, `boxing_bell` |
 | `SuspenseFoley` | `suspense` | 5 | `submarine_sonar`, `geiger_counter`, `pendulum_chime`, `bowed_cymbal`, `distant_foghorn` |
+| `RetroTechFoley` | `retro_tech` | 7 | `phone_ring`, `cassette_clunk`, `vinyl_needle_drop`, `film_projector`, `cash_register`, `dialup_modem`, `radio_tune` |
+| `TransitFoley` | `transit` | 4 | `train_whistle`, `rail_crossing`, `bicycle_bell`, `siren_wail` |
+| `PyroFoley` | `pyro` | 6 | `firework_burst`, `firecracker_string`, `fuse_sizzle`, `balloon_pop`, `ricochet_ping`, `demolition_charge` |
+| `MedievalFoley` | `medieval` | 6 | `portcullis_drop`, `cauldron_boil`, `war_horn`, `catapult_launch`, `blacksmith_quench`, `torch_whoosh` |
+| `WinterIceFoley` | `winter_ice` | 7 | `lake_ice_crack`, `avalanche`, `glacier_groan`, `icicle_shatter`, `blizzard_howl`, `ice_cubes_clink`, `snow_crunch` |
+| `WildlifeFoley` | `wildlife` | 4 | `wolf_howl`, `seagull_cry`, `cat_meow`, `big_cat_roar` |
+| `KitchenFoley` | `kitchen` | 4 | `blender_whir`, `toaster_pop`, `coffee_grind`, `popcorn_pop` |
+| `OceanFoley` | `ocean` | 6 | `underwater_bed`, `bubble_stream`, `reef_wave_crash`, `pebble_undertow`, `foghorn_blast`, `depth_charge` |
+| `CreatureFoley` | `creature` | 7 | `dragon_roar`, `monster_growl`, `beast_snarl`, `insect_chitter`, `leviathan_call`, `wyvern_screech`, `giant_footstep` |
 
 Note: `FartPreset.Underwater` is listed as `fart_underwater` in `sfx_catalog()` so `underwater`
 remains `ExplosionPreset.Underwater`.
