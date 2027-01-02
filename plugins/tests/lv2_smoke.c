@@ -101,7 +101,9 @@ int main(int argc, char **argv) {
             ev->body.type = 1u;
             uint8_t *msg = (uint8_t *)(ev + 1);
             msg[0] = 0x90u;
-            msg[1] = (strstr(slug + 1, "drums") != NULL || strcmp(slug + 1, "sfx") == 0) ? 36u : 60u;
+            msg[1] = (strstr(slug + 1, "drums") != NULL || strcmp(slug + 1, "sfx") == 0 ||
+                      strcmp(slug + 1, "blackwater") == 0 || strcmp(slug + 1, "fault") == 0 ||
+                      strcmp(slug + 1, "shear") == 0) ? 36u : 60u;
             msg[2] = 110u;
             midi_buf.seq.atom.size = (uint32_t)(sizeof(LV2_Atom_Sequence_Body) + sizeof(LV2_Atom_Event) + 8u);
             d->connect_port(h, 0, &midi_buf.seq);
