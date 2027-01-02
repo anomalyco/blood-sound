@@ -4,6 +4,14 @@ All notable changes to `blood-sound` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **String section tremolo:** `Speed` above 0.6 turns a held note of `chamber_strings` into bow tremolo
+  (full at 1), so a `Piece` can move from one into the other. Every player has a speed of their own, and
+  every stroke starts the string anew. While it lasts, back desks join in: eleven violins, seven violas, and
+  six cellos in all. In a MIDI file, CC92 (Tremolo Depth) and GM program 44 (0-based, Tremolo Strings)
+  play it. Notes without tremolo sound as before.
+
 ### Fixed
 
 - **Timpani, tidied up after their review (#240):** after `reset()` a `timpani` plays the same bytes again, also

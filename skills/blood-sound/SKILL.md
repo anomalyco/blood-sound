@@ -74,6 +74,7 @@ Four lanes shape a note after it starts. Values run from 0 to 1.
 | --- | --- | --- | --- |
 | Horns and saxes | Loudness | Growl above 0.5 | Vibrato depth |
 | Bowed cello and bass, rubbed and brushed bodies | Loudness | Hand or bow speed (`bowed_bass`: tremolo above 0.7) | Vibrato depth |
+| `chamber_strings` | Loudness | Bow speed, and above 0.6 tremolo (full at 1) | Vibrato depth |
 | Plucked strings and basses (except `pedal_steel`, `dan_tranh`) | Palm mute | Varies | Varies |
 | `dan_tranh` | Hand damping | Speed of the left-hand shake | Depth of the shake, up to 3 semitones above the string |
 | `pedal_steel` | Optional volume-pedal swell (audible when omitted) | Varies | Varies |
