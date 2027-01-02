@@ -3,8 +3,8 @@
 ## Foley
 
 The three 48 kHz keyboard, tactile and whoosh `FoleyModel` engines below render an `SfxTimeline`,
-alongside 34 rate-aware procedural SFX and foley engines (264 wired presets, plus 18 tactile and
-10 whoosh). See [sfx-pack.md](sfx-pack.md) for the 292-preset `sfx_catalog` across 36 categories and
+alongside 42 rate-aware procedural SFX and foley engines (309 wired presets, plus 18 tactile and
+10 whoosh). See [sfx-pack.md](sfx-pack.md) for the 337-preset `sfx_catalog` across 44 categories and
 `./scripts/sounds sfx`.
 
 | Engine | Makes | How to schedule it |
@@ -114,6 +114,9 @@ or `squeaks.wav`.
 | `field_rescue` | Outdoor and lavalier rescue with wind, rustle, buzz, whine, noise and gentle reverb cleanup |
 | `archival_tape` | Old tape and transfer cleanup with azimuth, de-wow, de-crackle and gentle noise control |
 | `live_stage_mic` | Noisy live stage vocal cleanup with de-bleed, rumble trim, de-ess and level control |
+| `crisp_narration` | Clear spoken narration with opt-in natural de-ess and wet-mouth de-click |
+| `dry_room_dialogue` | Reverberant indoor dialogue cleanup with offline two-stage dialogue dereverb and adaptive de-hum |
+| `field_dialogue` | Location dialogue cleanup combining adaptive de-hum, dialogue dereverb and room-tone fill |
 | `deep_natural` | Heavy mouth-click and trailing-sibilance repair (`VoiceRepairPreset.DeepNatural`; `--removed` writes `clicks.wav`, `ess.wav` and a silent `breaths.wav`) |
 
 Input must be between 0.25 and 900 seconds, at 16 to 192 kHz, and louder than about -60 LUFS. Shorter,
@@ -128,15 +131,21 @@ Mono loudness is measured as two equal channels, which reads 3.01 LU higher than
 ./scripts/sounds voice-mod in.wav target/tuned.wav --preset tune_natural --key 2 --scale minor
 ```
 
-The 16 `ModPreset`s (list them with `voice-mod --list [--json]`) are `tune_natural`, `tune_firm`,
+The 20 `ModPreset`s (list them with `voice-mod --list [--json]`) are `tune_natural`, `tune_firm`,
 `deeper`, `brighter`, `octave_down`, `harmony_third`, `double`, `vocoder`, `whisper`, `phone`,
-`choir_stack`, `formant_dark`, `formant_bright`, `cassette_demo`, `octave_shimmer` and
-`intimate_air`, plus the studio vocal FX presets `megaphone`,
+`choir_stack`, `formant_dark`, `formant_bright`, `cassette_demo`, `octave_shimmer`,
+`intimate_air`, `velvet_double`, `cathedral_vox`, `tape_crooner` and `ghost_harmony`, plus the
+studio vocal FX presets `megaphone`,
 `walkie_talkie`, `am_radio`, `intercom`, `air_exciter`, `talkbox`, `vocoder32`, `doubler`,
 `harmony_dark_trio`, `harmony_octave`, `harmony_gospel`, `harmony_fifth` and `pitch_correct`. For
 `deeper`, `brighter` and `octave_down`, `--strength` scales both pitch and formant shifts (`0`
 bypasses, `0.5` halves, `1` applies the full shift). For the other presets, `--strength` (`0..1`)
 sets wet mix, double level or pitch-correction amount. `--key` is a pitch class, where C is 0.
+
+For offline speech synthesis, run `./scripts/sounds speak "<text>" target/out.wav` (16 built-in
+personas via `--persona`), or pass `--pack <file.bsvp>` with a user-converted `BSVP` v1 pack (no
+weights are bundled; see
+[docs/voice-packs.md](https://github.com/anomalyco/blood-sound/blob/main/docs/voice-packs.md)).
 
 ## Melody, beats and prosody
 
