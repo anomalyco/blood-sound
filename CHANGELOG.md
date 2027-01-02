@@ -29,6 +29,20 @@ All notable changes to `blood-sound` are documented in this file.
   the pitch wheel in a MIDI file) the built-in player stops making up. More breath is brighter at once, 1 dB
   above 1.7 kHz for every dB of loudness, `Bright` moves those highs by 9 dB either way and leaves the
   partials under 700 Hz alone, and a note speaks within 20 ms when it is asked to.
+- **`french_horn` is blown by somebody, too:** it turns on `HornConfig.player` and gets a player of its
+  own, `engine_hornist.blood`, because a horn is carried by its breath where a trumpet holds its
+  loudness still. The pressure itself moves, and the fitted tables take color and air along with it: a
+  held note opens dark over a quarter to half a second, goes its own way, and closes when the breath
+  stops. Every note rings in, its pitch swinging by up to half a semitone for a tenth of a second, no
+  two alike. In a quick note the tone is there first and its edge 45 to 145 ms later, a swell gets
+  brassy faster than it gets loud, and lip and valve take their time over a slur. Four channels are four
+  people. `Bright` now takes the upper partials up and down by 12 dB and more, and whoever draws it as a
+  curve plays the breath instead of the hornist, on a tone with less second partial from E4 up, less
+  above 3 kHz, and less air, as on recorded horns. A swell on `Pressure` alone is still the score, and
+  at `Pressure` 0 the horn is silent. At forte the breath stands almost still, and D4 no longer sags
+  after its start. The catalog `french_horn` also gets a broad bell EQ at 900 Hz and less of the
+  built-in swell and room. The shapes were set against URMP, TinySOL, University of Iowa MIS, and VSCO 2
+  CE horns, and the fitted tables are untouched. All other instruments render as before.
 
 ### Fixed
 
