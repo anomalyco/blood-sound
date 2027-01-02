@@ -1,0 +1,608 @@
+/// Two real-time, zero-allocation stereo repair processors: [[RtDeRing]]
+/// (zero-latency adaptive post-transient narrow-resonance tail suppressor that
+/// spares the initial attack) and [[RtDePop]] (constant 2 ms rate-scaled PDC
+/// lookahead repair for edit-seam DC steps, mute/switch pops, and asymmetric
+/// splice discontinuities with delay-aligned dry path).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// RtDeRing: adaptive post-transient narrow-resonance tail suppressor (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const RDG_IN_CLAMP: f32 = 32.0
+priv const RDG_SEARCH_Q: f32 = 0.85
+priv const RDG_SEARCH_INV_Q: f32 = 1.1764706
+priv const RDG_EPS: f32 = 1.0e-18
+priv const RDG_EPS64: f64 = 1.0e-24
+
+/// Configuration for [[RtDeRing]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtDeRingSpec {
+    /// Center (or manual) ring frequency in Hz (`120..=4000`).
+    pub freq_hz: f32 = 520.0
+    /// Suppressor notch narrowness Q (`3.0..=20.0`).
+    pub q: f32 = 9.0
+    /// Maximum narrow-resonance tail attenuation in dB (`0..=24.0`).
+    pub depth_db: f32 = 14.0
+    /// Tonality/ring detection sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.65
+    /// Post-onset window in ms that leaves the initial attack untouched (`2..=80`).
+    pub attack_hold_ms: f32 = 18.0
+    /// Suppression release time in ms (`15..=400`).
+    pub release_ms: f32 = 90.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// When true, tracks the dominant ring within +/-1 octave of `freq_hz`.
+    pub auto_track: bool = true
+    /// When true, outputs only the removed resonant ring (delta audition).
+    pub delta: bool = false
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Tames lingering snare-shell overtone ping while preserving full stick crack.
+pub fn RtDeRingSpec.snare_ping_tamer() -> RtDeRingSpec {
+    RtDeRingSpec {
+        freq_hz: 620.0, q: 10.0, depth_db: 16.0, sensitivity: 0.70,
+        attack_hold_ms: 16.0, release_ms: 85.0, output_db: 0.0, mix: 1.0,
+        auto_track: true, delta: false,
+    }
+}
+
+/// Tightens humming low-mid tom overtones after the initial head impact.
+pub fn RtDeRingSpec.tom_overtone_tight() -> RtDeRingSpec {
+    RtDeRingSpec {
+        freq_hz: 260.0, q: 8.0, depth_db: 14.0, sensitivity: 0.68,
+        attack_hold_ms: 24.0, release_ms: 120.0, output_db: 0.0, mix: 1.0,
+        auto_track: true, delta: false,
+    }
+}
+
+/// Gently trims small-room metallic tail ring behind dialogue or percussion.
+pub fn RtDeRingSpec.room_mode_tail_cut() -> RtDeRingSpec {
+    RtDeRingSpec {
+        freq_hz: 1150.0, q: 11.0, depth_db: 11.0, sensitivity: 0.60,
+        attack_hold_ms: 20.0, release_ms: 150.0, output_db: 0.0, mix: 0.85,
+        auto_track: true, delta: false,
+    }
+}
+
+/// Fixed-frequency narrow dynamic notch locked strictly to `freq_hz`.
+pub fn RtDeRingSpec.surgical_manual_notch() -> RtDeRingSpec {
+    RtDeRingSpec {
+        freq_hz: 880.0, q: 15.0, depth_db: 18.0, sensitivity: 0.75,
+        attack_hold_ms: 12.0, release_ms: 70.0, output_db: 0.0, mix: 1.0,
+        auto_track: false, delta: false,
+    }
+}
+
+/// Zero-latency adaptive post-transient narrow-resonance suppressor (`Module` + `Effect`).
+pub struct RtDeRing {
+    priv spec: RtDeRingSpec
+    priv rate: SampleRate
+    priv search: RateSvf
+    priv bp_l: RateSvf, priv bp_r: RateSvf
+    priv r0: f64, priv rd: f64, priv prev_y: f64, priv ra: f64
+    priv f_base: f32, priv f_cur: f32, priv f_lo: f32, priv f_hi: f32, priv f_slew: f32
+    priv q: f32, priv inv_q: f32, priv max_cut: f32, priv thr: f32
+    priv fast_env: f32, priv slow_env: f32, priv nar_env: f32, priv brd_env: f32
+    priv tail_w: f32, priv g_cur: f32
+    priv hold_n: u64, priv hold_rem: u64
+    priv fa: f32, priv fr: f32, priv sa: f32, priv sr_c: f32
+    priv na: f32, priv nr: f32, priv tw_a: f32, priv tw_r: f32
+    priv ga: f32, priv gr: f32, priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdg_recalc(mut e: RtDeRing) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.44, 2000.0)
+    let f0 = std.f32.min(peq_san_f32(s.freq_hz, 520.0, 120.0, 4000.0), max_f)
+    e.f_base = f0
+    e.f_lo = std.f32.max(f0 * 0.5, 80.0)
+    e.f_hi = std.f32.min(f0 * 2.0, max_f)
+    if !s.auto_track {
+        e.f_cur = f0
+    } else {
+        e.f_cur = clamp_f32(e.f_cur, e.f_lo, e.f_hi)
+    }
+    e.q = peq_san_f32(s.q, 9.0, 3.0, 20.0)
+    e.inv_q = 1.0 / e.q
+    e.search.set(e.rate, f0, RDG_SEARCH_Q)
+    e.bp_l.set(e.rate, e.f_cur, e.q)
+    cl_svf_copy_coeffs(mut e.bp_r, e.bp_l)
+
+    let depth = peq_san_f32(s.depth_db, 14.0, 0.0, 24.0)
+    e.max_cut = clamp_f32(1.0 - db_to_lin(-depth), 0.0, 0.96)
+    let sens = peq_san_f32(s.sensitivity, 0.65, 0.0, 1.0)
+    e.thr = 0.78 - 0.52 * sens
+
+    let hold_ms = peq_san_f32(s.attack_hold_ms, 18.0, 2.0, 80.0)
+    e.hold_n = std.num.max(e.rate.frames_ms(hold_ms), 1u64)
+    let rel_ms = peq_san_f32(s.release_ms, 90.0, 15.0, 400.0)
+
+    e.ra = e.rate.smooth_alpha(12.0, 1).to_f64()
+    e.f_slew = e.rate.smooth_alpha(8.0, QUANTUM)
+    e.fa = e.rate.smooth_alpha(0.3, 1)
+    e.fr = e.rate.smooth_alpha(12.0, 1)
+    e.sa = e.rate.smooth_alpha(28.0, 1)
+    e.sr_c = e.rate.smooth_alpha(140.0, 1)
+    e.na = e.rate.smooth_alpha(3.5, 1)
+    e.nr = e.rate.smooth_alpha(22.0, 1)
+    e.tw_a = e.rate.smooth_alpha(0.35, 1)
+    e.tw_r = e.rate.smooth_alpha(4.5, 1)
+    e.ga = e.rate.smooth_alpha(3.0, 1)
+    e.gr = e.rate.smooth_alpha(rel_ms, 1)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rdg_update_freq(mut e: RtDeRing) {
+    if !e.spec.auto_track || e.r0 <= 1.0e-10 { return }
+    // E[(y[n]-y[n-1])^2] / E[y[n]^2] = 4 sin^2(w/2): exact in f64 even at low Hz / 96 kHz.
+    let s_half = 0.5 * std.f64.sqrt(e.rd / (e.r0 + RDG_EPS64))
+    let sc = if s_half < 0.0 { 0.0 } else if s_half > 0.98 { 0.98 } else { s_half }
+    let w = 2.0 * std.f64.asin(sc)
+    let f_est = clamp_f32((w * e.rate.hz() / std.f64.TAU).to_f32(), e.f_lo, e.f_hi)
+    e.f_cur = e.f_cur + e.f_slew * (f_est - e.f_cur)
+    e.bp_l.set(e.rate, e.f_cur, e.q)
+    cl_svf_copy_coeffs(mut e.bp_r, e.bp_l)
+}
+
+/// Creates a new [[RtDeRing]]; call `prepare` before `process`.
+pub fn RtDeRing.new(spec: RtDeRingSpec) -> RtDeRing {
+    let f0 = peq_san_f32(spec.freq_hz, 520.0, 120.0, 4000.0)
+    let e = RtDeRing {
+        spec, rate: SampleRate.studio(),
+        search: RateSvf.new(), bp_l: RateSvf.new(), bp_r: RateSvf.new(),
+        r0: 0.0, rd: 0.0, prev_y: 0.0, ra: 0.001,
+        f_base: f0, f_cur: f0, f_lo: f0 * 0.5, f_hi: f0 * 2.0, f_slew: 0.15,
+        q: 9.0, inv_q: 0.1111, max_cut: 0.8, thr: 0.44,
+        fast_env: 0.0, slow_env: 0.0, nar_env: 0.0, brd_env: 0.0,
+        tail_w: 1.0, g_cur: 0.0, hold_n: 800, hold_rem: 0,
+        fa: 0.05, fr: 0.001, sa: 0.0007, sr_c: 0.0001,
+        na: 0.005, nr: 0.001, tw_a: 0.05, tw_r: 0.004,
+        ga: 0.006, gr: 0.0002, out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    rdg_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[RtDeRing]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn RtDeRing.set_spec(mut e: RtDeRing, spec: RtDeRingSpec) {
+    e.spec = spec; rdg_recalc(mut e)
+}
+
+/// Returns the current [[RtDeRingSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtDeRing.spec(e: RtDeRing) -> RtDeRingSpec { e.spec }
+
+impl Module for RtDeRing {
+    fn prepare(mut e: RtDeRing, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true; rdg_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: RtDeRing, _seed: u64) {
+        e.search.reset(); e.bp_l.reset(); e.bp_r.reset()
+        e.r0 = 0.0; e.rd = 0.0; e.prev_y = 0.0
+        e.f_cur = e.f_base
+        e.bp_l.set(e.rate, e.f_cur, e.q)
+        cl_svf_copy_coeffs(mut e.bp_r, e.bp_l)
+        e.fast_env = 0.0; e.slow_env = 0.0; e.nar_env = 0.0; e.brd_env = 0.0
+        e.tail_w = 1.0; e.g_cur = 0.0; e.hold_rem = 0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: RtDeRing, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "freq_hz", label: "Frequency", lo: 120.0, hi: 4000.0, nominal: s.freq_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "q", label: "Q", lo: 3.0, hi: 20.0, nominal: s.q, role: .Mix })
+        rows.push(ParamDesc { key: "depth_db", label: "Depth", lo: 0.0, hi: 24.0, nominal: s.depth_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "attack_hold_ms", label: "Attack Hold", lo: 2.0, hi: 80.0, nominal: s.attack_hold_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "release_ms", label: "Release", lo: 15.0, hi: 400.0, nominal: s.release_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "auto_track", label: "Auto Track", lo: 0.0, hi: 1.0, nominal: if s.auto_track { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: RtDeRing, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.freq_hz = v[0]; s.q = v[1]; s.depth_db = v[2]; s.sensitivity = v[3]
+        s.attack_hold_ms = v[4]; s.release_ms = v[5]; s.output_db = v[6]; s.mix = v[7]
+        s.auto_track = v[8] >= 0.5; s.delta = v[9] >= 0.5; s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtDeRing {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtDeRing, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.search.flush(); e.bp_l.flush(); e.bp_r.flush()
+            if e.r0 < RDG_EPS64 { e.r0 = 0.0 }
+            if e.rd < RDG_EPS64 { e.rd = 0.0 }
+            if e.prev_y.abs() < 1.0e-18 { e.prev_y = 0.0 }
+            if e.fast_env < RDG_EPS { e.fast_env = 0.0 }
+            if e.slow_env < RDG_EPS { e.slow_env = 0.0 }
+            if e.nar_env < RDG_EPS { e.nar_env = 0.0 }
+            if e.brd_env < RDG_EPS { e.brd_env = 0.0 }
+            if e.g_cur < RDG_EPS { e.g_cur = 0.0 }
+            rdg_update_freq(mut e)
+        }
+        let bypass = e.spec.bypass; let delta = e.spec.delta
+        let ra = e.ra; let inv_q = e.inv_q; let mcut = e.max_cut; let thr = e.thr
+        let hold_n = e.hold_n
+        let fa = e.fa; let fr = e.fr; let sa = e.sa; let src = e.sr_c
+        let na = e.na; let nr = e.nr; let twa = e.tw_a; let twr = e.tw_r
+        let ga = e.ga; let gr = e.gr; let out_g = e.out_lin
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -RDG_IN_CLAMP, RDG_IN_CLAMP)
+            let ir = clamp_f32(xr, -RDG_IN_CLAMP, RDG_IN_CLAMP)
+
+            let det = std.f32.max(il.abs(), ir.abs())
+            e.fast_env = e.fast_env + (if det > e.fast_env { fa } else { fr }) * (det - e.fast_env)
+            e.slow_env = e.slow_env + (if det > e.slow_env { sa } else { src }) * (det - e.slow_env)
+            if e.fast_env > e.slow_env * 1.45 && e.fast_env > 2.0e-4 {
+                e.hold_rem = hold_n
+            } else if e.hold_rem > 0 {
+                e.hold_rem = e.hold_rem - 1
+            }
+            let tw_t = if e.hold_rem > 0 { 0.0 } else { 1.0 }
+            e.tail_w = e.tail_w + (if tw_t < e.tail_w { twa } else { twr }) * (tw_t - e.tail_w)
+
+            let mono = 0.5 * (il + ir)
+            let sy = e.search.step_bp(mono) * RDG_SEARCH_INV_Q
+            let sy6 = sy.to_f64(); let dy6 = sy6 - e.prev_y; e.prev_y = sy6
+            e.r0 = e.r0 + ra * (sy6 * sy6 - e.r0)
+            e.rd = e.rd + ra * (dy6 * dy6 - e.rd)
+
+            let bl = e.bp_l.step_bp(il) * inv_q
+            let br = e.bp_r.step_bp(ir) * inv_q
+            let bm = 0.5 * (bl.abs() + br.abs())
+            let sa_m = sy.abs()
+            e.nar_env = e.nar_env + (if bm > e.nar_env { na } else { nr }) * (bm - e.nar_env)
+            e.brd_env = e.brd_env + (if sa_m > e.brd_env { na } else { nr }) * (sa_m - e.brd_env)
+
+            let ring_amt = if e.brd_env < 1.0e-5 {
+                0.0
+            } else {
+                clamp_f32((e.nar_env / (e.brd_env + 1.0e-6) - thr) * 3.5, 0.0, 1.0)
+            }
+            let gt = ring_amt * mcut
+            e.g_cur = e.g_cur + (if gt > e.g_cur { ga } else { gr }) * (gt - e.g_cur)
+            let cut = e.g_cur * e.tail_w
+            let rem_l = cut * bl; let rem_r = cut * br
+            let yl = if delta { rem_l } else { il - rem_l }
+            let yr = if delta { rem_r } else { ir - rem_r }
+            let wl = clamp_f32(yl * out_g, -32.0, 32.0)
+            let wr = clamp_f32(yr * out_g, -32.0, 32.0)
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: RtDeRing) -> u32 { 0u32 }
+    fn tail_s(_e: RtDeRing) -> f32 { 0.08 }
+}
+
+// ---------------------------------------------------------------------------
+// RtDePop: edit-seam DC-step & splice-pop repair (constant 2 ms PDC)
+// ---------------------------------------------------------------------------
+
+priv const RPO_IN_CLAMP: f32 = 32.0
+priv const RPO_LAT_MS: f32 = 2.0
+priv const RPO_EPS: f32 = 1.0e-18
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rpo_step_ch(
+    mut in_b: Vec<f32>, mut cr_b: Vec<f32>,
+    geom: [u64; 4], cfg: [f32; 6],
+    x: f32, mut d_env: f32, mut cool: u64,
+) -> f32 {
+    let head = geom[0]; let mask = geom[1]; let lat = geom[2]; let hw = geom[3]
+    let min_step = cfg[0]; let mult = cfg[1]; let strength = cfg[2]
+    let max_step = cfg[3]; let da = cfg[4]; let dr = cfg[5]
+    in_b[head] = x
+    let m = (head - 4) & mask
+    let xm4 = in_b[(m - 4) & mask]
+    let xm3 = in_b[(m - 3) & mask]
+    let xm2 = in_b[(m - 2) & mask]
+    let xm1 = in_b[(m - 1) & mask]
+    let x0 = in_b[m]
+    let xp1 = in_b[(m + 1) & mask]
+    let xp2 = in_b[(m + 2) & mask]
+    let xp3 = in_b[(m + 3) & mask]
+
+    let jump = x0 - xm1
+    let pre_avg = 0.25 * (xm4 + xm3 + xm2 + xm1)
+    let post_avg = 0.25 * (x0 + xp1 + xp2 + xp3)
+    let step = post_avg - pre_avg
+    let s_pre = 0.5 * ((xm1 - xm2).abs() + (xm2 - xm3).abs())
+    let s_post = 0.5 * ((xp1 - x0).abs() + (xp2 - xp1).abs())
+    let loc = std.f32.max(d_env, std.f32.max(s_pre, s_post))
+    let thr = std.f32.max(min_step, mult * loc)
+    let same_sign = (jump > 0.0 && step > 0.0) || (jump < 0.0 && step < 0.0)
+
+    if cool == 0 && jump.abs() > thr && same_sign && step.abs() >= 0.42 * jump.abs() {
+        let slope_est = 0.5 * ((xm1 - xm2) + (xp1 - x0))
+        let disc = clamp_f32(jump - slope_est, -max_step, max_step)
+        let amp = disc * strength
+        let inv_w = 1.0 / (2 * hw).to_f32()
+        for k in 0..hw {
+            let tp = (k.to_f32() + 0.5) * inv_w
+            let sp = tp * tp * (3.0 - 2.0 * tp)
+            let ip = (m - hw + k) & mask
+            cr_b[ip] = cr_b[ip] + amp * sp
+            let tq = ((hw + k).to_f32() + 0.5) * inv_w
+            let sq = tq * tq * (3.0 - 2.0 * tq)
+            let iq = (m + k) & mask
+            cr_b[iq] = cr_b[iq] + amp * (sq - 1.0)
+        }
+        cool = std.num.max(hw >> 1, 4u64)
+    } else {
+        if cool > 0 { cool = cool - 1 }
+        let aj = jump.abs()
+        d_env = d_env + (if aj > d_env { da } else { dr }) * (aj - d_env)
+    }
+
+    let oi = (head - lat) & mask
+    let c = cr_b[oi]
+    cr_b[oi] = 0.0
+    in_b[oi] + c
+}
+
+/// Configuration for [[RtDePop]] (36 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtDePopSpec {
+    /// Step-discontinuity detector sensitivity in `0..=1`.
+    pub sensitivity: f32 = 0.60
+    /// Discontinuity cancellation amount in `0..=1`.
+    pub strength: f32 = 1.0
+    /// Total symmetric C1 S-curve bridge width in ms (`0.2..=3.4`).
+    pub smooth_ms: f32 = 1.8
+    /// Minimum jump amplitude floor in dBFS (`-48..=-6`).
+    pub min_step_db: f32 = -28.0
+    /// Post-repair DC-step highpass cutoff in Hz (`0..=80`; `< 1` = off).
+    pub dc_hz: f32 = 12.0
+    /// Maximum single-event step correction amplitude (`0.1..=4.0`).
+    pub max_step: f32 = 1.5
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1` (dry path is delay-aligned to `latency()`).
+    pub mix: f32 = 1.0
+    /// When true, outputs only the removed pop/step (`dry_aligned - repaired`).
+    pub delta: bool = false
+    /// When true, outputs the delay-aligned sanitized dry signal unchanged.
+    pub bypass: bool = false
+}
+
+/// Balanced repair for abrupt dialogue and music edit-seam splices.
+pub fn RtDePopSpec.edit_seam_clean() -> RtDePopSpec {
+    RtDePopSpec {
+        sensitivity: 0.65, strength: 1.0, smooth_ms: 1.8, min_step_db: -30.0,
+        dc_hz: 14.0, max_step: 1.5, output_db: 0.0, mix: 1.0, delta: false,
+    }
+}
+
+/// Aggressive guard for loud mute-switch pops and hardware relay steps.
+pub fn RtDePopSpec.switch_pop_guard() -> RtDePopSpec {
+    RtDePopSpec {
+        sensitivity: 0.78, strength: 1.0, smooth_ms: 2.8, min_step_db: -34.0,
+        dc_hz: 24.0, max_step: 2.5, output_db: 0.0, mix: 1.0, delta: false,
+    }
+}
+
+/// Conservative, transparent smoothing that leaves crisp transients untouched.
+pub fn RtDePopSpec.gentle_splice_heal() -> RtDePopSpec {
+    RtDePopSpec {
+        sensitivity: 0.38, strength: 0.85, smooth_ms: 1.0, min_step_db: -22.0,
+        dc_hz: 0.0, max_step: 1.0, output_db: 0.0, mix: 1.0, delta: false,
+    }
+}
+
+/// Wide bridge plus firm DC-offset removal for stubborn step jumps.
+pub fn RtDePopSpec.surgical_dc_step() -> RtDePopSpec {
+    RtDePopSpec {
+        sensitivity: 0.72, strength: 1.0, smooth_ms: 3.2, min_step_db: -36.0,
+        dc_hz: 32.0, max_step: 2.0, output_db: 0.0, mix: 1.0, delta: false,
+    }
+}
+
+/// Constant 2 ms lookahead DC-step and splice-pop repair (`Module` + `Effect`).
+/// Reports exact rate-scaled `latency()` (`88 / 96 / 192` frames at `44.1 / 48 / 96 kHz`).
+pub struct RtDePop {
+    priv spec: RtDePopSpec
+    priv rate: SampleRate
+    priv dry_l: RateDelay, priv dry_r: RateDelay
+    priv in_l: Vec<f32>, priv in_r: Vec<f32>
+    priv cr_l: Vec<f32>, priv cr_r: Vec<f32>
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv mask: u64, priv head: u64, priv lat: u64, priv hw: u64
+    priv cool_l: u64, priv cool_r: u64
+    priv d_env_l: f32, priv d_env_r: f32
+    priv da: f32, priv dr: f32
+    priv min_step: f32, priv mult: f32, priv strength: f32, priv max_step: f32
+    priv dc_on: bool, priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rpo_recalc(mut e: RtDePop) {
+    let s = e.spec
+    let sens = peq_san_f32(s.sensitivity, 0.60, 0.0, 1.0)
+    e.mult = 9.0 - 5.6 * sens
+    e.strength = peq_san_f32(s.strength, 1.0, 0.0, 1.0)
+    let sm_ms = peq_san_f32(s.smooth_ms, 1.8, 0.2, 3.4)
+    let max_hw = if e.lat > 10 { e.lat - 6 } else { 4u64 }
+    let want_hw = std.num.max(e.rate.frames_ms(sm_ms * 0.5), 4u64)
+    e.hw = std.num.min(want_hw, max_hw)
+    e.min_step = db_to_lin(peq_san_f32(s.min_step_db, -28.0, -48.0, -6.0))
+    let dchz = peq_san_f32(s.dc_hz, 12.0, 0.0, 80.0)
+    e.dc_on = dchz >= 1.0
+    if e.dc_on {
+        e.dc_l.prepare(e.rate, dchz); e.dc_r.prepare(e.rate, dchz)
+    }
+    e.max_step = peq_san_f32(s.max_step, 1.5, 0.1, 4.0)
+    e.da = e.rate.smooth_alpha(8.0, 1)
+    e.dr = e.rate.smooth_alpha(28.0, 1)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[RtDePop]]; call `prepare` before `process`.
+pub fn RtDePop.new(spec: RtDePopSpec) -> RtDePop {
+    let r = SampleRate.studio()
+    let lat = std.num.max(r.frames_ms(RPO_LAT_MS), 16u64)
+    let e = RtDePop {
+        spec, rate: r,
+        dry_l: RateDelay.new(), dry_r: RateDelay.new(),
+        in_l: [], in_r: [], cr_l: [], cr_r: [],
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        mask: 0, head: 0, lat, hw: 40,
+        cool_l: 0, cool_r: 0, d_env_l: 0.0, d_env_r: 0.0,
+        da: 0.002, dr: 0.0007,
+        min_step: 0.04, mult: 5.6, strength: 1.0, max_step: 1.5,
+        dc_on: true, out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    rpo_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[RtDePop]] parameters live without allocating or changing `latency()`.
+@budget(max_heap_allocs: 0)
+pub fn RtDePop.set_spec(mut e: RtDePop, spec: RtDePopSpec) {
+    e.spec = spec; rpo_recalc(mut e)
+}
+
+/// Returns the current [[RtDePopSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn RtDePop.spec(e: RtDePop) -> RtDePopSpec { e.spec }
+
+impl Module for RtDePop {
+    fn prepare(mut e: RtDePop, spec: StreamSpec) {
+        e.rate = spec.rate; e.ready = true
+        e.lat = std.num.max(e.rate.frames_ms(RPO_LAT_MS), 16u64)
+        let need = e.lat * 4 + 16
+        let cap: u64 = 64
+        while cap < need { cap = cap << 1 }
+        e.in_l = Vec.filled(cap, 0.0); e.in_r = Vec.filled(cap, 0.0)
+        e.cr_l = Vec.filled(cap, 0.0); e.cr_r = Vec.filled(cap, 0.0)
+        e.mask = cap - 1
+        e.dry_l.prepare_samples(e.lat + 8); e.dry_r.prepare_samples(e.lat + 8)
+        rpo_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: RtDePop, _seed: u64) {
+        e.dry_l.reset(); e.dry_r.reset()
+        for v in mut e.in_l { v = 0.0 }
+        for v in mut e.in_r { v = 0.0 }
+        for v in mut e.cr_l { v = 0.0 }
+        for v in mut e.cr_r { v = 0.0 }
+        e.dc_l.reset(); e.dc_r.reset()
+        e.head = 0; e.cool_l = 0; e.cool_r = 0
+        e.d_env_l = 0.0; e.d_env_r = 0.0; e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: RtDePop, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "sensitivity", label: "Sensitivity", lo: 0.0, hi: 1.0, nominal: s.sensitivity, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "strength", label: "Strength", lo: 0.0, hi: 1.0, nominal: s.strength, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "smooth_ms", label: "Smooth", lo: 0.2, hi: 3.4, nominal: s.smooth_ms, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "min_step_db", label: "Min Step", lo: -48.0, hi: -6.0, nominal: s.min_step_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "dc_hz", label: "DC Cut", lo: 0.0, hi: 80.0, nominal: s.dc_hz, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "max_step", label: "Max Step", lo: 0.1, hi: 4.0, nominal: s.max_step, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "delta", label: "Delta", lo: 0.0, hi: 1.0, nominal: if s.delta { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: RtDePop, v: [f32]) {
+        if v.len() < 10 { return }
+        let s = e.spec
+        s.sensitivity = v[0]; s.strength = v[1]; s.smooth_ms = v[2]; s.min_step_db = v[3]
+        s.dc_hz = v[4]; s.max_step = v[5]; s.output_db = v[6]; s.mix = v[7]
+        s.delta = v[8] >= 0.5; s.bypass = v[9] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for RtDePop {
+    @overflow(wrap)
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: RtDePop, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.dc_l.flush(); e.dc_r.flush()
+            if e.d_env_l < RPO_EPS { e.d_env_l = 0.0 }
+            if e.d_env_r < RPO_EPS { e.d_env_r = 0.0 }
+        }
+        let bypass = e.spec.bypass; let delta = e.spec.delta; let dc_on = e.dc_on
+        let mask = e.mask; let lat = e.lat; let hw = e.hw
+        let ms = e.min_step; let mult = e.mult; let str_g = e.strength; let mxs = e.max_step
+        let da = e.da; let dr = e.dr; let out_g = e.out_lin
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -RPO_IN_CLAMP, RPO_IN_CLAMP)
+            let ir = clamp_f32(xr, -RPO_IN_CLAMP, RPO_IN_CLAMP)
+
+            e.dry_l.write(xl); e.dry_r.write(xr)
+            let dl = e.dry_l.read_int(lat)
+            let dr_s = e.dry_r.read_int(lat)
+
+            e.head = (e.head + 1) & mask
+            let geom: [u64; 4] = [e.head, mask, lat, hw]
+            let cfg: [f32; 6] = [ms, mult, str_g, mxs, da, dr]
+            let rl0 = rpo_step_ch(mut e.in_l, mut e.cr_l, geom, cfg, il, mut e.d_env_l, mut e.cool_l)
+            let rr0 = rpo_step_ch(mut e.in_r, mut e.cr_r, geom, cfg, ir, mut e.d_env_r, mut e.cool_r)
+            let rl = if dc_on { e.dc_l.step(rl0) } else { rl0 }
+            let rr = if dc_on { e.dc_r.step(rr0) } else { rr0 }
+            let dlc = clamp_f32(dl, -RPO_IN_CLAMP, RPO_IN_CLAMP)
+            let drc = clamp_f32(dr_s, -RPO_IN_CLAMP, RPO_IN_CLAMP)
+            let yl = if delta { dlc - rl } else { rl }
+            let yr = if delta { drc - rr } else { rr }
+            let wl = clamp_f32(yl * out_g, -32.0, 32.0)
+            let wr = clamp_f32(yr * out_g, -32.0, 32.0)
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = dl; io.r[i] = dr_s
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(dl * dg + wl * mx)
+                io.r[i] = arr_flush_out(dr_s * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(e: RtDePop) -> u32 { e.lat.to_u32() }
+    fn tail_s(_e: RtDePop) -> f32 { 0.05 }
+}
