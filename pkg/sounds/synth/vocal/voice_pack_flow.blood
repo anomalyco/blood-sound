@@ -97,6 +97,27 @@ priv struct VpkFlowState {
     empty: Vec<f32>
 }
 
+priv fn vpk_flow_load_voice_kv(
+    data: [u8], voice: VpkVoiceEntry, layers: u64, cap: u64, kv_dim: u64, mut kv: Vec<f32>,
+) {
+    let vlen = voice.seq_len.to_u64()
+    let voff = voice.offset.to_u64()
+    let v_rows = layers * 2 * vlen
+    let vt = VpkTensor {
+        dtype: voice.dtype, ndim: 2u8, d0: v_rows.to_u32(), d1: kv_dim.to_u32(),
+        d2: 1u32, d3: 1u32, rows: v_rows, cols: kv_dim, off: voice.data_off, len: voice.data_len,
+    }
+    for l in 0..layers {
+        for side in 0..2u64 {
+            let r_base = (l * 2 + side) * vlen
+            let dst_base = (l * 2 + side) * cap * kv_dim
+            for t in 0..voff {
+                vpk_dequant_row(data, vt, r_base + t, mut kv, dst_base + t * kv_dim)
+            }
+        }
+    }
+}
+
 priv fn vpk_flow_state_new(
     cfg: VpkConfig,
     data: [u8],
@@ -115,22 +136,10 @@ priv fn vpk_flow_state_new(
     let cond_dim = if cfg.lm_z_dim > 0u32 { cfg.lm_z_dim.to_u64() } else { d }
     let fd = cfg.flow_dim.to_u64()
     let lut_w = if cfg.lut_rank > 0u32 { cfg.lut_rank.to_u64() } else { d }
-    let vlen = voice.seq_len.to_u64()
     let voff = voice.offset.to_u64()
     let cap = voff + extra_steps + 1
     let kv: Vec<f32> = Vec.filled(layers * 2 * cap * kv_dim, 0.0)
-    // Copy precomputed voice KV cache [layer][2][vlen][kv_dim] -> [layer][2][cap][kv_dim].
-    let v_rows = layers * 2 * vlen
-    let vt = VpkTensor { dtype: voice.dtype, ndim: 2u8, d0: v_rows.to_u32(), d1: kv_dim.to_u32(), d2: 1u32, d3: 1u32, rows: v_rows, cols: kv_dim, off: voice.data_off, len: voice.data_len }
-    for l in 0..layers {
-        for side in 0..2u64 {
-            let r_base = (l * 2 + side) * vlen
-            let dst_base = (l * 2 + side) * cap * kv_dim
-            for t in 0..voff {
-                vpk_dequant_row(data, vt, r_base + t, mut kv, dst_base + t * kv_dim)
-            }
-        }
-    }
+    vpk_flow_load_voice_kv(data, voice, layers, cap, kv_dim, mut kv)
     VpkFlowState {
         kv,
         cap,
@@ -159,6 +168,24 @@ priv fn vpk_flow_state_new(
         fcur: Vec.filled(ldim, 0.0),
         empty: [],
     }
+}
+
+/// Resets `st` back to the precomputed voice prompt prefix for the same `voice`, growing the KV
+/// cache only when `extra_steps` exceeds the existing capacity (`[0..voff)` is never overwritten).
+priv fn vpk_flow_state_reset(
+    cfg: VpkConfig, data: [u8], voice: VpkVoiceEntry, extra_steps: u64, mut st: VpkFlowState,
+) {
+    let voff = voice.offset.to_u64()
+    let need = voff + extra_steps + 1
+    if need > st.cap {
+        let layers = cfg.lm_layers.to_u64()
+        st.kv = Vec.filled(layers * 2 * need * st.kv_dim, 0.0)
+        st.scores = Vec.filled(need, 0.0)
+        st.cap = need
+        vpk_flow_load_voice_kv(data, voice, layers, need, st.kv_dim, mut st.kv)
+    }
+    st.offset = voff
+    st.pad = voice.pad.to_u64()
 }
 
 /// Runs one token already placed in `st.x[0..d_model]` through all FlowLM transformer layers
@@ -374,27 +401,30 @@ priv struct VpkGenParams {
     lsd_steps: u32 = 1u32
 }
 
-/// Generates denormalized latent frames `[T_lat * ldim]` for one tokenized text chunk.
-priv fn vpk_flow_generate(
+/// Appends denormalized latent frames `[T_lat * ldim]` for one tokenized text chunk into `out`,
+/// reusing `st` across chunks. Returns the number of generated latent frames `T_lat`.
+priv fn vpk_flow_generate_into(
     cfg: VpkConfig,
     data: [u8],
     fw: VpkFlowWeights,
     voice: VpkVoiceEntry,
     tokens: [u32],
     gp: VpkGenParams,
+    mut st: VpkFlowState,
     mut rng: VpkRng,
-) -> Vec<f32> {
+    mut out: Vec<f32>,
+) -> u64 {
     let ldim = cfg.latent_dim.to_u64()
-    let st = vpk_flow_state_new(cfg, data, voice, tokens.len() + gp.max_gen_len)
+    vpk_flow_state_reset(cfg, data, voice, tokens.len() + gp.max_gen_len, mut st)
     vpk_flow_prefill_text(cfg, data, fw, tokens, mut st)
     let cur_in: Vec<f32> = Vec.filled(ldim, 0.0)
     for i in 0..ldim { cur_in[i] = fw.bos_emb[i] }
     let noise: Vec<f32> = Vec.filled(ldim, 0.0)
     let nxt: Vec<f32> = Vec.filled(ldim, 0.0)
-    let out: Vec<f32> = Vec.with_capacity(gp.max_gen_len * ldim)
     let std_dev = if gp.temp > 0.0 { std.f32.sqrt(gp.temp) } else { 0.0 }
     let have_eos = false
     let eos_step: u64 = 0
+    let n_gen: u64 = 0
     for step in 0..gp.max_gen_len {
         vpk_rng_fill_normal(mut rng, mut noise, ldim, std_dev, gp.noise_clamp)
         let logit = vpk_flow_step(cfg, data, fw, cur_in.view_of(), noise.view_of(), gp.lsd_steps, mut st, mut nxt)
@@ -408,6 +438,7 @@ priv fn vpk_flow_generate(
             cur_in[i] = v
             out.push(v * fw.emb_std[i] + fw.emb_mean[i])
         }
+        n_gen += 1
     }
-    out
+    n_gen
 }
