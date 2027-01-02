@@ -16,8 +16,9 @@ heard it.
 
 Run commands from the repository root.
 
-1. **Find what exists.** `./scripts/sounds instruments --json` lists the 211 instruments (and 16 drum kits), and
-   `./scripts/sounds sfx --list --json` lists the 240 procedural SFX presets.
+1. **Find what exists.** `./scripts/sounds instruments --json` lists the 238 instruments (and 22 drum kits),
+   `./scripts/sounds sfx --list --json` lists the 292 procedural SFX presets, and
+   `./scripts/sounds fx --list` lists the 24 FX racks (add `--effects` for all 170 `Chain` FX).
    `./scripts/sounds list` lists the runnable examples. Look up an API with
    `blood show sounds.Piece --docs` or `blood map 'sounds.Piece.*' --docs`.
 2. **Copy the nearest example** into `examples/scores/`. The runner finds any file there with a
@@ -51,18 +52,18 @@ milliseconds. On `Timeline`, onset times (`at_s`) are always seconds, and `touch
 `recall` durations are **milliseconds** (`over_ms`). `Score` bars and beats start at 1. `Piece` bars
 and beats start at 0.
 
-`Piece` accepts 201 of the 211 catalog IDs, including all 49 playable `Synths` entries (poly, modern,
+`Piece` accepts 228 of the 238 catalog IDs, including all 49 playable `Synths` entries (poly, modern,
 experimental and `theremin`, such as `warm_poly_pad`, `fm_tine_keys`, `tape_strings`, `gran_cloud_pad` and `analog_drum_kit`). The other 10
 `Synths` entries (`analog_sub`, `reese`, `fm_pluck`, `glass`, `cinema_boom`, `braam`, `modal_wood`,
 `modal_metal`, `modal_glass` and `swell`) are `Score` synths; `catalog_render` rejects them with an
 error pointing to `render_instrument_notes`. `catalog_render` and `lab compose` default to
 `EngineGen.Studio`; pass `--classic` (or `engine: .Classic`) for `0.1.0` A/B comparison. `Chain`
-provides 130 rate-aware effects, and `plugins/` builds 130 DAW plugins (31 instruments, 99 effects;
+provides 170 rate-aware effects (plus 24 curated `FxRackPreset`s via `./scripts/sounds fx`), and `plugins/` builds 185 DAW plugins (36 instruments, 149 effects;
 `./scripts/sounds plugins-build`).
 
 Read [first-piece.md](references/first-piece.md) to write a `Piece` or `Score`,
 [foley-and-voice.md](references/foley-and-voice.md) for foley and speech,
-[sfx-pack.md](references/sfx-pack.md) for the 240-preset SFX catalog, and
+[sfx-pack.md](references/sfx-pack.md) for the 292-preset SFX catalog, and
 [catalog.md](references/catalog.md) for every instrument, kit and preset ID.
 
 ## Touch lanes
