@@ -23,19 +23,19 @@ One concept gets one word. If a name needs a note saying what it is not, change 
 
 | Term | Meaning |
 | --- | --- |
-| Catalog | The 211 named instruments. 201 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
+| Catalog | The 238 named instruments. 228 are playable through `Piece` and `catalog_render`. The other 10 are `Score` synths. |
 | Instrument ID | The stable name of a catalog entry, such as `jazz_grand`. Saved projects depend on it. |
 | Family | One of the 11 catalog groups, such as Strings, Mallets or Voices. |
 | `Patch` | A recipe for a composed instrument: exciter, resonator, body and effects. It is data, not a running instrument. |
 | `Engine` | The running instrument built from a `Patch`. |
 | `EngineGen` | Synthesis generation in `CatalogRenderSpec`: `.Studio` (default, promoted engines) or `.Classic` (`0.1.0` engines, `--classic` in `lab compose`). |
-| `Chain` | Typed-pool stereo effect rack holding 130 rate-aware processors (119 compact 64-byte `Fx` variants plus 11 `FxExt`-only variants) with per-stage mix, bypass and taps. |
+| `Chain` | Typed-pool stereo effect rack holding 170 rate-aware processors (159 compact 64-byte `Fx` variants plus 11 `FxExt`-only variants) with per-stage mix, bypass and taps. |
 | `Playable` | The trait for anything that turns gestures into audio. `Engine`, the pianos, the organs and other dedicated instruments implement it. |
 | `Stream` | A `Playable` with a sample rate, a seed and optional taps, ready to render or run live. |
 | Exciter, resonator, body | What starts the vibration, what vibrates, and what radiates it. |
 | `KeyedInstrument` | The interface shared by the seven pianos. |
 | `PhysKnobs` | The 16 physical controls of a piano, including felt, lid and hammer hardness. |
-| `DrumKit` | A kit with one of 16 `DrumKitStyle` voicings and 41 `DrumPiece` sounds. |
+| `DrumKit` | A kit with one of 22 `DrumKitStyle` voicings and 41 `DrumPiece` sounds. |
 
 ## Playing
 
@@ -61,7 +61,7 @@ One concept gets one word. If a name needs a note saying what it is not, change 
 | `Rack` | A `Score` sound with six macros: tight, warm, grit, room, punch and bright. |
 | `KitBank` | The 13 foley clips a `Score` can trigger. `KitBank.procedural()` synthesizes them. |
 | `CueSheet` | A JSON-serializable timeline of instrument notes, drums and SFX cues rendered offline to WAV, stems and a `SyncReport` via `render_cue_sheet` or `render-cues`. |
-| `Chart` | A finished arrangement for the `band` command. There are 34, with stable IDs. |
+| `Chart` | A finished arrangement for the `band` command. There are 45, with stable IDs. |
 | Sketch | An accompaniment generated from a voice recording by `sketch_song`. |
 
 Use `Piece` for music with parts and `Score` for sound tied to picture or a step grid. "Song" and
@@ -72,7 +72,7 @@ Use `Piece` for music with parts and `Score` for sound tied to picture or a step
 | Term | Meaning |
 | --- | --- |
 | `FoleyModel` | The trait shared by the cue-triggered procedural foley engines. |
-| `sfx_catalog` | The 240 named procedural SFX presets across 27 categories, rendered by ID via `render_sfx_by_id` or `lab sfx`. |
+| `sfx_catalog` | The 292 named procedural SFX presets across 36 categories, rendered by ID via `render_sfx_by_id` or `lab sfx`. |
 | `MechKeyboard` | Key presses and releases, with 10 `SwitchPreset` values. |
 | `TactileSynth` | Small interface sounds, with 18 `TactilePreset` values. |
 | `WhooshSynth` | Air movement, with 10 `WhooshPreset` values. |
@@ -96,8 +96,8 @@ Use `Piece` for music with parts and `Score` for sound tied to picture or a step
 | Term | Meaning |
 | --- | --- |
 | Take | One recording. In code, `Take` is a rendered result with its measurements, so call a recording a voice take in docs. |
-| `CleanPreset` | One of 11 repair chains for a voice, such as `Narrator`, `CloseMicDry`, `PodcastBroadcast` or `FieldRescue`. |
-| `ModPreset` | A voice effect, such as `HarmonyThird`. |
+| `CleanPreset` | One of 13 repair chains for a voice, such as `Narrator`, `CloseMicDry`, `PodcastBroadcast`, `FieldRescue`, `ArchivalTape` or `LiveStageMic`. |
+| `ModPreset` | One of 16 voice effects, such as `HarmonyThird` or `ChoirStack`. |
 | `PitchTrack` | Pitch and confidence over time. |
 | `ProsodyMap` | The phrases, syllables, stress, pauses, key and tempo found in speech. |
 | P-center | The moment a syllable is heard to land. It is often later than its first sound. |

@@ -19,14 +19,14 @@ may wire a live host `provide`) from seven strict leaf members that own binary o
 | `pkg/sounds` | `sounds` | `[]` | none | Runtime DSP, instruments, foley, voice suite, score DSL, pure WAV codecs |
 | `pkg/sounds/io` | `sounds.io` | `[.Fs]` | `sounds` | Filesystem WAV read/write, score bounce-to-WAV, kit-directory loader |
 | `pkg/sounds/verify` | `sounds.verify` | `[]` | `sounds` | QA, perceptual scoring, offline fitters, Pareto ratchet, PNG sheets |
-| `pkg/sounds/stage` | `sounds.stage` | `[.Fs, .Stdio, .Env, .Scheduler]` | `sounds`, `io`, `verify` | Shared offline I/O, mastering, band stage, 34 charts, phrases, patches, harnesses |
+| `pkg/sounds/stage` | `sounds.stage` | `[.Fs, .Stdio, .Env, .Scheduler]` | `sounds`, `io`, `verify` | Shared offline I/O, mastering, band stage, 45 charts, phrases, patches, harnesses |
 | `cli` | `sounds_cli` | host (no net) | `sounds`, `io`, `verify`, `stage` | User-facing CLIs: `lab`, `band`, `ab_pack` |
 | `examples` | `sounds_examples` | host (no net) | `sounds`, `io`, `verify`, `stage` | Runnable offline showcases (`scores/`, `pianos/`, `sfx/`) |
 | `labs` | `sounds_labs` | host (no net) | `sounds`, `io`, `verify`, `stage` | Offline fitting, calibration, and scoring CLIs |
 | `live` | `sounds.live` | `[]` (`ffi:` exports) | `sounds` | Zero-alloc, zero-`unsafe` C ABI live piano engine (7 pianos), `live/macos/` (`blood-piano` and `Blood Piano.app`), and `live/web/` |
-| `plugins` | `sounds.plugins` | `[]` (`ffi:` exports) | `sounds` | Zero-alloc, zero-`unsafe` C ABI DAW plugin suite (130 plugins: CLAP, VST3, AUv2, LV2) |
+| `plugins` | `sounds.plugins` | `[]` (`ffi:` exports) | `sounds` | Zero-alloc, zero-`unsafe` C ABI DAW plugin suite (185 plugins: CLAP, VST3, AUv2, LV2) |
 | `studio` | `sounds_studio` | host + net + proc | `sounds`, `io`, `verify` | Local HTTP/1.1 server, job queue, CLI, and `studio/web/` |
-| `tools/sounds_ctl` | `sounds_ctl` | fs/stdio/clock/env/proc | none | Workspace gate (`guards`, `guards_code`, `lex`), DAG checker, `pkg-smoke`, and runner behind `scripts/sounds` |
+| `tools/sounds_ctl` | `sounds_ctl` | fs/stdio/clock/env/proc | none | Workspace gate (`guards`, `guards_code`, `lex`, `help`), DAG checker, `pkg-smoke`, and runner behind `scripts/sounds` |
 
 ## Strict Prefix-Compile DAG (`pkg/sounds`)
 
@@ -47,7 +47,7 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
   automation curves, `ParamTable` and `Preset` morphing, `fast_math` (including exact per-sample
   `fast_exp`), FFT, `BeatGrid`, and harmony primitives.
 - **`dsp/`**: rate-aware filter/delay/K-weight cells (`cells.blood`), `Slot<F>` and typed-pool
-  `Chain` (130 wired effect processors: 119 compact 64-byte `Fx` variants plus 11 `FxExt`-only variants across `chain.blood`, `chain_core.blood`, `chain_ext.blood`, `chain_ext_b.blood`, and `chain_wave3.blood`..`chain_wave10.blood`),
+  `Chain` (170 wired effect processors: 159 compact 64-byte `Fx` variants plus 11 `FxExt`-only variants across `chain.blood`, `chain_core.blood`, `chain_ext.blood`, `chain_ext_b.blood`, and `chain_wave3.blood`..`chain_wave14.blood`, plus `fx_registry.blood` and 24 curated `FxRackPreset`s),
   `ModMatrix`, `MixerGraph` (with PDC), `fx/` (EQ, dynamic/linear-phase EQ, dynamics, multiband,
   saturation, modulation, delays, reverbs, IR reverb, pitch/formant/subharmonic, pedalboard, `Amp`,
   studio bus FX, plate/chamber and spring reverbs, analog tape, streaming vocal/audio-repair, spectral, spatial, and mastering FX), oscillators, filters, saturation,
@@ -57,33 +57,39 @@ backward edges (mapping subfolders to their owning batch and ignoring nested pac
 - **`phys/`**: 48 kHz physical-modeling primitives, `Soundboard2D`, `SympatheticBank`,
   `KeyedInstrument`, `piano/` (`WaveguideGrand`, `ModalGrand`, `CloseGrand`, `FeltUpright`,
   64-voice `JazzGrand`), `electric/` (`RhodesMk1`, `Wurlitzer200`), `foley/` (`MechKeyboard`, `WhooshSynth`,
-  `TactileSynth`, 25 rate-aware procedural SFX engines covering explosions, impacts, shatter, liquids,
+  `TactileSynth`, 34 rate-aware procedural SFX engines covering explosions, impacts, shatter, liquids,
   footsteps, cloth, mechanical, ambience, body, fire, weather, combat, fauna, vehicles, props, sci-fi,
-  cinema, arcane, workshop, household, earth elements, crowd, sports, and suspense, close-mic foley
-  engines, and the 240-preset `sfx_catalog` / `sfx_catalog_ext.blood`), and `data/` (generated parametric tables).
-- **`synth/`**: sample-rate-aware composable synthesis (211 catalog instruments across 11 families,
+  cinema, arcane, workshop, household, earth elements, crowd, sports, suspense, retro tech, transit,
+  pyro, medieval, winter and ice, wildlife, kitchen, ocean, and creature, close-mic foley
+  engines, and the 292-preset `sfx_catalog` / `sfx_catalog_ext.blood`), and `data/` (generated parametric tables).
+- **`synth/`**: sample-rate-aware composable synthesis (238 catalog instruments across 11 families,
   defaulting to `EngineGen.Studio` with `EngineGen.Classic` for `0.1.0` A/B), `exciter/`,
   `horn/` (H+N+T v4 engine with bandwidth-enhanced partials, OU liveness, `HornFir`, dedicated
   Harmon table support, and `HarmonCavity`), `low_brass.blood`, `woodwinds.blood`, `bowed.blood`,
   and shared `wind_polish.blood`, `reeds/` (64-harmonic `Accordion`, `BarrelOrgan`, `PipeOrgan`,
-  the `Bagpipe` with its chanter and drones on one bag, and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 16 styles,
+  the `Bagpipe` with its chanter and drones on one bag, and shared frame-counted `RdRamp`), `drum/` (24-voice `DrumKit`, 41 `DrumPiece`s, 22 styles,
   shared nonlinear cymbal plates, 2-hand 2D wire-brush snare), `bass/` (4-string 192-partial
   `UprightBass`, `DoubleBass`, `ElectricBass`), `keys/` (concert keys, organs, and rotary cabinet),
   `bowed/`, `mallet/`, `pluck/`, `wind/` (promoted studio acoustic engines), `guitar/` (17
-  electric, specialty acoustic, and world plucked-string engines; 16 wired, `banjo` standalone),
+  electric, specialty acoustic, and world plucked-string engines, all wired),
   `luthier/` (8 acoustic and electric luthier guitars), `studio_keys/` (8 studio basses and specialty
   keyboards), `world/` (8 engines; 6 wired, `tabla` and `steelpan` standalone), `orch/` (8 wired),
   `folk/` (8 wired), `heritage/` (8 engines; 7 wired, `glass_armonica` standalone), `atlas/` (8 engines;
-  7 wired, `gamelan` standalone), `poly/` (16 curated `AnalogPoly`, `FmSynth`, `WavetableSynth`,
+  7 wired, `gamelan` standalone), `horizon/` (8 engines; 7 wired, `musical_saw` standalone),
+  `solstice/` (8 engines; 6 wired, `jaw_harp` and `berimbau` standalone), `meridian/` (8 engines;
+  6 wired, `angklung` and `cuica` standalone), `equinox/` (8 engines; 7 wired, `ney` standalone),
+  `nocturne/` (8 standalone acoustic and world engines), `percussion/` (standalone `Blackwater`,
+  `Fault`, and `Shear` engines plus `Chassis` resonator), `poly/` (16 curated `AnalogPoly`, `FmSynth`, `WavetableSynth`,
   `WestCoastSynth`, and `AnalogDrumSynth` entries plus `Arpeggiator`), `modern/` (16 vintage and
   modern polyphonic synth entries across 5 engines), `experimental/` (16 granular, chiptune, modal,
   and extended Karplus-Strong entries across 4 engines), `texture/` (18 cinema, modal, and friction
-  texture synths), `vocal/` (glottis, vocal tract, phoneme/talker speech, and choirs), `data/`
-  (generated parametric tables and Harmon mute FIR), standalone `Tanpura`, `Mandolin`, `Harpsichord`,
+  texture synths), `vocal/` (glottis, vocal tract, 36,000-word CMUdict G2P and talker speech,
+  parametric `voc_table.blood` codec, and choirs), `data/` (generated parametric tables, 7 fitted
+  vocal banks, packed G2P lexicon, and Harmon mute FIR), `Tanpura`, `Mandolin`, `Harpsichord`,
   `ChamberStrings`, `MusicBox`, `bells.blood`, `plucked.blood`, `TonewheelOrgan`, `BrassSection`,
   `Resampled<P>`, `catalog.blood`, and `catalog_ext.blood`.
 - **`voice/`**: COLA STFT/ISTFT, zero-phase `f64` filtering, LPC/LSAR gap interpolation, voice
-  repair (`clean_voice`, 11 `CleanPreset`s, `voice_diagnose`, and offline latency-compensated `repair_suite.blood`), pitch tracking and voice mods (`mod_voice`, 10
+  repair (`clean_voice`, 13 `CleanPreset`s, `voice_diagnose`, and offline latency-compensated `repair_suite.blood`), pitch tracking and voice mods (`mod_voice`, 16
   `ModPreset`s, 24-band ERB vocoder), melody/key/beat transcription, and speech prosody extraction
   with monotonic-DP word alignment.
 - **`score/`**: typed cue specs (`BoomSpec`, `BraamSpec`, `ReeseSpec`, `GlassSpec`, `SwellCue`,
@@ -150,7 +156,7 @@ giving `cli`, `examples`, `labs`, and `studio` shared measurement code:
 - `ear/`: 17-axis calibrated Real-Ears perceptual scoring, 5-band HNR, onset/texture/psychoacoustic
   axes, ISO-style IR metrics, and group-stratified CV probes.
 - `fit/`: offline table fitters for horns (LS SMS + IR deconvolution + mute), upright bass, drums,
-  struck strings, and hits, plus `optimizer.blood` (`SepCmaEs` and masked DE).
+  struck strings, singing voices, and hits, plus `optimizer.blood` (`SepCmaEs` and masked DE).
 - `pareto.blood`, `axes.blood`, `ledger.blood`: 16-axis Pareto ratchet (exit codes `0..4`) that
   never auto-keeps `.Holdout` or `.Spent` splits.
 - `sheet/`: pure-Blood 24-bit RGB LZ77 PNG encoder (`canvas.blood`) producing `1440x900` inspect,
@@ -180,7 +186,7 @@ lazily and honors `BLOOD_SOUND_SILENT=1`) and as a freestanding
 ## DAW Plugins (`plugins/`)
 
 `sounds.plugins` (`caps: []`, zero `unsafe`/`std.Unsafe`, `ffi:` export list in
-`plugins/package.blood` only) exposes 130 plugins (31 instruments and 99 stereo audio effects) from
+`plugins/package.blood` only) exposes 185 plugins (36 instruments and 149 stereo audio effects) from
 one shared `staticlib` compiled with `--rt-prefix bs_plug_rt` (`./scripts/sounds plugins-build`).
 Thin C11/C++17 wrappers and CMake `FetchContent` (pinned commit SHAs, zero vendored SDKs) produce
 CLAP, VST3, AUv2 (macOS arm64), and LV2 (Linux, optional macOS) bundles with host-drawn generic UIs,
