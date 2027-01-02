@@ -1,0 +1,592 @@
+/// Offline multi-take vocal timing alignment: Sakoe-Chiba (1978) banded DTW
+/// over CMVN MFCCs, normalized log-energy, and spectral-flux onset envelopes,
+/// with Verhelst & Roelands (1993) WSOLA time-warping (`VocalAlignSpec`,
+/// `VocalAlignReport`, `vocal_align`, `vocal_align_report`).
+/// (`namespace sounds`, `caps: []`, `priv` prefix `valn_` / `VALN_`).
+namespace sounds
+
+priv const VALN_MEL_BANDS: u64 = 24
+priv const VALN_MFCC_DIM: u64 = 12
+priv const VALN_HOP_S: f64 = 0.005
+priv const VALN_WIN_S: f64 = 0.025
+priv const VALN_MEL_LO_HZ: f64 = 80.0
+priv const VALN_MEL_HI_HZ: f64 = 7600.0
+priv const VALN_DENORM: f64 = 1.0e-18
+priv const VALN_DENORM_F32: f32 = 1.0e-18
+priv const VALN_SIL_PEAK: f32 = 1.0e-5
+priv const VALN_MAX_DP_CELLS: u64 = 12_000_000
+priv const VALN_INF: f32 = 1.0e30
+
+/// Settings for offline multi-take vocal timing alignment (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct VocalAlignSpec {
+    /// Alignment strength in `0.0..=1.0`. At `<= 0.0`, returns a clean no-op copy
+    /// of `dub` (bit-identical when finite; non-finite samples become `0.0`).
+    pub tightness: f32 = 0.85
+    /// Maximum timing shift allowed in either direction in ms (`1.0..=2000.0`).
+    pub max_shift_ms: f32 = 250.0
+    /// Maximum local time-stretch/compression ratio (`1.0..=3.0`; `1.0` = rigid shift).
+    pub max_stretch: f32 = 1.75
+    /// Activity threshold in dB below each take's peak frame RMS (`-60.0..=-15.0`).
+    pub active_floor_db: f32 = -42.0
+    /// WSOLA Hann synthesis window length in ms (`16.0..=60.0`).
+    pub window_ms: f32 = 30.0
+    /// WSOLA waveform-similarity search tolerance in ms (`2.0..=20.0`).
+    pub search_ms: f32 = 8.0
+}
+
+
+/// Summary diagnostics returned by `vocal_align_report` (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct VocalAlignReport {
+    /// Mean absolute timing shift across active guide frames (ms).
+    pub mean_abs_shift_ms: f32 = 0.0
+    /// Maximum absolute timing shift across active guide frames (ms).
+    pub max_abs_shift_ms: f32 = 0.0
+    /// Mean signed timing shift across active guide frames (ms; positive = `dub` late).
+    pub mean_shift_ms: f32 = 0.0
+    /// Pearson correlation of guide and dub RMS envelopes before alignment.
+    pub corr_before: f32 = 0.0
+    /// Pearson correlation of guide and aligned-dub RMS envelopes after alignment.
+    pub corr_after: f32 = 0.0
+    /// Number of active (voiced or unvoiced) guide frames above `active_floor_db`.
+    pub voiced_frames: u32 = 0u32
+    /// Number of active guide frames shifted by at least `0.5 ms`.
+    pub aligned_frames: u32 = 0u32
+    /// Total number of guide analysis frames.
+    pub total_frames: u32 = 0u32
+}
+
+priv struct ValnFeatures {
+    frames: u64, active_count: u64, env: Vec<f32>, ons: Vec<f32>, mfcc: Vec<f32>,
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn valn_fin(v: f32, fb: f32) -> f32 { if std.f32.is_finite(v) { v } else { fb } }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn valn_hz_to_mel(hz: f64) -> f64 { 2595.0 * std.f64.log10(1.0 + hz / 700.0) }
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn valn_mel_to_hz(m: f64) -> f64 { 700.0 * (std.f64.pow(10.0, m / 2595.0) - 1.0) }
+
+priv fn valn_sanitize_buf(buf: AudioBuffer) -> AudioBuffer {
+    let sr = if buf.sample_rate == 0u32 { SampleRate.studio().hz_u32() } else { buf.sample_rate }
+    let n = buf.frames() * 2
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { let v = buf.samples[i]; out[i] = if std.f32.is_finite(v) { v } else { 0.0 } }
+    AudioBuffer { sample_rate: sr, samples: out }
+}
+
+priv fn valn_fit_length(l: [f32], r: [f32], sr: u32, target: u64) -> AudioBuffer {
+    let out = AudioBuffer.silent(sr, target)
+    let cn = std.num.min(l.len(), target)
+    for i in 0..cn { out.samples[i * 2] = l[i]; out.samples[i * 2 + 1] = r[i] }
+    if l.len() > target && target > 0 {
+        let fade = std.num.min(target, std.num.max(1u64, (sr.to_f64() * 0.002).to_u64()))
+        let start = target - fade; let inv = 1.0 / fade.to_f32()
+        for i in 0..fade {
+            let g = (fade - 1 - i).to_f32() * inv; let idx = (start + i) * 2
+            out.samples[idx] *= g; out.samples[idx + 1] *= g
+        }
+    }
+    out
+}
+
+priv fn valn_linked_mono(l: [f32], r: [f32]) -> (Vec<f32>, f32) {
+    let n = std.num.min(l.len(), r.len())
+    let m: Vec<f32> = Vec.filled(n, 0.0); let pk: f32 = 0.0
+    for i in 0..n {
+        let v = 0.5 * (l[i] + r[i]); m[i] = v
+        if v.abs() > pk { pk = v.abs() }
+    }
+    // Fall back to L when L and R are near-opposite polarity so features do not cancel.
+    if pk < VALN_SIL_PEAK && n > 0 {
+        let pk_l: f32 = 0.0
+        for i in 0..n { if l[i].abs() > pk_l { pk_l = l[i].abs() } }
+        if pk_l >= VALN_SIL_PEAK {
+            for i in 0..n { m[i] = l[i] }
+            return (m, pk_l)
+        }
+    }
+    (m, pk)
+}
+
+priv fn valn_rms_env(x: [f32], hop: u64, win: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames, 0.0)
+    let n = x.len(); let half = win / 2; let inv_w = 1.0 / win.to_f64()
+    for f in 0..frames {
+        let c = f * hop
+        let lo = if c > half { c - half } else { 0u64 }
+        let hi = std.num.min(n, c + half)
+        let sq: f64 = 0.0
+        for i in lo..hi { let v = x[i].to_f64(); sq += v * v }
+        out[f] = std.f64.sqrt(sq * inv_w + VALN_DENORM).to_f32()
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valn_pearson(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    if n < 2 { return 0.0 }
+    let sa: f64 = 0.0; let sb: f64 = 0.0
+    for i in 0..n { sa += a[i].to_f64(); sb += b[i].to_f64() }
+    let inv = 1.0 / n.to_f64(); let ma = sa * inv; let mb = sb * inv
+    let num: f64 = 0.0; let da2: f64 = 0.0; let db2: f64 = 0.0
+    for i in 0..n {
+        let da = a[i].to_f64() - ma; let db = b[i].to_f64() - mb
+        num += da * db; da2 += da * da; db2 += db * db
+    }
+    let den = std.f64.sqrt(da2 * db2)
+    if den <= 1.0e-15 { 0.0 } else { clamp_f32((num / den).to_f32(), -1.0, 1.0) }
+}
+
+priv fn valn_build_mel_edges(sr_hz: f64, n_fft: u64) -> Vec<f64> {
+    let hi_hz = std.f64.min(VALN_MEL_HI_HZ, sr_hz * 0.46)
+    let lo_hz = std.f64.min(VALN_MEL_LO_HZ, hi_hz * 0.25)
+    let m_lo = valn_hz_to_mel(lo_hz); let m_hi = valn_hz_to_mel(hi_hz)
+    let edges: Vec<f64> = Vec.filled(VALN_MEL_BANDS + 2, 0.0)
+    let scale = n_fft.to_f64() / sr_hz; let max_bin = (n_fft / 2).to_f64()
+    for b in 0..(VALN_MEL_BANDS + 2) {
+        let m = m_lo + (m_hi - m_lo) * b.to_f64() / (VALN_MEL_BANDS + 1).to_f64()
+        edges[b] = clamp_f64(valn_mel_to_hz(m) * scale, 1.0, max_bin)
+    }
+    edges
+}
+
+priv fn valn_build_dct() -> Vec<f32> {
+    let tab: Vec<f32> = Vec.filled(VALN_MFCC_DIM * VALN_MEL_BANDS, 0.0)
+    let norm = std.f64.sqrt(2.0 / VALN_MEL_BANDS.to_f64())
+    for c in 0..VALN_MFCC_DIM {
+        let k = (c + 1).to_f64()
+        for b in 0..VALN_MEL_BANDS {
+            tab[c * VALN_MEL_BANDS + b] = (norm * std.f64.cos(std.f64.PI * k * (b.to_f64() + 0.5) / VALN_MEL_BANDS.to_f64())).to_f32()
+        }
+    }
+    tab
+}
+
+priv fn valn_extract_features(
+    x: [f32], hop: u64, win: u64, n_fft: u64,
+    plan: FftPlan, hann: [f32], edges: [f64], dct: [f32], floor_db: f32,
+) -> ValnFeatures {
+    let n = x.len(); let frames = if n == 0 { 0u64 } else { (n + hop - 1) / hop }
+    let bins = n_fft / 2 + 1; let half = win / 2; let inv_win = 1.0 / win.to_f64()
+    let re: Vec<f32> = Vec.filled(n_fft, 0.0); let im: Vec<f32> = Vec.filled(n_fft, 0.0)
+    let pspec: Vec<f64> = Vec.filled(bins, 0.0)
+    let mel: Vec<f32> = Vec.filled(VALN_MEL_BANDS, 0.0)
+    let prev_mel: Vec<f32> = Vec.filled(VALN_MEL_BANDS, 0.0)
+    let rms_db: Vec<f32> = Vec.filled(frames, -120.0)
+    let ons: Vec<f32> = Vec.filled(frames, 0.0)
+    let mfcc: Vec<f32> = Vec.filled(frames * VALN_MFCC_DIM, 0.0)
+    let pk_db: f32 = -120.0
+
+    for f in 0..frames {
+        let start = (f * hop).to_i64() - half.to_i64()
+        let sq: f64 = 0.0
+        let prev_s: f32 = if start > 0i64 && (start - 1i64).to_u64() < n { x[(start - 1i64).to_u64()] } else { 0.0 }
+        for i in 0..win {
+            let idx = start + i.to_i64()
+            let s = if idx >= 0i64 && idx.to_u64() < n { x[idx.to_u64()] } else { 0.0 }
+            let sd = s.to_f64(); sq += sd * sd
+            re[i] = (s - 0.95 * prev_s) * hann[i]; im[i] = 0.0; prev_s = s
+        }
+        for i in win..n_fft { re[i] = 0.0; im[i] = 0.0 }
+        let db = (10.0 * std.f64.log10(sq * inv_win + VALN_DENORM)).to_f32()
+        rms_db[f] = db; if db > pk_db { pk_db = db }
+        plan.exec(mut re, mut im)
+        for k in 0..bins {
+            let rr = re[k].to_f64(); let ii = im[k].to_f64()
+            pspec[k] = rr * rr + ii * ii + VALN_DENORM
+        }
+        let flux: f32 = 0.0
+        for b in 0..VALN_MEL_BANDS {
+            let e0 = edges[b]; let e1 = edges[b + 1]; let e2 = edges[b + 2]
+            let k_lo = std.num.max(1u64, std.f64.floor(e0).to_u64())
+            let k_hi = std.num.min(bins - 1, std.f64.ceil(e2).to_u64())
+            let up = std.f64.max(1.0e-6, e1 - e0); let dn = std.f64.max(1.0e-6, e2 - e1)
+            let acc: f64 = 0.0
+            for k in k_lo..=k_hi {
+                let kf = k.to_f64()
+                let w = if kf <= e1 { (kf - e0) / up } else { (e2 - kf) / dn }
+                if w > 0.0 { acc += w * pspec[k] }
+            }
+            let lm = std.f64.ln(acc + 1.0e-10).to_f32()
+            mel[b] = lm
+            if f > 0 && lm > prev_mel[b] { flux += lm - prev_mel[b] }
+            prev_mel[b] = lm
+        }
+        ons[f] = flux
+        let row = f * VALN_MFCC_DIM
+        for c in 0..VALN_MFCC_DIM {
+            let dr = c * VALN_MEL_BANDS; let acc: f32 = 0.0
+            for b in 0..VALN_MEL_BANDS { acc += dct[dr + b] * mel[b] }
+            mfcc[row + c] = acc
+        }
+    }
+
+    let span = std.f32.max(12.0, -floor_db); let lo_db = pk_db - span; let inv_span = 1.0 / span
+    let env: Vec<f32> = Vec.filled(frames, 0.0); let active_count: u64 = 0; let max_ons: f32 = 0.0
+    let mean: Vec<f64> = Vec.filled(VALN_MFCC_DIM, 0.0)
+    let var_acc: Vec<f64> = Vec.filled(VALN_MFCC_DIM, 0.0)
+    for f in 0..frames {
+        let e = clamp_f32((rms_db[f] - lo_db) * inv_span, 0.0, 1.0)
+        env[f] = e
+        if e > 0.08 {
+            active_count += 1
+            let row = f * VALN_MFCC_DIM
+            for c in 0..VALN_MFCC_DIM { mean[c] += mfcc[row + c].to_f64() }
+            if ons[f] > max_ons { max_ons = ons[f] }
+        } else { ons[f] = 0.0 }
+    }
+    if max_ons > 1.0e-6 {
+        let inv_o = 1.0 / max_ons
+        for f in 0..frames { ons[f] = clamp_f32(ons[f] * inv_o, 0.0, 1.0) }
+    }
+    // CMVN across active frames so timbre, level, and harmony pitch offsets align cleanly.
+    if active_count >= 2 {
+        let inv_a = 1.0 / active_count.to_f64()
+        for c in 0..VALN_MFCC_DIM { mean[c] *= inv_a }
+        for f in 0..frames {
+            if env[f] > 0.08 {
+                let row = f * VALN_MFCC_DIM
+                for c in 0..VALN_MFCC_DIM { let d = mfcc[row + c].to_f64() - mean[c]; var_acc[c] += d * d }
+            }
+        }
+        let inv_sd: Vec<f32> = Vec.filled(VALN_MFCC_DIM, 1.0)
+        for c in 0..VALN_MFCC_DIM { inv_sd[c] = (1.0 / std.f64.sqrt(var_acc[c] * inv_a + 0.04)).to_f32() }
+        for f in 0..frames {
+            let row = f * VALN_MFCC_DIM
+            if env[f] > 0.08 {
+                for c in 0..VALN_MFCC_DIM { mfcc[row + c] = (mfcc[row + c] - mean[c].to_f32()) * inv_sd[c] }
+            } else {
+                for c in 0..VALN_MFCC_DIM { mfcc[row + c] = 0.0 }
+            }
+        }
+    }
+    ValnFeatures { frames, active_count, env, ons, mfcc }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn valn_mfcc_rms_dist(gm: [f32], gr: u64, dm: [f32], dr: u64) -> f32 {
+    let d0 = std.simd.f32x4.load_slice(gm, gr) - std.simd.f32x4.load_slice(dm, dr)
+    let d1 = std.simd.f32x4.load_slice(gm, gr + 4) - std.simd.f32x4.load_slice(dm, dr + 4)
+    let d2 = std.simd.f32x4.load_slice(gm, gr + 8) - std.simd.f32x4.load_slice(dm, dr + 8)
+    let acc = ft_mul_add4(d2, d2, ft_mul_add4(d1, d1, ft_mul_add4(d0, d0, std.simd.f32x4.splat(0.0))))
+    let a = std.simd.f32x4.to_array(acc)
+    std.f32.sqrt((a[0] + a[1] + a[2] + a[3]) * (1.0 / 12.0) + VALN_DENORM_F32)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn valn_frame_cost(
+    ge: [f32], go: [f32], gm: [f32], de: [f32], do_: [f32], dm: [f32],
+    nd: u64, i: u64, js: i64,
+) -> f32 {
+    let eg = ge[i]; let og = go[i]
+    if js < 0i64 || js.to_u64() >= nd { return 0.65 * eg + 0.55 * og }
+    let j = js.to_u64(); let ed = de[j]; let od = do_[j]; let act = std.f32.min(eg, ed)
+    let md = if act > 0.08 {
+        std.f32.min(1.5, 0.35 * valn_mfcc_rms_dist(gm, i * VALN_MFCC_DIM, dm, j * VALN_MFCC_DIM))
+    } else { 0.0 }
+    0.65 * (eg - ed).abs() + 0.55 * (og - od).abs() + 0.40 * act * md
+}
+
+/// Sakoe-Chiba banded open-ended DTW returning `d[i] = j - i` in `[-radius, +radius]`.
+priv fn valn_dtw_offsets(g: ValnFeatures, d: ValnFeatures, radius: u64) -> Vec<f64> {
+    let ng = g.frames; let nd = d.frames
+    let out: Vec<f64> = Vec.filled(ng, 0.0)
+    if ng == 0 || nd == 0 || radius == 0 { return out }
+    let w = 2 * radius + 1; let ri = radius.to_i64(); let inv_r = 1.0 / radius.to_f32()
+    let prev: Vec<f32> = Vec.filled(w, VALN_INF); let cur: Vec<f32> = Vec.filled(w, VALN_INF)
+    let bt: Vec<u8> = Vec.filled(ng * w, 1u8)
+    let ge = g.env.view_of(); let go = g.ons.view_of(); let gm = g.mfcc.view_of()
+    let de = d.env.view_of(); let do_ = d.ons.view_of(); let dm = d.mfcc.view_of()
+    for k in 0..w {
+        let off = k.to_i64() - ri
+        prev[k] = valn_frame_cost(ge, go, gm, de, do_, dm, nd, 0, off) + 0.0002 * off.abs().to_f32() * inv_r
+    }
+    for i in 1..ng {
+        let row = i * w; let ii = i.to_i64()
+        let step_pen = 0.035 + 0.105 * ge[i]
+        for k in 0..w {
+            let off = k.to_i64() - ri
+            let c = valn_frame_cost(ge, go, gm, de, do_, dm, nd, i, ii + off)
+            let best = prev[k]; let dir: u8 = 1u8
+            if k > 0 && prev[k - 1] + step_pen < best { best = prev[k - 1] + step_pen; dir = 0u8 }
+            if k + 1 < w && prev[k + 1] + step_pen < best { best = prev[k + 1] + step_pen; dir = 2u8 }
+            cur[k] = best + c + 0.0002 * off.abs().to_f32() * inv_r
+            bt[row + k] = dir
+        }
+        for k in 0..w { prev[k] = cur[k] }
+    }
+    let best_k = radius; let best_v = prev[radius]
+    for k in 0..w { if prev[k] < best_v { best_v = prev[k]; best_k = k } }
+    let k = best_k; let idx = ng
+    while idx > 0 {
+        idx -= 1; out[idx] = (k.to_i64() - ri).to_f64()
+        if idx > 0 {
+            let dir = bt[idx * w + k]
+            if dir == 0u8 && k > 0 { k -= 1 } else if dir == 2u8 && k + 1 < w { k += 1 }
+        }
+    }
+    out
+}
+
+/// Smooths DTW offsets, projects slope symmetrically into `[1/max_stretch, max_stretch]`,
+/// and scales the resulting offset by `tightness`.
+priv fn valn_build_warp_map(
+    raw_off: [f64], g_env: [f32], radius: u64, tightness: f64, max_stretch: f64,
+) -> Vec<f64> {
+    let n = raw_off.len(); let map: Vec<f64> = Vec.filled(n, 0.0)
+    if n == 0 { return map }
+    let r_lim = radius.to_f64()
+    if max_stretch <= 1.0001 {
+        let ws: f64 = 0.0; let wv: f64 = 0.0
+        for i in 0..n {
+            if g_env[i] > 0.08 { let w = g_env[i].to_f64(); ws += w; wv += w * raw_off[i] }
+        }
+        let off = if ws > 1.0e-9 { clamp_f64(wv / ws, -r_lim, r_lim) * tightness } else { 0.0 }
+        for i in 0..n { map[i] = i.to_f64() + off }
+        return map
+    }
+    let a: Vec<f64> = Vec.filled(n, 0.0); let b: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n { a[i] = raw_off[i] }
+    for _pass in 0..2 {
+        for i in 0..n {
+            let lo = if i > 2 { i - 2 } else { 0u64 }; let hi = std.num.min(n - 1, i + 2)
+            let s: f64 = 0.0
+            for j in lo..=hi { s += a[j] }
+            b[i] = s / (hi - lo + 1).to_f64()
+        }
+        for i in 0..n { a[i] = b[i] }
+    }
+    let lo_s = 1.0 / max_stretch; let hi_s = max_stretch
+    let fwd: Vec<f64> = Vec.filled(n, 0.0); let bwd: Vec<f64> = Vec.filled(n, 0.0)
+    fwd[0] = clamp_f64(a[0], -r_lim, r_lim)
+    for i in 1..n {
+        fwd[i] = clamp_f64(i.to_f64() + clamp_f64(a[i], -r_lim, r_lim), fwd[i - 1] + lo_s, fwd[i - 1] + hi_s)
+    }
+    bwd[n - 1] = (n - 1).to_f64() + clamp_f64(a[n - 1], -r_lim, r_lim)
+    let k = n - 1
+    while k > 0 {
+        k -= 1
+        bwd[k] = clamp_f64(k.to_f64() + clamp_f64(a[k], -r_lim, r_lim), bwd[k + 1] - hi_s, bwd[k + 1] - lo_s)
+    }
+    for i in 0..n {
+        let fi = i.to_f64()
+        map[i] = fi + clamp_f64(0.5 * (fwd[i] + bwd[i]) - fi, -r_lim, r_lim) * tightness
+    }
+    map
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn valn_eval_map(map: [f64], hop: u64, pos: f64) -> f64 {
+    let n = map.len(); if n == 0 { return pos }
+    let hf = hop.to_f64(); let fp = pos / hf
+    if fp <= 0.0 { return (map[0] + fp) * hf }
+    let last = (n - 1).to_f64()
+    if fp >= last { return (map[n - 1] + (fp - last)) * hf }
+    let i0 = std.f64.floor(fp).to_u64()
+    (map[i0] + (map[i0 + 1] - map[i0]) * (fp - i0.to_f64())) * hf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valn_ncc_strided(x: [f32], a0: i64, b0: i64, len: u64, step: u64) -> f32 {
+    let n = x.len().to_i64()
+    let num: f64 = 0.0; let ea: f64 = 0.0; let eb: f64 = 0.0; let i: u64 = 0
+    while i < len {
+        let ia = a0 + i.to_i64(); let ib = b0 + i.to_i64()
+        let va = if ia >= 0i64 && ia < n { x[ia.to_u64()].to_f64() } else { 0.0 }
+        let vb = if ib >= 0i64 && ib < n { x[ib.to_u64()].to_f64() } else { 0.0 }
+        num += va * vb; ea += va * va; eb += vb * vb; i += step
+    }
+    let den = std.f64.sqrt(ea * eb)
+    if den <= 1.0e-12 { 0.0 } else { (num / den).to_f32() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valn_ncc_dense(x: [f32], a0: i64, b0: i64, len: u64) -> f32 {
+    let ni = x.len().to_i64(); let li = len.to_i64()
+    if a0 < 0i64 || b0 < 0i64 || a0 + li > ni || b0 + li > ni {
+        return valn_ncc_strided(x, a0, b0, len, 1u64)
+    }
+    let ua = a0.to_u64(); let ub = b0.to_u64(); let lim = (len / 4) * 4; let i: u64 = 0
+    let vn = std.simd.f32x4.splat(0.0); let va2 = vn; let vb2 = vn
+    while i < lim {
+        let va = std.simd.f32x4.load_slice(x, ua + i); let vb = std.simd.f32x4.load_slice(x, ub + i)
+        vn = ft_mul_add4(va, vb, vn); va2 = ft_mul_add4(va, va, va2); vb2 = ft_mul_add4(vb, vb, vb2)
+        i += 4
+    }
+    let an = std.simd.f32x4.to_array(vn); let aa = std.simd.f32x4.to_array(va2); let ab = std.simd.f32x4.to_array(vb2)
+    let num = (an[0] + an[1] + an[2] + an[3]).to_f64()
+    let ea = (aa[0] + aa[1] + aa[2] + aa[3]).to_f64()
+    let eb = (ab[0] + ab[1] + ab[2] + ab[3]).to_f64()
+    while i < len {
+        let va = x[ua + i].to_f64(); let vb = x[ub + i].to_f64()
+        num += va * vb; ea += va * va; eb += vb * vb; i += 1
+    }
+    let den = std.f64.sqrt(ea * eb)
+    if den <= 1.0e-12 { 0.0 } else { (num / den).to_f32() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn valn_pick_wsola_pos(mono: [f32], nat: i64, nom: i64, hs: u64, delta: i64, cstep: u64) -> i64 {
+    if nom == nat || delta <= 0i64 { return nom }
+    let n = mono.len().to_i64(); let ref_e: f64 = 0.0; let i: u64 = 0
+    while i < hs {
+        let idx = nat + i.to_i64()
+        if idx >= 0i64 && idx < n { let v = mono[idx.to_u64()].to_f64(); ref_e += v * v }
+        i += cstep
+    }
+    if ref_e < 1.0e-10 { return nom }
+    let inv_d = 1.0 / delta.to_f32(); let cs = cstep.to_i64()
+    let best_pos = nom; let best_sc: f32 = -2.0; let off = -delta
+    while off <= delta {
+        let cand = nom + off
+        let sc = valn_ncc_strided(mono, nat, cand, hs, cstep) - 0.025 * off.abs().to_f32() * inv_d
+        if sc > best_sc { best_sc = sc; best_pos = cand }
+        off += cs
+    }
+    if cstep <= 1u64 { return best_pos }
+    let lo = std.num.max(nom - delta, best_pos - cs); let hi = std.num.min(nom + delta, best_pos + cs)
+    let fine_pos = best_pos; let fine_sc: f32 = -2.0; let cand = lo
+    while cand <= hi {
+        let sc = valn_ncc_dense(mono, nat, cand, hs) - 0.025 * (cand - nom).abs().to_f32() * inv_d
+        if sc > fine_sc { fine_sc = sc; fine_pos = cand }
+        cand += 1i64
+    }
+    fine_pos
+}
+
+/// Stereo-linked WSOLA synthesis (50% overlap periodic Hann, exact COLA).
+priv fn valn_wsola_stereo(
+    dl: [f32], dr: [f32], dmono: [f32], out_frames: u64,
+    sr: SampleRate, map: [f64], map_hop: u64, win_ms: f32, search_ms: f32,
+) -> AudioBuffer {
+    let sr_hz = sr.hz()
+    let hs = std.num.max(16u64, std.f64.round(win_ms.to_f64() * 0.0005 * sr_hz).to_u64())
+    let wlen = hs * 2
+    let delta = std.num.max(1u64, std.f64.round(search_ms.to_f64() * 0.001 * sr_hz).to_u64()).to_i64()
+    let cstep = std.num.max(1u64, std.f64.round(sr_hz / 12000.0).to_u64())
+    let hann: Vec<f32> = Vec.filled(wlen, 0.0); let inv_w = std.f64.TAU / wlen.to_f64()
+    for i in 0..wlen { hann[i] = (0.5 * (1.0 - std.f64.cos(inv_w * i.to_f64()))).to_f32() }
+    let out = AudioBuffer.silent(sr.hz_u32(), out_frames)
+    let in_n = dl.len().to_i64(); let out_ni = out_frames.to_i64(); let hsi = hs.to_i64()
+    let out_pos = -hsi; let prev_in: i64 = 0i64; let first = true
+    while out_pos < out_ni {
+        let nom = std.f64.round(valn_eval_map(map, map_hop, (out_pos + hsi).to_f64())).to_i64() - hsi
+        let in_pos = if first { first = false; nom } else { valn_pick_wsola_pos(dmono, prev_in + hsi, nom, hs, delta, cstep) }
+        prev_in = in_pos
+        let k_lo = if out_pos < 0i64 { (-out_pos).to_u64() } else { 0u64 }
+        let k_hi = std.num.min(wlen, (out_ni - out_pos).to_u64())
+        for k in k_lo..k_hi {
+            let si = in_pos + k.to_i64()
+            if si >= 0i64 && si < in_n {
+                let su = si.to_u64(); let ou = (out_pos + k.to_i64()).to_u64() * 2; let w = hann[k]
+                out.samples[ou] += dl[su] * w; out.samples[ou + 1] += dr[su] * w
+            }
+        }
+        out_pos += hsi
+    }
+    out
+}
+
+/// Aligns `dub` in time to `guide` and returns `(aligned, report)`.
+///
+/// The warp path is computed from linked-mono features and applied identically
+/// to L and R via WSOLA so pitch, formants, and stereo image stay intact.
+/// When `spec.tightness <= 0.0` (or `guide` is empty), returns a sanitized copy
+/// of `dub` (bit-identical when finite) without resampling or changing length.
+/// Otherwise `dub` is resampled to `guide`'s sample rate if needed and the
+/// output matches `guide.frames()`. Empty, short, or silent buffers return cleanly.
+pub fn vocal_align_report(
+    guide: AudioBuffer, dub: AudioBuffer, spec: VocalAlignSpec,
+) -> (AudioBuffer, VocalAlignReport) {
+    let tightness = clamp_f32(valn_fin(spec.tightness, 0.0), 0.0, 1.0)
+    let max_shift_ms = clamp_f32(valn_fin(spec.max_shift_ms, 250.0), 1.0, 2000.0)
+    let max_stretch = clamp_f32(valn_fin(spec.max_stretch, 1.75), 1.0, 3.0)
+    let floor_db = clamp_f32(valn_fin(spec.active_floor_db, -42.0), -60.0, -15.0)
+    let win_ms = clamp_f32(valn_fin(spec.window_ms, 30.0), 16.0, 60.0)
+    let search_ms = clamp_f32(valn_fin(spec.search_ms, 8.0), 2.0, 20.0)
+    if tightness <= 0.0 || guide.frames() == 0 {
+        return (valn_sanitize_buf(dub), VocalAlignReport {})
+    }
+    let g_sr = voice_rate(guide); let g_sr_u = g_sr.hz_u32(); let g_frames = guide.frames()
+    if dub.frames() == 0 { return (AudioBuffer.silent(g_sr_u, g_frames), VocalAlignReport {}) }
+
+    let g_clean = valn_sanitize_buf(guide); let d_san = valn_sanitize_buf(dub)
+    let d_clean = if d_san.sample_rate != g_sr_u { resample_buffer(d_san, g_sr) } else { d_san }
+    let gl = channel_from_buf(g_clean, 0); let gr = channel_from_buf(g_clean, 1)
+    let dl = channel_from_buf(d_clean, 0); let dr = channel_from_buf(d_clean, 1)
+    let (gm, g_pk) = valn_linked_mono(gl.view_of(), gr.view_of())
+    let (dm, d_pk) = valn_linked_mono(dl.view_of(), dr.view_of())
+
+    let sr_hz = g_sr.hz(); let shift_s = max_shift_ms.to_f64() * 0.001
+    let hop = std.num.max(1u64, std.f64.round(VALN_HOP_S * sr_hz).to_u64())
+    let radius = std.num.max(1u64, std.f64.round(shift_s * sr_hz / hop.to_f64()).to_u64())
+    let est_ng = (g_frames + hop - 1) / hop
+    while est_ng * (2 * radius + 1) > VALN_MAX_DP_CELLS && hop < g_frames {
+        hop *= 2
+        radius = std.num.max(1u64, std.f64.round(shift_s * sr_hz / hop.to_f64()).to_u64())
+        est_ng = (g_frames + hop - 1) / hop
+    }
+    let win = std.num.max(16u64, std.f64.round(VALN_WIN_S * sr_hz).to_u64())
+    let env_g = valn_rms_env(gm.view_of(), hop, win, est_ng)
+    let env_d0 = valn_rms_env(dm.view_of(), hop, win, est_ng)
+    let corr_before = valn_pearson(env_g.view_of(), env_d0.view_of())
+    if est_ng < 4 || dm.len() < hop * 4 || g_pk < VALN_SIL_PEAK || d_pk < VALN_SIL_PEAK {
+        let fitted = valn_fit_length(dl.view_of(), dr.view_of(), g_sr_u, g_frames)
+        return (fitted, VocalAlignReport { corr_before, corr_after: corr_before, total_frames: est_ng.to_u32() })
+    }
+
+    let n_fft = fft_next_pow2(win); let plan = FftPlan.new(n_fft)
+    let hann: Vec<f32> = Vec.filled(win, 0.0); let inv_w = std.f64.TAU / win.to_f64()
+    for i in 0..win { hann[i] = (0.5 * (1.0 - std.f64.cos(inv_w * i.to_f64()))).to_f32() }
+    let edges = valn_build_mel_edges(sr_hz, n_fft); let dct = valn_build_dct()
+    let gf = valn_extract_features(gm.view_of(), hop, win, n_fft, plan, hann.view_of(), edges.view_of(), dct.view_of(), floor_db)
+    let df = valn_extract_features(dm.view_of(), hop, win, n_fft, plan, hann.view_of(), edges.view_of(), dct.view_of(), floor_db)
+    if gf.active_count < 2 || df.active_count < 2 {
+        let fitted = valn_fit_length(dl.view_of(), dr.view_of(), g_sr_u, g_frames)
+        return (fitted, VocalAlignReport {
+            corr_before, corr_after: corr_before,
+            voiced_frames: gf.active_count.to_u32(), total_frames: gf.frames.to_u32(),
+        })
+    }
+
+    let raw_off = valn_dtw_offsets(gf, df, radius)
+    let map = valn_build_warp_map(raw_off.view_of(), gf.env.view_of(), radius, tightness.to_f64(), max_stretch.to_f64())
+    let aligned = valn_wsola_stereo(dl.view_of(), dr.view_of(), dm.view_of(), g_frames, g_sr, map.view_of(), hop, win_ms, search_ms)
+    let al = channel_from_buf(aligned, 0); let ar = channel_from_buf(aligned, 1)
+    let (am, _) = valn_linked_mono(al.view_of(), ar.view_of())
+    let env_d1 = valn_rms_env(am.view_of(), hop, win, est_ng)
+    let corr_after = valn_pearson(env_g.view_of(), env_d1.view_of())
+
+    let hop_ms = 1000.0 * hop.to_f64() / sr_hz
+    let sum_abs: f64 = 0.0; let sum_sgn: f64 = 0.0; let max_abs: f64 = 0.0
+    let voiced: u32 = 0u32; let shifted: u32 = 0u32
+    for i in 0..gf.frames {
+        if gf.env[i] > 0.08 {
+            let sh = (map[i] - i.to_f64()) * hop_ms; let a = sh.abs()
+            sum_abs += a; sum_sgn += sh; if a > max_abs { max_abs = a }
+            voiced += 1u32; if a >= 0.5 { shifted += 1u32 }
+        }
+    }
+    let inv_v = if voiced > 0u32 { 1.0 / voiced.to_f64() } else { 0.0 }
+    (aligned, VocalAlignReport {
+        mean_abs_shift_ms: (sum_abs * inv_v).to_f32(), max_abs_shift_ms: max_abs.to_f32(),
+        mean_shift_ms: (sum_sgn * inv_v).to_f32(), corr_before, corr_after,
+        voiced_frames: voiced, aligned_frames: shifted, total_frames: gf.frames.to_u32(),
+    })
+}
+
+/// Aligns `dub` in time to `guide` using `spec`, returning the aligned stereo buffer.
+pub fn vocal_align(guide: AudioBuffer, dub: AudioBuffer, spec: VocalAlignSpec) -> AudioBuffer {
+    vocal_align_report(guide, dub, spec).0
+}
