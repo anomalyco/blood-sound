@@ -298,7 +298,7 @@ extension SelfTest {
         }
         _ = tail()
         let before = p.snap.swaps
-        p.choose(room: 5) // Heslington has the longest tail
+        p.choose(room: 5) // Heslington has the longest embedded IR buffer (1.60 s)
         _ = wait(p) { p.snap.swaps != before }
         _ = pump(p, 8)
         let shown = p.knobs[K.roomMix], heard = tail()

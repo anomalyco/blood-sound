@@ -274,6 +274,62 @@ for (const m of closeMeters) {
   assert.equal(m.bufferCopies, 0, "expected 0 bufferCopies on close_grand");
   assert.equal(m.dropped, dropsBeforeClose, "expected 0 new drops on close_grand");
 }
+// 8b. All 10 rooms (0..9) switch and render silently with 0 allocs/copies; room 10 is rejected.
+const roomBlocks = 20;
+const roomTraces = [];
+const dropsBeforeRooms = proc.dropped;
+for (let rm = 0; rm < 10; rm++) {
+  const roomMix = rm === 0 ? 0 : rm === 1 ? -1 : 0.35;
+  const metersPre = posted.filter((m) => m.type === "meter").length;
+  send({ type: "switch", model: 0, preset: 1, room: rm, roomMix, seed: 3 });
+  assert.equal(proc.cfg.room, rm, `expected cfg.room=${rm}`);
+  send({ type: "event", offset: 0, kind: 1, data1: 60, data2: 100 });
+  const trace = new Float32Array(roomBlocks * 256);
+  let rmPeak = 0;
+  const totalBlocks = Math.max(roomBlocks + 1, proc.reportEvery + 1);
+  for (let b = 0; b < totalBlocks; b++) {
+    assert.equal(proc.process([], outputs), true);
+    checkFinite(`room ${rm} block ${b}`);
+    for (let i = 0; i < 128; i++) {
+      const a = Math.max(Math.abs(outL[i]), Math.abs(outR[i]));
+      if (a > rmPeak) rmPeak = a;
+      if (b >= 1 && b <= roomBlocks) {
+        const base = (b - 1) * 256 + i * 2;
+        trace[base] = outL[i];
+        trace[base + 1] = outR[i];
+      }
+    }
+  }
+  assert.ok(rmPeak > 0.02 && rmPeak <= 0.945, `room ${rm}: unexpected peak ${rmPeak}`);
+  const rmMeters = posted.filter((m) => m.type === "meter").slice(metersPre);
+  assert.ok(rmMeters.length >= 1, `room ${rm}: expected meter message`);
+  for (const m of rmMeters) {
+    assert.equal(m.heapAllocs, 0, `room ${rm}: expected 0 heapAllocs`);
+    assert.equal(m.bufferCopies, 0, `room ${rm}: expected 0 bufferCopies`);
+    assert.equal(m.dropped, dropsBeforeRooms, `room ${rm}: expected 0 new drops`);
+  }
+  roomTraces.push(trace);
+}
+const traceRmsDiff = (a, b) => {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; }
+  return Math.sqrt(s / a.length);
+};
+for (let rm = 2; rm < 10; rm++) {
+  assert.ok(traceRmsDiff(roomTraces[rm], roomTraces[0]) > 1e-4, `room ${rm}: expected wet-minus-dry signal`);
+  for (let other = rm + 1; other < 10; other++) {
+    assert.ok(traceRmsDiff(roomTraces[rm], roomTraces[other]) > 1e-4, `rooms ${rm} and ${other} must be distinct`);
+  }
+}
+const preBadLen = posted.length;
+send({ type: "switch", model: 0, preset: 1, room: 10, roomMix: 0.2, seed: 3 });
+assert.equal(posted.length, preBadLen + 1, "expected error message for room 10");
+const badRoomMsg = posted.pop();
+assert.deepEqual(badRoomMsg, { type: "error", reason: "bs_piano_create failed", trap: 0 });
+assert.equal(proc.cfg.room, 9, "rejected room 10 must leave active room unchanged");
+assert.equal(proc.process([], outputs), true);
+checkFinite("after rejected room 10");
+
 send({ type: "dispose" });
 assert.equal(proc.process([], outputs), false);
 
@@ -327,6 +383,7 @@ console.log(JSON.stringify({
   exports: exportsList.length,
   maxPeak: Number(maxPeak.toFixed(4)),
   closePeak: Number(closePeak.toFixed(4)),
+  roomsTested: roomTraces.length,
   meterCount: rawMeterRefs.length,
   meterReused: rawMeterRefs.every((ref) => ref === rawMeterRefs[0]),
   finalDropped: proc.dropped,

@@ -66,7 +66,7 @@ enum {
 enum {
     MODEL_COUNT = 7,
     PRESET_COUNT = 9,
-    ROOM_COUNT = 6,
+    ROOM_COUNT = 10,
     KNOB_COUNT = 16,
     RING_CAP = 1024,
     RING_MASK = RING_CAP - 1,

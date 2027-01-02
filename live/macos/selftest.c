@@ -21,7 +21,7 @@ _Static_assert(offsetof(sounds_live_Event, value) == 8, "Event.value");
 
 _Static_assert(MODEL_COUNT == 7, "MODEL_COUNT");
 _Static_assert(PRESET_COUNT == 9, "PRESET_COUNT");
-_Static_assert(ROOM_COUNT == 6, "ROOM_COUNT");
+_Static_assert(ROOM_COUNT == 10, "ROOM_COUNT");
 _Static_assert(KNOB_COUNT == 16, "KNOB_COUNT");
 _Static_assert(sizeof(k_models) / sizeof(k_models[0]) == MODEL_COUNT, "k_models length");
 _Static_assert(sizeof(k_presets) / sizeof(k_presets[0]) == PRESET_COUNT, "k_presets length");
@@ -46,13 +46,15 @@ static bool test_abi_contract(void) {
     if (bs_piano_create(MODEL_COUNT, 48000, 128, 0, 0, 0.0f, 1) != 0) return false;
     if (bs_piano_create(0, 48000, 128, 0, ROOM_COUNT, 0.0f, 1) != 0) return false;
 
-    // Every preset in 0..PRESET_COUNT-1 and the last valid room index must construct cleanly.
+    // Every preset in 0..PRESET_COUNT-1 and every room in 0..ROOM_COUNT-1 must construct cleanly.
     for (uint32_t p = 0; p < PRESET_COUNT; ++p) {
         uint64_t hp = bs_piano_create(0, 48000, 64, p, 0, 0.0f, 1);
         if (!hp || !bs_destroy_checked(hp)) return false;
     }
-    uint64_t hr = bs_piano_create(0, 48000, 64, PRESET_COUNT - 1, ROOM_COUNT - 1, -1.0f, 1);
-    if (!hr || !bs_destroy_checked(hr)) return false;
+    for (uint32_t rm = 0; rm < ROOM_COUNT; ++rm) {
+        uint64_t hr = bs_piano_create(0, 48000, 64, PRESET_COUNT - 1, rm, -1.0f, 1);
+        if (!hr || !bs_destroy_checked(hr)) return false;
+    }
 
     // Status code contract for invalid handles and bad arguments.
     float l[16] = {0}, r[16] = {0}, pk = 0.0f;
@@ -188,6 +190,7 @@ static bool test_cli_parser(void) {
         { "bp", "--piano", "--selftest", NULL },
         { "bp", "--preset", "--selftest", NULL },
         { "bp", "--room", "--selftest", NULL },
+        { "bp", "--room", "no_such_room", NULL },
         { "bp", "--unknown", NULL, NULL },
         { "bp", "--gain", NULL, NULL },
     };
@@ -196,11 +199,17 @@ static bool test_cli_parser(void) {
         while (ac < 4 && bad[i][ac]) ++ac;
         if (parse_args(ac, bad[i], &c, NULL)) return false;
     }
-    char *good[] = { "bp", "--piano", "close_grand", "--gain", "-3.5", "--room-mix", "0.25", "--buffer", "64",
+    char *good[] = { "bp", "--piano", "close_grand", "--room", "hamilton_mausoleum", "--gain", "-3.5", "--room-mix", "0.25", "--buffer", "64",
                      "--vel-curve", "1.25", "--knob", "piano.felt=0.4", "--channel", "2", "--selftest" };
     if (!parse_args((int)(sizeof(good) / sizeof(good[0])), good, &c, NULL)) return false;
-    return c.model == 6u && fabsf(c.gain_db - (-3.5f)) < 1e-6f && c.buffer_frames == 64 && c.channel == 2 &&
-           c.knob_set[1] && fabsf(c.knob_val[1] - 0.4f) < 1e-6f && c.do_selftest;
+    if (!(c.model == 6u && c.room == 9u && fabsf(c.gain_db - (-3.5f)) < 1e-6f && c.buffer_frames == 64 && c.channel == 2 &&
+          c.knob_set[1] && fabsf(c.knob_val[1] - 0.4f) < 1e-6f && c.do_selftest)) return false;
+    char *new_rooms[4] = { "york_minster", "lady_chapel", "dixon_studio", "hamilton_mausoleum" };
+    for (uint32_t i = 0; i < 4u; ++i) {
+        char *rav[] = { "bp", "--room", new_rooms[i] };
+        if (!parse_args(3, rav, &c, NULL) || c.room != 6u + i) return false;
+    }
+    return true;
 }
 
 typedef struct {
