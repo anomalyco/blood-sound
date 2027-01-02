@@ -1,0 +1,489 @@
+/// Pure-Blood `SP8G` residual GBDT fitter, extended 288-question helpers (`242..287`), pooled F0
+/// base-tree builder, and centered Bayesian-regularized per-leaf variance-scale (`lf_vs`/`lf_vd`)
+/// estimator for `speech_lab fit-cart` (`priv` prefix `sp8l_` / `SP8L_`).
+namespace sounds_labs.speech_lab
+
+priv const SP8L_AC_DIM: u64 = 61u64    // MGC[0..40] + dMGC[0..16] + lBAP[0..5]
+priv const SP8L_AC_LEAF_B: u64 = 31u64 // 61 u4 nibbles (exact-zero bin 8)
+
+priv struct Sp8lBoostSpec {
+    use_ext: bool = false
+    live_var: bool = false
+    pool_f0: bool = false
+    n_ac_trees: u64 = 0u64
+    ac_res_leaves: u64 = 1400u64
+    ac_pool_last: u64 = 0u64
+    ac_lr: f32 = 0.30
+    ac_l2: f64 = 16.0
+    ac_depth: u64 = 6u64
+    n_dur_trees: u64 = 0u64
+    dur_res_leaves: u64 = 280u64
+    dur_lr: f32 = 0.25
+    n_f0_trees: u64 = 0u64
+    f0_res_leaves: u64 = 280u64
+    f0_lr: f32 = 0.25
+}
+
+/// Evaluates extended binary questions (`242..287`), mirroring `sp8_eval_q_ext`.
+@inline
+priv fn sp8l_eval_q_ext(c: Sp7lContext, qi: u64) -> bool {
+    if qi >= 256u64 && qi < 288u64 {
+        return sp7l_in_cls(c.p0, qi - 256u64)
+    }
+    match qi {
+        242 => c.w_init != 0u8
+        243 => c.w_final != 0u8
+        244 => c.is_fn != 0u8
+        245 => c.d_prev_acc == 0u8
+        246 => c.d_prev_acc <= 1u8
+        247 => c.d_prev_acc <= 2u8
+        248 => c.d_next_acc == 0u8
+        249 => c.d_next_acc <= 1u8
+        250 => c.d_next_acc <= 2u8
+        251 => c.phr_frac == 0u8
+        252 => c.phr_frac <= 2u8
+        253 => c.phr_frac <= 4u8
+        254 => c.phr_frac <= 6u8
+        255 => c.d_next_acc == 15u8
+        _ => false
+    }
+}
+
+/// Fills syllable-distance-to-accent (`d_prev_acc`, `d_next_acc`), mirroring `sp8_fill_accent_dist`.
+priv fn sp8l_fill_accent_dist(mut ctxs: Vec<Sp7lContext>, segs: [Sp7lSeg]) {
+    let n = ctxs.len()
+    let i: u64 = 0
+    while i < n {
+        let is_p = segs[i].pid == SP7L_SIL && (segs[i].t1 - segs[i].t0) >= 0.045
+        if is_p { i += 1; continue }
+        let a = i; let b = i
+        while b < n && !(segs[b].pid == SP7L_SIL && (segs[b].t1 - segs[b].t0) >= 0.045) { b += 1 }
+        let acc_syls: Vec<u64> = []
+        let si: u64 = 0
+        for j in a..b {
+            if sp7l_is_v(ctxs[j].p0) {
+                let st = ctxs[j].stress
+                if st == 1u8 || st == 2u8 { acc_syls.push(si) }
+                si += 1
+            }
+        }
+        let cur_s: u64 = 0
+        let na = acc_syls.len()
+        for j in a..b {
+            let is_v = sp7l_is_v(ctxs[j].p0)
+            let my_s = if !is_v && ctxs[j].syl_role == 2u8 && cur_s > 0 { cur_s - 1 } else { cur_s }
+            let dp: u8 = 15u8
+            let dn: u8 = 15u8
+            for k in 0..na {
+                let as_i = acc_syls[k]
+                if as_i <= my_s { dp = std.num.min(14u64, my_s - as_i).to_u8() }
+                if as_i > my_s && dn == 15u8 { dn = std.num.min(14u64, as_i - my_s).to_u8() }
+            }
+            ctxs[j].d_prev_acc = dp
+            ctxs[j].d_next_acc = dn
+            if is_v { cur_s += 1 }
+        }
+        i = b
+    }
+}
+
+/// Populates centered, Bayesian-regularized per-leaf static/delta log-std offsets (`lf_vs`, `lf_vd`)
+/// relative to `ps_std` so tight leaves get higher MLPG precision without shifting global `dyn_scale`.
+priv fn sp8l_compute_leaf_var(
+    ac_tree: Sp7lTreeOut, ac_ord: [u32], ac_full: [f32], ac_wt: [f32],
+    ps_std: [f32], lf_m: [f32], mut lf_vs: Vec<u8>, mut lf_vd: Vec<u8>,
+) {
+    let n_al = ac_tree.leaf_lo.len()
+    let raw_s: Vec<f64> = Vec.filled(n_al, 0.0)
+    let raw_d: Vec<f64> = Vec.filled(n_al, 0.0)
+    let lw: Vec<f64> = Vec.filled(n_al, 0.0)
+    let tau: f64 = 30.0
+    let sum_ws: f64 = 0.0; let sum_wd: f64 = 0.0; let tot_w: f64 = 0.0
+    for li in 0..n_al {
+        let lo = ac_tree.leaf_lo[li]; let hi = ac_tree.leaf_hi[li]
+        if hi <= lo + 2 { continue }
+        let po = ac_tree.leaf_root[li] * 135
+        let mo = li * 135
+        let ws: f64 = 0.0; let ss: f64 = 0.0; let sd: f64 = 0.0
+        for i in lo..hi {
+            let idx = ac_ord[i].to_u64()
+            let w = ac_wt[idx].to_f64()
+            let fo = idx * 135
+            let r_s: f64 = 0.0; let r_d: f64 = 0.0
+            for m in 1..20 {
+                let st0 = std.num.max(0.01f32, ps_std[po + m]).to_f64()
+                let df0 = (ac_full[fo + m] - lf_m[mo + m]).to_f64() / st0
+                r_s += df0 * df0
+                let st1 = std.num.max(0.005f32, ps_std[po + 40 + m]).to_f64()
+                let df1 = (ac_full[fo + 40 + m] - lf_m[mo + 40 + m]).to_f64() / st1
+                r_d += df1 * df1
+            }
+            ss += w * (r_s / 19.0)
+            sd += w * (r_d / 19.0)
+            ws += w
+        }
+        let vs = 0.5 * std.f64.ln(std.num.max(0.08, (ss + tau) / (ws + tau)))
+        let vd = 0.5 * std.f64.ln(std.num.max(0.08, (sd + tau) / (ws + tau)))
+        raw_s[li] = vs; raw_d[li] = vd; lw[li] = ws
+        sum_ws += ws * vs; sum_wd += ws * vd; tot_w += ws
+    }
+    if tot_w < 1.0 { return }
+    let mean_s = sum_ws / tot_w
+    let mean_d = sum_wd / tot_w
+    for li in 0..n_al {
+        if lw[li] <= 0.0 { lf_vs[li] = 128u8; lf_vd[li] = 128u8; continue }
+        let cs = sounds.clamp_f32((raw_s[li] - mean_s).to_f32(), -0.50, 0.50)
+        let cd = sounds.clamp_f32((raw_d[li] - mean_d).to_f32(), -0.50, 0.50)
+        lf_vs[li] = sounds.clamp_f32(((cs + 1.2) / 2.4) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+        lf_vd[li] = sounds.clamp_f32(((cd + 1.2) / 2.4) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+    }
+}
+
+/// Grows a pooled 2-root (sonorant vs voiced obstruent) base F0 CART using extended + `p0`-class
+/// questions, then expands its 2 roots into 41 `SP7C`-compatible per-phone root entries.
+priv fn sp8l_fit_pooled_f0_base(
+    f0_p: [u16], f0_ctx: [Sp7lContext], f0_wt: [f32], f0_y: [f32],
+    max_leaves: u64, min_cnt: u64,
+) -> (Vec<u32>, Sp7lTreeOut) {
+    let n = f0_p.len()
+    let keys: Vec<u16> = Vec.filled(n, 0u16)
+    for i in 0..n {
+        let p = f0_p[i].to_u8()
+        keys[i] = if sp6_is_son(p) { 0u16 } else { 1u16 }
+    }
+    let (ord, rlo, rhi) = sp7l_bucket_order(keys.view_of(), 2u64)
+    let tr = sp7l_grow_forest(
+        2u64, rlo.view_of(), rhi.view_of(), mut ord, f0_ctx, f0_wt, f0_y, 3u64,
+        Sp7lGrowSpec {
+            max_leaves, min_cnt: std.num.max(12u64, min_cnt), min_w: 12.0,
+            min_gain: 6.0, max_depth: 12u64, use_ext: true, use_p0: true,
+        },
+    )
+    let r0 = tr.roots[0]; let r1 = tr.roots[1]
+    let roots41: Vec<u16> = Vec.filled(SP7L_NP, r0)
+    for p in 0..SP7L_NP {
+        roots41[p] = if sp6_is_son(p.to_u8()) { r0 } else { r1 }
+    }
+    let out = Sp7lTreeOut { roots: roots41, nodes: tr.nodes, leaf_lo: tr.leaf_lo, leaf_hi: tr.leaf_hi, leaf_root: tr.leaf_root }
+    (ord, out)
+}
+
+/// Computes a robust symmetric step scale `max_abs / denom` (trimming top `trim` fraction).
+priv fn sp8l_sym_step(mat: [f32], n: u64, stride: u64, col: u64, trim: f64, denom: f32, mut buf: Vec<f32>) -> f32 {
+    buf.clear()
+    for i in 0..n {
+        let v = mat[i * stride + col].abs()
+        if std.f32.is_finite(v) { buf.push(v) }
+    }
+    if buf.is_empty() { return 1.0e-5 }
+    buf.sort()
+    let m = buf.len()
+    let idx = if trim > 0.0 && m > 40 { std.num.min(m - 1, m - 1 - (m.to_f64() * trim).to_u64()) } else { m - 1 }
+    std.num.max(1.0e-6f32, buf[idx] / denom)
+}
+
+/// Maps index `d` in `0..61` (`MGC-40`, `dMGC-16`, `lBAP-5`) to its column in `135`-d `ac_full`.
+@inline
+priv fn sp8l_ac_col(d: u64) -> u64 {
+    if d < 40u64 { d } else if d < 56u64 { d } else { 120u64 + (d - 56u64) }
+}
+
+priv fn sp8l_ac_rmse(res: [f32], wt: [f32], n: u64) -> f64 {
+    let s2: f64 = 0.0; let ws: f64 = 0.0
+    for i in 0..n {
+        let w = wt[i].to_f64()
+        let o = i * SP8L_AC_DIM
+        let d2: f64 = 0.0
+        for m in 1..40 { let v = res[o + m].to_f64(); d2 += v * v }
+        s2 += w * d2; ws += w
+    }
+    if ws > 0.0 { std.f64.sqrt(s2 / ws) } else { 0.0 }
+}
+
+/// Bundle of base-tree references and training arrays passed to [[sp8l_append_gbdt]].
+priv struct Sp8lAcIn {
+    ps: Vec<u16>
+    ctx: Vec<Sp7lContext>
+    wt: Vec<f32>
+    vuv: Vec<f32>
+    full: Vec<f32>
+    ps_std: Vec<f32>
+    base_ord: Vec<u32>
+    base_lo: Vec<u64>
+    base_hi: Vec<u64>
+    base_m: Vec<f32>
+}
+
+priv struct Sp8lProsIn {
+    dur_p: Vec<u16>
+    dur_ctx: Vec<Sp7lContext>
+    dur_wt: Vec<f32>
+    dur_y: Vec<f32>
+    dur_ord: Vec<u32>
+    dur_lo: Vec<u64>
+    dur_hi: Vec<u64>
+    f0_ctx: Vec<Sp7lContext>
+    f0_wt: Vec<f32>
+    f0_y: Vec<f32>
+    f0_ord: Vec<u32>
+    f0_lo: Vec<u64>
+    f0_hi: Vec<u64>
+}
+
+/// Fits residual acoustic, duration, and pooled F0 GBDT stages and appends an `SP8G` v1 trailer.
+priv fn sp8l_append_gbdt(
+    mut raw: Vec<u8>, bs: Sp8lBoostSpec, min_cnt: u64,
+    ac: Sp8lAcIn, pr: Sp8lProsIn,
+) needs { std.sys.Stdio } {
+    let nac = std.num.min(12u64, bs.n_ac_trees)
+    let ndu = std.num.min(12u64, bs.n_dur_trees)
+    let nf0 = std.num.min(12u64, bs.n_f0_trees)
+    if nac == 0 && ndu == 0 && nf0 == 0 { return }
+
+    let start_len = raw.len()
+    raw.push(0x53u8); raw.push(0x50u8); raw.push(0x38u8); raw.push(0x47u8) // "SP8G"
+    raw.push(1u8); raw.push(nac.to_u8()); raw.push(ndu.to_u8()); raw.push(nf0.to_u8())
+    for _ in 0..8 { raw.push(0u8) }
+    let qbuf: Vec<f32> = []
+
+    // --- 1. Acoustic residual GBDT (61-d: MGC-40 + dMGC-16 + lBAP-5, u4 exact-zero bin 8) ---
+    if nac > 0 {
+        let n = ac.ctx.len()
+        let res: Vec<f32> = Vec.filled(n * SP8L_AC_DIM, 0.0)
+        for li in 0..ac.base_lo.len() {
+            let lo = ac.base_lo[li]; let hi = ac.base_hi[li]; let mo = li * 135
+            for i in lo..hi {
+                let idx = ac.base_ord[i].to_u64()
+                let fo = idx * 135; let ro = idx * SP8L_AC_DIM
+                let po = ac.ps[idx].to_u64() * 135
+                for d in 0..SP8L_AC_DIM {
+                    let col = sp8l_ac_col(d)
+                    let cap = 2.2 * std.num.max(0.02f32, ac.ps_std[po + col])
+                    res[ro + d] = sounds.clamp_f32(ac.full[fo + col] - ac.base_m[mo + col], -cap, cap)
+                }
+            }
+        }
+        let ewt: Vec<f32> = ac.wt.clone()
+        for i in 0..n {
+            let ps = ac.ps[i].to_u64()
+            let pid = (ps / 5u64).to_u8(); let sid = ps % 5u64
+            if sp6_is_son(pid) && sid >= 1u64 && sid <= 3u64 && ac.vuv[i] < 0.8 { ewt[i] = 0.0 }
+        }
+        let r0 = sp8l_ac_rmse(res.view_of(), ewt.view_of(), n)
+        let st_keys: Vec<u16> = Vec.filled(n, 0u16)
+        for i in 0..n { st_keys[i] = (ac.ps[i].to_u64() % 5u64).to_u16() }
+        let split_f: Vec<f32> = Vec.filled(n * SP7L_DSPLIT, 0.0)
+        let lr = bs.ac_lr.to_f64()
+        let l2 = std.num.max(1.0, bs.ac_l2)
+        for t in 0..nac {
+            let pooled = t + bs.ac_pool_last >= nac
+            for i in 0..n {
+                let po = ac.ps[i].to_u64() * 135
+                let ro = i * SP8L_AC_DIM; let so = i * SP7L_DSPLIT
+                for m in 0..28 {
+                    let w: f32 = if m == 0 { 0.65 } else if m < 8 { 1.15 } else if m < 18 { 0.90 } else { 0.65 }
+                    split_f[so + m] = w * res[ro + m] / std.num.max(0.01f32, ac.ps_std[po + m])
+                }
+                for m in 0..5 {
+                    split_f[so + 28 + m] = 0.55 * res[ro + 40 + m] / std.num.max(0.005f32, ac.ps_std[po + 40 + m])
+                }
+                for k in 0..3 {
+                    split_f[so + 33 + k] = 0.45 * res[ro + 56 + k] / std.num.max(0.02f32, ac.ps_std[po + 120 + k])
+                }
+            }
+            let nr = if pooled { SP7L_NS } else { SP7L_NPS }
+            let (ord, rlo, rhi) = if pooled {
+                sp7l_bucket_order(st_keys.view_of(), nr)
+            } else {
+                sp7l_bucket_order(ac.ps.view_of(), nr)
+            }
+            let mc = std.num.max(10u64, min_cnt)
+            let tr = sp7l_grow_forest(
+                nr, rlo.view_of(), rhi.view_of(), mut ord, ac.ctx.view_of(), ewt.view_of(),
+                split_f.view_of(), SP7L_DSPLIT,
+                Sp7lGrowSpec {
+                    max_leaves: bs.ac_res_leaves, min_cnt: mc, min_w: (mc * 2).to_f64(),
+                    min_gain: 10.0, max_depth: if pooled { bs.ac_depth + 3 } else { bs.ac_depth },
+                    use_ext: true, use_p0: pooled,
+                },
+            )
+            let nl = tr.leaf_lo.len()
+            let lv: Vec<f32> = Vec.filled(nl * SP8L_AC_DIM, 0.0)
+            for li in 0..nl {
+                let lo = tr.leaf_lo[li]; let hi = tr.leaf_hi[li]
+                if hi <= lo { continue }
+                let sm: [f64; 61] = [0.0; 61]; let ws: f64 = 0.0
+                for i in lo..hi {
+                    let idx = ord[i].to_u64()
+                    let w = ewt[idx].to_f64()
+                    let ro = idx * SP8L_AC_DIM
+                    for d in 0..SP8L_AC_DIM { sm[d] += w * res[ro + d].to_f64() }
+                    ws += w
+                }
+                let sc = lr / (ws + l2)
+                let o = li * SP8L_AC_DIM
+                for d in 0..SP8L_AC_DIM { lv[o + d] = (sm[d] * sc).to_f32() }
+            }
+            let steps: [f32; 61] = [1.0e-5; 61]
+            for d in 0..SP8L_AC_DIM {
+                steps[d] = sp8l_sym_step(lv.view_of(), nl, SP8L_AC_DIM, d, 0.005, 7.0, mut qbuf)
+            }
+            sp6_push_u16(mut raw, nr.to_u16())
+            sp6_push_u16(mut raw, tr.nodes.len().to_u16())
+            sp6_push_u16(mut raw, nl.to_u16())
+            sp6_push_u16(mut raw, 0u16)
+            for d in 0..SP8L_AC_DIM { sp6_push_f32(mut raw, steps[d]) }
+            for r in 0..nr { sp6_push_u16(mut raw, tr.roots[r]) }
+            for i in 0..tr.nodes.len() {
+                let nd = tr.nodes[i]
+                sp6_push_u16(mut raw, nd.q); sp6_push_u16(mut raw, nd.left); sp6_push_u16(mut raw, nd.right)
+            }
+            // Quantize to u4 (exact-zero bin 8) and subtract the quantized update from `res`.
+            let dq: [f32; 61] = [0.0; 61]
+            for li in 0..nl {
+                let o = li * SP8L_AC_DIM
+                let qn: [u8; 62] = [8u8; 62]
+                for d in 0..SP8L_AC_DIM {
+                    let q = sounds.clamp_f32(lv[o + d] / steps[d] + 8.5, 0.0, 15.0).to_u8()
+                    qn[d] = q
+                    dq[d] = (q.to_f32() - 8.0) * steps[d]
+                }
+                for j in 0..SP8L_AC_LEAF_B {
+                    raw.push(qn[j * 2] | (qn[j * 2 + 1] << 4))
+                }
+                let lo = tr.leaf_lo[li]; let hi = tr.leaf_hi[li]
+                for i in lo..hi {
+                    let ro = ord[i].to_u64() * SP8L_AC_DIM
+                    for d in 0..SP8L_AC_DIM { res[ro + d] -= dq[d] }
+                }
+            }
+            let rt = sp8l_ac_rmse(res.view_of(), ewt.view_of(), n)
+            sp6_out("  sp8g ac[${t}] roots=${nr} leaves=${nl} mgc_rmse=${sp6_f(rt, 4u32)} (base=${sp6_f(r0, 4u32)})")
+        }
+    }
+
+    // --- 2. Duration residual GBDT (log-ms, u8 exact-zero bin 128) ---
+    if ndu > 0 {
+        let n = pr.dur_y.len()
+        let res: Vec<f32> = Vec.filled(n, 0.0)
+        for li in 0..pr.dur_lo.len() {
+            let lo = pr.dur_lo[li]; let hi = pr.dur_hi[li]
+            if hi <= lo { continue }
+            let s: f64 = 0.0
+            for i in lo..hi { s += pr.dur_y[pr.dur_ord[i].to_u64()].to_f64() }
+            let mu = (s / (hi - lo).to_f64()).to_f32()
+            for i in lo..hi { let idx = pr.dur_ord[i].to_u64(); res[idx] = pr.dur_y[idx] - mu }
+        }
+        let zkeys: Vec<u16> = Vec.filled(n, 0u16)
+        let lr = bs.dur_lr.to_f64()
+        for t in 0..ndu {
+            let pooled = (t & 1u64) == 1u64
+            let nr = if pooled { 1u64 } else { SP7L_NP }
+            let (ord, rlo, rhi) = if pooled {
+                sp7l_bucket_order(zkeys.view_of(), 1u64)
+            } else {
+                sp7l_bucket_order(pr.dur_p.view_of(), SP7L_NP)
+            }
+            let tr = sp7l_grow_forest(
+                nr, rlo.view_of(), rhi.view_of(), mut ord, pr.dur_ctx.view_of(), pr.dur_wt.view_of(),
+                res.view_of(), 1u64,
+                Sp7lGrowSpec {
+                    max_leaves: bs.dur_res_leaves, min_cnt: 12u64, min_w: 12.0,
+                    min_gain: 0.25, max_depth: if pooled { 9u64 } else { 7u64 },
+                    use_ext: true, use_p0: pooled,
+                },
+            )
+            let nl = tr.leaf_lo.len()
+            let lv: Vec<f32> = Vec.filled(nl, 0.0)
+            for li in 0..nl {
+                let lo = tr.leaf_lo[li]; let hi = tr.leaf_hi[li]
+                if hi <= lo { continue }
+                let s: f64 = 0.0
+                for i in lo..hi { s += res[ord[i].to_u64()].to_f64() }
+                lv[li] = (s * lr / ((hi - lo).to_f64() + 10.0)).to_f32()
+            }
+            let step = sp8l_sym_step(lv.view_of(), nl, 1u64, 0u64, 0.005, 127.0, mut qbuf)
+            sp6_push_u16(mut raw, nr.to_u16()); sp6_push_u16(mut raw, tr.nodes.len().to_u16())
+            sp6_push_u16(mut raw, nl.to_u16()); sp6_push_u16(mut raw, 0u16)
+            sp6_push_f32(mut raw, step)
+            for r in 0..nr { sp6_push_u16(mut raw, tr.roots[r]) }
+            for i in 0..tr.nodes.len() {
+                let nd = tr.nodes[i]
+                sp6_push_u16(mut raw, nd.q); sp6_push_u16(mut raw, nd.left); sp6_push_u16(mut raw, nd.right)
+            }
+            for li in 0..nl {
+                let q = sounds.clamp_f32(lv[li] / step + 128.5, 0.0, 255.0).to_u8()
+                raw.push(q)
+                let dq = (q.to_f32() - 128.0) * step
+                for i in tr.leaf_lo[li]..tr.leaf_hi[li] { res[ord[i].to_u64()] -= dq }
+            }
+        }
+    }
+
+    // --- 3. Pooled F0 residual GBDT (1 root, 3-point semitones, u8 exact-zero bin 128) ---
+    if nf0 > 0 {
+        let n = pr.f0_wt.len()
+        let res: Vec<f32> = Vec.filled(n * 3, 0.0)
+        for li in 0..pr.f0_lo.len() {
+            let lo = pr.f0_lo[li]; let hi = pr.f0_hi[li]
+            if hi <= lo { continue }
+            for k in 0..3 {
+                let s: f64 = 0.0
+                for i in lo..hi { s += pr.f0_y[pr.f0_ord[i].to_u64() * 3 + k].to_f64() }
+                let mu = (s / (hi - lo).to_f64()).to_f32()
+                for i in lo..hi {
+                    let idx = pr.f0_ord[i].to_u64()
+                    res[idx * 3 + k] = pr.f0_y[idx * 3 + k] - mu
+                }
+            }
+        }
+        let zkeys: Vec<u16> = Vec.filled(n, 0u16)
+        let lr = bs.f0_lr.to_f64()
+        for t in 0..nf0 {
+            let (ord, rlo, rhi) = sp7l_bucket_order(zkeys.view_of(), 1u64)
+            let tr = sp7l_grow_forest(
+                1u64, rlo.view_of(), rhi.view_of(), mut ord, pr.f0_ctx.view_of(), pr.f0_wt.view_of(),
+                res.view_of(), 3u64,
+                Sp7lGrowSpec {
+                    max_leaves: bs.f0_res_leaves, min_cnt: 14u64, min_w: 14.0,
+                    min_gain: 5.0, max_depth: 8u64, use_ext: true, use_p0: true,
+                },
+            )
+            let nl = tr.leaf_lo.len()
+            let lv: Vec<f32> = Vec.filled(nl * 3, 0.0)
+            for li in 0..nl {
+                let lo = tr.leaf_lo[li]; let hi = tr.leaf_hi[li]
+                if hi <= lo { continue }
+                let sc = lr / ((hi - lo).to_f64() + 12.0)
+                for k in 0..3 {
+                    let s: f64 = 0.0
+                    for i in lo..hi { s += res[ord[i].to_u64() * 3 + k].to_f64() }
+                    lv[li * 3 + k] = (s * sc).to_f32()
+                }
+            }
+            let steps: [f32; 3] = [1.0e-4; 3]
+            for k in 0..3 { steps[k] = sp8l_sym_step(lv.view_of(), nl, 3u64, k, 0.005, 127.0, mut qbuf) }
+            sp6_push_u16(mut raw, 1u16); sp6_push_u16(mut raw, tr.nodes.len().to_u16())
+            sp6_push_u16(mut raw, nl.to_u16()); sp6_push_u16(mut raw, 0u16)
+            for k in 0..3 { sp6_push_f32(mut raw, steps[k]) }
+            sp6_push_u16(mut raw, tr.roots[0])
+            for i in 0..tr.nodes.len() {
+                let nd = tr.nodes[i]
+                sp6_push_u16(mut raw, nd.q); sp6_push_u16(mut raw, nd.left); sp6_push_u16(mut raw, nd.right)
+            }
+            for li in 0..nl {
+                for k in 0..3 {
+                    let q = sounds.clamp_f32(lv[li * 3 + k] / steps[k] + 128.5, 0.0, 255.0).to_u8()
+                    raw.push(q)
+                    let dq = (q.to_f32() - 128.0) * steps[k]
+                    for i in tr.leaf_lo[li]..tr.leaf_hi[li] { res[ord[i].to_u64() * 3 + k] -= dq }
+                }
+            }
+            let s2: f64 = 0.0
+            for i in 0..(n * 3) { let v = res[i].to_f64(); s2 += v * v }
+            let rmse = std.f64.sqrt(s2 / std.num.max(1u64, n * 3).to_f64())
+            sp6_out("  sp8g f0[${t}] leaves=${nl} st_rmse=${sp6_f(rmse, 4u32)}")
+        }
+    }
+    sp6_out("sp8g trailer: ${(raw.len() - start_len) / 1024} KiB (ac=${nac}, dur=${ndu}, f0=${nf0})")
+}
