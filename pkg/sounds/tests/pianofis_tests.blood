@@ -1,0 +1,554 @@
+/// Contract and physics tests for `PianofisGrand` (`pkg/sounds/phys/piano/`):
+/// native 44.1/48/96 kHz synthesis, exact `7/19/13/25` vs `64` sub-block bit-identity,
+/// `reset()` determinism, `NaN`/out-of-range clamping, sustain / half-pedal / undamped treble /
+/// Una Corda, `dry: bool`, zero-alloc / zero-copy warm rendering, 88-key evenness, velocity
+/// loudness and brightness scaling, A4 `tuning_hz` tracking, and click/clip/DC QA checks.
+namespace sounds
+
+priv const PFST_NAN_BITS: u32 = 0x7fc0_0000
+priv const PFST_INF_BITS: u32 = 0x7f80_0000
+
+priv fn pfst_db(x: [f32], sr: f64, from_s: f64, to_s: f64) -> f64 {
+    let a = 2u64 * (from_s * sr).to_u64()
+    let b = std.num.min(2u64 * (to_s * sr).to_u64(), x.len())
+    let sq: f64 = 1.0e-16
+    for i in a..b { sq += x[i].to_f64() * x[i].to_f64() }
+    10.0 * std.f64.log10(sq / std.num.max(b - a, 1u64).to_f64())
+}
+
+priv fn pfst_bright_db(x: [f32], hz: f32) -> f64 {
+    let lp = OnePole {}
+    lp.set_lp(hz)
+    let stage: [OnePole; 4] = [lp; 4]
+    let hi: f64 = 1.0e-18
+    let all: f64 = 1.0e-18
+    for i in 0..std.num.min(14400u64, x.len() / 2u64) {
+        let m = 0.5 * (x[2 * i] + x[2 * i + 1])
+        let y = m
+        for z in 0..4 { y = y - stage[z].step(y) }
+        hi += y.to_f64() * y.to_f64()
+        all += m.to_f64() * m.to_f64()
+    }
+    10.0 * std.f64.log10(hi / all)
+}
+
+/// Mirrors `sounds.verify.analyze_qa` click, clip, DC, and non-finite checks inside `sounds`.
+priv fn pfst_assert_qa(samples: [f32]) {
+    let nf = samples.len() / 2u64
+    assert nf > 0u64
+    assert count_non_finite(samples) == 0u64
+    let sum_l: f64 = 0.0; let sum_r: f64 = 0.0
+    let pk: f32 = 0.0; let clipped: u64 = 0; let clicks: u64 = 0
+    let loc_sq: f64 = 0.01
+    for fi in 0..nf {
+        let l = samples[fi * 2u64]; let r = samples[fi * 2u64 + 1u64]
+        let al = std.f32.abs(l); let ar = std.f32.abs(r)
+        if al > pk { pk = al }
+        if ar > pk { pk = ar }
+        if al >= 0.999 || ar >= 0.999 { clipped += 1u64 }
+        sum_l += l.to_f64(); sum_r += r.to_f64()
+        if fi > 0u64 {
+            let sl = std.f32.abs(l - samples[(fi - 1u64) * 2u64])
+            let sr_d = std.f32.abs(r - samples[(fi - 1u64) * 2u64 + 1u64])
+            let step = if sl > sr_d { sl } else { sr_d }
+            let loc_rms = std.f64.sqrt(loc_sq).to_f32()
+            let thresh = if 0.42 > loc_rms * 14.0 { 0.42 } else { loc_rms * 14.0 }
+            if step > thresh { clicks += 1u64 }
+        }
+        let e = 0.5 * (l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64())
+        loc_sq = loc_sq * 0.985 + e * 0.015
+    }
+    let inv = 1.0 / nf.to_f64()
+    assert std.f64.abs(sum_l * inv) < 0.005
+    assert std.f64.abs(sum_r * inv) < 0.005
+    assert pk > 0.01 && pk <= 0.99
+    assert clipped == 0u64
+    assert clicks == 0u64
+}
+
+priv fn pfst_render_module_blocks(
+    mut p: PianofisGrand,
+    quanta: u64,
+    splits: [u64],
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(quanta * QUANTUM * 2u64)
+    let blk = StereoBlock {}
+    for q in 0..quanta {
+        let base = q * QUANTUM
+        let lo: u64 = 0u64
+        for s in splits {
+            let hi = std.num.min(lo + s, QUANTUM)
+            let ctx = ProcessContext { frame: base, lo, hi, bpm: 120.0 }
+            p.render_ctx(ctx, mut blk)
+            for i in lo..hi {
+                out.push(blk.l[i])
+                out.push(blk.r[i])
+            }
+            lo = hi
+        }
+        assert lo == QUANTUM
+    }
+    out
+}
+
+priv fn pfst_goertzel_power(x: [f32], from_f: u64, len_f: u64, hz: f64, sr: f64) -> f64 {
+    let w = std.f64.TAU * hz / sr
+    let coeff = 2.0 * std.f64.cos(w)
+    let s1: f64 = 0.0; let s2: f64 = 0.0
+    for i in 0..len_f {
+        let idx = 2u64 * (from_f + i)
+        let m = 0.5 * (x[idx].to_f64() + x[idx + 1u64].to_f64())
+        let s0 = m + coeff * s1 - s2
+        s2 = s1; s1 = s0
+    }
+    s1 * s1 + s2 * s2 - coeff * s1 * s2
+}
+
+priv fn pfst_peak_hz(x: [f32], center: f64, span: f64, sr: f64) -> f64 {
+    let best_hz = center; let best_p: f64 = -1.0
+    let steps: u64 = 80
+    for i in 0..=steps {
+        let hz = center - span + 2.0 * span * i.to_f64() / steps.to_f64()
+        let p = pfst_goertzel_power(x, 2400u64, 19200u64, hz, sr)
+        if p > best_p { best_p = p; best_hz = hz }
+    }
+    best_hz
+}
+
+priv fn pfst_note(mut inst: PianofisGrand, midi: u8, vel: f32, hold_s: f64, dur_s: f64) -> Vec<f32> {
+    let n = (dur_s * SR_F64).to_u64()
+    let out: Vec<f32> = Vec.filled(n * 2u64, 0.0)
+    render_single_note_into(mut inst, midi, vel, (hold_s * SR_F64).to_u64(), n, 11u64 + midi.to_u64(), mut out)
+    out
+}
+
+priv fn pfst_pedal_drop(mut inst: PianofisGrand, depth: f32) -> f64 {
+    let p = Performance.new(1.2)
+    p.sustain(0.0, 1.0)
+    p.note(0.02, 0.25, 48u8, 0.65, 0.3)
+    p.sustain(0.35, depth)
+    p.sort()
+    let b = render_performance(mut inst, p, 17u64)
+    pfst_db(b.samples.view_of(), SR_F64, 0.75, 1.15) - pfst_db(b.samples.view_of(), SR_F64, 0.20, 0.35)
+}
+
+test "tests.pianofis: spec is Copy and fits within 64 bytes" {
+    assert std.mem.size_of<PianofisGrandSpec>() <= 64u64
+    let s = PianofisGrandSpec {}
+    assert !s.dry && s.enable_sympathetic && s.enable_thump
+    let d = PianofisGrandSpec.dry_spec()
+    assert d.dry && d.room_mix == 0.0
+}
+
+test "tests.pianofis: native 44.1, 48, and 96 kHz synthesis is finite, audible, and click-free" {
+    let p = PianofisGrand.new(PianofisGrandSpec {})
+    let r96 = SampleRate.from_hz(96000u32) catch { _ => { assert false; return } }
+    let rates: [SampleRate; 3] = [SampleRate.cd(), SampleRate.studio(), r96]
+    for rate in rates {
+        Module.prepare(mut p, StreamSpec { rate, seed: 19u64 })
+        p.set_sustain(1.0)
+        p.note_on(48u8, 0.70)
+        p.note_on(60u8, 0.68)
+        p.note_on(67u8, 0.65)
+        let quanta = (0.35 * rate.hz() / QUANTUM.to_f64()).to_u64()
+        let audio = pfst_render_module_blocks(mut p, quanta, [64u64])
+        pfst_assert_qa(audio.view_of())
+        let db = pfst_db(audio.view_of(), rate.hz(), 0.02, 0.30)
+        assert db > -45.0 && db < -4.0
+    }
+}
+
+test "tests.pianofis: sub-block 7/19/13/25 splits are bit-identical to 64 at 48 kHz and 96 kHz" {
+    let p = PianofisGrand.new(PianofisGrandSpec { room_mix: 0.25, dry: false })
+    let r96 = SampleRate.from_hz(96000u32) catch { _ => { assert false; return } }
+    for rate in [SampleRate.studio(), r96] {
+        Module.prepare(mut p, StreamSpec { rate, seed: 41u64 })
+        p.set_sustain(0.85)
+        p.note_on(36u8, 0.72)
+        p.note_on(60u8, 0.65)
+        p.note_on(84u8, 0.75)
+        let whole = pfst_render_module_blocks(mut p, 32u64, [64u64])
+
+        Module.reset(mut p, 41u64)
+        p.set_sustain(0.85)
+        p.note_on(36u8, 0.72)
+        p.note_on(60u8, 0.65)
+        p.note_on(84u8, 0.75)
+        let part = pfst_render_module_blocks(mut p, 32u64, [7u64, 19u64, 13u64, 25u64])
+
+        assert whole.len() == part.len()
+        assert count_non_finite(part.view_of()) == 0u64
+        for i in 0..whole.len() {
+            assert part[i].to_bits() == whole[i].to_bits()
+        }
+    }
+
+    // KeyedInstrument.render_block splits (1, 17, 32 vs 64) are also exact.
+    let inst = KeyedInstrument.create<PianofisGrand>()
+    inst.set_knobs(PhysKnobs { room_mix: 0.20 })
+    let out: [f32; 128] = [0.0; 128]
+    KeyedInstrument.reset(mut inst, 53u64); inst.note_on(48u8, 0.7); inst.note_on(64u8, 0.6)
+    let full_k: Vec<f32> = Vec.with_capacity<f32>(24u64 * 128u64)
+    for _ in 0..24u64 {
+        inst.render_block(QUANTUM, mut out)
+        for i in 0..128u64 { full_k.push(out[i]) }
+    }
+    for split in [1u64, 17u64, 32u64] {
+        KeyedInstrument.reset(mut inst, 53u64); inst.note_on(48u8, 0.7); inst.note_on(64u8, 0.6)
+        let idx: u64 = 0u64
+        for _ in 0..24u64 {
+            inst.render_block(split, mut out)
+            for i in 0..(split * 2u64) { assert out[i].to_bits() == full_k[idx].to_bits(); idx += 1u64 }
+            let rem = QUANTUM - split
+            inst.render_block(rem, mut out)
+            for i in 0..(rem * 2u64) { assert out[i].to_bits() == full_k[idx].to_bits(); idx += 1u64 }
+        }
+    }
+}
+
+test "tests.pianofis: reset is bit-identical across dirty state and seeds" {
+    let k = PhysKnobs { room_mix: 0.25, sympathetic: 0.6, lid: 0.85 }
+    let used = KeyedInstrument.create<PianofisGrand>()
+    let fresh = KeyedInstrument.create<PianofisGrand>()
+    used.set_knobs(k)
+    fresh.set_knobs(k)
+
+    // Dirty voices, sympathetic bank, dampers, HPF/lid filters, stage, and room tail.
+    let dirty = Performance.new(0.25)
+    dirty.sustain(0.0, 1.0)
+    dirty.note(0.005, 0.12, 33u8, 0.85, 0.5)
+    dirty.note(0.03, 0.12, 64u8, 0.70, 0.4)
+    dirty.una_corda(0.08, 0.75)
+    dirty.note(0.10, 0.10, 76u8, 0.80, 0.6)
+    dirty.sustain(0.18, 0.3)
+    dirty.sort()
+    let _ = render_performance(mut used, dirty, 999u64)
+
+    for seed in [77u64, 0u64] {
+        let a = render_performance(mut used, dirty, seed).samples
+        let b = render_performance(mut fresh, dirty, seed).samples
+        assert a.len() == b.len()
+        for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+    }
+}
+
+test "tests.pianofis: NaN, Inf, and out-of-range inputs clamp cleanly without non-finite output" {
+    let nan = std.f32.from_bits(PFST_NAN_BITS)
+    let inf = std.f32.from_bits(PFST_INF_BITS)
+
+    // Out-of-range spec fields clamp cleanly.
+    let wild = PianofisGrandSpec {
+        sympathetic: nan, thump: inf, damper_db: -inf,
+        hammer_hardness: 99.0, lid: -5.0, stereo_width: nan,
+        room_mix: 10.0, gain_db: inf, tuning_hz: nan,
+    }
+    let p = PianofisGrand.new(wild)
+    // Out-of-range MIDI notes are ignored safely; NaN velocity clamps cleanly.
+    p.note_on(0u8, 0.8); p.note_on(20u8, 0.8); p.note_on(109u8, 0.8); p.note_on(255u8, 0.8)
+    p.note_off(0u8, 0.5); p.note_off(127u8, 0.5)
+    p.note_on(60u8, nan)
+    let buf = pfst_render_module_blocks(mut p, 16u64, [64u64])
+    assert count_non_finite(buf.view_of()) == 0u64
+
+    // Pedal and PhysKnobs clamping match clamped values bit-for-bit.
+    let inst = KeyedInstrument.create<PianofisGrand>()
+    for bad in [nan, -inf, inf, -5.0f32, 5.0] {
+        let want = clamp_f32(bad, 0.0, 1.0)
+        let a: [f32; 128] = [0.0; 128]; let b: [f32; 128] = [0.0; 128]
+        KeyedInstrument.reset(mut inst, 31u64); inst.set_sustain(bad); inst.set_una_corda(bad); inst.note_on(60u8, 0.6); inst.render_block(64u64, mut a)
+        KeyedInstrument.reset(mut inst, 31u64); inst.set_sustain(want); inst.set_una_corda(want); inst.note_on(60u8, 0.6); inst.render_block(64u64, mut b)
+        assert count_non_finite(a) == 0u64
+        for i in 0..128u64 { assert a[i].to_bits() == b[i].to_bits() }
+
+        let raw = PhysKnobs {
+            hammer_hardness: bad, felt: bad, lid: bad, body: bad,
+            unison_detune: bad, inharmonicity: bad, string_length: bad, age_wear: bad,
+            mech_noise: bad, sympathetic: bad, stereo_width: bad, room_mix: bad,
+            drive: bad, tremolo_depth: bad, tremolo_hz: bad, tuning_hz: bad,
+        }
+        inst.set_knobs(raw)
+        let ka = pfst_note(mut inst, 60u8, 0.7, 0.04, 0.08)
+        inst.set_knobs(raw.clamped())
+        let kb = pfst_note(mut inst, 60u8, 0.7, 0.04, 0.08)
+        assert count_non_finite(ka.view_of()) == 0u64
+        for i in 0..ka.len() { assert ka[i].to_bits() == kb[i].to_bits() }
+    }
+}
+
+test "tests.pianofis: sustain, half-pedal, undamped treble, and Una Corda behave acoustically" {
+    let inst = KeyedInstrument.create<PianofisGrand>()
+    inst.set_knobs(PhysKnobs { room_mix: 0.0 })
+
+    let open = pfst_pedal_drop(mut inst, 1.0)
+    let half = pfst_pedal_drop(mut inst, 0.42)
+    let shut = pfst_pedal_drop(mut inst, 0.0)
+    assert open > shut + 12.0
+    assert half < open - 1.0
+    assert half > shut + 2.0
+
+    // Undamped treble (MIDI >= 90) rings freely even after early key release with no pedal.
+    let tre_short = pfst_note(mut inst, 96u8, 0.7, 0.05, 0.45)
+    let tre_held = pfst_note(mut inst, 96u8, 0.7, 0.45, 0.45)
+    let diff_tre = std.f64.abs(pfst_db(tre_short.view_of(), SR_F64, 0.15, 0.40) - pfst_db(tre_held.view_of(), SR_F64, 0.15, 0.40))
+    assert diff_tre < 0.2
+
+    // Una Corda softens and warms a struck mid-register trichord note.
+    let p0 = Performance.new(0.35); p0.note(0.01, 0.30, 60u8, 0.75, 0.3); p0.sort()
+    let p1 = Performance.new(0.35); p1.una_corda(0.0, 1.0); p1.note(0.01, 0.30, 60u8, 0.75, 0.3); p1.sort()
+    let b0 = render_performance(mut inst, p0, 23u64)
+    let b1 = render_performance(mut inst, p1, 23u64)
+    assert pfst_db(b1.samples.view_of(), SR_F64, 0.02, 0.30) < pfst_db(b0.samples.view_of(), SR_F64, 0.02, 0.30) - 1.0
+    assert pfst_bright_db(b1.samples.view_of(), 2400.0) < pfst_bright_db(b0.samples.view_of(), 2400.0) - 0.5
+}
+
+test "tests.pianofis: dry flag bypasses concert room tail cleanly" {
+    // `dry: true` ignores `room_mix` completely (bit-identical to `room_mix: 0.0`).
+    let p_dry_a = PianofisGrand.new(PianofisGrandSpec { room_mix: 0.40, damper_db: 100.0, enable_sympathetic: false, enable_thump: false, dry: true })
+    let p_dry_b = PianofisGrand.new(PianofisGrandSpec { room_mix: 0.0, damper_db: 100.0, enable_sympathetic: false, enable_thump: false, dry: true })
+    let p_wet = PianofisGrand.new(PianofisGrandSpec { room_mix: 0.40, damper_db: 100.0, enable_sympathetic: false, enable_thump: false, dry: false })
+    let perf = Performance.new(1.1)
+    perf.note(0.02, 0.08, 48u8, 0.78, 0.5)
+    perf.note(0.02, 0.08, 60u8, 0.75, 0.5)
+    perf.note(0.02, 0.08, 67u8, 0.72, 0.5)
+    perf.sort()
+    let bda = render_performance(mut p_dry_a, perf, 7u64)
+    let bdb = render_performance(mut p_dry_b, perf, 7u64)
+    let bw = render_performance(mut p_wet, perf, 7u64)
+    pfst_assert_qa(bda.samples.view_of())
+    pfst_assert_qa(bw.samples.view_of())
+    assert bda.samples.len() == bdb.samples.len()
+    for i in 0..bda.samples.len() {
+        assert bda.samples[i].to_bits() == bdb.samples[i].to_bits()
+    }
+    // After the staccato chord damps out, the wet concert room sustains a clear reverberant tail.
+    let tail_dry = pfst_db(bda.samples.view_of(), SR_F64, 0.65, 1.05)
+    let tail_wet = pfst_db(bw.samples.view_of(), SR_F64, 0.65, 1.05)
+    assert tail_wet > tail_dry + 12.0
+}
+
+test "tests.pianofis: warm polyphonic pedaled render is zero-alloc, zero-copy, and click-free" {
+    let inst = KeyedInstrument.create<PianofisGrand>()
+    let k = PhysKnobs.concert()
+    let perf = Performance.new(0.55)
+    perf.sustain(0.01, 1.0)
+    for i in 0..24u64 {
+        perf.note(0.02 + i.to_f64() * 0.012, 0.20, (36u64 + i * 2u64).to_u8(), 0.35 + (i % 5u64).to_f32() * 0.12, 0.4)
+    }
+    perf.sustain(0.38, 0.42)
+    perf.una_corda(0.42, 0.7)
+    perf.sustain(0.46, 0.0)
+    perf.sort()
+    let dst: Vec<f32> = Vec.filled(perf.total_frames * 2u64, 0.0)
+    inst.set_knobs(k)
+    render_performance_into(mut inst, perf, 9u64, mut dst)
+
+    let a0 = std.perf.heap_allocs()
+    let c0 = std.perf.buffer_copies()
+    inst.set_knobs(k)
+    render_performance_into(mut inst, perf, 9u64, mut dst)
+    assert std.perf.heap_allocs() - a0 == 0u64
+    assert std.perf.buffer_copies() - c0 == 0u64
+    pfst_assert_qa(dst.view_of())
+}
+
+test "tests.pianofis: 88-key evenness, velocity touch response, and A4 tuning_hz tracking" {
+    let inst = KeyedInstrument.create<PianofisGrand>()
+    let prev: f64 = 0.0
+    let worst: f64 = 0.0
+    for m in 21..=108u64 {
+        let x = pfst_note(mut inst, m.to_u8(), 0.6, 0.4, 0.4)
+        assert count_non_finite(x.view_of()) == 0u64
+        let db = pfst_db(x.view_of(), SR_F64, 0.0, 0.4)
+        assert db > -60.0 && db < -6.0
+        if m > 21u64 { worst = std.num.max(worst, std.f64.abs(db - prev)) }
+        prev = db
+    }
+    assert worst < 5.0
+
+    for m in [36u8, 52u8, 64u8, 79u8] {
+        let soft = pfst_note(mut inst, m, 0.22, 0.4, 0.4)
+        let mid = pfst_note(mut inst, m, 0.56, 0.4, 0.4)
+        let loud = pfst_note(mut inst, m, 0.90, 0.4, 0.4)
+        assert pfst_db(mid.view_of(), SR_F64, 0.0, 0.4) > pfst_db(soft.view_of(), SR_F64, 0.0, 0.4) + 5.0
+        assert pfst_db(loud.view_of(), SR_F64, 0.0, 0.4) > pfst_db(mid.view_of(), SR_F64, 0.0, 0.4) + 4.0
+        assert pfst_bright_db(loud.view_of(), 2600.0) > pfst_bright_db(mid.view_of(), 2600.0) + 2.5
+        assert pfst_bright_db(mid.view_of(), 2600.0) > pfst_bright_db(soft.view_of(), 2600.0)
+    }
+
+    // Turning a knob leaves a half-pressed pedal target untouched.
+    for pedal in [0.0f32, 0.3, 0.5, 1.0] {
+        inst.set_sustain(pedal)
+        inst.set_knobs(PhysKnobs { lid: 0.6 })
+        assert inst.sustain_target == pedal
+    }
+
+    // Track A4 tuning_hz linearly within 4 cents (zero-alloc via KeyedInstrument.set_knobs).
+    let targets: [f32; 3] = [432.0, 440.0, 448.0]
+    let f_out: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        inst.set_knobs(PhysKnobs { tuning_hz: targets[i], room_mix: 0.0 })
+        let buf = pfst_note(mut inst, 69u8, 0.7, 0.5, 0.5)
+        f_out[i] = pfst_peak_hz(buf.view_of(), targets[i].to_f64(), 10.0, SR_F64)
+    }
+    let a4_cents = 1200.0 * std.f64.log2(f_out[1] / 440.0)
+    assert std.f64.abs(a4_cents) < 20.0
+    let lo_err = 1200.0 * std.f64.log2((f_out[0] / f_out[1]) / (432.0 / 440.0))
+    let hi_err = 1200.0 * std.f64.log2((f_out[2] / f_out[1]) / (448.0 / 440.0))
+    assert std.f64.abs(lo_err) < 4.0
+    assert std.f64.abs(hi_err) < 4.0
+}
+
+test "tests.pianofis: voice stealing under sustain spares newest strikes in released and held runs" {
+    let p = PianofisGrand.new(PianofisGrandSpec { room_mix: 0.15, dry: false })
+    for hold_all in [false, true] {
+        p.reset_seed(11u64)
+        p.set_sustain(1.0)
+        let blk = StereoBlock {}
+        let audio: Vec<f32> = Vec.with_capacity<f32>(60u64 * 8u64 * QUANTUM * 2u64)
+        let q_idx: u64 = 0u64
+        for n in 0..60u64 {
+            let midi = (28u64 + (n % 60u64)).to_u8()
+            p.note_on(midi, 0.50)
+            for _ in 0..4u64 {
+                p.render_ctx(ProcessContext { frame: q_idx * QUANTUM, lo: 0u64, hi: QUANTUM, bpm: 120.0 }, mut blk)
+                for i in 0..QUANTUM { audio.push(blk.l[i]); audio.push(blk.r[i]) }
+                q_idx += 1u64
+            }
+            if !hold_all { p.note_off(midi, 0.4) }
+            for _ in 0..4u64 {
+                p.render_ctx(ProcessContext { frame: q_idx * QUANTUM, lo: 0u64, hi: QUANTUM, bpm: 120.0 }, mut blk)
+                for i in 0..QUANTUM { audio.push(blk.l[i]); audio.push(blk.r[i]) }
+                q_idx += 1u64
+            }
+        }
+        // The 12 newest strikes (orders 49..=60) must all survive voice stealing.
+        let newest_alive: u64 = 0u64
+        for vi in 0..p.voices.len() {
+            if p.voices[vi].active && p.voices[vi].order >= 49u64 {
+                newest_alive += 1u64
+            }
+        }
+        assert newest_alive == 12u64
+        pfst_assert_qa(audio.view_of())
+    }
+
+    // Mid-quantum (`lo = 20`) voice stealing must not double-count `q_mono` or step at `lo`/`64`.
+    p.reset_seed(29u64)
+    p.set_sustain(1.0)
+    let blk_m = StereoBlock {}
+    let audio_m: Vec<f32> = Vec.with_capacity<f32>(60u64 * 8u64 * QUANTUM * 2u64)
+    let q_m: u64 = 0u64
+    for n in 0..60u64 {
+        let midi = (28u64 + (n % 60u64)).to_u8()
+        let base = q_m * QUANTUM
+        p.render_ctx(ProcessContext { frame: base, lo: 0u64, hi: 20u64, bpm: 120.0 }, mut blk_m)
+        for i in 0..20u64 { audio_m.push(blk_m.l[i]); audio_m.push(blk_m.r[i]) }
+        p.note_on(midi, 0.50)
+        p.render_ctx(ProcessContext { frame: base, lo: 20u64, hi: QUANTUM, bpm: 120.0 }, mut blk_m)
+        for i in 20..QUANTUM { audio_m.push(blk_m.l[i]); audio_m.push(blk_m.r[i]) }
+        q_m += 1u64
+        for _ in 0..3u64 {
+            p.render_ctx(ProcessContext { frame: q_m * QUANTUM, lo: 0u64, hi: QUANTUM, bpm: 120.0 }, mut blk_m)
+            for i in 0..QUANTUM { audio_m.push(blk_m.l[i]); audio_m.push(blk_m.r[i]) }
+            q_m += 1u64
+        }
+        p.note_off(midi, 0.4)
+        for _ in 0..4u64 {
+            p.render_ctx(ProcessContext { frame: q_m * QUANTUM, lo: 0u64, hi: QUANTUM, bpm: 120.0 }, mut blk_m)
+            for i in 0..QUANTUM { audio_m.push(blk_m.l[i]); audio_m.push(blk_m.r[i]) }
+            q_m += 1u64
+        }
+    }
+    let newest_mid: u64 = 0u64
+    for vi in 0..p.voices.len() {
+        if p.voices[vi].active && p.voices[vi].order >= 49u64 { newest_mid += 1u64 }
+    }
+    assert newest_mid == 12u64
+    pfst_assert_qa(audio_m.view_of())
+}
+
+test "tests.pianofis: repeated live lid updates preserve biquad state without boundary clicks" {
+    for lid_v in [0.50f32, 0.20f32] {
+        let a = KeyedInstrument.create<PianofisGrand>()
+        let b = KeyedInstrument.create<PianofisGrand>()
+        let k = PhysKnobs { lid: lid_v, room_mix: 0.0 }
+        a.set_knobs(k); b.set_knobs(k)
+        KeyedInstrument.reset(mut a, 7u64); KeyedInstrument.reset(mut b, 7u64)
+        for m in [48u8, 60, 64, 67] {
+            a.note_on(m, 0.72); b.note_on(m, 0.72)
+        }
+        let out_a: [f32; 128] = [0.0; 128]
+        let out_b: [f32; 128] = [0.0; 128]
+        let rec_b: Vec<f32> = Vec.with_capacity<f32>(120u64 * 128u64)
+        for _ in 0..120u64 {
+            // Re-applying set_knobs every quantum must stay bit-identical when lid is unchanged.
+            b.set_knobs(k)
+            a.render_block(QUANTUM, mut out_a)
+            b.render_block(QUANTUM, mut out_b)
+            for i in 0..128u64 {
+                assert out_a[i].to_bits() == out_b[i].to_bits()
+                rec_b.push(out_b[i])
+            }
+        }
+        pfst_assert_qa(rec_b.view_of())
+    }
+}
+
+test "tests.pianofis: live tuning_hz shifts enforce Nyquist ceiling at 22.05 kHz and 48 kHz" {
+    let r22 = SampleRate.from_hz(22050u32) catch { _ => { assert false; return } }
+    let p22 = PianofisGrand.new(PianofisGrandSpec { tuning_hz: 440.0, room_mix: 0.0, dry: true })
+    Module.prepare(mut p22, StreamSpec { rate: r22, seed: 5u64 })
+    p22.set_knobs(PhysKnobs { tuning_hz: 600.0, room_mix: 0.0 })
+    p22.note_on(84u8, 0.85)
+    p22.note_on(96u8, 0.85)
+    let b22 = pfst_render_module_blocks(mut p22, 64u64, [64u64])
+    pfst_assert_qa(b22.view_of())
+
+    let p48 = PianofisGrand.new(PianofisGrandSpec { tuning_hz: 300.0, room_mix: 0.0, dry: true })
+    p48.set_knobs(PhysKnobs { tuning_hz: 600.0, room_mix: 0.0 })
+    p48.note_on(84u8, 0.85)
+    p48.note_on(96u8, 0.85)
+    let b48 = pfst_render_module_blocks(mut p48, 64u64, [64u64])
+    pfst_assert_qa(b48.view_of())
+}
+
+test "tests.pianofis: public API smoke (spec, set_spec pitch reset, reset_seed, params)" {
+    let inst = KeyedInstrument.create<PianofisGrand>()
+    assert inst.param_count() == 8u64
+    let descs = pianofis_grand_param_descs(inst.spec())
+    assert descs.len() == 8u64
+
+    // set_params adjusts room_mix after KeyedInstrument.create() without dry locking it to 0.
+    let vals: Vec<f32> = []
+    inst.get_params(mut vals)
+    assert vals.len() == 8u64
+    assert vals[6] == 0.0
+    vals[4] = 0.65
+    vals[6] = 0.50
+    inst.set_params(vals.view_of())
+    let after: Vec<f32> = []
+    inst.get_params(mut after)
+    assert (after[4] - 0.65).abs() < 1.0e-5
+    assert (after[6] - 0.50).abs() < 1.0e-5
+    assert !inst.spec().dry && (inst.spec().room_mix - 0.50).abs() < 1.0e-5
+
+    // param_spec returns fixed default nominals regardless of live parameter mutations.
+    let d_def = PianofisGrandSpec {}
+    assert inst.param_spec(4u64).nominal == d_def.lid
+    assert inst.param_spec(6u64).nominal == d_def.room_mix
+
+    // set_spec clears a live set_knobs pitch_ratio shift even when no rebuild is triggered.
+    inst.set_knobs(PhysKnobs { tuning_hz: 448.0, room_mix: 0.0 })
+    inst.set_spec(PianofisGrandSpec { tuning_hz: 440.0, room_mix: 0.0, dry: true })
+    inst.reset_seed(13u64)
+    let buf = pfst_note(mut inst, 69u8, 0.7, 0.5, 0.5)
+    let f_a4 = pfst_peak_hz(buf.view_of(), 440.0, 10.0, SR_F64)
+    assert std.f64.abs(1200.0 * std.f64.log2(f_a4 / 440.0)) < 20.0
+
+    // Module.prepare same-rate fast path resets pitch_ratio back to 1.0 as well.
+    inst.set_knobs(PhysKnobs { tuning_hz: 448.0, room_mix: 0.0 })
+    Module.prepare(mut inst, StreamSpec { rate: SampleRate.studio(), seed: 19u64 })
+    let buf_p = pfst_note(mut inst, 69u8, 0.7, 0.5, 0.5)
+    let f_p = pfst_peak_hz(buf_p.view_of(), 440.0, 10.0, SR_F64)
+    assert std.f64.abs(1200.0 * std.f64.log2(f_p / 440.0)) < 20.0
+}
