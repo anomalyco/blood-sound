@@ -1,0 +1,641 @@
+/// Two real-time, zero-latency, zero-allocation creative echo and audio-rate
+/// modulation processors: [[BounceDelay]] (gravity-spaced accelerating,
+/// decelerating, and pendulum stereo multi-echo delay with progressive HF
+/// damping, soft-limited feedback, and self-ducking) and [[CrossModRing]]
+/// (dual-signal audio-rate cross-modulator supporting external sidechain,
+/// stereo L/R swap, and delayed self-carrier across ring, balanced AM,
+/// four-diode ring, and Hermite delay-line phase modulation).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// BounceDelay: gravity-spaced accelerating/decelerating echo (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const BDL_IN_CLAMP: f32 = 32.0
+priv const BDL_MAX_TAPS: u64 = 12
+priv const BDL_MAX_TOTAL_MS: f32 = 3000.0
+priv const BDL_MAX_BUF_S: f64 = 3.15
+priv const BDL_MIN_STEP_MS: f32 = 8.0
+priv const BDL_LN10_20: f32 = 0.11512925
+priv const BDL_DC_HZ: f32 = 14.0
+priv const BDL_SQRT2: f32 = 1.41421356
+priv const BDL_EPS: f32 = 1.0e-18
+
+/// Interval-spacing contour for [[BounceDelay]].
+@derive(Copy, Eq, Show)
+pub enum BounceDir {
+    /// Classic bouncing ball: intervals shrink geometrically by `gravity`.
+    Accelerate
+    /// Reverse gravity: intervals start tight and expand to `first_ms`.
+    Decelerate
+    /// Accelerates through the midpoint, then decelerates back out.
+    Pendulum
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bdl_dir_to_f32(d: BounceDir) -> f32 {
+    match d { .Accelerate => 0.0, .Decelerate => 1.0, .Pendulum => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn bdl_dir_from_f32(v: f32) -> BounceDir {
+    if v < 0.5 { .Accelerate } else if v < 1.5 { .Decelerate } else { .Pendulum }
+}
+
+/// Configuration for [[BounceDelay]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct BounceDelaySpec {
+    /// Longest bounce interval in ms (`40..=500`).
+    pub first_ms: f32 = 240.0
+    /// Geometric interval ratio between consecutive bounces (`0.45..=0.92`).
+    pub gravity: f32 = 0.72
+    /// Amplitude multiplier per successive bounce (`0.30..=0.95`).
+    pub decay: f32 = 0.76
+    /// Initial bounce HF damping cutoff in Hz (`800..=16000`; darkens per tap).
+    pub damp_hz: f32 = 5500.0
+    /// Alternating stereo pan spread across bounces in `0..=1`.
+    pub spread: f32 = 0.80
+    /// Soft-limited recycle gain from the final bounce tap (`0..=0.75`).
+    pub feedback: f32 = 0.0
+    /// Self-ducking depth of wet bounces beneath active dry input in dB (`0..=18`).
+    pub duck_db: f32 = 0.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 0.45
+    /// Number of bounce taps (`2..=12`).
+    pub taps: u32 = 8u32
+    /// Interval-spacing contour.
+    pub dir: BounceDir = .Accelerate
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Classic accelerating bouncing-ball echo with progressive darkening.
+pub fn BounceDelaySpec.rubber_ball_drop() -> BounceDelaySpec {
+    BounceDelaySpec {
+        first_ms: 260.0, gravity: 0.70, decay: 0.76, damp_hz: 6200.0,
+        spread: 0.82, feedback: 0.0, duck_db: 3.0, output_db: 0.0,
+        mix: 0.48, taps: 9u32, dir: .Accelerate,
+    }
+}
+
+/// Tight burst of echoes that decelerates into wide, spaced-out repeats.
+pub fn BounceDelaySpec.reverse_gravity_rise() -> BounceDelaySpec {
+    BounceDelaySpec {
+        first_ms: 300.0, gravity: 0.68, decay: 0.80, damp_hz: 7500.0,
+        spread: 0.90, feedback: 0.12, duck_db: 4.0, output_db: 0.0,
+        mix: 0.45, taps: 8u32, dir: .Decelerate,
+    }
+}
+
+/// Ducked pendulum skip echo for vocal phrases and plucked synth hooks.
+pub fn BounceDelaySpec.pendulum_vocal_skip() -> BounceDelaySpec {
+    BounceDelaySpec {
+        first_ms: 220.0, gravity: 0.64, decay: 0.78, damp_hz: 5200.0,
+        spread: 0.75, feedback: 0.18, duck_db: 8.0, output_db: 0.0,
+        mix: 0.40, taps: 10u32, dir: .Pendulum,
+    }
+}
+
+/// Short, crisp accelerating stick-bounce roll for snares and percussion.
+pub fn BounceDelaySpec.tight_snare_roll() -> BounceDelaySpec {
+    BounceDelaySpec {
+        first_ms: 110.0, gravity: 0.62, decay: 0.70, damp_hz: 8800.0,
+        spread: 0.55, feedback: 0.0, duck_db: 0.0, output_db: 0.0,
+        mix: 0.42, taps: 7u32, dir: .Accelerate,
+    }
+}
+
+/// Zero-latency gravity-spaced stereo bounce delay (`Module` + `Effect`).
+pub struct BounceDelay {
+    priv spec: BounceDelaySpec
+    priv rate: SampleRate
+    priv dl: RateDelay, priv dr: RateDelay
+    priv lp_l: [RatePole; 12], priv lp_r: [RatePole; 12]
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv tap_smp: [f32; 12], priv tap_gl: [f32; 12], priv tap_gr: [f32; 12]
+    priv n_taps: u64, priv total_s: f32
+    priv fb_l: f32, priv fb_r: f32, priv fb: f32
+    priv duck_env: f32, priv duck_a: f32, priv duck_r: f32, priv duck_db: f32
+    priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bdl_recalc(mut e: BounceDelay) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 8000.0)
+    let max_f = sr * 0.44
+    let n = std.num.min(std.num.max(s.taps.to_u64(), 2u64), BDL_MAX_TAPS)
+    e.n_taps = n
+    let first = peq_san_f32(s.first_ms, 240.0, 40.0, 500.0)
+    let grav = peq_san_f32(s.gravity, 0.72, 0.45, 0.92)
+    let dec = peq_san_f32(s.decay, 0.76, 0.30, 0.95)
+    let damp = std.f32.min(peq_san_f32(s.damp_hz, 5500.0, 800.0, 16000.0), max_f)
+    let spr = peq_san_f32(s.spread, 0.80, 0.0, 1.0)
+
+    let pows: [f32; 12] = [1.0; 12]
+    let p: f32 = 1.0
+    for k in 0..BDL_MAX_TAPS { pows[k] = p; p = p * grav }
+
+    let steps: [f32; 12] = [0.0; 12]
+    let sum_ms: f32 = 0.0
+    let half = n / 2
+    for k in 0..n {
+        let idx = match s.dir {
+            .Accelerate => k
+            .Decelerate => n - 1 - k
+            .Pendulum => if k < half { k } else { n - 1 - k }
+        }
+        let st = std.f32.max(BDL_MIN_STEP_MS, first * pows[idx])
+        steps[k] = st
+        sum_ms += st
+    }
+    let scale = if sum_ms > BDL_MAX_TOTAL_MS { BDL_MAX_TOTAL_MS / sum_ms } else { 1.0 }
+    let acc_ms: f32 = 0.0
+    let amp: f32 = 0.75
+    let fc: f32 = damp
+    for k in 0..BDL_MAX_TAPS {
+        if k < n {
+            acc_ms += steps[k] * scale
+            e.tap_smp[k] = std.f32.max(1.0, acc_ms * 0.001 * sr)
+            let sgn = if (k & 1) == 0 { -1.0 } else { 1.0 }
+            let pan = sgn * spr
+            let ang = (pan + 1.0) * 0.125
+            e.tap_gl[k] = amp * fast_sin01(0.25 - ang) * BDL_SQRT2
+            e.tap_gr[k] = amp * fast_sin01(ang) * BDL_SQRT2
+            let f_k = clamp_f32(fc, 350.0, max_f)
+            e.lp_l[k].set_lp(e.rate, f_k); e.lp_r[k].set_lp(e.rate, f_k)
+            amp = amp * dec
+            fc = fc * 0.86
+        } else {
+            e.tap_smp[k] = 1.0; e.tap_gl[k] = 0.0; e.tap_gr[k] = 0.0
+        }
+    }
+    e.total_s = acc_ms * 0.001
+    e.fb = peq_san_f32(s.feedback, 0.0, 0.0, 0.75)
+    e.duck_db = peq_san_f32(s.duck_db, 0.0, 0.0, 18.0)
+    e.duck_a = e.rate.smooth_alpha(4.0, 1)
+    e.duck_r = e.rate.smooth_alpha(140.0, 1)
+    e.dc_l.prepare(e.rate, BDL_DC_HZ); e.dc_r.prepare(e.rate, BDL_DC_HZ)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 0.45, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[BounceDelay]]; call `prepare` before `process`.
+pub fn BounceDelay.new(spec: BounceDelaySpec) -> BounceDelay {
+    let z = RatePole.new()
+    let e = BounceDelay {
+        spec, rate: SampleRate.studio(),
+        dl: RateDelay.new(), dr: RateDelay.new(),
+        lp_l: [z, z, z, z, z, z, z, z, z, z, z, z],
+        lp_r: [z, z, z, z, z, z, z, z, z, z, z, z],
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        tap_smp: [1.0; 12], tap_gl: [0.0; 12], tap_gr: [0.0; 12],
+        n_taps: 8, total_s: 0.8,
+        fb_l: 0.0, fb_r: 0.0, fb: 0.0,
+        duck_env: 0.0, duck_a: 0.005, duck_r: 0.00015, duck_db: 0.0,
+        out_lin: 1.0,
+        mix_tgt: 0.45, mix_cur: 0.45, mix_a: 0.004, ready: false,
+    }
+    bdl_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[BounceDelay]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn BounceDelay.set_spec(mut e: BounceDelay, spec: BounceDelaySpec) {
+    e.spec = spec; bdl_recalc(mut e)
+}
+
+/// Returns the current [[BounceDelaySpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn BounceDelay.spec(e: BounceDelay) -> BounceDelaySpec { e.spec }
+
+impl Module for BounceDelay {
+    fn prepare(mut e: BounceDelay, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dl.prepare(spec.rate, BDL_MAX_BUF_S)
+        e.dr.prepare(spec.rate, BDL_MAX_BUF_S)
+        e.ready = true; bdl_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: BounceDelay, _seed: u64) {
+        e.dl.reset(); e.dr.reset()
+        for k in 0..BDL_MAX_TAPS { e.lp_l[k].reset(); e.lp_r[k].reset() }
+        e.dc_l.reset(); e.dc_r.reset()
+        e.fb_l = 0.0; e.fb_r = 0.0; e.duck_env = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: BounceDelay, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "first_ms", label: "First Bounce", lo: 40.0, hi: 500.0, nominal: s.first_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "gravity", label: "Gravity", lo: 0.45, hi: 0.92, nominal: s.gravity, role: .Mix })
+        rows.push(ParamDesc { key: "decay", label: "Decay", lo: 0.30, hi: 0.95, nominal: s.decay, role: .Mix })
+        rows.push(ParamDesc { key: "damp_hz", label: "Damp", lo: 800.0, hi: 16000.0, nominal: s.damp_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "spread", label: "Spread", lo: 0.0, hi: 1.0, nominal: s.spread, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "feedback", label: "Feedback", lo: 0.0, hi: 0.75, nominal: s.feedback, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "duck_db", label: "Duck", lo: 0.0, hi: 18.0, nominal: s.duck_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "taps", label: "Taps", lo: 2.0, hi: 12.0, nominal: s.taps.to_f32(), scale: .Int, role: .Mix })
+        rows.push(ParamDesc { key: "dir", label: "Direction", lo: 0.0, hi: 2.0, nominal: bdl_dir_to_f32(s.dir), scale: .Choice, choices: "Accelerate|Decelerate|Pendulum", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: BounceDelay, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.first_ms = v[0]; s.gravity = v[1]; s.decay = v[2]; s.damp_hz = v[3]
+        s.spread = v[4]; s.feedback = v[5]; s.duck_db = v[6]; s.output_db = v[7]
+        s.mix = v[8]
+        s.taps = if std.f32.is_finite(v[9]) { clamp_f32(v[9] + 0.5, 2.0, 12.0).to_u32() } else { 8u32 }
+        s.dir = bdl_dir_from_f32(v[10]); s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for BounceDelay {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: BounceDelay, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            for k in 0..BDL_MAX_TAPS { e.lp_l[k].flush(); e.lp_r[k].flush() }
+            e.dc_l.flush(); e.dc_r.flush()
+            if e.fb_l.abs() < BDL_EPS { e.fb_l = 0.0 }
+            if e.fb_r.abs() < BDL_EPS { e.fb_r = 0.0 }
+            if e.duck_env < BDL_EPS { e.duck_env = 0.0 }
+        }
+        let n = e.n_taps; let ts = e.tap_smp; let gl = e.tap_gl; let gr = e.tap_gr
+        let fb = e.fb; let ddb = e.duck_db; let da = e.duck_a; let dr_c = e.duck_r
+        let out_g = e.out_lin; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -BDL_IN_CLAMP, BDL_IN_CLAMP)
+            let ir = clamp_f32(xr, -BDL_IN_CLAMP, BDL_IN_CLAMP)
+            let wl_in = il + fb * tanh7(e.fb_l)
+            let wr_in = ir + fb * tanh7(e.fb_r)
+            e.dl.write(wl_in); e.dr.write(wr_in)
+
+            let sl: f32 = 0.0; let sr_s: f32 = 0.0
+            let last_l: f32 = 0.0; let last_r: f32 = 0.0
+            for k in 0..n {
+                let d = ts[k]
+                let tl = e.lp_l[k].step_lp(e.dl.read_lin(d))
+                let tr = e.lp_r[k].step_lp(e.dr.read_lin(d))
+                sl += tl * gl[k]
+                sr_s += tr * gr[k]
+                last_l = tl; last_r = tr
+            }
+            e.fb_l = e.dc_l.step(last_l)
+            e.fb_r = e.dc_r.step(last_r)
+
+            let det = 0.5 * (il.abs() + ir.abs())
+            e.duck_env = e.duck_env + (if det > e.duck_env { da } else { dr_c }) * (det - e.duck_env)
+            let duck_g = if ddb > 0.0 {
+                let dw = clamp_f32((e.duck_env - 0.015) / 0.14, 0.0, 1.0)
+                fast_exp(-ddb * dw * BDL_LN10_20)
+            } else {
+                1.0
+            }
+            let wl = sl * duck_g * out_g
+            let wr = sr_s * duck_g * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: BounceDelay) -> u32 { 0u32 }
+    fn tail_s(e: BounceDelay) -> f32 {
+        let rep = if e.fb > 0.05 { 1.0 / std.f32.max(1.0 - e.fb, 0.25) } else { 1.0 }
+        clamp_f32(e.total_s * rep + 0.05, 0.05, 12.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CrossModRing: dual-signal audio-rate cross-modulator (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const XMR_IN_CLAMP: f32 = 32.0
+priv const XMR_MAX_BUF_S: f64 = 0.032
+priv const XMR_PM_BASE_MS: f32 = 4.5
+priv const XMR_DC_HZ: f32 = 12.0
+priv const XMR_DIODE_VB: f32 = 0.08
+priv const XMR_BP_Q: f32 = 1.8
+
+/// Audio-rate modulation topology for [[CrossModRing]].
+@derive(Copy, Eq, Show)
+pub enum CrossModMode {
+    /// Bipolar carrier multiplication (sum and difference sidebands).
+    Ring
+    /// Unipolar amplitude modulation retaining the input fundamental.
+    BalancedAm
+    /// Four-diode bridge ring modulator with soft threshold nonlinearity.
+    DiodeRing
+    /// Audio-rate 4-point Hermite delay-line phase modulation (FM).
+    PhaseMod
+}
+
+/// Carrier signal source for [[CrossModRing]].
+@derive(Copy, Eq, Show)
+pub enum CrossCarrier {
+    /// External sidechain key bus (`key.l` / `key.r`).
+    ExtKey
+    /// Cross-channel stereo: right modulates left, left modulates right.
+    StereoSwap
+    /// Short-delayed copy of the input signal (`self_delay_ms`).
+    SelfDelay
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xmr_mode_to_f32(m: CrossModMode) -> f32 {
+    match m { .Ring => 0.0, .BalancedAm => 1.0, .DiodeRing => 2.0, .PhaseMod => 3.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xmr_mode_from_f32(v: f32) -> CrossModMode {
+    if v < 0.5 { .Ring } else if v < 1.5 { .BalancedAm } else if v < 2.5 { .DiodeRing } else { .PhaseMod }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xmr_car_to_f32(c: CrossCarrier) -> f32 {
+    match c { .ExtKey => 0.0, .StereoSwap => 1.0, .SelfDelay => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xmr_car_from_f32(v: f32) -> CrossCarrier {
+    if v < 0.5 { .ExtKey } else if v < 1.5 { .StereoSwap } else { .SelfDelay }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xmr_diode(v: f32) -> f32 {
+    if v <= XMR_DIODE_VB {
+        0.0
+    } else {
+        let d = v - XMR_DIODE_VB
+        d * d / (d + 0.35)
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xmr_diode_ring(x: f32, c: f32) -> f32 {
+    // Strictly zero whenever x == 0 or c == 0.
+    let hx = 0.5 * x
+    let p = xmr_diode(c + hx) + xmr_diode(-c - hx)
+    let n = xmr_diode(c - hx) + xmr_diode(-c + hx)
+    (p - n) * 1.4
+}
+
+/// Configuration for [[CrossModRing]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct CrossModRingSpec {
+    /// Modulation depth in `0..=1`.
+    pub depth: f32 = 0.85
+    /// Soft-saturated carrier pre-gain in dB (`-12..=24`).
+    pub carrier_drive_db: f32 = 6.0
+    /// Carrier bandpass focus center frequency in Hz (`60..=8000`).
+    pub carrier_hz: f32 = 800.0
+    /// Blend from raw carrier (`0`) to bandpass-focused carrier (`1`).
+    pub carrier_focus: f32 = 0.0
+    /// Delay time for `SelfDelay` carrier in ms (`0.5..=25`).
+    pub self_delay_ms: f32 = 4.5
+    /// Peak delay excursion for `PhaseMod` in ms (`0.1..=4.0`).
+    pub pm_range_ms: f32 = 1.4
+    /// Post-modulation one-pole lowpass cutoff in Hz (`800..=20000`).
+    pub tone_hz: f32 = 12000.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Audio-rate modulation topology.
+    pub mode: CrossModMode = .Ring
+    /// Carrier signal source.
+    pub carrier: CrossCarrier = .SelfDelay
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Warm four-diode ring modulation driven by an external sidechain signal.
+pub fn CrossModRingSpec.sidechain_diode_ring() -> CrossModRingSpec {
+    CrossModRingSpec {
+        depth: 0.90, carrier_drive_db: 9.0, carrier_hz: 650.0, carrier_focus: 0.35,
+        self_delay_ms: 4.0, pm_range_ms: 1.0, tone_hz: 9500.0, output_db: 0.0,
+        mix: 0.75, mode: .DiodeRing, carrier: .ExtKey,
+    }
+}
+
+/// Left/right cross-channel ring modulation for wide stereo synth textures.
+pub fn CrossModRingSpec.stereo_cross_shimmer() -> CrossModRingSpec {
+    CrossModRingSpec {
+        depth: 0.65, carrier_drive_db: 6.0, carrier_hz: 1200.0, carrier_focus: 0.25,
+        self_delay_ms: 5.0, pm_range_ms: 1.2, tone_hz: 13000.0, output_db: 0.0,
+        mix: 0.50, mode: .Ring, carrier: .StereoSwap,
+    }
+}
+
+/// Self-delayed audio-rate phase modulation for metallic bells and bass growl.
+pub fn CrossModRingSpec.self_fm_bell_growl() -> CrossModRingSpec {
+    CrossModRingSpec {
+        depth: 0.80, carrier_drive_db: 8.0, carrier_hz: 420.0, carrier_focus: 0.60,
+        self_delay_ms: 6.2, pm_range_ms: 1.8, tone_hz: 10500.0, output_db: -0.5,
+        mix: 0.65, mode: .PhaseMod, carrier: .SelfDelay,
+    }
+}
+
+/// Bandpass-focused balanced AM that preserves clarity and fundamental pitch.
+pub fn CrossModRingSpec.focused_am_talk() -> CrossModRingSpec {
+    CrossModRingSpec {
+        depth: 0.75, carrier_drive_db: 10.0, carrier_hz: 950.0, carrier_focus: 0.80,
+        self_delay_ms: 3.2, pm_range_ms: 0.8, tone_hz: 11000.0, output_db: 0.0,
+        mix: 0.70, mode: .BalancedAm, carrier: .SelfDelay,
+    }
+}
+
+/// Zero-latency dual-signal audio-rate cross-modulator (`Module` + `Effect`).
+pub struct CrossModRing {
+    priv spec: CrossModRingSpec
+    priv rate: SampleRate
+    priv dl: RateDelay, priv dr: RateDelay
+    priv bp_l: RateSvf, priv bp_r: RateSvf
+    priv tone_l: RatePole, priv tone_r: RatePole
+    priv dc_l: RateDc, priv dc_r: RateDc
+    priv depth: f32, priv c_gain: f32, priv focus: f32
+    priv self_smp: f32, priv pm_base_smp: f32, priv pm_span_smp: f32
+    priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xmr_recalc(mut e: CrossModRing) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 8000.0)
+    let max_f = sr * 0.44
+    e.depth = peq_san_f32(s.depth, 0.85, 0.0, 1.0)
+    e.c_gain = db_to_lin(peq_san_f32(s.carrier_drive_db, 6.0, -12.0, 24.0))
+    let chz = std.f32.min(peq_san_f32(s.carrier_hz, 800.0, 60.0, 8000.0), max_f)
+    e.bp_l.set(e.rate, chz, XMR_BP_Q); e.bp_r.set(e.rate, chz, XMR_BP_Q)
+    e.focus = peq_san_f32(s.carrier_focus, 0.0, 0.0, 1.0)
+    e.self_smp = std.f32.max(1.5, peq_san_f32(s.self_delay_ms, 4.5, 0.5, 25.0) * 0.001 * sr)
+    e.pm_base_smp = std.f32.max(4.0, XMR_PM_BASE_MS * 0.001 * sr)
+    e.pm_span_smp = peq_san_f32(s.pm_range_ms, 1.4, 0.1, 4.0) * 0.001 * sr
+    let thz = std.f32.min(peq_san_f32(s.tone_hz, 12000.0, 800.0, 20000.0), max_f)
+    e.tone_l.set_lp(e.rate, thz); e.tone_r.set_lp(e.rate, thz)
+    e.dc_l.prepare(e.rate, XMR_DC_HZ); e.dc_r.prepare(e.rate, XMR_DC_HZ)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[CrossModRing]]; call `prepare` before `process`.
+pub fn CrossModRing.new(spec: CrossModRingSpec) -> CrossModRing {
+    let e = CrossModRing {
+        spec, rate: SampleRate.studio(),
+        dl: RateDelay.new(), dr: RateDelay.new(),
+        bp_l: RateSvf.new(), bp_r: RateSvf.new(),
+        tone_l: RatePole.new(), tone_r: RatePole.new(),
+        dc_l: RateDc.new(), dc_r: RateDc.new(),
+        depth: 0.85, c_gain: 2.0, focus: 0.0,
+        self_smp: 216.0, pm_base_smp: 216.0, pm_span_smp: 67.2,
+        out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    xmr_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[CrossModRing]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn CrossModRing.set_spec(mut e: CrossModRing, spec: CrossModRingSpec) {
+    e.spec = spec; xmr_recalc(mut e)
+}
+
+/// Returns the current [[CrossModRingSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn CrossModRing.spec(e: CrossModRing) -> CrossModRingSpec { e.spec }
+
+impl Module for CrossModRing {
+    fn prepare(mut e: CrossModRing, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dl.prepare(spec.rate, XMR_MAX_BUF_S)
+        e.dr.prepare(spec.rate, XMR_MAX_BUF_S)
+        e.ready = true; xmr_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: CrossModRing, _seed: u64) {
+        e.dl.reset(); e.dr.reset()
+        e.bp_l.reset(); e.bp_r.reset()
+        e.tone_l.reset(); e.tone_r.reset()
+        e.dc_l.reset(); e.dc_r.reset()
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: CrossModRing, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "depth", label: "Depth", lo: 0.0, hi: 1.0, nominal: s.depth, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "carrier_drive_db", label: "Carrier Drive", lo: -12.0, hi: 24.0, nominal: s.carrier_drive_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "carrier_hz", label: "Carrier Freq", lo: 60.0, hi: 8000.0, nominal: s.carrier_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "carrier_focus", label: "Carrier Focus", lo: 0.0, hi: 1.0, nominal: s.carrier_focus, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "self_delay_ms", label: "Self Delay", lo: 0.5, hi: 25.0, nominal: s.self_delay_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "pm_range_ms", label: "PM Range", lo: 0.1, hi: 4.0, nominal: s.pm_range_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "tone_hz", label: "Tone", lo: 800.0, hi: 20000.0, nominal: s.tone_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "mode", label: "Mode", lo: 0.0, hi: 3.0, nominal: xmr_mode_to_f32(s.mode), scale: .Choice, choices: "Ring|BalancedAm|DiodeRing|PhaseMod", role: .Mix })
+        rows.push(ParamDesc { key: "carrier", label: "Carrier", lo: 0.0, hi: 2.0, nominal: xmr_car_to_f32(s.carrier), scale: .Choice, choices: "ExtKey|StereoSwap|SelfDelay", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: CrossModRing, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.depth = v[0]; s.carrier_drive_db = v[1]; s.carrier_hz = v[2]; s.carrier_focus = v[3]
+        s.self_delay_ms = v[4]; s.pm_range_ms = v[5]; s.tone_hz = v[6]; s.output_db = v[7]
+        s.mix = v[8]; s.mode = xmr_mode_from_f32(v[9]); s.carrier = xmr_car_from_f32(v[10])
+        s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for CrossModRing {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: CrossModRing, ctx: ProcessContext, key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.bp_l.flush(); e.bp_r.flush()
+            e.tone_l.flush(); e.tone_r.flush()
+            e.dc_l.flush(); e.dc_r.flush()
+        }
+        let mode = e.spec.mode; let car = e.spec.carrier
+        let dep = e.depth; let cg = e.c_gain; let foc = e.focus
+        let ss = e.self_smp; let pmb = e.pm_base_smp; let pms = e.pm_span_smp
+        let out_g = e.out_lin; let bypass = e.spec.bypass
+        let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -XMR_IN_CLAMP, XMR_IN_CLAMP)
+            let ir = clamp_f32(xr, -XMR_IN_CLAMP, XMR_IN_CLAMP)
+            e.dl.write(il); e.dr.write(ir)
+
+            let (cl0, cr0) = match car {
+                .ExtKey => {
+                    let kl = if std.f32.is_finite(key.l[i]) { clamp_f32(key.l[i], -XMR_IN_CLAMP, XMR_IN_CLAMP) } else { 0.0 }
+                    let kr = if std.f32.is_finite(key.r[i]) { clamp_f32(key.r[i], -XMR_IN_CLAMP, XMR_IN_CLAMP) } else { 0.0 }
+                    (kl, kr)
+                }
+                .StereoSwap => (ir, il)
+                .SelfDelay => (e.dl.read_hermite(ss), e.dr.read_hermite(ss))
+            }
+            let cl1 = if foc > 0.0 { cl0 * (1.0 - foc) + e.bp_l.step_bp(cl0) * foc } else { cl0 }
+            let cr1 = if foc > 0.0 { cr0 * (1.0 - foc) + e.bp_r.step_bp(cr0) * foc } else { cr0 }
+            let cl = tanh7(cl1 * cg)
+            let cr = tanh7(cr1 * cg)
+
+            let (ml, mr) = match mode {
+                .Ring => (il * (1.0 - dep) + (il * cl * 1.6) * dep, ir * (1.0 - dep) + (ir * cr * 1.6) * dep)
+                .BalancedAm => (il * (1.0 - dep + dep * (0.5 + 0.5 * cl) * 1.25), ir * (1.0 - dep + dep * (0.5 + 0.5 * cr) * 1.25))
+                .DiodeRing => (il * (1.0 - dep) + xmr_diode_ring(il, cl) * dep, ir * (1.0 - dep) + xmr_diode_ring(ir, cr) * dep)
+                .PhaseMod => {
+                    let dl_s = std.f32.max(1.5, pmb + cl * pms * dep)
+                    let dr_s = std.f32.max(1.5, pmb + cr * pms * dep)
+                    (e.dl.read_hermite(dl_s), e.dr.read_hermite(dr_s))
+                }
+            }
+            let wl = e.tone_l.step_lp(e.dc_l.step(ml)) * out_g
+            let wr = e.tone_r.step_lp(e.dc_r.step(mr)) * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: CrossModRing) -> u32 { 0u32 }
+    fn tail_s(_e: CrossModRing) -> f32 { 0.05 }
+}

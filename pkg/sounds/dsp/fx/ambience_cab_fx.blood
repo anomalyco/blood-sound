@@ -1,0 +1,628 @@
+/// Two real-time, zero-latency, zero-allocation acoustic-space and cabinet
+/// polish processors: [[AmbienceExtractor]] (3-band `f64` LR4 direct-vs-diffuse
+/// separator and rebalancer combining hard-pan-safe stereo coherence with
+/// per-band decaying-tail envelope tracking) and [[CabAirBloom]] (post-amp/DI
+/// cabinet impedance-bloom, voice-coil compression, dynamic off-axis HF
+/// smoothing, and close-boundary micro-reflection processor).
+/// (`namespace sounds`, `caps: []`).
+namespace sounds
+
+// ---------------------------------------------------------------------------
+// AmbienceExtractor: 3-band LR4 direct-vs-diffuse rebalancer (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const AMX_IN_CLAMP: f32 = 32.0
+priv const AMX_EPS: f64 = 1.0e-20
+priv const AMX_EPS_F: f32 = 1.0e-18
+
+/// Output path selector for [[AmbienceExtractor]].
+@derive(Copy, Eq, Show)
+pub enum AmbienceSolo {
+    /// Sum of shaped direct and ambience paths.
+    Both
+    /// Extracted direct path only.
+    Direct
+    /// Extracted diffuse/ambient path only.
+    Ambience
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn amx_solo_to_f32(s: AmbienceSolo) -> f32 {
+    match s { .Both => 0.0, .Direct => 1.0, .Ambience => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn amx_solo_from_f32(v: f32) -> AmbienceSolo {
+    if v < 0.5 { .Both } else if v < 1.5 { .Direct } else { .Ambience }
+}
+
+/// Configuration for [[AmbienceExtractor]] (44 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct AmbienceExtractorSpec {
+    /// Direct-path gain in dB (`-24..=12`).
+    pub direct_db: f32 = 0.0
+    /// Diffuse/ambient-path gain in dB (`-24..=12`).
+    pub ambience_db: f32 = 0.0
+    /// Reverberant tail envelope decay time in ms (`60..=1000`).
+    pub tail_ms: f32 = 260.0
+    /// Blend of stereo diffuse coherence (`1`) vs. decaying-tail envelope (`0`).
+    pub coherence_weight: f32 = 0.6
+    /// Spectral tilt applied to the ambience path in dB (`-9..=9`, positive = brighter).
+    pub amb_tilt_db: f32 = 0.0
+    /// Stereo width multiplier for the ambience path (`0..=2`).
+    pub amb_width: f32 = 1.0
+    /// Low/mid LR4 crossover frequency in Hz (`80..=500`).
+    pub low_hz: f32 = 220.0
+    /// Mid/high LR4 crossover frequency in Hz (`1500..=7500`).
+    pub high_hz: f32 = 3400.0
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Output path solo selector.
+    pub solo: AmbienceSolo = .Both
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Pulls a roomy vocal forward while keeping hard-panned and dry cues intact.
+pub fn AmbienceExtractorSpec.pull_vocal_closer() -> AmbienceExtractorSpec {
+    AmbienceExtractorSpec {
+        direct_db: 1.5, ambience_db: -8.5, tail_ms: 240.0, coherence_weight: 0.45,
+        amb_tilt_db: -2.0, amb_width: 0.85, low_hz: 200.0, high_hz: 3600.0,
+        output_db: 0.0, mix: 1.0, solo: .Both,
+    }
+}
+
+/// Pushes a source back into its own existing room decay and stereo ambience.
+pub fn AmbienceExtractorSpec.push_into_room() -> AmbienceExtractorSpec {
+    AmbienceExtractorSpec {
+        direct_db: -4.0, ambience_db: 6.5, tail_ms: 360.0, coherence_weight: 0.60,
+        amb_tilt_db: -1.5, amb_width: 1.35, low_hz: 220.0, high_hz: 3200.0,
+        output_db: -0.5, mix: 1.0, solo: .Both,
+    }
+}
+
+/// Tightens diffuse drum-room tails without dulling direct stick attacks.
+pub fn AmbienceExtractorSpec.dry_tight_drums() -> AmbienceExtractorSpec {
+    AmbienceExtractorSpec {
+        direct_db: 1.0, ambience_db: -11.0, tail_ms: 190.0, coherence_weight: 0.55,
+        amb_tilt_db: -3.0, amb_width: 0.70, low_hz: 180.0, high_hz: 3800.0,
+        output_db: 0.0, mix: 1.0, solo: .Both,
+    }
+}
+
+/// Lifts and widens the existing stereo room bloom around acoustic ensembles.
+pub fn AmbienceExtractorSpec.wide_room_bloom() -> AmbienceExtractorSpec {
+    AmbienceExtractorSpec {
+        direct_db: 0.0, ambience_db: 5.0, tail_ms: 420.0, coherence_weight: 0.75,
+        amb_tilt_db: 1.5, amb_width: 1.55, low_hz: 240.0, high_hz: 3400.0,
+        output_db: -1.0, mix: 1.0, solo: .Both,
+    }
+}
+
+/// Zero-latency 3-band LR4 direct-vs-diffuse ambience rebalancer (`Module` + `Effect`).
+pub struct AmbienceExtractor {
+    priv spec: AmbienceExtractorSpec
+    priv rate: SampleRate
+    priv xo_lo_l: MbcLr4, priv xo_lo_r: MbcLr4
+    priv xo_hi_l: MbcLr4, priv xo_hi_r: MbcLr4
+    priv ap_hi_l: RateBiquad64, priv ap_hi_r: RateBiquad64
+    priv pll: [f64; 3], priv prr: [f64; 3], priv plr: [f64; 3]
+    priv fast_e: [f32; 3], priv tail_e: [f32; 3], priv mask_s: [f32; 3]
+    priv coh_a: f64, priv mask_a: f32
+    priv fast_a: f32, priv fast_r: f32, priv tail_a: f32, priv tail_r: f32
+    priv dir_g: f32, priv amb_g: f32, priv cw: f32, priv amb_w: f32
+    priv tilt_g: [f32; 3], priv out_lin: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn amx_recalc(mut e: AmbienceExtractor) {
+    let s = e.spec
+    let max_f = std.f32.max(e.rate.hz_f32() * 0.42, 2000.0)
+    let lo_hz = peq_san_f32(s.low_hz, 220.0, 80.0, 500.0)
+    let hi_hz = std.f32.min(peq_san_f32(s.high_hz, 3400.0, 1500.0, 7500.0), max_f)
+    mbc_lr4_set(mut e.xo_lo_l, e.rate, lo_hz); mbc_lr4_set(mut e.xo_lo_r, e.rate, lo_hz)
+    mbc_lr4_set(mut e.xo_hi_l, e.rate, hi_hz); mbc_lr4_set(mut e.xo_hi_r, e.rate, hi_hz)
+    let ap = mbc_ap2(e.rate, hi_hz)
+    e.ap_hi_l.set_coeffs(ap); e.ap_hi_r.set_coeffs(ap)
+    e.coh_a = e.rate.smooth_alpha(28.0, 1).to_f64()
+    e.mask_a = e.rate.smooth_alpha(6.0, 1)
+    e.fast_a = e.rate.smooth_alpha(1.2, 1)
+    e.fast_r = e.rate.smooth_alpha(24.0, 1)
+    e.tail_a = e.rate.smooth_alpha(16.0, 1)
+    let t_ms = peq_san_f32(s.tail_ms, 260.0, 60.0, 1000.0)
+    e.tail_r = e.rate.smooth_alpha(t_ms, 1)
+    e.dir_g = db_to_lin(peq_san_f32(s.direct_db, 0.0, -24.0, 12.0))
+    e.amb_g = db_to_lin(peq_san_f32(s.ambience_db, 0.0, -24.0, 12.0))
+    e.cw = peq_san_f32(s.coherence_weight, 0.6, 0.0, 1.0)
+    let tilt = peq_san_f32(s.amb_tilt_db, 0.0, -9.0, 9.0)
+    e.tilt_g[0] = db_to_lin(-0.5 * tilt)
+    e.tilt_g[1] = 1.0
+    e.tilt_g[2] = db_to_lin(0.5 * tilt)
+    e.amb_w = peq_san_f32(s.amb_width, 1.0, 0.0, 2.0)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[AmbienceExtractor]]; call `prepare` before `process`.
+pub fn AmbienceExtractor.new(spec: AmbienceExtractorSpec) -> AmbienceExtractor {
+    let id = RateBiquad64.identity()
+    let e = AmbienceExtractor {
+        spec, rate: SampleRate.studio(),
+        xo_lo_l: mbc_lr4_new(), xo_lo_r: mbc_lr4_new(),
+        xo_hi_l: mbc_lr4_new(), xo_hi_r: mbc_lr4_new(),
+        ap_hi_l: id, ap_hi_r: id,
+        pll: [0.0, 0.0, 0.0], prr: [0.0, 0.0, 0.0], plr: [0.0, 0.0, 0.0],
+        fast_e: [0.0, 0.0, 0.0], tail_e: [0.0, 0.0, 0.0], mask_s: [0.0, 0.0, 0.0],
+        coh_a: 0.0007, mask_a: 0.003,
+        fast_a: 0.017, fast_r: 0.0009, tail_a: 0.0013, tail_r: 0.0001,
+        dir_g: 1.0, amb_g: 1.0, cw: 0.6, amb_w: 1.0,
+        tilt_g: [1.0, 1.0, 1.0], out_lin: 1.0,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    amx_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[AmbienceExtractor]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn AmbienceExtractor.set_spec(mut e: AmbienceExtractor, spec: AmbienceExtractorSpec) {
+    e.spec = spec; amx_recalc(mut e)
+}
+
+/// Returns the current [[AmbienceExtractorSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn AmbienceExtractor.spec(e: AmbienceExtractor) -> AmbienceExtractorSpec { e.spec }
+
+impl Module for AmbienceExtractor {
+    fn prepare(mut e: AmbienceExtractor, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.ready = true; amx_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: AmbienceExtractor, _seed: u64) {
+        mbc_lr4_reset(mut e.xo_lo_l); mbc_lr4_reset(mut e.xo_lo_r)
+        mbc_lr4_reset(mut e.xo_hi_l); mbc_lr4_reset(mut e.xo_hi_r)
+        e.ap_hi_l.reset(); e.ap_hi_r.reset()
+        for b in 0..3 {
+            e.pll[b] = 0.0; e.prr[b] = 0.0; e.plr[b] = 0.0
+            e.fast_e[b] = 0.0; e.tail_e[b] = 0.0; e.mask_s[b] = 0.0
+        }
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: AmbienceExtractor, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "direct_db", label: "Direct", lo: -24.0, hi: 12.0, nominal: s.direct_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "ambience_db", label: "Ambience", lo: -24.0, hi: 12.0, nominal: s.ambience_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "tail_ms", label: "Tail", lo: 60.0, hi: 1000.0, nominal: s.tail_ms, scale: .Log, unit: .Ms, role: .Mix })
+        rows.push(ParamDesc { key: "coherence_weight", label: "Stereo Cue", lo: 0.0, hi: 1.0, nominal: s.coherence_weight, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "amb_tilt_db", label: "Amb Tilt", lo: -9.0, hi: 9.0, nominal: s.amb_tilt_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "amb_width", label: "Amb Width", lo: 0.0, hi: 2.0, nominal: s.amb_width, role: .Mix })
+        rows.push(ParamDesc { key: "low_hz", label: "Low Split", lo: 80.0, hi: 500.0, nominal: s.low_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "high_hz", label: "High Split", lo: 1500.0, hi: 7500.0, nominal: s.high_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "solo", label: "Solo", lo: 0.0, hi: 2.0, nominal: amx_solo_to_f32(s.solo), scale: .Choice, choices: "Both|Direct|Ambience", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: AmbienceExtractor, v: [f32]) {
+        if v.len() < 12 { return }
+        let s = e.spec
+        s.direct_db = v[0]; s.ambience_db = v[1]; s.tail_ms = v[2]; s.coherence_weight = v[3]
+        s.amb_tilt_db = v[4]; s.amb_width = v[5]; s.low_hz = v[6]; s.high_hz = v[7]
+        s.output_db = v[8]; s.mix = v[9]; s.solo = amx_solo_from_f32(v[10]); s.bypass = v[11] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for AmbienceExtractor {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: AmbienceExtractor, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            mbc_lr4_flush(mut e.xo_lo_l); mbc_lr4_flush(mut e.xo_lo_r)
+            mbc_lr4_flush(mut e.xo_hi_l); mbc_lr4_flush(mut e.xo_hi_r)
+            e.ap_hi_l.flush(); e.ap_hi_r.flush()
+            for b in 0..3 {
+                if e.pll[b] < AMX_EPS { e.pll[b] = 0.0 }
+                if e.prr[b] < AMX_EPS { e.prr[b] = 0.0 }
+                if e.plr[b].abs() < AMX_EPS { e.plr[b] = 0.0 }
+                if e.fast_e[b] < AMX_EPS_F { e.fast_e[b] = 0.0 }
+                if e.tail_e[b] < AMX_EPS_F { e.tail_e[b] = 0.0 }
+                if e.mask_s[b] < AMX_EPS_F { e.mask_s[b] = 0.0 }
+            }
+        }
+        let ca = e.coh_a; let msa = e.mask_a
+        let fa = e.fast_a; let fr = e.fast_r; let ta = e.tail_a; let tr = e.tail_r
+        let cw = e.cw; let ew = 1.0 - cw
+        let dg_p = e.dir_g; let ag_p = e.amb_g; let aw = e.amb_w
+        let tg = e.tilt_g; let out_g = e.out_lin; let solo = e.spec.solo
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -AMX_IN_CLAMP, AMX_IN_CLAMP)
+            let ir = clamp_f32(xr, -AMX_IN_CLAMP, AMX_IN_CLAMP)
+
+            let (ll0, mhl) = mbc_lr4_step(mut e.xo_lo_l, il.to_f64())
+            let (ml, hl) = mbc_lr4_step(mut e.xo_hi_l, mhl)
+            let ll = e.ap_hi_l.step_f64(ll0)
+            let (lr0, mhr) = mbc_lr4_step(mut e.xo_lo_r, ir.to_f64())
+            let (mr, hr) = mbc_lr4_step(mut e.xo_hi_r, mhr)
+            let lr = e.ap_hi_r.step_f64(lr0)
+
+            let bl: [f64; 3] = [ll, ml, hl]
+            let br: [f64; 3] = [lr, mr, hr]
+            let sum_dl: f32 = 0.0; let sum_dr: f32 = 0.0
+            let sum_al: f32 = 0.0; let sum_ar: f32 = 0.0
+            for b in 0..3 {
+                let l6 = bl[b]; let r6 = br[b]
+                e.pll[b] = e.pll[b] + ca * (l6 * l6 - e.pll[b])
+                e.prr[b] = e.prr[b] + ca * (r6 * r6 - e.prr[b])
+                e.plr[b] = e.plr[b] + ca * (l6 * r6 - e.plr[b])
+                // Hard-pan-safe diffuse cue: 0 for center (corr=1) and hard-panned (bal=0), 1 for equal uncorrelated L/R.
+                let gm = std.f64.sqrt(std.f64.max(e.pll[b] * e.prr[b], 0.0))
+                let bal = (2.0 * gm) / (e.pll[b] + e.prr[b] + AMX_EPS)
+                let corr = clamp_f64(e.plr[b] / (gm + AMX_EPS), 0.0, 1.0)
+                let d_st = (bal * (1.0 - corr)).to_f32()
+
+                let lf = l6.to_f32(); let rf = r6.to_f32()
+                let mag = 0.5 * (lf.abs() + rf.abs())
+                let fc = if mag > e.fast_e[b] { fa } else { fr }
+                e.fast_e[b] = e.fast_e[b] + fc * (mag - e.fast_e[b])
+                let tc = if e.fast_e[b] > e.tail_e[b] { ta } else { tr }
+                e.tail_e[b] = e.tail_e[b] + tc * (e.fast_e[b] - e.tail_e[b])
+                let d_env = clamp_f32(std.f32.max(0.0, e.tail_e[b] - e.fast_e[b]) * 1.9 / (e.tail_e[b] + 1.0e-5), 0.0, 1.0)
+
+                let m_tgt = clamp_f32(cw * d_st + ew * d_env, 0.0, 1.0)
+                e.mask_s[b] = e.mask_s[b] + msa * (m_tgt - e.mask_s[b])
+                let mw = e.mask_s[b]; let dw = 1.0 - mw
+                let tb = tg[b]
+                sum_dl += lf * dw; sum_dr += rf * dw
+                sum_al += lf * mw * tb; sum_ar += rf * mw * tb
+            }
+            let am = 0.5 * (sum_al + sum_ar)
+            let as_v = 0.5 * (sum_al - sum_ar) * aw
+            let al_o = (am + as_v) * ag_p; let ar_o = (am - as_v) * ag_p
+            let dl_o = sum_dl * dg_p; let dr_o = sum_dr * dg_p
+            let (wl, wr) = match solo {
+                .Both => ((dl_o + al_o) * out_g, (dr_o + ar_o) * out_g)
+                .Direct => (dl_o * out_g, dr_o * out_g)
+                .Ambience => (al_o * out_g, ar_o * out_g)
+            }
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: AmbienceExtractor) -> u32 { 0u32 }
+    fn tail_s(_e: AmbienceExtractor) -> f32 { 0.05 }
+}
+
+// ---------------------------------------------------------------------------
+// CabAirBloom: post-amp/DI cabinet impedance bloom & close-air (0 lat)
+// ---------------------------------------------------------------------------
+
+priv const CBL_IN_CLAMP: f32 = 32.0
+priv const CBL_MAX_DELAY_S: f64 = 0.022
+priv const CBL_TAPS: u64 = 6
+priv const CBL_AIR_HZ: f32 = 6500.0
+priv const CBL_EPS: f32 = 1.0e-18
+priv const CBL_TAP_L_MS: [f32; 6] = [1.9, 3.7, 6.1, 8.9, 11.7, 14.3]
+priv const CBL_TAP_R_MS: [f32; 6] = [2.5, 4.4, 6.9, 9.7, 12.6, 15.2]
+priv const CBL_TAP_G: [f32; 6] = [0.34, -0.29, 0.25, -0.21, 0.17, -0.13]
+
+/// Cabinet enclosure style for [[CabAirBloom]].
+@derive(Copy, Eq, Show)
+pub enum CabBackKind {
+    /// Open-back combo: looser low-end Q, gentle 280 Hz dipole dip, livelier rear bounce.
+    OpenBack
+    /// Closed-back enclosure: tighter resonant thump and focused upper-mid projection.
+    ClosedBack
+    /// Ported bass enclosure: deeper, higher-Q low resonance and warmer reflections.
+    PortedBass
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cbl_back_to_f32(k: CabBackKind) -> f32 {
+    match k { .OpenBack => 0.0, .ClosedBack => 1.0, .PortedBass => 2.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn cbl_back_from_f32(v: f32) -> CabBackKind {
+    if v < 0.5 { .OpenBack } else if v < 1.5 { .ClosedBack } else { .PortedBass }
+}
+
+/// Configuration for [[CabAirBloom]] (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct CabAirBloomSpec {
+    /// Speaker/cabinet low-end impedance resonance frequency in Hz (`55..=180`).
+    pub res_hz: f32 = 105.0
+    /// Level-reactive low-end resonance bloom in dB (`0..=12`).
+    pub bloom_db: f32 = 5.0
+    /// Subtle voice-coil / cone-excursion dynamic compression in `0..=1`.
+    pub cone_comp: f32 = 0.35
+    /// Dynamic off-axis HF cone smoothing in `0..=1` (`0` = off).
+    pub off_axis: f32 = 0.35
+    /// High-shelf room-air gain at 6.5 kHz in dB (`-6..=8`).
+    pub air_db: f32 = 2.0
+    /// Close floor and back-wall 6-tap micro-reflection level in `0..=1`.
+    pub room_level: f32 = 0.30
+    /// Stereo spread of the micro-reflection cluster in `0..=1.5`.
+    pub room_width: f32 = 0.75
+    /// Output trim gain in dB (`-12..=12`).
+    pub output_db: f32 = 0.0
+    /// Dry/wet mix in `0..=1`.
+    pub mix: f32 = 1.0
+    /// Cabinet enclosure style.
+    pub back: CabBackKind = .OpenBack
+    /// When true, passes sanitized dry input through unchanged.
+    pub bypass: bool = false
+}
+
+/// Lively open-back combo feel with airy rear-wall bounce for clean/edge guitars.
+pub fn CabAirBloomSpec.open_combo_in_room() -> CabAirBloomSpec {
+    CabAirBloomSpec {
+        res_hz: 112.0, bloom_db: 5.5, cone_comp: 0.32, off_axis: 0.30,
+        air_db: 2.5, room_level: 0.42, room_width: 0.90, output_db: -0.5,
+        mix: 1.0, back: .OpenBack,
+    }
+}
+
+/// Tight, punchy closed-back resonance and softened upper-end fizz for driven tones.
+pub fn CabAirBloomSpec.tight_closed_stack() -> CabAirBloomSpec {
+    CabAirBloomSpec {
+        res_hz: 96.0, bloom_db: 6.5, cone_comp: 0.48, off_axis: 0.55,
+        air_db: 1.0, room_level: 0.24, room_width: 0.65, output_db: -1.0,
+        mix: 1.0, back: .ClosedBack,
+    }
+}
+
+/// Deep ported low-end bloom and warm coil compression for electric or synth bass.
+pub fn CabAirBloomSpec.ported_bass_thump() -> CabAirBloomSpec {
+    CabAirBloomSpec {
+        res_hz: 72.0, bloom_db: 7.0, cone_comp: 0.52, off_axis: 0.40,
+        air_db: -1.0, room_level: 0.18, room_width: 0.40, output_db: -1.0,
+        mix: 1.0, back: .PortedBass,
+    }
+}
+
+/// Gives dry DI keys, organs, and synths physical speaker weight and room air.
+pub fn CabAirBloomSpec.warm_di_synth_cab() -> CabAirBloomSpec {
+    CabAirBloomSpec {
+        res_hz: 125.0, bloom_db: 4.0, cone_comp: 0.25, off_axis: 0.45,
+        air_db: 3.0, room_level: 0.36, room_width: 1.15, output_db: -0.5,
+        mix: 0.85, back: .OpenBack,
+    }
+}
+
+/// Zero-latency post-amp/DI cabinet bloom and close-air processor (`Module` + `Effect`).
+pub struct CabAirBloom {
+    priv spec: CabAirBloomSpec
+    priv rate: SampleRate
+    priv res_l: RateBiquad64, priv res_r: RateBiquad64
+    priv body_l: RateBiquad64, priv body_r: RateBiquad64
+    priv air_l: RateBiquad64, priv air_r: RateBiquad64
+    priv oa_l: RatePole, priv oa_r: RatePole
+    priv rhp_l: RatePole, priv rhp_r: RatePole
+    priv rlp_l: RatePole, priv rlp_r: RatePole
+    priv dl: RateDelay, priv dr: RateDelay
+    priv tap_l: [f32; 6], priv tap_r: [f32; 6]
+    priv env_fast: f32, priv env_bloom: f32
+    priv ef_a: f32, priv ef_r: f32, priv eb_a: f32, priv eb_r: f32
+    priv bloom_k: f32, priv comp_k: f32, priv off_ax: f32
+    priv room_g: f32, priv room_w: f32, priv out_lin: f32
+    priv oa_hi_a: f32, priv oa_lo_a: f32
+    priv mix_tgt: f32, priv mix_cur: f32, priv mix_a: f32
+    priv ready: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cbl_recalc(mut e: CabAirBloom) {
+    let s = e.spec
+    let sr = std.f32.max(e.rate.hz_f32(), 8000.0)
+    let max_f = sr * 0.44
+    let (rq, f_mul, r_scale, r_lp, body_bq): (f32, f32, f32, f32, RateBiquad64) = match s.back {
+        .OpenBack => (1.45, 1.0, 1.15, 8200.0, RateBiquad64.peak(e.rate, 280.0, 1.1, -1.8))
+        .ClosedBack => (2.25, 1.0, 0.85, 6800.0, RateBiquad64.peak(e.rate, 1800.0, 1.0, 1.2))
+        .PortedBass => (2.60, 0.90, 0.75, 4800.0, RateBiquad64.peak(e.rate, 420.0, 0.9, -1.2))
+    }
+    let rf = clamp_f32(peq_san_f32(s.res_hz, 105.0, 55.0, 180.0) * f_mul, 45.0, 200.0)
+    let bp = RateBiquad64.bandpass(e.rate, rf, rq)
+    e.res_l.set_coeffs(bp); e.res_r.set_coeffs(bp)
+    e.body_l.set_coeffs(body_bq); e.body_r.set_coeffs(body_bq)
+    let adb = peq_san_f32(s.air_db, 2.0, -6.0, 8.0)
+    let air = if adb.abs() < 0.01 { RateBiquad64.identity() } else { RateBiquad64.high_shelf(e.rate, std.f32.min(CBL_AIR_HZ, max_f), 0.65, adb) }
+    e.air_l.set_coeffs(air); e.air_r.set_coeffs(air)
+    e.rhp_l.set_lp(e.rate, 140.0); e.rhp_r.set_lp(e.rate, 140.0)
+    let rlp_hz = std.f32.min(r_lp, max_f)
+    e.rlp_l.set_lp(e.rate, rlp_hz); e.rlp_r.set_lp(e.rate, rlp_hz)
+    e.oa_hi_a = e.rate.alpha(std.f32.min(18000.0, max_f))
+    e.oa_lo_a = e.rate.alpha(std.f32.min(2800.0, max_f))
+    for k in 0..CBL_TAPS {
+        e.tap_l[k] = std.f32.max(1.0, CBL_TAP_L_MS[k] * 0.001 * sr)
+        e.tap_r[k] = std.f32.max(1.0, CBL_TAP_R_MS[k] * 0.001 * sr)
+    }
+    e.ef_a = e.rate.smooth_alpha(2.0, 1)
+    e.ef_r = e.rate.smooth_alpha(55.0, 1)
+    e.eb_a = e.rate.smooth_alpha(12.0, 1)
+    e.eb_r = e.rate.smooth_alpha(140.0, 1)
+    e.bloom_k = db_to_lin(peq_san_f32(s.bloom_db, 5.0, 0.0, 12.0)) - 1.0
+    e.comp_k = peq_san_f32(s.cone_comp, 0.35, 0.0, 1.0) * 1.6
+    e.off_ax = peq_san_f32(s.off_axis, 0.35, 0.0, 1.0)
+    e.room_g = peq_san_f32(s.room_level, 0.30, 0.0, 1.0) * 0.65 * r_scale
+    e.room_w = peq_san_f32(s.room_width, 0.75, 0.0, 1.5)
+    e.out_lin = db_to_lin(peq_san_f32(s.output_db, 0.0, -12.0, 12.0))
+    e.mix_tgt = peq_san_f32(s.mix, 1.0, 0.0, 1.0)
+    e.mix_a = e.rate.smooth_alpha(5.0, 1)
+}
+
+/// Creates a new [[CabAirBloom]]; call `prepare` before `process`.
+pub fn CabAirBloom.new(spec: CabAirBloomSpec) -> CabAirBloom {
+    let id = RateBiquad64.identity()
+    let e = CabAirBloom {
+        spec, rate: SampleRate.studio(),
+        res_l: id, res_r: id, body_l: id, body_r: id, air_l: id, air_r: id,
+        oa_l: RatePole.new(), oa_r: RatePole.new(),
+        rhp_l: RatePole.new(), rhp_r: RatePole.new(),
+        rlp_l: RatePole.new(), rlp_r: RatePole.new(),
+        dl: RateDelay.new(), dr: RateDelay.new(),
+        tap_l: [90.0; 6], tap_r: [120.0; 6],
+        env_fast: 0.0, env_bloom: 0.0,
+        ef_a: 0.01, ef_r: 0.0004, eb_a: 0.0017, eb_r: 0.00015,
+        bloom_k: 0.78, comp_k: 0.56, off_ax: 0.35,
+        room_g: 0.2, room_w: 0.75, out_lin: 1.0,
+        oa_hi_a: 0.9, oa_lo_a: 0.3,
+        mix_tgt: 1.0, mix_cur: 1.0, mix_a: 0.004, ready: false,
+    }
+    cbl_recalc(mut e); e.mix_cur = e.mix_tgt; e
+}
+
+/// Updates [[CabAirBloom]] parameters live without allocating.
+@budget(max_heap_allocs: 0)
+pub fn CabAirBloom.set_spec(mut e: CabAirBloom, spec: CabAirBloomSpec) {
+    e.spec = spec; cbl_recalc(mut e)
+}
+
+/// Returns the current [[CabAirBloomSpec]].
+@inline
+@budget(max_heap_allocs: 0)
+pub fn CabAirBloom.spec(e: CabAirBloom) -> CabAirBloomSpec { e.spec }
+
+impl Module for CabAirBloom {
+    fn prepare(mut e: CabAirBloom, spec: StreamSpec) {
+        e.rate = spec.rate
+        e.dl.prepare(spec.rate, CBL_MAX_DELAY_S)
+        e.dr.prepare(spec.rate, CBL_MAX_DELAY_S)
+        e.ready = true; cbl_recalc(mut e); e.reset(spec.seed)
+    }
+    fn reset(mut e: CabAirBloom, _seed: u64) {
+        e.res_l.reset(); e.res_r.reset()
+        e.body_l.reset(); e.body_r.reset()
+        e.air_l.reset(); e.air_r.reset()
+        e.oa_l.reset(); e.oa_r.reset()
+        e.rhp_l.reset(); e.rhp_r.reset()
+        e.rlp_l.reset(); e.rlp_r.reset()
+        e.dl.reset(); e.dr.reset()
+        e.env_fast = 0.0; e.env_bloom = 0.0
+        e.mix_cur = e.mix_tgt
+    }
+    fn describe(e: CabAirBloom, mut rows: Vec<ParamDesc>) {
+        let s = e.spec
+        rows.push(ParamDesc { key: "res_hz", label: "Res Freq", lo: 55.0, hi: 180.0, nominal: s.res_hz, scale: .Log, unit: .Hz, role: .Mix })
+        rows.push(ParamDesc { key: "bloom_db", label: "Bloom", lo: 0.0, hi: 12.0, nominal: s.bloom_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "cone_comp", label: "Cone Comp", lo: 0.0, hi: 1.0, nominal: s.cone_comp, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "off_axis", label: "Off Axis", lo: 0.0, hi: 1.0, nominal: s.off_axis, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "air_db", label: "Air", lo: -6.0, hi: 8.0, nominal: s.air_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "room_level", label: "Room Air", lo: 0.0, hi: 1.0, nominal: s.room_level, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "room_width", label: "Room Width", lo: 0.0, hi: 1.5, nominal: s.room_width, role: .Mix })
+        rows.push(ParamDesc { key: "output_db", label: "Output", lo: -12.0, hi: 12.0, nominal: s.output_db, unit: .Db, role: .Mix })
+        rows.push(ParamDesc { key: "mix", label: "Mix", lo: 0.0, hi: 1.0, nominal: s.mix, unit: .Percent, role: .Mix })
+        rows.push(ParamDesc { key: "back", label: "Enclosure", lo: 0.0, hi: 2.0, nominal: cbl_back_to_f32(s.back), scale: .Choice, choices: "OpenBack|ClosedBack|PortedBass", role: .Mix })
+        rows.push(ParamDesc { key: "bypass", label: "Bypass", lo: 0.0, hi: 1.0, nominal: if s.bypass { 1.0 } else { 0.0 }, scale: .Bool, role: .Mix })
+    }
+    @budget(max_heap_allocs: 0)
+    fn configure(mut e: CabAirBloom, v: [f32]) {
+        if v.len() < 11 { return }
+        let s = e.spec
+        s.res_hz = v[0]; s.bloom_db = v[1]; s.cone_comp = v[2]; s.off_axis = v[3]
+        s.air_db = v[4]; s.room_level = v[5]; s.room_width = v[6]; s.output_db = v[7]
+        s.mix = v[8]; s.back = cbl_back_from_f32(v[9]); s.bypass = v[10] >= 0.5
+        e.set_spec(s)
+    }
+}
+
+impl Effect for CabAirBloom {
+    @budget(max_heap_allocs: 0)
+    fn process(mut e: CabAirBloom, ctx: ProcessContext, _key: StereoBlock, mut io: StereoBlock, mut _m: Meter) {
+        let lo = ctx.lo; let hi = std.num.min(ctx.hi, QUANTUM)
+        if lo >= hi || !e.ready { return }
+        if lo == 0 {
+            e.res_l.flush(); e.res_r.flush()
+            e.body_l.flush(); e.body_r.flush()
+            e.air_l.flush(); e.air_r.flush()
+            e.oa_l.flush(); e.oa_r.flush()
+            e.rhp_l.flush(); e.rhp_r.flush()
+            e.rlp_l.flush(); e.rlp_r.flush()
+            if e.env_fast < CBL_EPS { e.env_fast = 0.0 }
+            if e.env_bloom < CBL_EPS { e.env_bloom = 0.0 }
+        }
+        let efa = e.ef_a; let efr = e.ef_r; let eba = e.eb_a; let ebr = e.eb_r
+        let bk = e.bloom_k; let ck = e.comp_k; let oa = e.off_ax
+        let rg = e.room_g; let rw = e.room_w; let out_g = e.out_lin
+        let ohi = e.oa_hi_a; let olo = e.oa_lo_a
+        let tl = e.tap_l; let tr = e.tap_r
+        let bypass = e.spec.bypass; let mtgt = e.mix_tgt; let ma = e.mix_a
+        for i in lo..hi {
+            let xl = if std.f32.is_finite(io.l[i]) { io.l[i] } else { 0.0 }
+            let xr = if std.f32.is_finite(io.r[i]) { io.r[i] } else { 0.0 }
+            let il = clamp_f32(xl, -CBL_IN_CLAMP, CBL_IN_CLAMP)
+            let ir = clamp_f32(xr, -CBL_IN_CLAMP, CBL_IN_CLAMP)
+            let det = 0.5 * (il.abs() + ir.abs())
+            e.env_fast = e.env_fast + (if det > e.env_fast { efa } else { efr }) * (det - e.env_fast)
+            e.env_bloom = e.env_bloom + (if det > e.env_bloom { eba } else { ebr }) * (det - e.env_bloom)
+
+            let bw = 0.25 + 0.75 * clamp_f32(e.env_bloom * 3.0, 0.0, 1.0)
+            let bl = e.res_l.step(il) * bk * bw
+            let br = e.res_r.step(ir) * bk * bw
+            let yl = e.body_l.step(il + bl)
+            let yr = e.body_r.step(ir + br)
+            if oa > 0.0 {
+                let ow = clamp_f32(oa * (0.45 + 0.55 * clamp_f32(e.env_fast * 2.5, 0.0, 1.0)), 0.0, 1.0)
+                let a = ohi + (olo - ohi) * ow
+                e.oa_l.set_alpha(a); e.oa_r.set_alpha(a)
+                yl = e.oa_l.step_lp(yl); yr = e.oa_r.step_lp(yr)
+            }
+            yl = e.air_l.step(yl); yr = e.air_r.step(yr)
+            let cg = 1.0 / (1.0 + ck * std.f32.max(0.0, e.env_fast - 0.10))
+            yl = yl * cg; yr = yr * cg
+
+            e.dl.write(yl); e.dr.write(yr)
+            let (rl_o, rr_o): (f32, f32) = if rg > 0.0 {
+                let sl: f32 = 0.0; let sr_s: f32 = 0.0
+                for k in 0..CBL_TAPS {
+                    let g = CBL_TAP_G[k]
+                    sl += e.dl.read_lin(tl[k]) * g
+                    sr_s += e.dr.read_lin(tr[k]) * g
+                }
+                let fl = e.rlp_l.step_lp(e.rhp_l.step_hp(sl))
+                let fr_s = e.rlp_r.step_lp(e.rhp_r.step_hp(sr_s))
+                let rm = 0.5 * (fl + fr_s)
+                let rs = 0.5 * (fl - fr_s) * rw
+                ((rm + rs) * rg, (rm - rs) * rg)
+            } else {
+                (0.0, 0.0)
+            }
+            let wl = (yl + rl_o) * out_g
+            let wr = (yr + rr_o) * out_g
+
+            e.mix_cur = e.mix_cur + ma * (mtgt - e.mix_cur)
+            if bypass || (mtgt <= 0.0 && e.mix_cur < 1.0e-7) {
+                if mtgt <= 0.0 { e.mix_cur = 0.0 }
+                io.l[i] = xl; io.r[i] = xr
+            } else {
+                let mx = e.mix_cur; let dg = 1.0 - mx
+                io.l[i] = arr_flush_out(xl * dg + wl * mx)
+                io.r[i] = arr_flush_out(xr * dg + wr * mx)
+            }
+        }
+    }
+    fn latency(_e: CabAirBloom) -> u32 { 0u32 }
+    fn tail_s(_e: CabAirBloom) -> f32 { 0.06 }
+}
